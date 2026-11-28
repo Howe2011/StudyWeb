@@ -690,6 +690,8 @@ export interface BrawlCoopActionPacket {
   nova?: { x: number; y: number; maxRadius: number; color: string };
   laser?: { x1: number; y1: number; x2: number; y2: number; color: string };
   hammer?: { x: number; y: number; radius: number };
+  harpoon?: { x1: number; y1: number; x2: number; y2: number };
+  prism?: { x: number; y: number; angle: number };
 }
 
 export interface QuizBrawlQuestion {

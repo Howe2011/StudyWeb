@@ -260,7 +260,7 @@ export function LiveQuizView({
       setDecks(list);
       if (list.length > 0 && (!selectedDeckId || !list.some((d) => d.id === selectedDeckId))) {
         setSelectedDeckId(list[0].id);
-        setSelectedSections(list[0].sections.map((s) => s.name));
+        setSelectedSections([]);
       }
       if (!hostSourceInitializedRef.current) {
         hostSourceInitializedRef.current = true;
@@ -1227,7 +1227,7 @@ export function LiveQuizView({
   const handleSelectDeckForHost = (deck: QuizDeckSummary) => {
     setHostSource('saved');
     setSelectedDeckId(deck.id);
-    setSelectedSections(deck.sections.map((s) => s.name));
+    setSelectedSections([]);
     setSubTab('host');
     setErrorMsg(null);
   };
@@ -3816,8 +3816,7 @@ Distractor1,Distractor2,Distractor3,Section`}
                       onChange={(e) => {
                         const nextId = e.target.value;
                         setSelectedDeckId(nextId);
-                        const found = decks.find((d) => d.id === nextId);
-                        setSelectedSections(found ? found.sections.map((s) => s.name) : []);
+                        setSelectedSections([]);
                       }}
                       className="sd-input mt-1 text-sm"
                     >

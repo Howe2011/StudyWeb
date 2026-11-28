@@ -92,7 +92,11 @@ export type AbilityId =
   | 'laser'
   | 'hammer'
   | 'drones'
-  | 'magnet';
+  | 'magnet'
+  | 'harpoon'
+  | 'chrono'
+  | 'decoy'
+  | 'prism';
 
 export interface AbilityPerk {
   title: string;
@@ -117,7 +121,11 @@ export interface AbilityDef {
     | 'laser'
     | 'hammer'
     | 'drones'
-    | 'magnet';
+    | 'magnet'
+    | 'harpoon'
+    | 'chrono'
+    | 'decoy'
+    | 'prism';
   maxLevel: number;
   perks: Record<number, AbilityPerk>;
 }
@@ -487,6 +495,134 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
       },
     },
   },
+  harpoon: {
+    id: 'harpoon',
+    name: 'Kinetic Harpoon',
+    tagline: 'Fires high-tensile steel cable spears that impale heavy monsters and drag them in.',
+    color: '#f59e0b',
+    accentBg: 'rgba(245, 158, 11, 0.16)',
+    icon: 'sword',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Steel Cable Spear',
+        desc: 'Fires a high-velocity harpoon that impales the toughest enemy, dealing heavy kinetic puncture damage.',
+      },
+      2: {
+        title: 'Barbed Reel',
+        desc: 'Yanks the impaled monster backward toward you; monsters caught in the tether take friction tearing damage.',
+      },
+      3: {
+        title: 'Dual Harpoons',
+        desc: 'Fires two simultaneous harpoon tethers impaling distinct high-threat monsters.',
+      },
+      4: {
+        title: 'Executioner Clamp',
+        desc: 'Instantly executes any impaled non-boss monster below 25% HP with a skull-crushing smash!',
+      },
+      5: {
+        title: 'Colossus Winch',
+        desc: '★ MAX EVOLUTION: Quad hydraulic harpoons drag 4 monsters together with a massive kinetic collision sonic boom!',
+        isEvolution: true,
+      },
+    },
+  },
+  chrono: {
+    id: 'chrono',
+    name: 'Chrono Needle',
+    tagline: 'Fires rapid piercing temporal needles that slow targets, then detonate all stacked damage at once.',
+    color: '#818cf8',
+    accentBg: 'rgba(129, 140, 248, 0.16)',
+    icon: 'bolt',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Temporal Lancet',
+        desc: 'Rapid-fire precision needles pierce enemies in your aim direction and tag them with Temporal Delay.',
+      },
+      2: {
+        title: 'Stasis Salvo',
+        desc: 'Fires 3 needle bursts in quick succession; needle hits slow enemy movement by 50%.',
+      },
+      3: {
+        title: 'Time Dilation',
+        desc: 'Tagged monsters have attack & movement frozen in time for 1.5 seconds.',
+      },
+      4: {
+        title: 'Paradox Burst',
+        desc: 'Detonating needles deal +80% bonus critical damage if the target was moving.',
+      },
+      5: {
+        title: 'Continuum Singularity',
+        desc: '★ MAX EVOLUTION: Hyper-speed tachyon rail needles pierce infinitely, freezing hit enemies in stasis before a cosmic rupture!',
+        isEvolution: true,
+      },
+    },
+  },
+  decoy: {
+    id: 'decoy',
+    name: 'Mirage Decoy',
+    tagline: 'Deploys a holographic combat double that taunts monster aggro and returns suppressive fire.',
+    color: '#ec4899',
+    accentBg: 'rgba(236, 72, 153, 0.16)',
+    icon: 'drones',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Holo-Decoy',
+        desc: 'Leaves a holographic clone that taunts all nearby monsters away from you for 3s.',
+      },
+      2: {
+        title: 'Retaliatory Dart',
+        desc: 'Decoy fires defensive spectral needles at monsters swarming it.',
+      },
+      3: {
+        title: 'Dynamic Evasion',
+        desc: 'Dashing instantly summons an emergency decoy at your takeoff position.',
+      },
+      4: {
+        title: 'Flashbang Matrix',
+        desc: 'When the decoy expires or is destroyed, it emits a blinding flash that stuns monsters for 1.8s.',
+      },
+      5: {
+        title: 'Quantum Twin',
+        desc: '★ MAX EVOLUTION: Spawns an armed spectral doppelganger that mirrors your weapon attacks before exploding into a supernova!',
+        isEvolution: true,
+      },
+    },
+  },
+  prism: {
+    id: 'prism',
+    name: 'Prism Refractor',
+    tagline: 'Summons geometric crystal prisms that bounce and refract laser crossbeams between each other.',
+    color: '#14b8a6',
+    accentBg: 'rgba(20, 184, 166, 0.16)',
+    icon: 'laser',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Prismatic Mirror',
+        desc: 'Deploys 2 crystal prisms; laser beams bounce between them slicing monster paths.',
+      },
+      2: {
+        title: 'Tri-Prism Lattice',
+        desc: 'Adds a 3rd prism forming a lethal geometric laser triangle.',
+      },
+      3: {
+        title: 'Refraction Splinter',
+        desc: 'Each bounce splits the laser into 2 secondary refracted beams cutting across the room.',
+      },
+      4: {
+        title: 'Resonant Heat',
+        desc: 'Monsters stepping through laser lattice take +50% heat damage and drop extra crystals.',
+      },
+      5: {
+        title: 'Kaleido-Cataclysm',
+        desc: '★ MAX EVOLUTION: 5 high-speed orbiting crystal prisms firing continuous criss-cross laser webs that shred all encroaching swarms!',
+        isEvolution: true,
+      },
+    },
+  },
 };
 
 const TEAMMATE_PALETTE = [
@@ -532,13 +668,19 @@ interface MonsterEntity {
   phaseOffset: number;
   shootCooldown: number;
   isBoss: boolean;
+  isElite?: boolean;
+  eliteTrait?: 'berserk' | 'shield' | 'volatile' | 'vortex';
+  eliteShield?: number;
+  maxEliteShield?: number;
+  vortexTimer?: number;
   bleedTimer?: number;
   bleedDmg?: number;
-  poisonTimer?: number;
+  inPoisonZoneTimer?: number;
   poisonDmg?: number;
   slowTimer?: number;
   stunTimer?: number;
   marked?: boolean;
+  chronoNeedles?: number;
 }
 
 interface ProjectileEntity {
@@ -561,7 +703,10 @@ interface ProjectileEntity {
     | 'drone_laser'
     | 'cluster_shard'
     | 'debris'
-    | 'icicle';
+    | 'icicle'
+    | 'chrono_needle'
+    | 'decoy_dart'
+    | 'harpoon_spear';
   pierce?: number;
   ricochet?: number;
   hitUids?: number[];
@@ -602,6 +747,69 @@ interface HammerSlamEffect {
   radius: number;
   life: number;
   maxLife: number;
+}
+
+interface BattlefieldRuneEntity {
+  id: number;
+  x: number;
+  y: number;
+  kind: 'overdrive' | 'freeze' | 'magnet' | 'nuke';
+  life: number;
+  maxLife: number;
+}
+
+interface HazardMeteorEntity {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  timer: number;
+  maxTimer: number;
+  impacted: boolean;
+}
+
+interface HarpoonTetherEffect {
+  id: number;
+  heroX: number;
+  heroY: number;
+  targetUid: number;
+  targetX: number;
+  targetY: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+interface DecoyEntity {
+  id: number;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  life: number;
+  maxLife: number;
+  shootTimer: number;
+  isSuper?: boolean;
+}
+
+interface PrismEntity {
+  id: number;
+  orbitAngle: number;
+  orbitDist: number;
+}
+
+export function getQuizHealAmount(diff: string): number {
+  if (diff === 'impossible') return 0;
+  if (diff === 'hard') return 2;
+  if (diff === 'medium') return 4;
+  return 6; // easy
+}
+
+export function getUpgradeHealAmount(diff: string): number {
+  if (diff === 'impossible') return 0;
+  if (diff === 'hard') return 1;
+  if (diff === 'medium') return 2;
+  return 4; // easy
 }
 
 function distToSegment(
@@ -746,7 +954,13 @@ class BrawlAudioEngine {
       | 'laser'
       | 'hammer'
       | 'poison'
-      | 'evolution',
+      | 'evolution'
+      | 'harpoon'
+      | 'chrono'
+      | 'decoy'
+      | 'prism'
+      | 'rune'
+      | 'hazard',
     muted: boolean
   ) {
     if (muted) return;
@@ -754,8 +968,8 @@ class BrawlAudioEngine {
     const minGap =
       kind === 'hit' || kind === 'gem'
         ? 55
-        : kind === 'slash' || kind === 'shuriken' || kind === 'laser'
-        ? 120
+        : kind === 'slash' || kind === 'shuriken' || kind === 'laser' || kind === 'chrono'
+        ? 110
         : 60;
     if (nowMs - (this.lastPlayed.get(kind) || 0) < minGap) return;
     this.lastPlayed.set(kind, nowMs);
@@ -796,6 +1010,20 @@ class BrawlAudioEngine {
       tone(85, 35, 0.28, 0.04, 'square', 0.05);
     } else if (kind === 'poison') {
       tone(230, 390, 0.14, 0, 'sine', 0.04);
+    } else if (kind === 'harpoon') {
+      tone(480, 180, 0.14, 0, 'sawtooth', 0.055);
+      tone(140, 60, 0.18, 0.04, 'triangle', 0.05);
+    } else if (kind === 'chrono') {
+      tone(980, 1420, 0.09, 0, 'sine', 0.042);
+    } else if (kind === 'decoy') {
+      tone(380, 720, 0.16, 0, 'triangle', 0.045);
+    } else if (kind === 'prism') {
+      tone(1040, 880, 0.12, 0, 'sine', 0.045);
+    } else if (kind === 'rune') {
+      tone(523.25, 783.99, 0.16, 0, 'triangle', 0.06);
+      tone(1046.5, 1318.5, 0.28, 0.08, 'sine', 0.07);
+    } else if (kind === 'hazard') {
+      tone(180, 70, 0.35, 0, 'sawtooth', 0.07);
     } else if (kind === 'evolution') {
       tone(523.25, 783.99, 0.18, 0, 'triangle', 0.07);
       tone(783.99, 1046.5, 0.26, 0.12, 'sine', 0.08);
@@ -910,6 +1138,10 @@ export function MonsterBrawlArena({
       'laser',
       'hammer',
       'drones',
+      'harpoon',
+      'chrono',
+      'decoy',
+      'prism',
     ],
     []
   );
@@ -926,6 +1158,10 @@ export function MonsterBrawlArena({
       'laser',
       'hammer',
       'drones',
+      'harpoon',
+      'chrono',
+      'decoy',
+      'prism',
     ] as AbilityId[];
     return list.sort(() => Math.random() - 0.5).slice(0, 3);
   });
@@ -941,6 +1177,10 @@ export function MonsterBrawlArena({
     hammer: 0,
     drones: 0,
     magnet: 0,
+    harpoon: 0,
+    chrono: 0,
+    decoy: 0,
+    prism: 0,
   });
 
   // HUD snapshot synced at ~11Hz
@@ -1302,14 +1542,19 @@ export function MonsterBrawlArena({
         audioRef.current?.play('evolution', mutedRef.current);
       }
 
+      const upgradeHeal = getUpgradeHealAmount(difficultyRef.current);
       if (id === 'magnet') {
         sim.hero.maxHp += 20;
-        sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + 25);
+        if (upgradeHeal > 0) {
+          sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + upgradeHeal + 15);
+        }
         if (newLvl >= 5) {
           sim.aegisReady = true;
         }
       } else {
-        sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + 12);
+        if (upgradeHeal > 0) {
+          sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + upgradeHeal);
+        }
       }
 
       sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.2);
@@ -1390,6 +1635,10 @@ export function MonsterBrawlArena({
       hammer: 0,
       drones: 0,
       magnet: 0,
+      harpoon: 0,
+      chrono: 0,
+      decoy: 0,
+      prism: 0,
     };
     sim.cooldowns = {
       slash: 0,
@@ -1441,6 +1690,10 @@ export function MonsterBrawlArena({
       hammer: 0,
       drones: 0,
       magnet: 0,
+      harpoon: 0,
+      chrono: 0,
+      decoy: 0,
+      prism: 0,
     });
     const starters = [
       'slash',
@@ -1504,7 +1757,10 @@ export function MonsterBrawlArena({
 
         const sim = simRef.current;
         if (res.correct && sim.hero.hp > 0) {
-          sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + 20);
+          const healAmt = getQuizHealAmount(difficultyRef.current);
+          if (healAmt > 0) {
+            sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + healAmt);
+          }
           sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.5);
         }
       } finally {
@@ -2791,7 +3047,7 @@ export function MonsterBrawlArena({
               const gd = Math.hypot(gdx, gdy);
               if (gd <= gz.radius + m.radius) {
                 if (gz.kind === 'poison') {
-                  m.poisonTimer = 2.0;
+                  m.inPoisonZoneTimer = 0.35;
                   m.poisonDmg = gz.dps;
                   if (gz.slowMult) m.slowTimer = Math.max(m.slowTimer || 0, 0.4);
                   if (gz.pullsInward && gd > 18) {
@@ -2988,8 +3244,8 @@ export function MonsterBrawlArena({
               sim.particles.push({ x: m.x, y: m.y, vx: 0, vy: -18, size: 3, color: '#ef4444', life: 0.3, maxLife: 0.3 });
             }
           }
-          if (m.poisonTimer && m.poisonTimer > 0) {
-            m.poisonTimer -= dt;
+          if (m.inPoisonZoneTimer && m.inPoisonZoneTimer > 0) {
+            m.inPoisonZoneTimer -= dt;
             m.hp -= (m.poisonDmg || 18) * dt;
             if (Math.random() < 0.15) {
               sim.particles.push({ x: m.x, y: m.y, vx: 0, vy: -18, size: 3, color: '#22c55e', life: 0.3, maxLife: 0.3 });
@@ -3005,7 +3261,7 @@ export function MonsterBrawlArena({
               hero.hp = Math.min(hero.maxHp, hero.hp + 2);
             }
             // Lv.3 Poison: Plague Spreader corpse explosion
-            if (sim.abilities.poison >= 3 && m.poisonTimer && m.poisonTimer > 0) {
+            if (sim.abilities.poison >= 3 && m.inPoisonZoneTimer && m.inPoisonZoneTimer > 0) {
               sim.groundZones.push({
                 id: sim.nextUid++,
                 x: m.x,
