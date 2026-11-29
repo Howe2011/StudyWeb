@@ -740,7 +740,13 @@ export type WildcardUpgradeId =
   | 'chaos_roulette'
   | 'pinball_ricochet'
   | 'entropy_storm'
-  | 'quantum_flux';
+  | 'quantum_flux'
+  | 'temporal_dilation'
+  | 'gravity_singularity'
+  | 'spectral_mirror'
+  | 'hyper_drive'
+  | 'prismatic_chain'
+  | 'loot_goblin_frenzy';
 
 export interface TradeoffUpgradeDef {
   id: TradeoffUpgradeId;
@@ -838,6 +844,48 @@ export const WILDCARD_UPGRADES: Record<WildcardUpgradeId, WildcardUpgradeDef> = 
     chaosDesc: 'Cycles every 8s: Colossus (+70% AoE, +40% DMG, -25% Spd) ↔ Micro (+45% Spd & Fire Rate)!',
     flair: 'UNSTABLE REALITY',
     color: '#a78bfa',
+  },
+  temporal_dilation: {
+    id: 'temporal_dilation',
+    name: 'Temporal Dilation Field',
+    chaosDesc: 'Slows down all nearby enemies by 55%, while granting you +35% attack & movement speed!',
+    flair: 'CHRONO FIELD',
+    color: '#38bdf8',
+  },
+  gravity_singularity: {
+    id: 'gravity_singularity',
+    name: 'Gravity Singularity',
+    chaosDesc: 'Every 12s, summons a crushing black hole vortex that pulls all monsters on screen toward center!',
+    flair: 'BLACK HOLE VORTEX',
+    color: '#818cf8',
+  },
+  spectral_mirror: {
+    id: 'spectral_mirror',
+    name: 'Spectral Doppelganger',
+    chaosDesc: 'Summons 2 permanent spectral phantom clones that flank you and mimic your weapon attacks at 50% DMG!',
+    flair: 'PHANTOM CLONES',
+    color: '#f472b6',
+  },
+  hyper_drive: {
+    id: 'hyper_drive',
+    name: 'Hyper-Drive Surge',
+    chaosDesc: 'Every 14s, gain 4s of Hyper-Drive: infinite dash, zero cooldowns, and +100% movement speed!',
+    flair: 'HYPER-DRIVE SURGE',
+    color: '#22c55e',
+  },
+  prismatic_chain: {
+    id: 'prismatic_chain',
+    name: 'Prismatic Chain Reaction',
+    chaosDesc: 'Every monster kill triggers a blinding prismatic chain lightning fork to 3 nearby enemies!',
+    flair: 'CHAIN LIGHTNING',
+    color: '#facc15',
+  },
+  loot_goblin_frenzy: {
+    id: 'loot_goblin_frenzy',
+    name: 'Loot Goblin Frenzy',
+    chaosDesc: 'Summons a frantic Golden Loot Goblin that scurries around dropping massive XP gems & health!',
+    flair: 'GOLDEN GOBLIN',
+    color: '#fbbf24',
   },
 };
 
@@ -1687,6 +1735,12 @@ export function MonsterBrawlArena({
       chaosRoulette: false,
       entropyStorm: false,
       quantumFlux: false,
+      temporalDilation: false,
+      gravitySingularity: false,
+      spectralMirror: false,
+      hyperDrive: false,
+      prismaticChain: false,
+      lootGoblinFrenzy: false,
       takenTradeoffs: [] as TradeoffUpgradeId[],
       takenWildcards: [] as WildcardUpgradeId[],
     },
@@ -1694,6 +1748,9 @@ export function MonsterBrawlArena({
     chaosTimer: 0,
     quantumPhase: 'colossus' as 'colossus' | 'micro',
     quantumTimer: 8,
+    gravityTimer: 12,
+    hyperDriveTimer: 14,
+    hyperDriveActive: 0,
     dashHitUids: [] as number[],
     dashTrailTimer: 0,
     victoryAchieved: false,
@@ -2056,6 +2113,42 @@ export function MonsterBrawlArena({
           mods.quantumFlux = true;
           sim.quantumPhase = 'colossus';
           sim.quantumTimer = 8;
+        } else if (opt.wildId === 'temporal_dilation') {
+          mods.temporalDilation = true;
+        } else if (opt.wildId === 'gravity_singularity') {
+          mods.gravitySingularity = true;
+          sim.gravityTimer = 12;
+        } else if (opt.wildId === 'spectral_mirror') {
+          mods.spectralMirror = true;
+        } else if (opt.wildId === 'hyper_drive') {
+          mods.hyperDrive = true;
+          sim.hyperDriveTimer = 14;
+        } else if (opt.wildId === 'prismatic_chain') {
+          mods.prismaticChain = true;
+        } else if (opt.wildId === 'loot_goblin_frenzy') {
+          mods.lootGoblinFrenzy = true;
+          sim.monsters.push({
+            uid: sim.nextUid++,
+            kind: 'stalker',
+            x: sim.hero.x + (Math.random() - 0.5) * 220,
+            y: sim.hero.y + (Math.random() - 0.5) * 220,
+            vx: 0,
+            vy: 0,
+            radius: 20,
+            hp: 130,
+            maxHp: 130,
+            speed: 170,
+            damage: 0,
+            xpValue: 45,
+            facing: 1,
+            phaseOffset: Math.random() * Math.PI * 2,
+            shootCooldown: 0,
+            flashTimer: 0,
+            slowTimer: 0,
+            stunTimer: 0,
+            spawnTimer: 0,
+            isBoss: false,
+          });
         }
       }
 
@@ -2201,6 +2294,12 @@ export function MonsterBrawlArena({
       chaosRoulette: false,
       entropyStorm: false,
       quantumFlux: false,
+      temporalDilation: false,
+      gravitySingularity: false,
+      spectralMirror: false,
+      hyperDrive: false,
+      prismaticChain: false,
+      lootGoblinFrenzy: false,
       takenTradeoffs: [],
       takenWildcards: [],
     };
@@ -2208,6 +2307,9 @@ export function MonsterBrawlArena({
     sim.chaosTimer = 0;
     sim.quantumPhase = 'colossus';
     sim.quantumTimer = 8;
+    sim.gravityTimer = 12;
+    sim.hyperDriveTimer = 14;
+    sim.hyperDriveActive = 0;
     sim.dashHitUids = [];
     sim.dashTrailTimer = 0;
     sim.victoryAchieved = false;

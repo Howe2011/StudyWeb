@@ -74,6 +74,8 @@ import {
   QuizBrawlStats,
   QuizDeckSummary,
   QuizRoomState,
+  StudyFlashcard,
+  WorkspaceData,
 } from '../types';
 import {
   BrawlAnswerFeedback,
@@ -86,6 +88,8 @@ interface LiveQuizViewProps {
   deckSnapshot: DeckSnapshot;
   defaultNickname: string;
   onRequestDecks: () => void;
+  workspace?: WorkspaceData;
+  onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
 }
 
 type QuizSubTab = 'decks' | 'host' | 'join';
@@ -164,6 +168,8 @@ export function LiveQuizView({
   deckSnapshot,
   defaultNickname,
   onRequestDecks,
+  workspace,
+  onUpdateWorkspace,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
   const [subTab, setSubTab] = useState<QuizSubTab>('host');
@@ -1058,7 +1064,7 @@ export function LiveQuizView({
       secNameOrigins.get(base)?.add(origin);
     });
 
-    return cards.map((c) => {
+    const mapped = cards.map((c) => {
       const base = (c.secName || c.topicName || 'General').trim();
       const multi = (secNameOrigins.get(base)?.size || 0) > 1;
       const prefix = c.topicName && c.topicName !== base ? c.topicName : c.subjName;
@@ -1067,9 +1073,32 @@ export function LiveQuizView({
         question: c.q.trim(),
         answer: c.a.trim(),
         section,
+        cardId: c.id,
       };
     });
+    // Always shuffle cards when starting
+    return mapped.sort(() => Math.random() - 0.5);
   }, []);
+
+  const handleRecordCorrectAnswerCard = useCallback((cardId?: string, questionText?: string) => {
+    if (!onUpdateWorkspace || (!cardId && !questionText)) return;
+    onUpdateWorkspace((prev: WorkspaceData) => ({
+      ...prev,
+      flashcards: prev.flashcards.map((fc: StudyFlashcard) => {
+        const matches = (cardId && fc.id === cardId) || (!cardId && fc.q.trim().toLowerCase() === questionText?.trim().toLowerCase());
+        if (matches) {
+          const nextBox = Math.min(5, (fc.box || 1) + 1) as 1 | 2 | 3 | 4 | 5;
+          return {
+            ...fc,
+            box: nextBox,
+            dueAt: Date.now() + (nextBox >= 4 ? 16 * 86400000 : 4 * 86400000),
+            lastReviewedAt: Date.now(),
+          };
+        }
+        return fc;
+      }),
+    }));
+  }, [onUpdateWorkspace]);
 
   const selectedDeck = useMemo(
     () => decks.find((d) => d.id === selectedDeckId) || null,
@@ -1504,6 +1533,7 @@ export function LiveQuizView({
         track.bestStreak = Math.max(track.bestStreak, track.streak);
         pointsAwarded = 150 + Math.min(200, (track.streak - 1) * 50);
         track.bonusPoints += pointsAwarded;
+        handleRecordCorrectAnswerCard(question.cardId, question.question);
       } else {
         track.streak = 0;
       }
@@ -1515,7 +1545,7 @@ export function LiveQuizView({
         streak: track.streak,
       };
     },
-    [backendMode, room, sendWs]
+    [backendMode, room, sendWs, handleRecordCorrectAnswerCard]
   );
 
   // Keyboard shortcuts 1-4 / A-D for Classic MCQ questions

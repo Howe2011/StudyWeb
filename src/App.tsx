@@ -2563,6 +2563,8 @@ export default function App() {
                   isActiveTab={activeTab === 'quiz'}
                   deckSnapshot={deckSnapshot}
                   defaultNickname={accountDisplayName}
+                  workspace={workspace}
+                  onUpdateWorkspace={updateWorkspace}
                   onRequestDecks={() => {
                     // Workspace decks are live-reactive
                   }}

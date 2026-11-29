@@ -707,6 +707,7 @@ export interface BrawlCoopActionPacket {
 
 export interface QuizBrawlQuestion {
   id: string;
+  cardId?: string;
   question: string;
   section: string;
   choices?: string[];
