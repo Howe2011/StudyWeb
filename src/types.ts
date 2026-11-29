@@ -587,7 +587,15 @@ export interface QuizDeckDetail extends QuizDeckSummary {
 export type QuizGameMode = 'classic' | 'monster-brawl';
 export type QuizQuestionFormat = 'typed' | 'mcq';
 export type BrawlDifficulty = 'easy' | 'medium' | 'hard' | 'impossible';
-export type BrawlMonsterKind = 'slime' | 'imp' | 'golem' | 'drake' | 'titan';
+export type BrawlMonsterKind =
+  | 'slime'
+  | 'imp'
+  | 'golem'
+  | 'drake'
+  | 'titan'
+  | 'swarmer'
+  | 'juggernaut'
+  | 'stalker';
 
 export interface QuizBrawlStats {
   xp: number;

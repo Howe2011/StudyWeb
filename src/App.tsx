@@ -237,6 +237,16 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(() =>
     readInitialShareCode() ? 'community' : 'home'
   );
+  const [quizMounted, setQuizMounted] = useState<boolean>(() => {
+    try {
+      return Boolean(sessionStorage.getItem('studydeck_live_quiz_session'));
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    if (activeTab === 'quiz') setQuizMounted(true);
+  }, [activeTab]);
   const [plannerSubTab, setPlannerSubTab] = useState<PlannerSubTab>('todo');
   const [vaultSection, setVaultSection] = useState<VaultSection>('account');
 
@@ -2221,6 +2231,26 @@ export default function App() {
     []
   );
 
+  useEffect(() => {
+    if (activeTab !== 'quiz') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (customizeOpen || importModalOpen || authModalOpen || Boolean(shareTarget)) return;
+      e.preventDefault();
+      setMobileSidebarOpen(false);
+      handleNavigate('notes');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeTab,
+    customizeOpen,
+    importModalOpen,
+    authModalOpen,
+    shareTarget,
+    handleNavigate,
+  ]);
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
       <Sidebar
@@ -2287,6 +2317,7 @@ export default function App() {
         )}
 
         <main className="relative min-h-0 flex-1 overflow-hidden">
+          {activeTab !== 'quiz' && (
           <ErrorBoundary
             key={activeTab}
             contextLabel={activeTab === 'vault' || activeTab === 'admin' ? 'Account & Data' : activeTab}
@@ -2519,16 +2550,26 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'quiz' && (
-            <LiveQuizView
-              deckSnapshot={deckSnapshot}
-              defaultNickname={accountDisplayName}
-              onRequestDecks={() => {
-                // Workspace decks are live-reactive
-              }}
-            />
-          )}
           </ErrorBoundary>
+          )}
+
+          {quizMounted && (
+            <div className={activeTab === 'quiz' ? 'h-full w-full' : 'hidden'}>
+              <ErrorBoundary
+                contextLabel="quiz"
+                onReset={() => setActiveTab('home')}
+              >
+                <LiveQuizView
+                  isActiveTab={activeTab === 'quiz'}
+                  deckSnapshot={deckSnapshot}
+                  defaultNickname={accountDisplayName}
+                  onRequestDecks={() => {
+                    // Workspace decks are live-reactive
+                  }}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
         </main>
       </div>
 

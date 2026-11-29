@@ -61,6 +61,7 @@ export interface BrawlCoopChannel {
 }
 
 interface MonsterBrawlArenaProps {
+  isActiveTab?: boolean;
   room: QuizRoomState;
   playerId: string | null;
   isHost: boolean;
@@ -102,6 +103,8 @@ export type AbilityId =
   | 'decoy'
   | 'prism';
 
+export type AbilityRole = 'single' | 'aoe' | 'utility';
+
 export interface AbilityPerk {
   title: string;
   desc: string;
@@ -111,6 +114,7 @@ export interface AbilityPerk {
 export interface AbilityDef {
   id: AbilityId;
   name: string;
+  role: AbilityRole;
   tagline: string;
   color: string;
   accentBg: string;
@@ -138,7 +142,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   slash: {
     id: 'slash',
     name: 'Emerald Crescent',
-    tagline: 'Wide, fast blade arc that cleaves monsters in front of you.',
+    role: 'aoe',
+    tagline: 'Wide, fast blade arc that cleaves swarms in front of you.',
     color: '#10b981',
     accentBg: 'rgba(16, 185, 129, 0.16)',
     icon: 'sword',
@@ -174,7 +179,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   bolt: {
     id: 'bolt',
     name: 'Arcane Barrage',
-    tagline: 'Fires homing energy bolts that seek and track nearby monsters.',
+    role: 'single',
+    tagline: 'Precision homing bolts built to melt Elites & Bosses.',
     color: '#38bdf8',
     accentBg: 'rgba(56, 189, 248, 0.16)',
     icon: 'bolt',
@@ -210,7 +216,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   orbit: {
     id: 'orbit',
     name: 'Frost Orbitals',
-    tagline: 'Spinning defensive ice crystals that knock foes back, chill, and shatter bullets.',
+    role: 'aoe',
+    tagline: 'Spinning ice crystals that chill crowds, repel rushers & shatter bullets.',
     color: '#818cf8',
     accentBg: 'rgba(129, 140, 248, 0.16)',
     icon: 'orbit',
@@ -242,7 +249,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   lightning: {
     id: 'lightning',
     name: 'Storm Chain',
-    tagline: 'Strikes monsters with chain lightning arcs and static shock.',
+    role: 'aoe',
+    tagline: 'Arcing chain lightning that clears dense monster packs.',
     color: '#facc15',
     accentBg: 'rgba(250, 204, 21, 0.16)',
     icon: 'lightning',
@@ -274,7 +282,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   nova: {
     id: 'nova',
     name: 'Meteor Nova',
-    tagline: 'Fiery shockwave blast around you that clears space and ignites foes.',
+    role: 'aoe',
+    tagline: 'Radial shockwave blast that clears hordes and ignites crowds.',
     color: '#fb7185',
     accentBg: 'rgba(251, 113, 133, 0.16)',
     icon: 'nova',
@@ -306,7 +315,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   shuriken: {
     id: 'shuriken',
     name: 'Shadow Shuriken',
-    tagline: 'Rapidly hurls piercing ninja stars that boomerang back and ricochet off walls.',
+    role: 'aoe',
+    tagline: 'Piercing boomerang ninja stars that carve through lines of swarmers.',
     color: '#c084fc',
     accentBg: 'rgba(192, 132, 252, 0.16)',
     icon: 'shuriken',
@@ -338,7 +348,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   poison: {
     id: 'poison',
     name: 'Venom Spore',
-    tagline: 'Spits bubbling toxic spores on the floor that melt monster hordes.',
+    role: 'aoe',
+    tagline: 'Bubbling toxic pools that slow and melt dense monster swarms.',
     color: '#22c55e',
     accentBg: 'rgba(34, 197, 94, 0.16)',
     icon: 'poison',
@@ -370,7 +381,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   laser: {
     id: 'laser',
     name: 'Solar Beam',
-    tagline: 'Focused thermal laser beam that refracts off stone pillars and ignites.',
+    role: 'single',
+    tagline: 'High-penetration thermal ray that pierces Tanks & Bosses.',
     color: '#f97316',
     accentBg: 'rgba(249, 115, 22, 0.16)',
     icon: 'laser',
@@ -402,7 +414,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   hammer: {
     id: 'hammer',
     name: 'Thunder Hammer',
-    tagline: 'Heavy ground smash that fractures the earth and stuns nearby swarms.',
+    role: 'aoe',
+    tagline: 'Heavy ground slam that crushes and stuns encroaching packs.',
     color: '#eab308',
     accentBg: 'rgba(234, 179, 8, 0.16)',
     icon: 'hammer',
@@ -434,7 +447,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   drones: {
     id: 'drones',
     name: 'Sentinel Drones',
-    tagline: 'Autonomous combat drones that prioritize threats and shoot down bullets.',
+    role: 'single',
+    tagline: 'Hunter-killer drones that focus-fire Elites, Drakes & Bosses.',
     color: '#06b6d4',
     accentBg: 'rgba(6, 182, 212, 0.16)',
     icon: 'drones',
@@ -466,7 +480,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   magnet: {
     id: 'magnet',
     name: 'Crystal Haste',
-    tagline: '+15% move speed, wider XP magnet & +20 Max HP (heals now).',
+    role: 'utility',
+    tagline: '+15% move speed, wider XP magnet & +20 Max HP (heals outside Impossible).',
     color: '#a855f7',
     accentBg: 'rgba(168, 85, 247, 0.16)',
     icon: 'magnet',
@@ -502,7 +517,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   harpoon: {
     id: 'harpoon',
     name: 'Kinetic Harpoon',
-    tagline: 'Pins & stuns tough monsters at safe range, slamming nearby foes together.',
+    role: 'single',
+    tagline: 'Heavy armor-piercing tether built to stun & burst Tanks and Bosses.',
     color: '#f59e0b',
     accentBg: 'rgba(245, 158, 11, 0.16)',
     icon: 'sword',
@@ -534,7 +550,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   chrono: {
     id: 'chrono',
     name: 'Chrono Needle',
-    tagline: 'Precision temporal needles that stack delay, then detonate in Time Dilation.',
+    role: 'single',
+    tagline: 'High-burst temporal lancets that detonate 3-stack Time Dilation on Elites.',
     color: '#818cf8',
     accentBg: 'rgba(129, 140, 248, 0.16)',
     icon: 'bolt',
@@ -566,7 +583,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   decoy: {
     id: 'decoy',
     name: 'Mirage Decoy',
-    tagline: 'Deploys a holographic double that taunts aggro and reflects enemy bullets.',
+    role: 'utility',
+    tagline: 'Holographic decoy that draws aggro away and reflects enemy bullets.',
     color: '#ec4899',
     accentBg: 'rgba(236, 72, 153, 0.16)',
     icon: 'drones',
@@ -598,7 +616,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
   prism: {
     id: 'prism',
     name: 'Prism Refractor',
-    tagline: 'Orbiting crystal prisms cycling Ruby, Sapphire & Emerald refracted beams.',
+    role: 'aoe',
+    tagline: 'Orbiting prism lattice sweeping crowds with Ruby, Sapphire & Emerald rays.',
     color: '#14b8a6',
     accentBg: 'rgba(20, 184, 166, 0.16)',
     icon: 'laser',
@@ -642,43 +661,64 @@ export const WEAPON_SYNERGIES: WeaponSynergyDef[] = [
     id: 'superconductor',
     name: 'Superconductor',
     pair: ['orbit', 'lightning'],
-    desc: 'Storm Chain deals +35% shock damage to chilled foes & jumps +1 extra target!',
+    desc: 'Storm Chain deals +45% shock damage to chilled foes, arcs +2 extra targets & freezes!',
     color: '#38bdf8',
   },
   {
     id: 'biothermic',
-    name: 'Bio-Thermic Blast',
+    name: 'Bio-Thermic Detonation',
     pair: ['poison', 'nova'],
-    desc: 'Meteor Nova ignites overlapping Venom clouds into massive emerald plasma blasts!',
+    desc: 'Meteor Nova detonates overlapping Venom pools into massive emerald plasma blasts!',
     color: '#34d399',
   },
   {
     id: 'phantom_whirlwind',
     name: 'Phantom Whirlwind',
     pair: ['slash', 'shuriken'],
-    desc: 'Every Emerald Crescent slash launches 2 extra Shadow Shurikens forward!',
+    desc: 'Every Emerald Crescent slash fires 3 Shadow Shurikens that mark foes for crits!',
     color: '#c084fc',
   },
   {
     id: 'tachyon_lattice',
-    name: 'Tachyon Lattice',
+    name: 'Tachyon Singularity',
     pair: ['chrono', 'prism'],
-    desc: 'Prism beams apply Temporal stacks and accelerate Chrono Needle cooldown by 20%!',
+    desc: 'Prism beams apply Temporal stacks and accelerate Chrono Needle fire rate by +30%!',
     color: '#818cf8',
   },
   {
     id: 'iron_fortress',
-    name: 'Iron Fortress',
+    name: 'Colossus Breaker',
     pair: ['hammer', 'harpoon'],
-    desc: 'Kinetic Harpoon impacts unleash mini Thunder Hammer stun shockwaves!',
+    desc: 'Kinetic Harpoon shatters enemy armor (+35% damage taken) & triggers Thunder Hammer stun slams!',
     color: '#fbbf24',
   },
   {
     id: 'orbital_armada',
-    name: 'Orbital Armada',
+    name: 'Solar Armada',
     pair: ['drones', 'laser'],
-    desc: 'Sentinel Drones periodically fire piercing mini Solar Beams at bosses & elites!',
+    desc: 'Sentinel Drones fire piercing Solar Beams at Elites/Bosses & ignite targets for +35% burn!',
     color: '#fb923c',
+  },
+  {
+    id: 'railgun_storm',
+    name: 'Astral Rail-Storm',
+    pair: ['bolt', 'lightning'],
+    desc: 'Arcane Barrage impacts unleash chain lightning arcs across 2 nearby monsters!',
+    color: '#fde047',
+  },
+  {
+    id: 'executioner_tether',
+    name: "Executioner's Grasp",
+    pair: ['harpoon', 'slash'],
+    desc: 'Harpooned foes take +50% crit damage from Emerald Crescent & trigger Gale shockwaves!',
+    color: '#10b981',
+  },
+  {
+    id: 'phantom_overload',
+    name: 'Mirage Arsenal',
+    pair: ['decoy', 'drones'],
+    desc: 'Mirage Decoys fire twin Sentinel Drone plasma bursts targeting nearby Elites & Drakes!',
+    color: '#f472b6',
   },
 ];
 
@@ -687,6 +727,124 @@ export function getActiveSynergies(abilities: Record<AbilityId, number>): Weapon
     (syn) => (abilities[syn.pair[0]] || 0) >= 2 && (abilities[syn.pair[1]] || 0) >= 2
   );
 }
+
+export type TradeoffUpgradeId =
+  | 'heavy_ordnance'
+  | 'scatter_volley'
+  | 'boss_assassin'
+  | 'siege_barrage'
+  | 'overclock_core'
+  | 'glass_berserker';
+
+export type WildcardUpgradeId =
+  | 'chaos_roulette'
+  | 'pinball_ricochet'
+  | 'entropy_storm'
+  | 'quantum_flux';
+
+export interface TradeoffUpgradeDef {
+  id: TradeoffUpgradeId;
+  name: string;
+  roleTag: 'Single-Target' | 'Crowd Control' | 'Hybrid';
+  upside: string;
+  drawback: string;
+  color: string;
+}
+
+export interface WildcardUpgradeDef {
+  id: WildcardUpgradeId;
+  name: string;
+  chaosDesc: string;
+  flair: string;
+  color: string;
+}
+
+export const TRADEOFF_UPGRADES: Record<TradeoffUpgradeId, TradeoffUpgradeDef> = {
+  heavy_ordnance: {
+    id: 'heavy_ordnance',
+    name: 'Heavy Ordnance',
+    roleTag: 'Hybrid',
+    upside: '+60% All Weapon Damage',
+    drawback: '-20% Move Speed',
+    color: '#f59e0b',
+  },
+  scatter_volley: {
+    id: 'scatter_volley',
+    name: 'Scatter Volley',
+    roleTag: 'Crowd Control',
+    upside: '+3 Extra Projectiles per Salvo',
+    drawback: '+30% Projectile Spread',
+    color: '#38bdf8',
+  },
+  boss_assassin: {
+    id: 'boss_assassin',
+    name: 'Titan Hunter Lens',
+    roleTag: 'Single-Target',
+    upside: '+85% Damage vs Bosses, Elites & Tanks',
+    drawback: '-35% AoE & Splash Radius',
+    color: '#f43f5e',
+  },
+  siege_barrage: {
+    id: 'siege_barrage',
+    name: 'Cataclysm Payload',
+    roleTag: 'Crowd Control',
+    upside: '+55% AoE Radius & +2 Projectile Pierce',
+    drawback: '-24% Weapon Fire Rate',
+    color: '#22c55e',
+  },
+  overclock_core: {
+    id: 'overclock_core',
+    name: 'Overclocked Reactor',
+    roleTag: 'Hybrid',
+    upside: '+40% Attack Speed across all weapons',
+    drawback: '-25 Max HP',
+    color: '#eab308',
+  },
+  glass_berserker: {
+    id: 'glass_berserker',
+    name: 'Bloodlust Edge',
+    roleTag: 'Single-Target',
+    upside: '+45% Damage & +18% Move Speed',
+    drawback: '+28% Damage Taken',
+    color: '#fb7185',
+  },
+};
+
+export const WILDCARD_UPGRADES: Record<WildcardUpgradeId, WildcardUpgradeDef> = {
+  chaos_roulette: {
+    id: 'chaos_roulette',
+    name: 'Chaos Roulette',
+    chaosDesc: 'Every 10s randomizes a surging Lv.4 bonus weapon override (+20% Haste)!',
+    flair: 'PURE UNPREDICTABILITY',
+    color: '#c084fc',
+  },
+  pinball_ricochet: {
+    id: 'pinball_ricochet',
+    name: 'Pinball Ricochet',
+    chaosDesc: 'All player bullets bounce wildly off screen edges & walls up to 5x (+12% dmg/bounce)!',
+    flair: 'SCREEN-WIDE MAYHEM',
+    color: '#22d3ee',
+  },
+  entropy_storm: {
+    id: 'entropy_storm',
+    name: 'Entropy Storm',
+    chaosDesc: 'Every shot launches +2 wild stray bolts at random angles (+30% Crit Chance)!',
+    flair: 'ERRATIC BULLET HELL',
+    color: '#f472b6',
+  },
+  quantum_flux: {
+    id: 'quantum_flux',
+    name: 'Quantum Flux',
+    chaosDesc: 'Cycles every 8s: Colossus (+70% AoE, +40% DMG, -25% Spd) ↔ Micro (+45% Spd & Fire Rate)!',
+    flair: 'UNSTABLE REALITY',
+    color: '#a78bfa',
+  },
+};
+
+export type UpgradeDraftOption =
+  | { kind: 'ability'; abilityId: AbilityId }
+  | { kind: 'tradeoff'; modId: TradeoffUpgradeId }
+  | { kind: 'wildcard'; wildId: WildcardUpgradeId };
 
 const TEAMMATE_PALETTE = [
   { top: '#38bdf8', bottom: '#0284c7', border: '#e0f2fe', shell: '#075985' },
@@ -764,6 +922,8 @@ interface MonsterEntity {
   yankTimer?: number;
   kbImmunity?: number;
   impDashCooldown?: number;
+  flankSign?: number;
+  armorBroken?: boolean;
 }
 
 interface ProjectileEntity {
@@ -793,6 +953,8 @@ interface ProjectileEntity {
     | 'harpoon_spear';
   pierce?: number;
   ricochet?: number;
+  screenBounce?: number;
+  hitSource?: 'single' | 'aoe' | 'neutral';
   boomerang?: boolean;
   boomerangTurned?: boolean;
   hitUids?: number[];
@@ -904,16 +1066,14 @@ interface TreasureChestEntity {
 
 export function getQuizHealAmount(diff: string): number {
   if (diff === 'impossible') return 0;
-  if (diff === 'hard') return 2;
-  if (diff === 'medium') return 4;
-  return 6; // easy
+  if (diff === 'hard') return 1;
+  if (diff === 'medium') return 3;
+  return 5; // easy
 }
 
-export function getUpgradeHealAmount(diff: string): number {
-  if (diff === 'impossible') return 0;
-  if (diff === 'hard') return 1;
-  if (diff === 'medium') return 2;
-  return 4; // easy
+export function getUpgradeHealAmount(_diff: string): number {
+  // Health replenish happens specifically when answering a question (+5/+3/+1/0)
+  return 0;
 }
 
 function distToSegment(
@@ -1182,6 +1342,7 @@ class BrawlAudioEngine {
 }
 
 export function MonsterBrawlArena({
+  isActiveTab = true,
   room,
   playerId,
   isHost,
@@ -1199,6 +1360,8 @@ export function MonsterBrawlArena({
   const audioRef = useRef<BrawlAudioEngine | null>(null);
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const isActiveTabRef = useRef(isActiveTab);
+  isActiveTabRef.current = isActiveTab;
 
   const isHostRef = useRef(isHost);
   isHostRef.current = isHost;
@@ -1241,6 +1404,18 @@ export function MonsterBrawlArena({
   const pausedRef = useRef(false);
   pausedRef.current = paused;
 
+  useEffect(() => {
+    if (!isActiveTab) {
+      keysRef.current.clear();
+      pointerRef.current.pointerDown = false;
+      pointerRef.current.joyDx = 0;
+      pointerRef.current.joyDy = 0;
+      if (connectedCountRef.current <= 1 && overlayRef.current === 'PLAYING' && !pausedRef.current) {
+        setPaused(true);
+      }
+    }
+  }, [isActiveTab]);
+
   const [spectating, setSpectating] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const OFFENSIVE_STARTERS: AbilityId[] = useMemo(
@@ -1262,7 +1437,7 @@ export function MonsterBrawlArena({
     []
   );
 
-  const [upgradeOptions, setUpgradeOptions] = useState<AbilityId[]>(() => {
+  const [upgradeOptions, setUpgradeOptions] = useState<UpgradeDraftOption[]>(() => {
     const list = [
       'slash',
       'bolt',
@@ -1278,7 +1453,10 @@ export function MonsterBrawlArena({
       'chrono',
       'prism',
     ] as AbilityId[];
-    return list.sort(() => Math.random() - 0.5).slice(0, 3);
+    return list
+      .sort(() => Math.random() - 0.5)
+      .slice(0, 3)
+      .map((abilityId) => ({ kind: 'ability', abilityId }));
   });
   const [abilitiesState, setAbilitiesState] = useState<Record<AbilityId, number>>({
     slash: 0,
@@ -1297,6 +1475,8 @@ export function MonsterBrawlArena({
     decoy: 0,
     prism: 0,
   });
+  const [activeTradeoffs, setActiveTradeoffs] = useState<TradeoffUpgradeId[]>([]);
+  const [activeWildcards, setActiveWildcards] = useState<WildcardUpgradeId[]>([]);
 
   // HUD snapshot synced at ~11Hz
   const [hud, setHud] = useState({
@@ -1327,6 +1507,8 @@ export function MonsterBrawlArena({
     runTimeSec: 0,
     questionsAnswered: 0,
     deckLength: 0,
+    chaosWeaponName: '' as string,
+    quantumPhase: null as 'colossus' | 'micro' | null,
   });
 
   // Quiz modal state inside Monster Brawl
@@ -1491,6 +1673,27 @@ export function MonsterBrawlArena({
     comboTimer: 0,
     maxCombo: 0,
     runTimeSec: 0,
+    buildMods: {
+      dmgMult: 1,
+      moveSpeedMult: 1,
+      bonusProjectiles: 0,
+      spreadRad: 0,
+      aoeMult: 1,
+      pierceBonus: 0,
+      attackRateMult: 1,
+      bossDmgMult: 1,
+      damageTakenMult: 1,
+      pinballRicochet: false,
+      chaosRoulette: false,
+      entropyStorm: false,
+      quantumFlux: false,
+      takenTradeoffs: [] as TradeoffUpgradeId[],
+      takenWildcards: [] as WildcardUpgradeId[],
+    },
+    chaosWeapon: null as AbilityId | null,
+    chaosTimer: 0,
+    quantumPhase: 'colossus' as 'colossus' | 'micro',
+    quantumTimer: 8,
     dashHitUids: [] as number[],
     dashTrailTimer: 0,
     victoryAchieved: false,
@@ -1640,27 +1843,87 @@ export function MonsterBrawlArena({
     pointerDown: false,
   });
 
-  const pickThreeAbilities = useCallback((): AbilityId[] => {
-    const ab = simRef.current.abilities;
+  const pickThreeUpgradeOptions = useCallback((): UpgradeDraftOption[] => {
+    const sim = simRef.current;
+    const ab = sim.abilities;
+    const mods = sim.buildMods;
     const hasDamagingWeapon = (Object.keys(ABILITY_CATALOG) as AbilityId[]).some(
       (id) => id !== 'decoy' && id !== 'magnet' && ab[id] > 0
     );
-    const pool = (Object.keys(ABILITY_CATALOG) as AbilityId[]).filter((id) => {
+    const abilityPool = (Object.keys(ABILITY_CATALOG) as AbilityId[]).filter((id) => {
       if (ab[id] >= ABILITY_CATALOG[id].maxLevel) return false;
       if (!hasDamagingWeapon && (id === 'decoy' || id === 'magnet')) return false;
       return true;
     });
-    const candidates = pool.length > 0 ? pool : (Object.keys(ABILITY_CATALOG) as AbilityId[]);
-    const shuffled = [...candidates].sort(() => Math.random() - 0.5);
-    return shuffled.slice(0, 3);
+    const shuffledAbilities = [
+      ...(abilityPool.length > 0 ? abilityPool : (Object.keys(ABILITY_CATALOG) as AbilityId[])),
+    ].sort(() => Math.random() - 0.5);
+
+    const picks: UpgradeDraftOption[] = [];
+    const usedAbilities = new Set<AbilityId>();
+    const pushAbility = () => {
+      const next = shuffledAbilities.find((id) => !usedAbilities.has(id));
+      if (next) {
+        usedAbilities.add(next);
+        picks.push({ kind: 'ability', abilityId: next });
+        return true;
+      }
+      return false;
+    };
+
+    // Slot 1: Always an ability upgrade (reliable core progression)
+    pushAbility();
+
+    // Slot 2: Tradeoff upgrade (~48% chance once Lv.2+) or Ability upgrade
+    const availTradeoffs = (Object.keys(TRADEOFF_UPGRADES) as TradeoffUpgradeId[]).filter(
+      (id) => !mods.takenTradeoffs.includes(id)
+    );
+    let hasTradeoff = false;
+    if (sim.hero.level >= 2 && availTradeoffs.length > 0 && Math.random() < 0.48) {
+      const modId = availTradeoffs[Math.floor(Math.random() * availTradeoffs.length)];
+      picks.push({ kind: 'tradeoff', modId });
+      hasTradeoff = true;
+    } else {
+      pushAbility();
+    }
+
+    // Slot 3: Occasional Wild Card (~30% chance once Lv.2+, guaranteed at Lv.3/6 if none picked yet)
+    const availWildcards = (Object.keys(WILDCARD_UPGRADES) as WildcardUpgradeId[]).filter(
+      (id) => !mods.takenWildcards.includes(id)
+    );
+    const forceWildcardMilestone =
+      mods.takenWildcards.length === 0 && (sim.hero.level === 3 || sim.hero.level === 6);
+    if (
+      sim.hero.level >= 2 &&
+      availWildcards.length > 0 &&
+      (forceWildcardMilestone || Math.random() < 0.3)
+    ) {
+      const wildId = availWildcards[Math.floor(Math.random() * availWildcards.length)];
+      picks.push({ kind: 'wildcard', wildId });
+    } else if (
+      availTradeoffs.length > 1 &&
+      !hasTradeoff &&
+      sim.hero.level >= 2 &&
+      Math.random() < 0.45
+    ) {
+      const modId = availTradeoffs[Math.floor(Math.random() * availTradeoffs.length)];
+      picks.push({ kind: 'tradeoff', modId });
+    } else {
+      pushAbility();
+    }
+
+    while (picks.length < 3 && pushAbility()) {
+      // fill remaining slots cleanly
+    }
+    return picks.slice(0, 3);
   }, []);
 
   const triggerUpgradeChoice = useCallback(() => {
-    const picks = pickThreeAbilities();
+    const picks = pickThreeUpgradeOptions();
     setUpgradeOptions(picks);
     setOverlay('LEVEL_UP');
     audioRef.current?.play('levelup', mutedRef.current);
-  }, [pickThreeAbilities]);
+  }, [pickThreeUpgradeOptions]);
 
   const spawnResumeShockwave = useCallback((radius = 190, dmg = 26) => {
     const sim = simRef.current;
@@ -1698,7 +1961,7 @@ export function MonsterBrawlArena({
         const dist = Math.hypot(m.x - sim.hero.x, m.y - sim.hero.y);
         if (dist < radius) {
           const ang = Math.atan2(m.y - sim.hero.y, m.x - sim.hero.x);
-          const resist = m.isBoss ? 0.15 : m.kind === 'golem' ? 0.35 : 0.7;
+          const resist = m.isBoss || m.kind === 'juggernaut' ? 0.12 : m.kind === 'golem' ? 0.3 : 0.7;
           m.vx += Math.cos(ang) * 165 * resist;
           m.vy += Math.sin(ang) * 165 * resist;
           m.hp -= dmg;
@@ -1708,32 +1971,91 @@ export function MonsterBrawlArena({
     }
   }, []);
 
-  const applyAbilityUpgrade = useCallback(
-    (id: AbilityId) => {
+  const applyUpgradeOption = useCallback(
+    (opt: UpgradeDraftOption) => {
       const sim = simRef.current;
       const wasStarter = overlayRef.current === 'STARTER_PICK';
-      sim.abilities[id] = (sim.abilities[id] || 0) + 1;
-      setAbilitiesState({ ...sim.abilities });
 
-      const newLvl = sim.abilities[id];
-      const isMax = newLvl >= ABILITY_CATALOG[id].maxLevel;
+      if (opt.kind === 'ability') {
+        const id = opt.abilityId;
+        sim.abilities[id] = (sim.abilities[id] || 0) + 1;
+        setAbilitiesState({ ...sim.abilities });
 
-      if (isMax) {
+        const newLvl = sim.abilities[id];
+        const isMax = newLvl >= ABILITY_CATALOG[id].maxLevel;
+        if (isMax) {
+          audioRef.current?.play('evolution', mutedRef.current);
+        }
+
+        if (id === 'magnet') {
+          sim.hero.maxHp += 20;
+          if (difficultyRef.current !== 'impossible') {
+            sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + 15);
+          }
+          if (newLvl >= 5) {
+            sim.aegisReady = true;
+          }
+        }
+      } else if (opt.kind === 'tradeoff') {
+        const mods = sim.buildMods;
+        if (!mods.takenTradeoffs.includes(opt.modId)) {
+          mods.takenTradeoffs.push(opt.modId);
+        }
+        setActiveTradeoffs([...mods.takenTradeoffs]);
+        if (opt.modId === 'heavy_ordnance') {
+          mods.dmgMult *= 1.6;
+          mods.moveSpeedMult *= 0.8;
+        } else if (opt.modId === 'scatter_volley') {
+          mods.bonusProjectiles += 3;
+          mods.spreadRad += 0.34;
+        } else if (opt.modId === 'boss_assassin') {
+          mods.bossDmgMult *= 1.85;
+          mods.aoeMult *= 0.65;
+        } else if (opt.modId === 'siege_barrage') {
+          mods.aoeMult *= 1.55;
+          mods.pierceBonus += 2;
+          mods.attackRateMult *= 0.76;
+        } else if (opt.modId === 'overclock_core') {
+          mods.attackRateMult *= 1.4;
+          sim.hero.maxHp = Math.max(35, sim.hero.maxHp - 25);
+          sim.hero.hp = Math.min(sim.hero.hp, sim.hero.maxHp);
+        } else if (opt.modId === 'glass_berserker') {
+          mods.dmgMult *= 1.45;
+          mods.moveSpeedMult *= 1.18;
+          mods.damageTakenMult *= 1.28;
+        }
+      } else if (opt.kind === 'wildcard') {
+        const mods = sim.buildMods;
+        if (!mods.takenWildcards.includes(opt.wildId)) {
+          mods.takenWildcards.push(opt.wildId);
+        }
+        setActiveWildcards([...mods.takenWildcards]);
         audioRef.current?.play('evolution', mutedRef.current);
-      }
-
-      const upgradeHeal = getUpgradeHealAmount(difficultyRef.current);
-      if (id === 'magnet') {
-        sim.hero.maxHp += 20;
-        if (upgradeHeal > 0) {
-          sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + upgradeHeal + 15);
-        }
-        if (newLvl >= 5) {
-          sim.aegisReady = true;
-        }
-      } else {
-        if (upgradeHeal > 0) {
-          sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + upgradeHeal);
+        if (opt.wildId === 'chaos_roulette') {
+          mods.chaosRoulette = true;
+          mods.attackRateMult *= 1.2;
+          const pool = OFFENSIVE_STARTERS;
+          const picked = pool[Math.floor(Math.random() * pool.length)];
+          sim.chaosWeapon = picked;
+          sim.chaosTimer = 10;
+          sim.dmgTexts.push({
+            x: sim.hero.x,
+            y: sim.hero.y - 46,
+            vy: -30,
+            text: `CHAOS: ${ABILITY_CATALOG[picked].name}!`,
+            color: '#c084fc',
+            life: 1.5,
+            maxLife: 1.5,
+            big: true,
+          });
+        } else if (opt.wildId === 'pinball_ricochet') {
+          mods.pinballRicochet = true;
+        } else if (opt.wildId === 'entropy_storm') {
+          mods.entropyStorm = true;
+        } else if (opt.wildId === 'quantum_flux') {
+          mods.quantumFlux = true;
+          sim.quantumPhase = 'colossus';
+          sim.quantumTimer = 8;
         }
       }
 
@@ -1758,7 +2080,7 @@ export function MonsterBrawlArena({
           setOverlay('LEVEL_UP_QUIZ');
           return;
         }
-        const nextPicks = pickThreeAbilities();
+        const nextPicks = pickThreeUpgradeOptions();
         setUpgradeOptions(nextPicks);
         setOverlay('LEVEL_UP');
         return;
@@ -1766,7 +2088,7 @@ export function MonsterBrawlArena({
 
       setOverlay('PLAYING');
     },
-    [brawlDeck, pickThreeAbilities, spawnResumeShockwave]
+    [OFFENSIVE_STARTERS, brawlDeck, pickThreeUpgradeOptions, spawnResumeShockwave]
   );
 
   const presentNextDeckQuestion = useCallback(() => {
@@ -1865,6 +2187,27 @@ export function MonsterBrawlArena({
     sim.comboTimer = 0;
     sim.maxCombo = 0;
     sim.runTimeSec = 0;
+    sim.buildMods = {
+      dmgMult: 1,
+      moveSpeedMult: 1,
+      bonusProjectiles: 0,
+      spreadRad: 0,
+      aoeMult: 1,
+      pierceBonus: 0,
+      attackRateMult: 1,
+      bossDmgMult: 1,
+      damageTakenMult: 1,
+      pinballRicochet: false,
+      chaosRoulette: false,
+      entropyStorm: false,
+      quantumFlux: false,
+      takenTradeoffs: [],
+      takenWildcards: [],
+    };
+    sim.chaosWeapon = null;
+    sim.chaosTimer = 0;
+    sim.quantumPhase = 'colossus';
+    sim.quantumTimer = 8;
     sim.dashHitUids = [];
     sim.dashTrailTimer = 0;
     sim.victoryAchieved = false;
@@ -1928,7 +2271,14 @@ export function MonsterBrawlArena({
       decoy: 0,
       prism: 0,
     });
-    setUpgradeOptions([...OFFENSIVE_STARTERS].sort(() => Math.random() - 0.5).slice(0, 3));
+    setActiveTradeoffs([]);
+    setActiveWildcards([]);
+    setUpgradeOptions(
+      [...OFFENSIVE_STARTERS]
+        .sort(() => Math.random() - 0.5)
+        .slice(0, 3)
+        .map((abilityId) => ({ kind: 'ability', abilityId }))
+    );
     setActiveQuestion(null);
     setAnswerFeedback(null);
     setReviveCorrectCount(0);
@@ -2112,6 +2462,7 @@ export function MonsterBrawlArena({
   // Global keyboard shortcuts inside Monster Brawl
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isActiveTabRef.current) return;
       const target = e.target as HTMLElement | null;
       const inInput =
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
@@ -2121,7 +2472,7 @@ export function MonsterBrawlArena({
           const idx = Number(e.key) - 1;
           if (upgradeOptions[idx]) {
             e.preventDefault();
-            applyAbilityUpgrade(upgradeOptions[idx]);
+            applyUpgradeOption(upgradeOptions[idx]);
           }
         }
         return;
@@ -2194,7 +2545,7 @@ export function MonsterBrawlArena({
       } else if (e.key === ' ' || e.key === 'Shift') {
         e.preventDefault();
         handleTriggerDash();
-      } else if (lower === 'p' || e.key === 'Escape') {
+      } else if (lower === 'p') {
         setPaused((p) => !p);
       }
     };
@@ -2211,7 +2562,7 @@ export function MonsterBrawlArena({
     };
   }, [
     upgradeOptions,
-    applyAbilityUpgrade,
+    applyUpgradeOption,
     answerFeedback,
     activeQuestion,
     submitAnswerChoice,
@@ -2269,14 +2620,15 @@ export function MonsterBrawlArena({
       } else {
         const eligible: MonsterArchetypeId[] = ['slime'];
         if (wave >= prof.unlockImpWave) eligible.push('imp');
+        if (wave >= prof.unlockSwarmerWave) eligible.push('swarmer');
         if (wave >= prof.unlockGolemWave) eligible.push('golem');
+        if (wave >= prof.unlockStalkerWave) eligible.push('stalker');
         if (wave >= prof.unlockDrakeWave) eligible.push('drake');
+        if (wave >= prof.unlockJuggernautWave) eligible.push('juggernaut');
         const roll = Math.random();
         if (eligible.length === 1) kind = 'slime';
-        else if (roll < 0.34) kind = eligible[0];
-        else if (roll < 0.62) kind = eligible[1] || 'slime';
-        else if (roll < 0.85) kind = eligible[2] || eligible[eligible.length - 1];
-        else kind = eligible[eligible.length - 1];
+        else if (roll < 0.24) kind = 'slime';
+        else kind = eligible[Math.floor(Math.random() * eligible.length)];
       }
 
       const arch = MONSTER_ARCHETYPES[kind];
@@ -2294,102 +2646,108 @@ export function MonsterBrawlArena({
           ? anchors[Math.floor(Math.random() * anchors.length)]
           : { x: sim.hero.x, y: sim.hero.y };
 
-      const angle = Math.random() * Math.PI * 2;
-      const spawnDist = forceBoss || isFinalBoss ? 480 : 420 + Math.random() * 190;
-      const sx = clamp(
-        anchor.x + Math.cos(angle) * spawnDist,
-        ARENA_MARGIN + arch.radius,
-        WORLD_W - ARENA_MARGIN - arch.radius
-      );
-      const sy = clamp(
-        anchor.y + Math.sin(angle) * spawnDist,
-        ARENA_MARGIN + arch.radius,
-        WORLD_H - ARENA_MARGIN - arch.radius
-      );
+      const baseAngle = Math.random() * Math.PI * 2;
+      const packSize = !forceBoss && !isFinalBoss && kind === 'swarmer' ? 3 : 1;
 
-      // Roll Elite monster starting Wave 3+ (higher chance in late waves & Overdrive)
-      const eliteChance =
-        !forceBoss && !isFinalBoss && wave >= 3
-          ? (sim.overdrive ? 0.28 : 0.1) + Math.min(0.14, (wave - 3) * 0.02)
-          : 0;
-      const isElite = Math.random() < eliteChance;
-      const eliteTraits: Array<'berserk' | 'shield' | 'volatile' | 'vortex'> = [
-        'berserk',
-        'shield',
-        'volatile',
-        'vortex',
-      ];
-      const eliteTrait = isElite
-        ? eliteTraits[Math.floor(Math.random() * eliteTraits.length)]
-        : undefined;
+      for (let packIdx = 0; packIdx < packSize; packIdx++) {
+        const angle = baseAngle + (packIdx - (packSize - 1) / 2) * 0.16;
+        const spawnDist = forceBoss || isFinalBoss ? 480 : 420 + Math.random() * 190;
+        const sx = clamp(
+          anchor.x + Math.cos(angle) * spawnDist,
+          ARENA_MARGIN + arch.radius,
+          WORLD_W - ARENA_MARGIN - arch.radius
+        );
+        const sy = clamp(
+          anchor.y + Math.sin(angle) * spawnDist,
+          ARENA_MARGIN + arch.radius,
+          WORLD_H - ARENA_MARGIN - arch.radius
+        );
 
-      const waveHpScale = 1 + (wave - 1) * 0.28;
-      let hp = Math.max(
-        12,
-        Math.round(arch.baseHp * waveHpScale * scale.hpMult * (isElite ? 1.9 : 1))
-      );
-      let speed =
-        arch.baseSpeed *
-        (1 + Math.min(0.55, (wave - 1) * 0.05)) *
-        scale.speedMult *
-        (sim.overdrive ? 1.24 : 1);
-      let damage = Math.max(
-        5,
-        Math.round(arch.damage * (1 + (wave - 1) * 0.1) * scale.damageMult * (isElite ? 1.25 : 1))
-      );
-      let xpValue = Math.max(
-        4,
-        Math.round(arch.xpValue * (1 + (wave - 1) * 0.1) * prof.xpGainMult * (isElite ? 1.8 : 1))
-      );
-
-      let finalBossPowers: FinalBossPower[] | undefined;
-      if (isFinalBoss) {
-        const allPowers: FinalBossPower[] = [
-          'meteor_barrage',
-          'void_vortex',
-          'bullet_nova',
-          'blink_dash',
-          'minion_summon',
+        // Roll Elite monster starting Wave 3+ (higher chance in late waves & Overdrive; never on fragile swarmers)
+        const eliteChance =
+          !forceBoss && !isFinalBoss && kind !== 'swarmer' && wave >= 3
+            ? (sim.overdrive ? 0.28 : 0.1) + Math.min(0.14, (wave - 3) * 0.02)
+            : 0;
+        const isElite = Math.random() < eliteChance;
+        const eliteTraits: Array<'berserk' | 'shield' | 'volatile' | 'vortex'> = [
+          'berserk',
+          'shield',
+          'volatile',
+          'vortex',
         ];
-        finalBossPowers = allPowers.sort(() => Math.random() - 0.5).slice(0, 3);
-        hp = Math.round(hp * 4.2);
-        speed *= 1.15;
-        damage = Math.round(damage * 1.45);
-        xpValue *= 4;
+        const eliteTrait = isElite
+          ? eliteTraits[Math.floor(Math.random() * eliteTraits.length)]
+          : undefined;
+
+        const waveHpScale = 1 + (wave - 1) * 0.28;
+        let hp = Math.max(
+          8,
+          Math.round(arch.baseHp * waveHpScale * scale.hpMult * (isElite ? 1.9 : 1))
+        );
+        let speed =
+          arch.baseSpeed *
+          (1 + Math.min(0.55, (wave - 1) * 0.05)) *
+          scale.speedMult *
+          (sim.overdrive ? 1.24 : 1);
+        let damage = Math.max(
+          5,
+          Math.round(arch.damage * (1 + (wave - 1) * 0.1) * scale.damageMult * (isElite ? 1.25 : 1))
+        );
+        let xpValue = Math.max(
+          4,
+          Math.round(arch.xpValue * (1 + (wave - 1) * 0.1) * prof.xpGainMult * (isElite ? 1.8 : 1))
+        );
+
+        let finalBossPowers: FinalBossPower[] | undefined;
+        if (isFinalBoss) {
+          const allPowers: FinalBossPower[] = [
+            'meteor_barrage',
+            'void_vortex',
+            'bullet_nova',
+            'blink_dash',
+            'minion_summon',
+          ];
+          finalBossPowers = allPowers.sort(() => Math.random() - 0.5).slice(0, 3);
+          hp = Math.round(hp * 4.2);
+          speed *= 1.15;
+          damage = Math.round(damage * 1.45);
+          xpValue *= 4;
+        }
+
+        const eliteShield = eliteTrait === 'shield' ? Math.round(hp * 0.6) : 0;
+
+        sim.monsters.push({
+          uid: sim.nextUid++,
+          kind,
+          x: sx,
+          y: sy,
+          vx: 0,
+          vy: 0,
+          hp,
+          maxHp: hp,
+          speed,
+          radius: isFinalBoss ? Math.round(arch.radius * 1.25) : isElite ? Math.round(arch.radius * 1.12) : arch.radius,
+          damage,
+          xpValue,
+          flashTimer: 0,
+          spawnTimer: 0.45,
+          facing: sx > anchor.x ? -1 : 1,
+          phaseOffset: Math.random() * Math.PI * 2,
+          flankSign: Math.random() < 0.5 ? 1 : -1,
+          shootCooldown: arch.rangedFire
+            ? (1.7 + Math.random() * 1.0) * prof.rangedCooldownMult
+            : 999,
+          isBoss: Boolean(arch.isBoss || isFinalBoss),
+          isFinalBoss,
+          finalBossPowers,
+          bossPowerCooldown: isFinalBoss ? 2.6 : undefined,
+          isElite,
+          eliteTrait,
+          eliteShield: eliteShield || undefined,
+          maxEliteShield: eliteShield || undefined,
+          vortexTimer: eliteTrait === 'vortex' ? 3.5 : undefined,
+        });
       }
-
-      const eliteShield = eliteTrait === 'shield' ? Math.round(hp * 0.6) : 0;
-
-      sim.monsters.push({
-        uid: sim.nextUid++,
-        kind,
-        x: sx,
-        y: sy,
-        vx: 0,
-        vy: 0,
-        hp,
-        maxHp: hp,
-        speed,
-        radius: isFinalBoss ? Math.round(arch.radius * 1.25) : isElite ? Math.round(arch.radius * 1.12) : arch.radius,
-        damage,
-        xpValue,
-        flashTimer: 0,
-        spawnTimer: 0.45,
-        facing: sx > anchor.x ? -1 : 1,
-        phaseOffset: Math.random() * Math.PI * 2,
-        shootCooldown: arch.rangedFire
-          ? (1.7 + Math.random() * 1.0) * prof.rangedCooldownMult
-          : 999,
-        isBoss: Boolean(arch.isBoss || isFinalBoss),
-        isFinalBoss,
-        finalBossPowers,
-        bossPowerCooldown: isFinalBoss ? 2.6 : undefined,
-        isElite,
-        eliteTrait,
-        eliteShield: eliteShield || undefined,
-        maxEliteShield: eliteShield || undefined,
-        vortexTimer: eliteTrait === 'vortex' ? 3.5 : undefined,
-      });
     };
 
     const damageMonster = (
@@ -2398,11 +2756,51 @@ export function MonsterBrawlArena({
       kbX: number,
       kbY: number,
       crit = false,
-      reportToHost = false
+      reportToHost = false,
+      hitSource: 'single' | 'aoe' | 'neutral' = 'neutral'
     ) => {
       const sim = simRef.current;
+      const mods = sim.buildMods;
       m.flashTimer = 0.12;
-      let finalDmg = dmg;
+      let finalDmg = dmg * mods.dmgMult;
+      if (mods.quantumFlux && sim.quantumPhase === 'colossus') {
+        finalDmg *= 1.4;
+      }
+
+      const isToughTarget =
+        m.isBoss || m.isElite || m.kind === 'golem' || m.kind === 'juggernaut';
+      const isSwarmTarget =
+        m.kind === 'swarmer' || m.kind === 'slime' || m.kind === 'imp';
+
+      // Single-Target vs Crowd Control tactical specialization
+      if (hitSource === 'single') {
+        if (isToughTarget) {
+          finalDmg *= 1.28 * mods.bossDmgMult;
+        }
+      } else if (hitSource === 'aoe') {
+        if (isSwarmTarget) {
+          finalDmg *= 1.18;
+        } else if (m.isBoss || m.kind === 'juggernaut') {
+          finalDmg *= 0.78;
+        } else if (m.kind === 'golem') {
+          finalDmg *= 0.85;
+        }
+      } else if (isToughTarget) {
+        finalDmg *= mods.bossDmgMult;
+      }
+
+      // Colossus Breaker synergy armor shred (+35% damage taken)
+      if (m.armorBroken) {
+        finalDmg *= 1.35;
+      }
+
+      // Wild Card: Entropy Storm +30% crit proc
+      let effectiveCrit = crit;
+      if (!effectiveCrit && mods.entropyStorm && Math.random() < 0.3) {
+        effectiveCrit = true;
+        finalDmg *= 1.45;
+      }
+
       // Venom Spore Lv.2 Corrosive Acid: +22% damage from ALL weapons while inside poison clouds
       if (sim.abilities.poison >= 2 && m.inPoisonZone) {
         finalDmg *= 1.22;
@@ -2424,7 +2822,7 @@ export function MonsterBrawlArena({
           dmg: Math.round(finalDmg),
           kbX: Math.round(kbX),
           kbY: Math.round(kbY),
-          crit,
+          crit: effectiveCrit,
         });
       } else {
         let remaining = finalDmg;
@@ -2434,15 +2832,18 @@ export function MonsterBrawlArena({
           remaining -= absorbed;
         }
         m.hp -= remaining;
-        const kbResist = m.isBoss
-          ? 0.1
-          : m.isElite
-          ? 0.3
-          : m.kind === 'golem'
-          ? 0.25
-          : m.kind === 'drake'
-          ? 0.48
-          : 0.65;
+        const kbResist =
+          m.kind === 'juggernaut'
+            ? 0.04
+            : m.isBoss
+            ? 0.09
+            : m.isElite
+            ? 0.28
+            : m.kind === 'golem'
+            ? 0.2
+            : m.kind === 'drake'
+            ? 0.45
+            : 0.62;
         const dimFactor = m.kbImmunity && m.kbImmunity > 0 ? 0.32 : 1.0;
         if (Math.hypot(kbX, kbY) > 10) {
           m.kbImmunity = 0.22;
@@ -2460,14 +2861,14 @@ export function MonsterBrawlArena({
         x: m.x + (Math.random() - 0.5) * 16,
         y: m.y - m.radius - 6,
         vy: -54,
-        text: crit ? `${Math.round(finalDmg)}!` : `${Math.round(finalDmg)}`,
-        color: crit ? '#fde047' : m.inPoisonZone && sim.abilities.poison >= 2 ? '#86efac' : '#ffffff',
+        text: effectiveCrit ? `${Math.round(finalDmg)}!` : `${Math.round(finalDmg)}`,
+        color: effectiveCrit ? '#fde047' : m.inPoisonZone && sim.abilities.poison >= 2 ? '#86efac' : '#ffffff',
         life: 0.65,
         maxLife: 0.65,
-        big: crit,
+        big: effectiveCrit,
       });
 
-      if (crit && !reducedMotionRef.current) {
+      if (effectiveCrit && !reducedMotionRef.current) {
         sim.shakeTimer = Math.max(sim.shakeTimer, 0.08);
         sim.shakePower = Math.max(sim.shakePower, 3);
       }
@@ -2558,9 +2959,17 @@ export function MonsterBrawlArena({
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = container.getBoundingClientRect();
-      const viewW = Math.max(320, Math.floor(rect.width));
-      const viewH = Math.max(280, Math.floor(rect.height));
-      if (canvas.width !== Math.floor(viewW * dpr) || canvas.height !== Math.floor(viewH * dpr)) {
+      const isHiddenTab = !isActiveTabRef.current || rect.width < 10 || rect.height < 10;
+      const viewW = isHiddenTab
+        ? Math.max(320, Math.round(canvas.width / dpr))
+        : Math.max(320, Math.floor(rect.width));
+      const viewH = isHiddenTab
+        ? Math.max(280, Math.round(canvas.height / dpr))
+        : Math.max(280, Math.floor(rect.height));
+      if (
+        !isHiddenTab &&
+        (canvas.width !== Math.floor(viewW * dpr) || canvas.height !== Math.floor(viewH * dpr))
+      ) {
         canvas.width = Math.floor(viewW * dpr);
         canvas.height = Math.floor(viewH * dpr);
       }
@@ -2607,9 +3016,16 @@ export function MonsterBrawlArena({
         }
       }
 
-      // In Solo, any modal (including GAME_OVER) freezes simulation; in Co-op, world runs live while teammates fight
-      const simRunning = cCount > 1 ? !pausedRef.current : overlayRef.current === 'PLAYING' && !pausedRef.current;
-      const heroCanAct = !isDefeated && overlayRef.current === 'PLAYING' && !pausedRef.current;
+      // In Solo, any modal or inactive tab freezes simulation; in Co-op, world runs live while teammates fight
+      const simRunning =
+        cCount > 1
+          ? !pausedRef.current
+          : isActiveTabRef.current && overlayRef.current === 'PLAYING' && !pausedRef.current;
+      const heroCanAct =
+        isActiveTabRef.current &&
+        !isDefeated &&
+        overlayRef.current === 'PLAYING' &&
+        !pausedRef.current;
 
       // Clear expired crystal suppression cache
       for (const [cid, exp] of locallyPickedCrystalIdsRef.current.entries()) {
@@ -2637,18 +3053,65 @@ export function MonsterBrawlArena({
           }
         }
 
+        // Wild Card Timers: Chaos Roulette (every 10s) & Quantum Flux (every 8s)
+        if (heroCanAct) {
+          if (sim.buildMods.chaosRoulette) {
+            sim.chaosTimer -= dt;
+            if (sim.chaosTimer <= 0) {
+              sim.chaosTimer = 10;
+              const pool = OFFENSIVE_STARTERS;
+              const picked = pool[Math.floor(Math.random() * pool.length)];
+              sim.chaosWeapon = picked;
+              sim.dmgTexts.push({
+                x: hero.x,
+                y: hero.y - 44,
+                vy: -30,
+                text: `CHAOS: ${ABILITY_CATALOG[picked].name}!`,
+                color: '#c084fc',
+                life: 1.4,
+                maxLife: 1.4,
+                big: true,
+              });
+            }
+          }
+          if (sim.buildMods.quantumFlux) {
+            sim.quantumTimer -= dt;
+            if (sim.quantumTimer <= 0) {
+              sim.quantumTimer = 8;
+              sim.quantumPhase = sim.quantumPhase === 'colossus' ? 'micro' : 'colossus';
+              sim.dmgTexts.push({
+                x: hero.x,
+                y: hero.y - 44,
+                vy: -30,
+                text: sim.quantumPhase === 'colossus' ? 'COLOSSUS FORM!' : 'MICRO HYPER-FORM!',
+                color: '#a78bfa',
+                life: 1.2,
+                maxLife: 1.2,
+                big: true,
+              });
+            }
+          }
+        }
+
         // ------------------------------------------------------------------
         // 1. LOCAL HERO MOVEMENT & TARGETING
         // ------------------------------------------------------------------
         if (heroCanAct) {
           const magnetLvl = sim.abilities.magnet;
+          const quantumSpdMult = sim.buildMods.quantumFlux
+            ? sim.quantumPhase === 'colossus'
+              ? 0.75
+              : 1.45
+            : 1;
           const speedMult =
-            1 +
-            magnetLvl * 0.14 +
-            (magnetLvl >= 6 ? 0.35 : 0) +
-            (sim.adrenalineTimer > 0 ? 0.4 : 0) +
-            (sim.boltHasteTimer > 0 ? 0.12 : 0) +
-            (sim.comboCount >= 10 ? 0.08 : 0);
+            (1 +
+              magnetLvl * 0.14 +
+              (magnetLvl >= 6 ? 0.35 : 0) +
+              (sim.adrenalineTimer > 0 ? 0.4 : 0) +
+              (sim.boltHasteTimer > 0 ? 0.12 : 0) +
+              (sim.comboCount >= 10 ? 0.08 : 0)) *
+            sim.buildMods.moveSpeedMult *
+            quantumSpdMult;
           const moveSpeed = 242 * speedMult;
 
           if (hero.dashTimer > 0) {
@@ -3159,19 +3622,79 @@ export function MonsterBrawlArena({
         // 4. LOCAL HERO AUTO-WEAPONS (Active only when playing, not shielded)
         // ------------------------------------------------------------------
         if (heroCanAct) {
-          const synSuperconductor = sim.abilities.orbit >= 2 && sim.abilities.lightning >= 2;
-          const synBioThermic = sim.abilities.poison >= 2 && sim.abilities.nova >= 2;
-          const synPhantomWhirlwind = sim.abilities.slash >= 2 && sim.abilities.shuriken >= 2;
-          const synTachyonLattice = sim.abilities.chrono >= 2 && sim.abilities.prism >= 2;
-          const synOrbitalArmada = sim.abilities.drones >= 2 && sim.abilities.laser >= 2;
+          const effLvl = (id: AbilityId) =>
+            sim.chaosWeapon === id ? Math.max(sim.abilities[id], 4) : sim.abilities[id];
+          const effAttackRateMult =
+            sim.buildMods.attackRateMult *
+            (sim.buildMods.quantumFlux && sim.quantumPhase === 'micro' ? 1.45 : 1);
+          const weaponDt = dt * effAttackRateMult;
+          const effAoeMult =
+            sim.buildMods.aoeMult *
+            (sim.buildMods.quantumFlux ? (sim.quantumPhase === 'colossus' ? 1.7 : 0.7) : 1);
 
-          // WEAPON 1: Emerald Crescent (Melee blade arc + Lv.2 Blade Parry + Phantom Whirlwind synergy)
-          const slashLvl = sim.abilities.slash;
+          const pushPlayerProj = (proj: ProjectileEntity, triggerEntropy = false) => {
+            const mods = sim.buildMods;
+            if (!proj.fromEnemy) {
+              if (mods.pierceBonus > 0) {
+                proj.pierce = (proj.pierce || 1) + mods.pierceBonus;
+              }
+              if (mods.pinballRicochet) {
+                proj.screenBounce = Math.max(proj.screenBounce || 0, 5);
+              }
+              if (mods.spreadRad > 0) {
+                const jitter = (Math.random() - 0.5) * mods.spreadRad;
+                const spd = Math.hypot(proj.vx, proj.vy);
+                const ang = Math.atan2(proj.vy, proj.vx) + jitter;
+                proj.vx = Math.cos(ang) * spd;
+                proj.vy = Math.sin(ang) * spd;
+              }
+              if (mods.entropyStorm) {
+                const chaosScale = 0.82 + Math.random() * 0.46;
+                proj.vx *= chaosScale;
+                proj.vy *= chaosScale;
+              }
+            }
+            sim.projectiles.push(proj);
+            if (triggerEntropy && mods.entropyStorm) {
+              for (let e = 0; e < 2; e++) {
+                const ea = Math.random() * Math.PI * 2;
+                const espd = 460 + Math.random() * 190;
+                sim.projectiles.push({
+                  id: sim.nextProjId++,
+                  x: hero.x + Math.cos(ea) * 14,
+                  y: hero.y + Math.sin(ea) * 14,
+                  vx: Math.cos(ea) * espd,
+                  vy: Math.sin(ea) * espd,
+                  radius: 5.5,
+                  damage: Math.max(12, Math.round(proj.damage * 0.65)),
+                  life: 1.15,
+                  fromEnemy: false,
+                  color: '#f472b6',
+                  homing: false,
+                  kind: 'cluster_shard',
+                  hitSource: proj.hitSource || 'neutral',
+                  screenBounce: mods.pinballRicochet ? 5 : 0,
+                  pierce: 1 + mods.pierceBonus,
+                  hitUids: [],
+                });
+              }
+            }
+          };
+
+          const synSuperconductor = effLvl('orbit') >= 2 && effLvl('lightning') >= 2;
+          const synBioThermic = effLvl('poison') >= 2 && effLvl('nova') >= 2;
+          const synPhantomWhirlwind = effLvl('slash') >= 2 && effLvl('shuriken') >= 2;
+          const synTachyonLattice = effLvl('chrono') >= 2 && effLvl('prism') >= 2;
+          const synOrbitalArmada = effLvl('drones') >= 2 && effLvl('laser') >= 2;
+          const synExecutionerTether = effLvl('harpoon') >= 2 && effLvl('slash') >= 2;
+
+          // WEAPON 1: Emerald Crescent (AOE/CC Melee blade arc + Lv.2 Blade Parry + Phantom Whirlwind + Executioner's Grasp)
+          const slashLvl = effLvl('slash');
           if (slashLvl > 0) {
-            sim.cooldowns.slash -= dt;
+            sim.cooldowns.slash -= weaponDt;
             if (sim.cooldowns.slash <= 0 && (nearestDist < 260 || sim.monsters.length > 0)) {
               sim.cooldowns.slash = Math.max(0.5, 0.9 - (slashLvl - 1) * 0.08);
-              const slashRadius = 96 + (slashLvl - 1) * 16;
+              const slashRadius = (96 + (slashLvl - 1) * 16) * effAoeMult;
               const slashDmg = 28 + (slashLvl - 1) * 11;
               const angle = hero.aimAngle;
               const is360 = slashLvl >= 6;
@@ -3209,6 +3732,7 @@ export function MonsterBrawlArena({
                       pr.life = 1.2;
                       pr.homing = true;
                       pr.kind = 'wind_blade';
+                      pr.hitSource = 'aoe';
                     } else {
                       sim.projectiles.splice(pi, 1);
                       sim.particles.push({
@@ -3231,44 +3755,50 @@ export function MonsterBrawlArena({
                 const waves = slashLvl >= 6 ? [-0.22, 0.22] : [0];
                 for (const wOff of waves) {
                   const wa = angle + wOff;
-                  sim.projectiles.push({
-                    id: sim.nextProjId++,
-                    x: hero.x + Math.cos(wa) * 22,
-                    y: hero.y + Math.sin(wa) * 22,
-                    vx: Math.cos(wa) * 520,
-                    vy: Math.sin(wa) * 520,
-                    radius: 12,
-                    damage: Math.round(slashDmg * 0.85),
-                    life: 1.1,
-                    fromEnemy: false,
-                    color: '#34d399',
-                    homing: false,
-                    kind: 'wind_blade',
-                    pierce: slashLvl >= 6 ? 6 : 3,
-                    hitUids: [],
-                  });
+                  pushPlayerProj(
+                    {
+                      id: sim.nextProjId++,
+                      x: hero.x + Math.cos(wa) * 22,
+                      y: hero.y + Math.sin(wa) * 22,
+                      vx: Math.cos(wa) * 520,
+                      vy: Math.sin(wa) * 520,
+                      radius: 12,
+                      damage: Math.round(slashDmg * 0.85),
+                      life: 1.1,
+                      fromEnemy: false,
+                      color: '#34d399',
+                      homing: false,
+                      kind: 'wind_blade',
+                      hitSource: 'aoe',
+                      pierce: slashLvl >= 6 ? 6 : 3,
+                      hitUids: [],
+                    },
+                    wOff === waves[0]
+                  );
                 }
               }
 
-              // Synergy: Phantom Whirlwind launches 2 extra shurikens per slash
+              // Synergy: Phantom Whirlwind launches 3 Shadow Shurikens per slash & marks foes for crits
               if (synPhantomWhirlwind) {
-                for (const sOff of [-0.18, 0.18]) {
+                for (const sOff of [-0.24, 0, 0.24]) {
                   const sa = angle + sOff;
-                  sim.projectiles.push({
+                  pushPlayerProj({
                     id: sim.nextProjId++,
                     x: hero.x + Math.cos(sa) * 18,
                     y: hero.y + Math.sin(sa) * 18,
                     vx: Math.cos(sa) * 560,
                     vy: Math.sin(sa) * 560,
                     radius: 8,
-                    damage: Math.round(slashDmg * 0.75),
+                    damage: Math.round(slashDmg * 0.78),
                     life: 1.3,
                     fromEnemy: false,
                     color: '#c084fc',
                     homing: false,
                     kind: 'shuriken',
+                    hitSource: 'aoe',
                     pierce: 3,
                     boomerang: true,
+                    bleedOnHit: true,
                     spinAngle: 0,
                     hitUids: [],
                   });
@@ -3291,9 +3821,13 @@ export function MonsterBrawlArena({
                     if (Math.abs(diff) <= arcHalf) inArc = true;
                   }
                   if (inArc) {
-                    // Lv.5 Executioner Blade: +45% crit chance, executes non-boss under 20% HP
-                    const crit = Math.random() < (slashLvl >= 5 ? 0.65 : 0.22) || Boolean(m.marked);
-                    let finalDmg = slashDmg * (crit ? 1.7 : 1);
+                    // Lv.5 Executioner Blade + Executioner's Grasp synergy
+                    const tetheredBonus = synExecutionerTether && ((m.yankTimer && m.yankTimer > 0) || Boolean(m.armorBroken));
+                    const crit =
+                      Math.random() < (slashLvl >= 5 ? 0.65 : 0.22) ||
+                      Boolean(m.marked) ||
+                      Boolean(tetheredBonus);
+                    let finalDmg = slashDmg * (crit ? 1.7 : 1) * (tetheredBonus ? 1.5 : 1);
                     if (slashLvl >= 5 && !m.isBoss && m.hp <= m.maxHp * 0.2) {
                       finalDmg = Math.max(finalDmg, m.hp);
                     }
@@ -3314,7 +3848,8 @@ export function MonsterBrawlArena({
                       (dx / dirLen) * 115,
                       (dy / dirLen) * 115,
                       crit,
-                      isGuestCoop
+                      isGuestCoop,
+                      'aoe'
                     );
                   }
                 }
@@ -3322,42 +3857,49 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 2: Arcane Barrage (Bolt)
-          const boltLvl = sim.abilities.bolt;
+          // WEAPON 2: Arcane Barrage (SINGLE-TARGET homing bolts + Astral Rail-Storm synergy)
+          const boltLvl = effLvl('bolt');
           if (boltLvl > 0) {
-            sim.cooldowns.bolt -= dt;
+            sim.cooldowns.bolt -= weaponDt;
             if (sim.cooldowns.bolt <= 0 && nearest) {
               sim.cooldowns.bolt = Math.max(0.44, 0.92 - (boltLvl - 1) * 0.09);
-              const count = boltLvl >= 6 ? 4 : boltLvl >= 4 ? 3 : boltLvl >= 2 ? 2 : 1;
+              const count =
+                (boltLvl >= 6 ? 4 : boltLvl >= 4 ? 3 : boltLvl >= 2 ? 2 : 1) +
+                sim.buildMods.bonusProjectiles;
               const targetAngle = Math.atan2(nearest.y - hero.y, nearest.x - hero.x);
               for (let b = 0; b < count; b++) {
-                const spread = (b - (count - 1) / 2) * 0.22;
+                const spread = (b - (count - 1) / 2) * (0.18 + sim.buildMods.spreadRad * 0.25);
                 const a = targetAngle + spread;
-                sim.projectiles.push({
-                  id: sim.nextProjId++,
-                  x: hero.x + Math.cos(a) * 18,
-                  y: hero.y + Math.sin(a) * 18,
-                  vx: Math.cos(a) * (boltLvl >= 4 ? 500 : 440),
-                  vy: Math.sin(a) * (boltLvl >= 4 ? 500 : 440),
-                  radius: boltLvl >= 6 ? 9 : 7,
-                  damage: 24 + boltLvl * 8,
-                  life: 1.6,
-                  fromEnemy: false,
-                  color: boltLvl >= 6 ? '#0284c7' : '#38bdf8',
-                  homing: true,
-                  kind: 'bolt',
-                  splashRadius: boltLvl >= 3 ? 52 : undefined,
-                });
+                pushPlayerProj(
+                  {
+                    id: sim.nextProjId++,
+                    x: hero.x + Math.cos(a) * 18,
+                    y: hero.y + Math.sin(a) * 18,
+                    vx: Math.cos(a) * (boltLvl >= 4 ? 510 : 450),
+                    vy: Math.sin(a) * (boltLvl >= 4 ? 510 : 450),
+                    radius: boltLvl >= 6 ? 9 : 7,
+                    damage: 25 + boltLvl * 9,
+                    life: 1.6,
+                    fromEnemy: false,
+                    color: boltLvl >= 6 ? '#0284c7' : '#38bdf8',
+                    homing: true,
+                    kind: 'bolt',
+                    hitSource: 'single',
+                    splashRadius: boltLvl >= 3 ? 52 * effAoeMult : undefined,
+                    hitUids: [],
+                  },
+                  b === 0
+                );
               }
             }
           }
 
-          // WEAPON 3: Frost Orbitals (chill + brittle + Lv.3 projectile shatter + Lv.4 pulse + Lv.5 icicles)
-          const orbitLvl = sim.abilities.orbit;
+          // WEAPON 3: Frost Orbitals (AOE/CC chill + brittle + Lv.3 projectile shatter + Lv.4 pulse + Lv.5 icicles)
+          const orbitLvl = effLvl('orbit');
           if (orbitLvl > 0) {
-            sim.orbitAngle += dt * (2.25 + orbitLvl * 0.25);
+            sim.orbitAngle += weaponDt * (2.25 + orbitLvl * 0.25);
             const orbCount = orbitLvl >= 5 ? 5 : orbitLvl >= 3 ? 3 : 2;
-            const orbDist = 74 + orbitLvl * 6;
+            const orbDist = (74 + orbitLvl * 6) * Math.max(0.85, Math.min(1.4, effAoeMult));
             for (let o = 0; o < orbCount; o++) {
               const a = sim.orbitAngle + (o * Math.PI * 2) / orbCount;
               const ox = hero.x + Math.cos(a) * orbDist;
@@ -3399,12 +3941,13 @@ export function MonsterBrawlArena({
                     ((m.x - hero.x) / len) * 82,
                     ((m.y - hero.y) / len) * 82,
                     false,
-                    isGuestCoop
+                    isGuestCoop,
+                    'aoe'
                   );
                   // Lv.5 Glacial Fortress icicles
                   if (orbitLvl >= 5 && Math.random() < 0.35) {
                     const ia = a + (Math.random() - 0.5) * 0.8;
-                    sim.projectiles.push({
+                    pushPlayerProj({
                       id: sim.nextProjId++,
                       x: ox,
                       y: oy,
@@ -3417,7 +3960,9 @@ export function MonsterBrawlArena({
                       color: '#bae6fd',
                       homing: false,
                       kind: 'icicle',
+                      hitSource: 'aoe',
                       pierce: 2,
+                      hitUids: [],
                     });
                   }
                 }
@@ -3425,38 +3970,39 @@ export function MonsterBrawlArena({
             }
             // Lv.4 Blizzard Pulse
             if (orbitLvl >= 4) {
-              sim.cooldowns.orbitPulse = (sim.cooldowns.orbitPulse || 4.0) - dt;
+              sim.cooldowns.orbitPulse = (sim.cooldowns.orbitPulse || 4.0) - weaponDt;
               if (sim.cooldowns.orbitPulse <= 0) {
                 sim.cooldowns.orbitPulse = 4.0;
-                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: 155, life: 0.35, maxLife: 0.35, color: '#38bdf8' });
+                const pulseRad = 155 * effAoeMult;
+                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: pulseRad, life: 0.35, maxLife: 0.35, color: '#38bdf8' });
                 for (const m of sim.monsters) {
-                  if (Math.hypot(m.x - hero.x, m.y - hero.y) <= 155 + m.radius) {
-                    const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                  if (Math.hypot(m.x - hero.x, m.y - hero.y) <= pulseRad + m.radius) {
+                    const stunMult = m.kind === 'juggernaut' ? 0 : m.kind === 'golem' ? 0.45 : 1;
                     m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.35 : 0.7) * stunMult);
                     m.slowTimer = 2.6;
                     m.slowFactor = 0.62;
-                    damageMonster(m, 22, 0, 0, false, isGuestCoop);
+                    damageMonster(m, 22, 0, 0, false, isGuestCoop, 'aoe');
                   }
                 }
               }
             }
           }
 
-          // WEAPON 4: Storm Chain Lightning (Conductive Overload + Superconductor synergy)
-          const lightLvl = sim.abilities.lightning;
+          // WEAPON 4: Storm Chain Lightning (AOE/CC Conductive Overload + Superconductor synergy)
+          const lightLvl = effLvl('lightning');
           if (lightLvl > 0) {
-            sim.cooldowns.lightning -= dt;
+            sim.cooldowns.lightning -= weaponDt;
             if (sim.cooldowns.lightning <= 0 && nearest && nearestDist < 420) {
               sim.cooldowns.lightning = Math.max(0.82, 1.95 - lightLvl * 0.2);
               const jumps =
-                (lightLvl >= 5 ? 6 : Math.min(4, 1 + lightLvl)) + (synSuperconductor ? 1 : 0);
+                (lightLvl >= 5 ? 6 : Math.min(4, 1 + lightLvl)) + (synSuperconductor ? 2 : 0);
               const hitSet = new Set<number>();
               const pts: Array<{ x: number; y: number }> = [{ x: hero.x, y: hero.y }];
               let curX = hero.x;
               let curY = hero.y;
               for (let j = 0; j < jumps; j++) {
                 let bestM: MonsterEntity | null = null;
-                let bestD = 290;
+                let bestD = 290 * Math.max(0.85, Math.min(1.4, effAoeMult));
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0 || hitSet.has(m.uid)) continue;
                   const d = Math.hypot(m.x - curX, m.y - curY);
@@ -3470,22 +4016,25 @@ export function MonsterBrawlArena({
                 pts.push({ x: bestM.x, y: bestM.y });
                 const isConductive =
                   Boolean(bestM.slowTimer && bestM.slowTimer > 0) || Boolean(bestM.inPoisonZone);
-                if (lightLvl >= 2) {
+                if (lightLvl >= 2 && bestM.kind !== 'juggernaut') {
                   bestM.stunTimer = Math.max(bestM.stunTimer || 0, 0.4);
                 }
                 let shockDmg = 26 + lightLvl * 8;
                 if (lightLvl >= 2 && isConductive) shockDmg *= 1.25;
                 if (synSuperconductor && bestM.slowTimer && bestM.slowTimer > 0) {
-                  shockDmg *= 1.35;
+                  shockDmg *= 1.45;
+                  if (bestM.kind !== 'juggernaut') {
+                    bestM.stunTimer = Math.max(bestM.stunTimer || 0, bestM.isBoss ? 0.35 : 0.75);
+                  }
                 }
-                damageMonster(bestM, shockDmg, 0, 0, true, isGuestCoop);
+                damageMonster(bestM, shockDmg, 0, 0, true, isGuestCoop, 'aoe');
                 // Lv.3 Electrified Ground pools
                 if (lightLvl >= 3) {
                   sim.groundZones.push({
                     id: sim.nextUid++,
                     x: bestM.x,
                     y: bestM.y,
-                    radius: 46,
+                    radius: 46 * effAoeMult,
                     life: 2.5,
                     maxLife: 2.5,
                     color: '#facc15',
@@ -3505,21 +4054,24 @@ export function MonsterBrawlArena({
               if (lightLvl >= 4 && pts.length > 1) {
                 const smiteX = pts[1].x;
                 const smiteY = pts[1].y;
-                sim.novas.push({ x: smiteX, y: smiteY, maxRadius: 85, life: 0.25, maxLife: 0.25, color: '#fef08a' });
+                const smiteRad = 85 * effAoeMult;
+                sim.novas.push({ x: smiteX, y: smiteY, maxRadius: smiteRad, life: 0.25, maxLife: 0.25, color: '#fef08a' });
                 for (const m of sim.monsters) {
-                  if (Math.hypot(m.x - smiteX, m.y - smiteY) <= 85 + m.radius) {
-                    m.stunTimer = Math.max(m.stunTimer || 0, 0.8);
-                    damageMonster(m, 36, 0, 0, true, isGuestCoop);
+                  if (Math.hypot(m.x - smiteX, m.y - smiteY) <= smiteRad + m.radius) {
+                    if (m.kind !== 'juggernaut') {
+                      m.stunTimer = Math.max(m.stunTimer || 0, 0.8);
+                    }
+                    damageMonster(m, 36, 0, 0, true, isGuestCoop, 'aoe');
                   }
                 }
               }
             }
           }
 
-          // WEAPON 5: Meteor Nova (Ignite DoT + Bio-Thermic Blast synergy)
-          const novaLvl = sim.abilities.nova;
+          // WEAPON 5: Meteor Nova (AOE/CC Ignite DoT + Bio-Thermic Blast synergy)
+          const novaLvl = effLvl('nova');
           if (sim.novaEchoTimer > 0) {
-            sim.novaEchoTimer -= dt;
+            sim.novaEchoTimer -= weaponDt;
             if (sim.novaEchoTimer <= 0) {
               sim.novas.push({
                 x: hero.x,
@@ -3543,29 +4095,31 @@ export function MonsterBrawlArena({
                     (dx / d) * 140,
                     (dy / d) * 140,
                     true,
-                    isGuestCoop
+                    isGuestCoop,
+                    'aoe'
                   );
                 }
               }
             }
           }
           if (novaLvl > 0) {
-            sim.cooldowns.nova -= dt;
+            sim.cooldowns.nova -= weaponDt;
             if (sim.cooldowns.nova <= 0) {
               sim.cooldowns.nova = Math.max(1.75, 3.85 - novaLvl * 0.38);
-              const maxRad = 150 + novaLvl * 26;
+              const maxRad = (150 + novaLvl * 26) * effAoeMult;
               const novaObj = { x: hero.x, y: hero.y, maxRadius: maxRad, color: '#fb7185' };
               sim.novas.push({ ...novaObj, life: 0.42, maxLife: 0.42 });
               if (isRealtimeCoop) pendingNovaRef.current = novaObj;
 
-              // Synergy: Bio-Thermic Blast ignites overlapping poison clouds into emerald plasma blasts
+              // Synergy: Bio-Thermic Detonation ignites overlapping poison clouds into massive emerald plasma blasts
               if (synBioThermic) {
                 for (const gz of sim.groundZones) {
                   if (gz.kind === 'poison' && Math.hypot(gz.x - hero.x, gz.y - hero.y) <= maxRad + gz.radius) {
-                    sim.novas.push({ x: gz.x, y: gz.y, maxRadius: gz.radius * 1.4, life: 0.38, maxLife: 0.38, color: '#34d399' });
+                    const bioRad = gz.radius * 1.45;
+                    sim.novas.push({ x: gz.x, y: gz.y, maxRadius: bioRad, life: 0.38, maxLife: 0.38, color: '#34d399' });
                     for (const pm of sim.monsters) {
-                      if (pm.spawnTimer <= 0 && Math.hypot(pm.x - gz.x, pm.y - gz.y) <= gz.radius * 1.4 + pm.radius) {
-                        damageMonster(pm, Math.round((32 + novaLvl * 11) * 0.75), 0, 0, true, isGuestCoop);
+                      if (pm.spawnTimer <= 0 && Math.hypot(pm.x - gz.x, pm.y - gz.y) <= bioRad + pm.radius) {
+                        damageMonster(pm, Math.round((34 + novaLvl * 11) * 0.85), 0, 0, true, isGuestCoop, 'aoe');
                       }
                     }
                   }
@@ -3578,7 +4132,7 @@ export function MonsterBrawlArena({
                   id: sim.nextUid++,
                   x: hero.x,
                   y: hero.y,
-                  radius: Math.min(115, maxRad * 0.58),
+                  radius: Math.min(145, maxRad * 0.58),
                   life: 2.5,
                   maxLife: 2.5,
                   color: '#f43f5e',
@@ -3597,8 +4151,9 @@ export function MonsterBrawlArena({
 
               // Lv.5 Supernova clear enemy bullets
               if (novaLvl >= 5) {
+                const clearRad = 450 * Math.max(0.8, Math.min(1.4, effAoeMult));
                 sim.projectiles = sim.projectiles.filter(
-                  (p) => !p.fromEnemy || Math.hypot(p.x - hero.x, p.y - hero.y) > 450
+                  (p) => !p.fromEnemy || Math.hypot(p.x - hero.x, p.y - hero.y) > clearRad
                 );
               }
 
@@ -3617,55 +4172,62 @@ export function MonsterBrawlArena({
                     (dx / d) * kbMult,
                     (dy / d) * kbMult,
                     true,
-                    isGuestCoop
+                    isGuestCoop,
+                    'aoe'
                   );
                 }
               }
             }
           }
 
-          // WEAPON 6: Shadow Shuriken (Lv.2+ Boomerang return + Lv.3 Wall Ricochet + Lv.4 Shadow Mark)
-          const shurikenLvl = sim.abilities.shuriken;
+          // WEAPON 6: Shadow Shuriken (AOE/CC Piercing Boomerang + Lv.3 Wall Ricochet + Lv.4 Shadow Mark)
+          const shurikenLvl = effLvl('shuriken');
           if (shurikenLvl > 0) {
-            sim.cooldowns.shuriken -= dt;
+            sim.cooldowns.shuriken -= weaponDt;
             if (sim.cooldowns.shuriken <= 0 && (nearest || sim.monsters.length > 0)) {
               sim.cooldowns.shuriken = Math.max(0.48, 0.9 - (shurikenLvl - 1) * 0.09);
               audioRef.current?.play('shuriken', mutedRef.current);
               const isEclipse = shurikenLvl >= 5;
-              const count = isEclipse ? 8 : shurikenLvl >= 2 ? 2 : 1;
+              const count = (isEclipse ? 8 : shurikenLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
               const baseAngle = nearest ? Math.atan2(nearest.y - hero.y, nearest.x - hero.x) : hero.aimAngle;
               for (let s = 0; s < count; s++) {
-                const a = isEclipse ? (s * Math.PI * 2) / 8 : baseAngle + (s - (count - 1) / 2) * 0.28;
-                sim.projectiles.push({
-                  id: sim.nextProjId++,
-                  x: hero.x + Math.cos(a) * 16,
-                  y: hero.y + Math.sin(a) * 16,
-                  vx: Math.cos(a) * 540,
-                  vy: Math.sin(a) * 540,
-                  radius: 8,
-                  damage: 24 + shurikenLvl * 7,
-                  life: 1.65,
-                  maxLife: 1.65,
-                  fromEnemy: false,
-                  color: '#c084fc',
-                  homing: false,
-                  kind: 'shuriken',
-                  pierce: 3 + shurikenLvl,
-                  ricochet: shurikenLvl >= 3 ? 3 : 0,
-                  boomerang: shurikenLvl >= 2,
-                  boomerangTurned: false,
-                  bleedOnHit: shurikenLvl >= 4,
-                  spinAngle: 0,
-                  hitUids: [],
-                });
+                const a = isEclipse
+                  ? (s * Math.PI * 2) / count
+                  : baseAngle + (s - (count - 1) / 2) * (0.28 + sim.buildMods.spreadRad * 0.2);
+                pushPlayerProj(
+                  {
+                    id: sim.nextProjId++,
+                    x: hero.x + Math.cos(a) * 16,
+                    y: hero.y + Math.sin(a) * 16,
+                    vx: Math.cos(a) * 540,
+                    vy: Math.sin(a) * 540,
+                    radius: 8,
+                    damage: 24 + shurikenLvl * 7,
+                    life: 1.65,
+                    maxLife: 1.65,
+                    fromEnemy: false,
+                    color: '#c084fc',
+                    homing: false,
+                    kind: 'shuriken',
+                    hitSource: 'aoe',
+                    pierce: 3 + shurikenLvl,
+                    ricochet: shurikenLvl >= 3 ? 3 : 0,
+                    boomerang: shurikenLvl >= 2,
+                    boomerangTurned: false,
+                    bleedOnHit: shurikenLvl >= 4,
+                    spinAngle: 0,
+                    hitUids: [],
+                  },
+                  s === 0
+                );
               }
             }
           }
 
-          // WEAPON 7: Venom Spore
-          const poisonLvl = sim.abilities.poison;
+          // WEAPON 7: Venom Spore (AOE/CC Area Denial)
+          const poisonLvl = effLvl('poison');
           if (poisonLvl > 0) {
-            sim.cooldowns.poison -= dt;
+            sim.cooldowns.poison -= weaponDt;
             if (sim.cooldowns.poison <= 0) {
               sim.cooldowns.poison = Math.max(1.2, 2.6 - (poisonLvl - 1) * 0.28);
               audioRef.current?.play('poison', mutedRef.current);
@@ -3678,7 +4240,7 @@ export function MonsterBrawlArena({
                   id: sim.nextUid++,
                   x: clamp(px, ARENA_MARGIN + 60, WORLD_W - ARENA_MARGIN - 60),
                   y: clamp(py, ARENA_MARGIN + 60, WORLD_H - ARENA_MARGIN - 60),
-                  radius: 56 + poisonLvl * 11,
+                  radius: (56 + poisonLvl * 11) * effAoeMult,
                   life: 4.5,
                   maxLife: 4.5,
                   color: '#22c55e',
@@ -3692,10 +4254,10 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 8: Solar Beam Laser (Lv.2 Pillar Refraction + rotating Lv.5 Death Ray)
-          const laserLvl = sim.abilities.laser;
+          // WEAPON 8: Solar Beam Laser (SINGLE-TARGET Boss/Elite Slicer + Lv.2 Pillar Refraction + Solar Armada)
+          const laserLvl = effLvl('laser');
           if (laserLvl > 0) {
-            sim.cooldowns.laser -= dt;
+            sim.cooldowns.laser -= weaponDt;
             if (sim.cooldowns.laser <= 0) {
               sim.cooldowns.laser = Math.max(1.05, 2.35 - (laserLvl - 1) * 0.26);
               sim.laserSpinAngle += 0.35;
@@ -3716,7 +4278,7 @@ export function MonsterBrawlArena({
                 : [hero.aimAngle];
 
               const laserSegments: Array<{ x1: number; y1: number; x2: number; y2: number; a: number; width: number; dmg: number }> = [];
-              const laserDmg = 30 + laserLvl * 9;
+              const laserDmg = 34 + laserLvl * 10;
               for (const a of angles) {
                 const x2 = hero.x + Math.cos(a) * beamLen;
                 const y2 = hero.y + Math.sin(a) * beamLen;
@@ -3759,28 +4321,36 @@ export function MonsterBrawlArena({
                   if (m.spawnTimer > 0) continue;
                   const distToLine = distToSegment(m.x, m.y, seg.x1, seg.y1, seg.x2, seg.y2);
                   if (distToLine <= m.radius + seg.width / 2) {
-                    if (laserLvl >= 3) {
-                      m.burnTimer = 2.4;
-                      m.burnDmg = 16 + laserLvl * 3;
+                    if (laserLvl >= 3 || synOrbitalArmada) {
+                      m.burnTimer = 2.6;
+                      m.burnDmg = Math.round((16 + laserLvl * 3) * (synOrbitalArmada ? 1.35 : 1));
                     }
-                    damageMonster(m, seg.dmg, Math.cos(seg.a) * 105, Math.sin(seg.a) * 105, true, isGuestCoop);
+                    damageMonster(
+                      m,
+                      seg.dmg,
+                      Math.cos(seg.a) * 105,
+                      Math.sin(seg.a) * 105,
+                      true,
+                      isGuestCoop,
+                      'single'
+                    );
                   }
                 }
               }
             }
           }
 
-          // WEAPON 9: Thunder Hammer (bounded 540px Cataclysmic Earthquake)
-          const hammerLvl = sim.abilities.hammer;
+          // WEAPON 9: Thunder Hammer (AOE/CC bounded Cataclysmic Earthquake)
+          const hammerLvl = effLvl('hammer');
           if (hammerLvl > 0) {
-            sim.cooldowns.hammer -= dt;
+            sim.cooldowns.hammer -= weaponDt;
             if (sim.cooldowns.hammer <= 0 && (nearest || sim.monsters.length > 0)) {
               sim.cooldowns.hammer = Math.max(1.35, 2.95 - (hammerLvl - 1) * 0.3);
               audioRef.current?.play('hammer', mutedRef.current);
               const slamDist = 72;
               const sx = hero.x + Math.cos(hero.aimAngle) * slamDist;
               const sy = hero.y + Math.sin(hero.aimAngle) * slamDist;
-              const slamRad = 112 + hammerLvl * 20;
+              const slamRad = (112 + hammerLvl * 20) * effAoeMult;
               sim.hammers.push({ x: sx, y: sy, radius: slamRad, life: 0.45, maxLife: 0.45 });
               sim.shakeTimer = 0.2;
               sim.shakePower = 7;
@@ -3794,7 +4364,7 @@ export function MonsterBrawlArena({
                     id: sim.nextUid++,
                     x: fx,
                     y: fy,
-                    radius: 54,
+                    radius: 54 * effAoeMult,
                     life: 2.2,
                     maxLife: 2.2,
                     color: '#eab308',
@@ -3809,27 +4379,32 @@ export function MonsterBrawlArena({
               if (hammerLvl >= 4) {
                 for (let r = 0; r < 4; r++) {
                   const ra = hero.aimAngle + (r * Math.PI) / 2;
-                  sim.projectiles.push({
-                    id: sim.nextProjId++,
-                    x: sx,
-                    y: sy,
-                    vx: Math.cos(ra) * 440,
-                    vy: Math.sin(ra) * 440,
-                    radius: 9,
-                    damage: 30 + hammerLvl * 4,
-                    life: 0.85,
-                    fromEnemy: false,
-                    color: '#fef08a',
-                    homing: false,
-                    kind: 'debris',
-                    pierce: 2,
-                  });
+                  pushPlayerProj(
+                    {
+                      id: sim.nextProjId++,
+                      x: sx,
+                      y: sy,
+                      vx: Math.cos(ra) * 440,
+                      vy: Math.sin(ra) * 440,
+                      radius: 9,
+                      damage: 30 + hammerLvl * 4,
+                      life: 0.85,
+                      fromEnemy: false,
+                      color: '#fef08a',
+                      homing: false,
+                      kind: 'debris',
+                      hitSource: 'aoe',
+                      pierce: 2,
+                      hitUids: [],
+                    },
+                    r === 0
+                  );
                 }
               }
 
               // Lv.5 Cataclysmic Earthquake (bounded 540px tectonic slam & local bullet clear)
               if (hammerLvl >= 5) {
-                const quakeRadius = 540;
+                const quakeRadius = 540 * Math.max(0.75, Math.min(1.4, effAoeMult));
                 sim.novas.push({ x: sx, y: sy, maxRadius: quakeRadius, life: 0.45, maxLife: 0.45, color: '#eab308' });
                 sim.projectiles = sim.projectiles.filter(
                   (p) => !p.fromEnemy || Math.hypot(p.x - sx, p.y - sy) > quakeRadius
@@ -3837,9 +4412,9 @@ export function MonsterBrawlArena({
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
                   if (Math.hypot(m.x - sx, m.y - sy) <= quakeRadius + m.radius) {
-                    const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                    const stunMult = m.kind === 'juggernaut' ? 0 : m.kind === 'golem' ? 0.45 : 1;
                     m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.45 : 0.85) * stunMult);
-                    damageMonster(m, 42, 0, 0, true, isGuestCoop);
+                    damageMonster(m, 42, 0, 0, true, isGuestCoop, 'aoe');
                   }
                 }
               }
@@ -3849,30 +4424,30 @@ export function MonsterBrawlArena({
                 if (m.spawnTimer > 0) continue;
                 const d = Math.hypot(m.x - sx, m.y - sy);
                 if (d <= slamRad + m.radius) {
-                  if (hammerLvl >= 3) {
+                  if (hammerLvl >= 3 && m.kind !== 'juggernaut') {
                     const stunMult = m.kind === 'golem' ? 0.45 : 1;
                     m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.45 : 0.85) * stunMult);
                   }
                   const ang = Math.atan2(m.y - sy, m.x - sx) || hero.aimAngle;
-                  damageMonster(m, 44 + hammerLvl * 16, Math.cos(ang) * 210, Math.sin(ang) * 210, true, isGuestCoop);
+                  damageMonster(m, 44 + hammerLvl * 16, Math.cos(ang) * 210, Math.sin(ang) * 210, true, isGuestCoop, 'aoe');
                 }
               }
             }
           }
 
-          // WEAPON 10: Sentinel Drones (Hunter Protocol targets Drakes/Elites + Orbital Armada synergy)
-          const dronesLvl = sim.abilities.drones;
+          // WEAPON 10: Sentinel Drones (SINGLE-TARGET Hunter Protocol targets Drakes/Elites/Bosses + Solar Armada synergy)
+          const dronesLvl = effLvl('drones');
           if (dronesLvl > 0) {
             const droneCount = dronesLvl >= 5 ? 3 : dronesLvl >= 2 ? 2 : 1;
-            sim.cooldowns.dronesPulse -= dt;
+            sim.cooldowns.dronesPulse -= weaponDt;
             if (sim.cooldowns.dronesPulse <= 0 && nearest) {
               sim.cooldowns.dronesPulse = dronesLvl >= 3 ? 0.46 : 0.68;
               let priorityTarget: MonsterEntity | null = null;
               if (dronesLvl >= 2) {
-                let bestPrioDist = 560;
+                let bestPrioDist = 580;
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
-                  if (m.kind === 'drake' || m.isElite || m.isBoss) {
+                  if (m.kind === 'drake' || m.kind === 'juggernaut' || m.isElite || m.isBoss) {
                     const md = Math.hypot(m.x - hero.x, m.y - hero.y);
                     if (md < bestPrioDist) {
                       bestPrioDist = md;
@@ -3885,30 +4460,43 @@ export function MonsterBrawlArena({
                 const da = (now / 1000) * 2.8 + (d * Math.PI * 2) / droneCount;
                 const dx = hero.x + Math.cos(da) * 58;
                 const dy = hero.y + Math.sin(da) * 58;
-                const tgt = d === 1 && priorityTarget ? priorityTarget : nearest;
+                const tgt = (d >= 1 && priorityTarget) ? priorityTarget : nearest;
                 const toTargetAngle = Math.atan2(tgt.y - dy, tgt.x - dx);
-                sim.projectiles.push({
-                  id: sim.nextProjId++,
-                  x: dx,
-                  y: dy,
-                  vx: Math.cos(toTargetAngle) * (dronesLvl >= 3 ? 640 : 560),
-                  vy: Math.sin(toTargetAngle) * (dronesLvl >= 3 ? 640 : 560),
-                  radius: 5,
-                  damage: 16 + dronesLvl * 5,
-                  life: 1.2,
-                  fromEnemy: false,
-                  color: '#06b6d4',
-                  homing: false,
-                  kind: 'drone_laser',
-                });
-                // Synergy: Orbital Armada lets Hunter drone zap priority target with mini solar laser
-                if (synOrbitalArmada && d === 0 && Math.random() < 0.25) {
-                  const lx2 = dx + Math.cos(toTargetAngle) * 320;
-                  const ly2 = dy + Math.sin(toTargetAngle) * 320;
-                  sim.lasers.push({ x1: dx, y1: dy, x2: lx2, y2: ly2, life: 0.2, maxLife: 0.2, width: 8, color: '#fb923c' });
+                const shotCount = 1 + (d === 0 ? Math.min(2, sim.buildMods.bonusProjectiles) : 0);
+                for (let sc = 0; sc < shotCount; sc++) {
+                  const sa = toTargetAngle + (sc - (shotCount - 1) / 2) * 0.14;
+                  pushPlayerProj(
+                    {
+                      id: sim.nextProjId++,
+                      x: dx,
+                      y: dy,
+                      vx: Math.cos(sa) * (dronesLvl >= 3 ? 640 : 560),
+                      vy: Math.sin(sa) * (dronesLvl >= 3 ? 640 : 560),
+                      radius: 5,
+                      damage: 18 + dronesLvl * 6,
+                      life: 1.2,
+                      fromEnemy: false,
+                      color: '#06b6d4',
+                      homing: false,
+                      kind: 'drone_laser',
+                      hitSource: 'single',
+                      hitUids: [],
+                    },
+                    d === 0 && sc === 0
+                  );
+                }
+                // Synergy: Solar Armada lets Sentinel drones fire piercing Solar Beams & ignite targets (+35% burn)
+                if (synOrbitalArmada && d === 0 && Math.random() < 0.32) {
+                  const beamTgt = priorityTarget || tgt;
+                  const ba = Math.atan2(beamTgt.y - dy, beamTgt.x - dx);
+                  const lx2 = dx + Math.cos(ba) * 380;
+                  const ly2 = dy + Math.sin(ba) * 380;
+                  sim.lasers.push({ x1: dx, y1: dy, x2: lx2, y2: ly2, life: 0.22, maxLife: 0.22, width: 10, color: '#fb923c' });
                   for (const lm of sim.monsters) {
-                    if (lm.spawnTimer <= 0 && distToSegment(lm.x, lm.y, dx, dy, lx2, ly2) <= lm.radius + 6) {
-                      damageMonster(lm, 20 + dronesLvl * 4, 0, 0, true, isGuestCoop);
+                    if (lm.spawnTimer <= 0 && distToSegment(lm.x, lm.y, dx, dy, lx2, ly2) <= lm.radius + 8) {
+                      lm.burnTimer = Math.max(lm.burnTimer || 0, 2.4);
+                      lm.burnDmg = Math.max(lm.burnDmg || 0, Math.round((18 + dronesLvl * 4) * 1.35));
+                      damageMonster(lm, 24 + dronesLvl * 5, 0, 0, true, isGuestCoop, 'single');
                     }
                   }
                 }
@@ -3916,7 +4504,7 @@ export function MonsterBrawlArena({
             }
             // Lv.5 Overclocked Armada: fire homing micro-rockets
             if (dronesLvl >= 5 && nearest) {
-              sim.cooldowns.droneRocketPulse -= dt;
+              sim.cooldowns.droneRocketPulse -= weaponDt;
               if (sim.cooldowns.droneRocketPulse <= 0) {
                 sim.cooldowns.droneRocketPulse = 1.25;
                 for (let d = 0; d < droneCount; d++) {
@@ -3924,20 +4512,22 @@ export function MonsterBrawlArena({
                   const dx = hero.x + Math.cos(da) * 58;
                   const dy = hero.y + Math.sin(da) * 58;
                   const ra = Math.atan2(nearest.y - dy, nearest.x - dx) + (d - 1) * 0.35;
-                  sim.projectiles.push({
+                  pushPlayerProj({
                     id: sim.nextProjId++,
                     x: dx,
                     y: dy,
                     vx: Math.cos(ra) * 420,
                     vy: Math.sin(ra) * 420,
                     radius: 7,
-                    damage: 30,
+                    damage: 32,
                     life: 1.6,
                     fromEnemy: false,
                     color: '#fb923c',
                     homing: true,
                     kind: 'micro_rocket',
-                    splashRadius: 50,
+                    hitSource: 'single',
+                    splashRadius: 50 * effAoeMult,
+                    hitUids: [],
                   });
                 }
               }
@@ -3968,10 +4558,10 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 11: Kinetic Harpoon (targets toughest monsters, steel tether yank & wrecking-ball slams)
-          const harpoonLvl = sim.abilities.harpoon;
+          // WEAPON 11: Kinetic Harpoon (SINGLE-TARGET Heavy Armor-Piercing Tether)
+          const harpoonLvl = effLvl('harpoon');
           if (harpoonLvl > 0) {
-            sim.cooldowns.harpoon -= dt;
+            sim.cooldowns.harpoon -= weaponDt;
             if (sim.cooldowns.harpoon <= 0 && sim.monsters.length > 0) {
               sim.cooldowns.harpoon = Math.max(0.68, 1.65 - harpoonLvl * 0.2);
               audioRef.current?.play('harpoon', mutedRef.current);
@@ -3980,64 +4570,74 @@ export function MonsterBrawlArena({
                 .filter((m) => m.spawnTimer <= 0 && Math.hypot(m.x - hero.x, m.y - hero.y) <= 580)
                 .sort((a, b) => b.hp - a.hp);
               const targets = candidates.length > 0 ? candidates.slice(0, harpoonCount) : nearest ? [nearest] : [];
-              for (const t of targets) {
+              for (let ti = 0; ti < targets.length; ti++) {
+                const t = targets[ti];
                 const a = Math.atan2(t.y - hero.y, t.x - hero.x);
-                sim.projectiles.push({
-                  id: sim.nextProjId++,
-                  x: hero.x + Math.cos(a) * 20,
-                  y: hero.y + Math.sin(a) * 20,
-                  vx: Math.cos(a) * 940,
-                  vy: Math.sin(a) * 940,
-                  radius: 10,
-                  damage: 46 + harpoonLvl * 18,
-                  life: 0.9,
-                  fromEnemy: false,
-                  color: '#f59e0b',
-                  homing: true,
-                  kind: 'harpoon_spear',
-                  pierce: harpoonLvl >= 3 ? 2 : 1,
-                  hitUids: [],
-                });
+                pushPlayerProj(
+                  {
+                    id: sim.nextProjId++,
+                    x: hero.x + Math.cos(a) * 20,
+                    y: hero.y + Math.sin(a) * 20,
+                    vx: Math.cos(a) * 940,
+                    vy: Math.sin(a) * 940,
+                    radius: 10,
+                    damage: 50 + harpoonLvl * 19,
+                    life: 0.9,
+                    fromEnemy: false,
+                    color: '#f59e0b',
+                    homing: true,
+                    kind: 'harpoon_spear',
+                    hitSource: 'single',
+                    pierce: harpoonLvl >= 3 ? 2 : 1,
+                    hitUids: [],
+                  },
+                  ti === 0
+                );
               }
             }
           }
 
-          // WEAPON 12: Chrono Needle (balanced straight-line needles -> 3-stack Time Dilation freeze)
-          const chronoLvl = sim.abilities.chrono;
+          // WEAPON 12: Chrono Needle (SINGLE-TARGET Temporal Lancets -> 3-stack Time Dilation burst)
+          const chronoLvl = effLvl('chrono');
           if (chronoLvl > 0) {
-            sim.cooldowns.chrono -= dt * (synTachyonLattice ? 1.2 : 1);
+            sim.cooldowns.chrono -= weaponDt * (synTachyonLattice ? 1.3 : 1);
             if (chronoLvl > 0 && sim.cooldowns.chrono <= 0) {
               sim.cooldowns.chrono = Math.max(0.75, 1.25 - chronoLvl * 0.1);
               audioRef.current?.play('chrono', mutedRef.current);
-              const count = chronoLvl >= 5 ? 3 : chronoLvl >= 2 ? 2 : 1;
+              const count =
+                (chronoLvl >= 5 ? 3 : chronoLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
               const baseAngle = nearest ? Math.atan2(nearest.y - hero.y, nearest.x - hero.x) : hero.aimAngle;
               const speed = chronoLvl >= 5 ? 780 : 680;
               for (let c = 0; c < count; c++) {
-                const a = baseAngle + (c - (count - 1) / 2) * 0.26;
-                sim.projectiles.push({
-                  id: sim.nextProjId++,
-                  x: hero.x + Math.cos(a) * 16,
-                  y: hero.y + Math.sin(a) * 16,
-                  vx: Math.cos(a) * speed,
-                  vy: Math.sin(a) * speed,
-                  radius: chronoLvl >= 5 ? 7.5 : 6.5,
-                  damage: 12 + chronoLvl * 4,
-                  life: 1.25,
-                  fromEnemy: false,
-                  color: chronoLvl >= 5 ? '#a5b4fc' : '#818cf8',
-                  homing: false,
-                  kind: 'chrono_needle',
-                  pierce: chronoLvl >= 5 ? 4 : chronoLvl >= 4 ? 3 : 2,
-                  hitUids: [],
-                });
+                const a = baseAngle + (c - (count - 1) / 2) * (0.22 + sim.buildMods.spreadRad * 0.2);
+                pushPlayerProj(
+                  {
+                    id: sim.nextProjId++,
+                    x: hero.x + Math.cos(a) * 16,
+                    y: hero.y + Math.sin(a) * 16,
+                    vx: Math.cos(a) * speed,
+                    vy: Math.sin(a) * speed,
+                    radius: chronoLvl >= 5 ? 7.5 : 6.5,
+                    damage: 14 + chronoLvl * 5,
+                    life: 1.25,
+                    fromEnemy: false,
+                    color: chronoLvl >= 5 ? '#a5b4fc' : '#818cf8',
+                    homing: false,
+                    kind: 'chrono_needle',
+                    hitSource: 'single',
+                    pierce: chronoLvl >= 5 ? 4 : chronoLvl >= 4 ? 3 : 2,
+                    hitUids: [],
+                  },
+                  c === 0
+                );
               }
             }
           }
 
-          // WEAPON 13: Mirage Decoy (taunting holographic clone + reflective shield + quantum twin)
-          const decoyLvl = sim.abilities.decoy;
+          // WEAPON 13: Mirage Decoy (UTILITY taunting holographic clone + reflective shield + quantum twin)
+          const decoyLvl = effLvl('decoy');
           if (decoyLvl > 0) {
-            sim.cooldowns.decoy -= dt;
+            sim.cooldowns.decoy -= weaponDt;
             if (sim.cooldowns.decoy <= 0) {
               sim.cooldowns.decoy = Math.max(4.2, 8.8 - decoyLvl * 0.75);
               audioRef.current?.play('decoy', mutedRef.current);
@@ -4055,11 +4655,11 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 14: Prism Refractor (Prismatic Ruby/Sapphire/Emerald cycling + Tachyon Lattice)
-          const prismLvl = sim.abilities.prism;
+          // WEAPON 14: Prism Refractor (AOE/CC Prismatic Ruby/Sapphire/Emerald cycling + Tachyon Singularity)
+          const prismLvl = effLvl('prism');
           if (prismLvl > 0) {
             const targetPrisms = prismLvl >= 5 ? 5 : prismLvl >= 4 ? 4 : prismLvl >= 2 ? 3 : 2;
-            const orbitDist = prismLvl >= 5 ? 168 : 138;
+            const orbitDist = (prismLvl >= 5 ? 168 : 138) * Math.max(0.82, Math.min(1.4, effAoeMult));
             if (sim.prisms.length !== targetPrisms) {
               sim.prisms = Array.from({ length: targetPrisms }, (_, idx) => ({
                 id: idx + 1,
@@ -4069,11 +4669,11 @@ export function MonsterBrawlArena({
             }
             const rotSpeed = prismLvl >= 5 ? 2.4 : 1.15;
             for (const p of sim.prisms) {
-              p.orbitAngle += dt * rotSpeed;
+              p.orbitAngle += weaponDt * rotSpeed;
               p.orbitDist = orbitDist;
             }
 
-            sim.cooldowns.prism -= dt;
+            sim.cooldowns.prism -= weaponDt;
             if (sim.cooldowns.prism <= 0 && sim.prisms.length >= 2) {
               sim.cooldowns.prism = Math.max(0.45, 1.35 - prismLvl * 0.18);
               sim.prismCycleIndex = (sim.prismCycleIndex + 1) % 3;
@@ -4148,7 +4748,7 @@ export function MonsterBrawlArena({
                     if (synTachyonLattice) {
                       m.chronoNeedles = (m.chronoNeedles || 0) + 1;
                     }
-                    damageMonster(m, baseDmg, 0, 0, prismLvl >= 4, isGuestCoop);
+                    damageMonster(m, baseDmg, 0, 0, prismLvl >= 4, isGuestCoop, 'aoe');
                   }
                 }
               }
@@ -4156,7 +4756,7 @@ export function MonsterBrawlArena({
           }
 
           // UTILITY / PASSIVE: Crystal Haste (Magnet)
-          const magnetLvl = sim.abilities.magnet;
+          const magnetLvl = effLvl('magnet');
           if (magnetLvl >= 2) {
             sim.cooldowns.magnetPulse -= dt;
             if (sim.cooldowns.magnetPulse <= 0) {
@@ -4223,7 +4823,7 @@ export function MonsterBrawlArena({
                   m.vx -= (gdx / gd) * 110;
                   m.vy -= (gdy / gd) * 110;
                 }
-                damageMonster(m, tickDmg, 0, 0, false, isGuestCoop);
+                damageMonster(m, tickDmg, 0, 0, false, isGuestCoop, 'aoe');
               }
             }
           }
@@ -4278,7 +4878,8 @@ export function MonsterBrawlArena({
                 sim.cooldowns.aegisTimer = 0;
                 hero.invulnTimer = 1.4;
               } else {
-                hero.hp = Math.max(0, hero.hp - 22);
+                const taken = Math.round(22 * sim.buildMods.damageTakenMult);
+                hero.hp = Math.max(0, hero.hp - taken);
                 hero.invulnTimer = scale.profile.invulnDuration;
                 audioRef.current?.play('hurt', mutedRef.current);
               }
@@ -4439,28 +5040,33 @@ export function MonsterBrawlArena({
           }
         }
 
-        const activeDecoyLvl = sim.abilities.decoy;
+        const activeDecoyLvl =
+          sim.chaosWeapon === 'decoy' ? Math.max(sim.abilities.decoy, 4) : sim.abilities.decoy;
+        const activeDronesLvl =
+          sim.chaosWeapon === 'drones' ? Math.max(sim.abilities.drones, 4) : sim.abilities.drones;
+        const synPhantomOverload = activeDecoyLvl >= 2 && activeDronesLvl >= 2;
         for (let di = sim.decoys.length - 1; di >= 0; di--) {
           const dec = sim.decoys[di];
           dec.life -= dt;
           if (dec.life <= 0 || dec.hp <= 0) {
             // Subtle Lv.1 static pop + Lv.4 Flashbang Matrix + Lv.5 Quantum Twin Supernova
-            const popRad = dec.isSuper ? 210 : activeDecoyLvl >= 4 ? 145 : 85;
+            const popRad =
+              (dec.isSuper ? 210 : activeDecoyLvl >= 4 ? 145 : 85) * sim.buildMods.aoeMult;
             sim.novas.push({ x: dec.x, y: dec.y, maxRadius: popRad, life: 0.32, maxLife: 0.32, color: '#ec4899' });
             for (const m of sim.monsters) {
               if (m.spawnTimer > 0) continue;
               if (Math.hypot(m.x - dec.x, m.y - dec.y) <= popRad + m.radius) {
-                if (activeDecoyLvl >= 4 || dec.isSuper) {
+                if ((activeDecoyLvl >= 4 || dec.isSuper) && m.kind !== 'juggernaut') {
                   m.stunTimer = Math.max(m.stunTimer || 0, 1.8);
                 }
-                damageMonster(m, dec.isSuper ? 95 : 24 + activeDecoyLvl * 6, 0, 0, dec.isSuper, isGuestCoop);
+                damageMonster(m, dec.isSuper ? 95 : 24 + activeDecoyLvl * 6, 0, 0, dec.isSuper, isGuestCoop, 'aoe');
               }
             }
             sim.decoys.splice(di, 1);
             continue;
           }
           // Lv.2+ Reflective Holo-Shield: reflects incoming enemy bullets near the decoy
-          if (activeDecoyLvl >= 2 || dec.isSuper) {
+          if (activeDecoyLvl >= 2 || dec.isSuper || synPhantomOverload) {
             for (const pr of sim.projectiles) {
               if (!pr.fromEnemy) continue;
               if (Math.hypot(pr.x - dec.x, pr.y - dec.y) <= 38) {
@@ -4470,6 +5076,7 @@ export function MonsterBrawlArena({
                 pr.life = 1.2;
                 pr.homing = true;
                 pr.kind = 'decoy_dart';
+                pr.hitSource = 'single';
                 if (nearest) {
                   const ra = Math.atan2(nearest.y - pr.y, nearest.x - pr.x);
                   pr.vx = Math.cos(ra) * 580;
@@ -4480,12 +5087,14 @@ export function MonsterBrawlArena({
                 }
               }
             }
-            // Retaliatory Dart / Quantum Twin volley
+            // Retaliatory Dart / Quantum Twin / Mirage Arsenal (Decoy + Drones) volley
             dec.shootTimer += dt;
             if (dec.shootTimer >= (dec.isSuper ? 0.32 : 0.45)) {
               dec.shootTimer = 0;
               let decNearest: MonsterEntity | null = null;
-              let decNearestD = 420;
+              let decNearestD = 460;
+              let decPriority: MonsterEntity | null = null;
+              let decPrioD = 540;
               for (const m of sim.monsters) {
                 if (m.spawnTimer > 0) continue;
                 const d = Math.hypot(m.x - dec.x, m.y - dec.y);
@@ -4493,26 +5102,33 @@ export function MonsterBrawlArena({
                   decNearestD = d;
                   decNearest = m;
                 }
+                if ((m.isElite || m.kind === 'drake' || m.isBoss || m.kind === 'juggernaut') && d < decPrioD) {
+                  decPrioD = d;
+                  decPriority = m;
+                }
               }
-              if (decNearest) {
-                const baseA = Math.atan2(decNearest.y - dec.y, decNearest.x - dec.x);
-                const offsets = dec.isSuper ? [-0.22, 0, 0.22] : [0];
+              const targetMon = synPhantomOverload && decPriority ? decPriority : decNearest;
+              if (targetMon) {
+                const baseA = Math.atan2(targetMon.y - dec.y, targetMon.x - dec.x);
+                const offsets = dec.isSuper ? [-0.22, 0, 0.22] : synPhantomOverload ? [-0.14, 0.14] : [0];
                 for (const off of offsets) {
                   const a = baseA + off;
                   sim.projectiles.push({
                     id: sim.nextProjId++,
                     x: dec.x,
                     y: dec.y,
-                    vx: Math.cos(a) * 620,
-                    vy: Math.sin(a) * 620,
+                    vx: Math.cos(a) * (synPhantomOverload ? 660 : 620),
+                    vy: Math.sin(a) * (synPhantomOverload ? 660 : 620),
                     radius: dec.isSuper ? 7 : 6,
-                    damage: dec.isSuper ? 34 : 24 + activeDecoyLvl * 4,
-                    life: 1.0,
+                    damage: (dec.isSuper ? 34 : 24 + activeDecoyLvl * 4) + (synPhantomOverload ? 10 : 0),
+                    life: 1.05,
                     fromEnemy: false,
-                    color: '#ec4899',
+                    color: synPhantomOverload ? '#22d3ee' : '#ec4899',
                     homing: true,
-                    kind: 'decoy_dart',
-                    pierce: dec.isSuper ? 3 : 1,
+                    kind: synPhantomOverload ? 'drone_laser' : 'decoy_dart',
+                    hitSource: 'single',
+                    pierce: (dec.isSuper ? 3 : 1) + sim.buildMods.pierceBonus,
+                    screenBounce: sim.buildMods.pinballRicochet ? 4 : 0,
                     hitUids: [],
                   });
                 }
@@ -4578,21 +5194,86 @@ export function MonsterBrawlArena({
           pr.x += pr.vx * dt;
           pr.y += pr.vy * dt;
 
-          let hitWall =
+          const minVisX = Math.max(ARENA_MARGIN, sim.cameraX - viewW / 2 + 6);
+          const maxVisX = Math.min(WORLD_W - ARENA_MARGIN, sim.cameraX + viewW / 2 - 6);
+          const minVisY = Math.max(ARENA_MARGIN, sim.cameraY - viewH / 2 + 6);
+          const maxVisY = Math.min(WORLD_H - ARENA_MARGIN, sim.cameraY + viewH / 2 - 6);
+
+          let bouncedScreen = false;
+          if (!pr.fromEnemy && pr.screenBounce && pr.screenBounce > 0) {
+            if (pr.x <= minVisX || pr.x >= maxVisX) {
+              pr.vx = -pr.vx;
+              pr.x = clamp(pr.x, minVisX + 2, maxVisX - 2);
+              bouncedScreen = true;
+            }
+            if (pr.y <= minVisY || pr.y >= maxVisY) {
+              pr.vy = -pr.vy;
+              pr.y = clamp(pr.y, minVisY + 2, maxVisY - 2);
+              bouncedScreen = true;
+            }
+          }
+
+          let hitPillar = false;
+          for (const pil of PILLARS) {
+            const pdx = pr.x - pil.x;
+            const pdy = pr.y - pil.y;
+            const pd = Math.hypot(pdx, pdy);
+            if (pd < pil.r + pr.radius) {
+              hitPillar = true;
+              if (!pr.fromEnemy && ((pr.screenBounce && pr.screenBounce > 0) || (pr.ricochet && pr.ricochet > 0))) {
+                const nx = pdx / (pd || 1);
+                const ny = pdy / (pd || 1);
+                const dot = pr.vx * nx + pr.vy * ny;
+                pr.vx -= 2 * dot * nx;
+                pr.vy -= 2 * dot * ny;
+                pr.x = pil.x + nx * (pil.r + pr.radius + 3);
+                pr.y = pil.y + ny * (pil.r + pr.radius + 3);
+              }
+              break;
+            }
+          }
+
+          const hitArenaWall =
             pr.x < ARENA_MARGIN ||
             pr.x > WORLD_W - ARENA_MARGIN ||
             pr.y < ARENA_MARGIN ||
             pr.y > WORLD_H - ARENA_MARGIN;
-          if (!hitWall) {
-            for (const pil of PILLARS) {
-              if (Math.hypot(pr.x - pil.x, pr.y - pil.y) < pil.r + pr.radius) {
-                hitWall = true;
-                break;
-              }
-            }
-          }
-          if (hitWall) {
-            if (pr.ricochet && pr.ricochet > 0) {
+
+          if (bouncedScreen) {
+            pr.screenBounce = (pr.screenBounce || 1) - 1;
+            const kick = (Math.random() - 0.5) * 0.56;
+            const spd = Math.min(1150, Math.hypot(pr.vx, pr.vy) * 1.14);
+            const ang = Math.atan2(pr.vy, pr.vx) + kick;
+            pr.vx = Math.cos(ang) * spd;
+            pr.vy = Math.sin(ang) * spd;
+            pr.damage = Math.round(pr.damage * 1.12);
+            pr.life = Math.max(pr.life, 0.75);
+            pr.hitUids = [];
+            sim.particles.push({
+              x: pr.x,
+              y: pr.y,
+              vx: 0,
+              vy: 0,
+              size: 6,
+              color: '#22d3ee',
+              life: 0.22,
+              maxLife: 0.22,
+            });
+          } else if (hitArenaWall || hitPillar) {
+            if (!pr.fromEnemy && pr.screenBounce && pr.screenBounce > 0) {
+              pr.screenBounce -= 1;
+              if (pr.x <= ARENA_MARGIN || pr.x >= WORLD_W - ARENA_MARGIN) pr.vx = -pr.vx;
+              if (pr.y <= ARENA_MARGIN || pr.y >= WORLD_H - ARENA_MARGIN) pr.vy = -pr.vy;
+              pr.x = clamp(pr.x, ARENA_MARGIN + 2, WORLD_W - ARENA_MARGIN - 2);
+              pr.y = clamp(pr.y, ARENA_MARGIN + 2, WORLD_H - ARENA_MARGIN - 2);
+              const kick = (Math.random() - 0.5) * 0.45;
+              const spd = Math.min(1150, Math.hypot(pr.vx, pr.vy) * 1.12);
+              const ang = Math.atan2(pr.vy, pr.vx) + kick;
+              pr.vx = Math.cos(ang) * spd;
+              pr.vy = Math.sin(ang) * spd;
+              pr.damage = Math.round(pr.damage * 1.12);
+              pr.hitUids = [];
+            } else if (pr.ricochet && pr.ricochet > 0) {
               pr.ricochet -= 1;
               if (pr.x <= ARENA_MARGIN || pr.x >= WORLD_W - ARENA_MARGIN) pr.vx = -pr.vx;
               if (pr.y <= ARENA_MARGIN || pr.y >= WORLD_H - ARENA_MARGIN) pr.vy = -pr.vy;
@@ -4625,7 +5306,8 @@ export function MonsterBrawlArena({
                   big: true,
                 });
               } else {
-                hero.hp = Math.max(0, hero.hp - pr.damage);
+                const taken = Math.round(pr.damage * sim.buildMods.damageTakenMult);
+                hero.hp = Math.max(0, hero.hp - taken);
                 hero.invulnTimer = scale.profile.invulnDuration;
                 if (sim.abilities.magnet >= 3) {
                   hero.invulnTimer = Math.max(hero.invulnTimer, 1.5);
@@ -4655,6 +5337,19 @@ export function MonsterBrawlArena({
               }
             }
             if (!hitSomething) {
+              const effHarpoonLvl =
+                sim.chaosWeapon === 'harpoon' ? Math.max(sim.abilities.harpoon, 4) : sim.abilities.harpoon;
+              const effHammerLvl =
+                sim.chaosWeapon === 'hammer' ? Math.max(sim.abilities.hammer, 4) : sim.abilities.hammer;
+              const effSlashLvl =
+                sim.chaosWeapon === 'slash' ? Math.max(sim.abilities.slash, 4) : sim.abilities.slash;
+              const effLightLvl =
+                sim.chaosWeapon === 'lightning' ? Math.max(sim.abilities.lightning, 4) : sim.abilities.lightning;
+              const effChronoLvl =
+                sim.chaosWeapon === 'chrono' ? Math.max(sim.abilities.chrono, 4) : sim.abilities.chrono;
+              const effBoltLvl =
+                sim.chaosWeapon === 'bolt' ? Math.max(sim.abilities.bolt, 4) : sim.abilities.bolt;
+
               for (const m of sim.monsters) {
                 if (m.spawnTimer > 0) continue;
                 if (pr.hitUids && pr.hitUids.includes(m.uid)) continue;
@@ -4668,18 +5363,18 @@ export function MonsterBrawlArena({
                     m.bleedDmg = 15;
                   }
                   if (pr.kind === 'harpoon_spear') {
-                    const hLvl = sim.abilities.harpoon;
+                    const hLvl = effHarpoonLvl;
                     const distToHero = Math.hypot(m.x - hero.x, m.y - hero.y);
                     const pullAng = Math.atan2(hero.y - m.y, hero.x - m.x);
                     // Stun the impaled monster & mark yankTimer so it CANNOT deal contact damage while tethered!
-                    m.stunTimer = Math.max(m.stunTimer || 0, m.isBoss ? 0.55 : 1.05);
+                    if (m.kind !== 'juggernaut') {
+                      m.stunTimer = Math.max(m.stunTimer || 0, m.isBoss ? 0.55 : 1.05);
+                    }
                     m.yankTimer = 0.6;
                     if (distToHero < 190) {
-                      // Close threats get slammed OUTWARD away from hero into the crowd!
                       m.vx -= Math.cos(pullAng) * 260;
                       m.vy -= Math.sin(pullAng) * 260;
                     } else {
-                      // Far monsters are pulled only partway to a safe standoff (~155px), never into hero
                       const safePull = Math.min(220, (distToHero - 155) * 2.0);
                       m.vx += Math.cos(pullAng) * safePull;
                       m.vy += Math.sin(pullAng) * safePull;
@@ -4705,21 +5400,40 @@ export function MonsterBrawlArena({
                           if (od <= 175 + om.radius && od > 1) {
                             om.vx += (odx / od) * 180;
                             om.vy += (ody / od) * 180;
-                            om.stunTimer = Math.max(om.stunTimer || 0, 0.45 * (om.kind === 'golem' ? 0.45 : 1));
-                            damageMonster(om, 24 + hLvl * 8, 0, 0, false, isGuestCoop);
+                            if (om.kind !== 'juggernaut') {
+                              om.stunTimer = Math.max(om.stunTimer || 0, 0.45 * (om.kind === 'golem' ? 0.45 : 1));
+                            }
+                            damageMonster(om, 24 + hLvl * 8, 0, 0, false, isGuestCoop, 'single');
                           } else if (distToSegment(om.x, om.y, hero.x, hero.y, m.x, m.y) <= om.radius + 16) {
-                            damageMonster(om, 20 + hLvl * 6, -Math.cos(pullAng) * 100, -Math.sin(pullAng) * 100, false, isGuestCoop);
+                            damageMonster(om, 20 + hLvl * 6, -Math.cos(pullAng) * 100, -Math.sin(pullAng) * 100, false, isGuestCoop, 'single');
                           }
                         }
                       }
                     }
-                    // Synergy: Iron Fortress (Hammer + Harpoon) unleashes mini stun shockwave on impact
-                    if (sim.abilities.hammer >= 2 && hLvl >= 2) {
-                      sim.novas.push({ x: m.x, y: m.y, maxRadius: 75, life: 0.24, maxLife: 0.24, color: '#fbbf24' });
+                    // Synergy: Colossus Breaker (Hammer + Harpoon) shatters armor (+35% dmg taken) & stun slam
+                    if (effHammerLvl >= 2 && hLvl >= 2) {
+                      m.armorBroken = true;
+                      const stunRad = 88 * sim.buildMods.aoeMult;
+                      sim.novas.push({ x: m.x, y: m.y, maxRadius: stunRad, life: 0.24, maxLife: 0.24, color: '#fbbf24' });
                       for (const om of sim.monsters) {
-                        if (om.spawnTimer <= 0 && Math.hypot(om.x - m.x, om.y - m.y) <= 75 + om.radius) {
-                          om.stunTimer = Math.max(om.stunTimer || 0, 0.8);
-                          damageMonster(om, 38, 0, 0, false, isGuestCoop);
+                        if (om.spawnTimer <= 0 && Math.hypot(om.x - m.x, om.y - m.y) <= stunRad + om.radius) {
+                          om.armorBroken = true;
+                          if (om.kind !== 'juggernaut') {
+                            om.stunTimer = Math.max(om.stunTimer || 0, 0.8);
+                          }
+                          damageMonster(om, 42, 0, 0, true, isGuestCoop, 'aoe');
+                        }
+                      }
+                    }
+                    // Synergy: Executioner's Grasp (Harpoon + Slash) spawns a Gale shockwave & marks target
+                    if (effSlashLvl >= 2 && hLvl >= 2) {
+                      m.marked = true;
+                      const galeRad = 96 * sim.buildMods.aoeMult;
+                      sim.novas.push({ x: m.x, y: m.y, maxRadius: galeRad, life: 0.26, maxLife: 0.26, color: '#10b981' });
+                      for (const om of sim.monsters) {
+                        if (om.uid !== m.uid && om.spawnTimer <= 0 && Math.hypot(om.x - m.x, om.y - m.y) <= galeRad + om.radius) {
+                          om.marked = true;
+                          damageMonster(om, 34 + effSlashLvl * 6, 0, 0, true, isGuestCoop, 'aoe');
                         }
                       }
                     }
@@ -4730,29 +5444,32 @@ export function MonsterBrawlArena({
                     }
                     // Lv.5 Colossus Winch: collision sonic boom around impaled target
                     if (hLvl >= 5) {
-                      sim.novas.push({ x: m.x, y: m.y, maxRadius: 150, life: 0.3, maxLife: 0.3, color: '#fbbf24' });
+                      const boomRad = 150 * sim.buildMods.aoeMult;
+                      sim.novas.push({ x: m.x, y: m.y, maxRadius: boomRad, life: 0.3, maxLife: 0.3, color: '#fbbf24' });
                       for (const om of sim.monsters) {
-                        if (om.uid !== m.uid && om.spawnTimer <= 0 && Math.hypot(om.x - m.x, om.y - m.y) <= 150 + om.radius) {
-                          om.stunTimer = Math.max(om.stunTimer || 0, 0.9);
-                          damageMonster(om, 48, 0, 0, true, isGuestCoop);
+                        if (om.uid !== m.uid && om.spawnTimer <= 0 && Math.hypot(om.x - m.x, om.y - m.y) <= boomRad + om.radius) {
+                          if (om.kind !== 'juggernaut') {
+                            om.stunTimer = Math.max(om.stunTimer || 0, 0.9);
+                          }
+                          damageMonster(om, 48, 0, 0, true, isGuestCoop, 'aoe');
                         }
                       }
                     }
                   } else if (pr.kind === 'chrono_needle') {
-                    const cLvl = sim.abilities.chrono;
+                    const cLvl = effChronoLvl;
                     m.slowTimer = Math.max(m.slowTimer || 0, 1.4);
                     m.slowFactor = 0.68;
                     m.chronoNeedles = (m.chronoNeedles || 0) + 1;
                     if (m.chronoNeedles >= 3) {
                       m.chronoNeedles = 0;
-                      const baseDet = 28 + cLvl * 8;
-                      const detDmg = cLvl >= 4 ? Math.round(baseDet * 1.4) : baseDet;
-                      damageMonster(m, detDmg, 0, 0, true, isGuestCoop);
-                      if (cLvl >= 3) {
+                      const baseDet = 30 + cLvl * 9;
+                      const detDmg = cLvl >= 4 ? Math.round(baseDet * 1.45) : baseDet;
+                      damageMonster(m, detDmg, 0, 0, true, isGuestCoop, 'single');
+                      if (cLvl >= 3 && m.kind !== 'juggernaut') {
                         const stunMult = m.kind === 'golem' ? 0.45 : 1;
                         m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.25 : 0.55) * stunMult);
                       }
-                      const burstRad = cLvl >= 5 ? 95 : 58;
+                      const burstRad = (cLvl >= 5 ? 95 : 58) * sim.buildMods.aoeMult;
                       sim.novas.push({ x: m.x, y: m.y, maxRadius: burstRad, life: 0.24, maxLife: 0.24, color: '#818cf8' });
                       if (cLvl >= 5) {
                         for (const om of sim.monsters) {
@@ -4760,11 +5477,11 @@ export function MonsterBrawlArena({
                             const rdx = om.x - m.x;
                             const rdy = om.y - m.y;
                             const rd = Math.hypot(rdx, rdy) || 1;
-                            const omStunMult = om.kind === 'golem' ? 0.45 : 1;
+                            const omStunMult = om.kind === 'juggernaut' ? 0 : om.kind === 'golem' ? 0.45 : 1;
                             om.stunTimer = Math.max(om.stunTimer || 0, (om.isBoss ? 0.22 : 0.48) * omStunMult);
                             om.shootCooldown = Math.max(om.shootCooldown, 1.4);
                             if (om.uid !== m.uid) {
-                              damageMonster(om, 32, (rdx / rd) * 90, (rdy / rd) * 90, true, isGuestCoop);
+                              damageMonster(om, 32, (rdx / rd) * 90, (rdy / rd) * 90, true, isGuestCoop, 'aoe');
                             } else {
                               om.vx += (rdx / rd) * 75;
                               om.vy += (rdy / rd) * 75;
@@ -4774,6 +5491,36 @@ export function MonsterBrawlArena({
                       }
                     }
                   }
+
+                  // Synergy: Astral Rail-Storm (Bolt + Lightning) unleashes 2 chain arcs on bolt hit
+                  if (pr.kind === 'bolt' && effBoltLvl >= 2 && effLightLvl >= 2) {
+                    const arcPts: Array<{ x: number; y: number }> = [{ x: m.x, y: m.y }];
+                    const arcHit = new Set<number>([m.uid]);
+                    let ax = m.x;
+                    let ay = m.y;
+                    for (let ac = 0; ac < 2; ac++) {
+                      let nextArc: MonsterEntity | null = null;
+                      let bestArcD = 220;
+                      for (const am of sim.monsters) {
+                        if (am.spawnTimer > 0 || arcHit.has(am.uid)) continue;
+                        const ad = Math.hypot(am.x - ax, am.y - ay);
+                        if (ad < bestArcD) {
+                          bestArcD = ad;
+                          nextArc = am;
+                        }
+                      }
+                      if (!nextArc) break;
+                      arcHit.add(nextArc.uid);
+                      arcPts.push({ x: nextArc.x, y: nextArc.y });
+                      damageMonster(nextArc, 20 + effLightLvl * 6, 0, 0, true, isGuestCoop, 'aoe');
+                      ax = nextArc.x;
+                      ay = nextArc.y;
+                    }
+                    if (arcPts.length > 1) {
+                      sim.bolts.push({ points: arcPts, life: 0.18, maxLife: 0.18 });
+                    }
+                  }
+
                   const crit = Boolean(m.marked);
                   damageMonster(
                     m,
@@ -4781,19 +5528,21 @@ export function MonsterBrawlArena({
                     (pr.vx / (Math.hypot(pr.vx, pr.vy) || 1)) * 42,
                     (pr.vy / (Math.hypot(pr.vx, pr.vy) || 1)) * 42,
                     crit,
-                    isGuestCoop
+                    isGuestCoop,
+                    pr.hitSource || 'neutral'
                   );
 
                   // Splash AoE damage if defined
                   if (pr.splashRadius) {
-                    sim.novas.push({ x: pr.x, y: pr.y, maxRadius: pr.splashRadius, life: 0.25, maxLife: 0.25, color: '#38bdf8' });
+                    const effSplash = pr.splashRadius * sim.buildMods.aoeMult;
+                    sim.novas.push({ x: pr.x, y: pr.y, maxRadius: effSplash, life: 0.25, maxLife: 0.25, color: '#38bdf8' });
                     for (const sm of sim.monsters) {
-                      if (sm.uid !== m.uid && Math.hypot(sm.x - pr.x, sm.y - pr.y) < pr.splashRadius + sm.radius) {
-                        damageMonster(sm, Math.round(pr.damage * 0.7), 0, 0, false, isGuestCoop);
+                      if (sm.uid !== m.uid && Math.hypot(sm.x - pr.x, sm.y - pr.y) < effSplash + sm.radius) {
+                        damageMonster(sm, Math.round(pr.damage * 0.7), 0, 0, false, isGuestCoop, 'aoe');
                       }
                     }
                     // Lv.6 Bolt cluster shards
-                    if (sim.abilities.bolt >= 6) {
+                    if (effBoltLvl >= 6) {
                       for (let cs = 0; cs < 2; cs++) {
                         const ca = Math.random() * Math.PI * 2;
                         sim.projectiles.push({
@@ -4809,6 +5558,8 @@ export function MonsterBrawlArena({
                           color: '#bae6fd',
                           homing: true,
                           kind: 'cluster_shard',
+                          hitSource: 'single',
+                          hitUids: [],
                         });
                       }
                     }
@@ -5075,6 +5826,8 @@ export function MonsterBrawlArena({
                 runTimeSec: Math.floor(sim.runTimeSec),
                 questionsAnswered: questionsAnsweredRef.current,
                 deckLength: brawlDeckRef.current.length,
+                chaosWeaponName: sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '',
+                quantumPhase: sim.buildMods.quantumFlux ? sim.quantumPhase : null,
               }));
               setOverlay('VICTORY');
             }
@@ -5135,12 +5888,12 @@ export function MonsterBrawlArena({
             const tdx = targetX - m.x;
             const tdy = targetY - m.y;
             const tdist = Math.hypot(tdx, tdy) || 1;
-            const isStunned = Boolean(m.stunTimer && m.stunTimer > 0);
+            const isStunned = m.kind !== 'juggernaut' && Boolean(m.stunTimer && m.stunTimer > 0);
             if (!isStunned) {
               m.facing = tdx >= 0 ? 1 : -1;
             }
 
-            // Apply Berserk / Slow / Stun / Boss Dash speeds
+            // Apply Berserk / Slow / Swarmer anti-camping surge
             let effSpeed = m.speed;
             if (m.eliteTrait === 'berserk' && m.hp < m.maxHp * 0.55) {
               effSpeed *= 1.65;
@@ -5148,19 +5901,59 @@ export function MonsterBrawlArena({
             if (m.slowTimer && m.slowTimer > 0) {
               effSpeed *= m.slowFactor ?? 0.5;
             }
+            const heroMoveSpd = Math.hypot(hero.vx, hero.vy);
+            if (m.kind === 'swarmer' && (heroMoveSpd < 95 || sim.stillTimer > 0.3)) {
+              effSpeed *= 1.42;
+            }
 
-            if (!isStunned && m.kind === 'imp' && (!m.bossDashTimer || m.bossDashTimer <= 0)) {
-              m.impDashCooldown = (m.impDashCooldown ?? (1.6 + Math.random() * 1.4)) - dt;
-              if (m.impDashCooldown <= 0 && targetDist > 125 && targetDist < 265) {
-                m.bossDashTimer = 0.34;
-                m.bossDashVx = (tdx / tdist) * effSpeed * 2.35;
-                m.bossDashVy = (tdy / tdist) * effSpeed * 2.35;
-                m.impDashCooldown = 3.0 + Math.random() * 1.4;
+            // Distinct Tactical Movement Profiles:
+            // - Tanks (golem, juggernaut): cut off forward escape routes ahead of hero velocity
+            // - Flankers (imp, stalker): angled corner-cutting + sudden Rift/Shadow lunges
+            // - Swarmers (swarmer): serpentine weave & speed surge if player camps still
+            // - Artillery (drake): backpedal standoff kiting when player closes in
+            let moveAngle = Math.atan2(tdy, tdx);
+            let steerSpeed = effSpeed;
+
+            if (!isStunned && !targetedDecoy) {
+              if ((m.kind === 'golem' || m.kind === 'juggernaut') && targetDist > 110) {
+                const blockX = clamp(targetX + hero.vx * 0.45, ARENA_MARGIN + 60, WORLD_W - ARENA_MARGIN - 60);
+                const blockY = clamp(targetY + hero.vy * 0.45, ARENA_MARGIN + 60, WORLD_H - ARENA_MARGIN - 60);
+                moveAngle = Math.atan2(blockY - m.y, blockX - m.x);
+              } else if ((m.kind === 'imp' || m.kind === 'stalker') && targetDist > 115 && targetDist < 360) {
+                const leadX = targetX + hero.vx * 0.35;
+                const leadY = targetY + hero.vy * 0.35;
+                const flankOffset = m.kind === 'stalker' ? 1.08 : 0.78;
+                moveAngle =
+                  Math.atan2(leadY - m.y, leadX - m.x) +
+                  (m.flankSign || 1) * flankOffset * Math.min(1, (targetDist - 115) / 140);
+              } else if (m.kind === 'swarmer') {
+                moveAngle += Math.sin(now / 135 + m.phaseOffset) * 0.42;
+              } else if (m.kind === 'drake' && !m.isBoss) {
+                if (targetDist < 175) {
+                  moveAngle += Math.PI;
+                  steerSpeed = effSpeed * 0.78;
+                } else if (targetDist < 290) {
+                  moveAngle += (m.flankSign || 1) * (Math.PI * 0.48);
+                  steerSpeed = effSpeed * 0.65;
+                }
               }
             }
 
-            let chaseVx = isStunned ? 0 : (tdx / tdist) * effSpeed;
-            let chaseVy = isStunned ? 0 : (tdy / tdist) * effSpeed;
+            if (!isStunned && (m.kind === 'imp' || m.kind === 'stalker') && (!m.bossDashTimer || m.bossDashTimer <= 0)) {
+              const minCd = m.kind === 'stalker' ? 1.2 : 1.6;
+              m.impDashCooldown = (m.impDashCooldown ?? (minCd + Math.random() * 1.2)) - dt;
+              const maxDashDist = m.kind === 'stalker' ? 320 : 265;
+              if (m.impDashCooldown <= 0 && targetDist > 115 && targetDist < maxDashDist) {
+                m.bossDashTimer = m.kind === 'stalker' ? 0.28 : 0.34;
+                const dashMult = m.kind === 'stalker' ? 2.7 : 2.35;
+                m.bossDashVx = (tdx / tdist) * effSpeed * dashMult;
+                m.bossDashVy = (tdy / tdist) * effSpeed * dashMult;
+                m.impDashCooldown = (m.kind === 'stalker' ? 2.3 : 3.0) + Math.random() * 1.3;
+              }
+            }
+
+            let chaseVx = isStunned ? 0 : Math.cos(moveAngle) * steerSpeed;
+            let chaseVy = isStunned ? 0 : Math.sin(moveAngle) * steerSpeed;
             if (!isStunned && m.bossDashTimer && m.bossDashTimer > 0) {
               m.bossDashTimer -= dt;
               chaseVx = m.bossDashVx || chaseVx;
@@ -5672,6 +6465,8 @@ export function MonsterBrawlArena({
           runTimeSec: Math.floor(sim.runTimeSec),
           questionsAnswered: questionsAnsweredRef.current,
           deckLength: brawlDeckRef.current.length,
+          chaosWeaponName: sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '',
+          quantumPhase: sim.buildMods.quantumFlux ? sim.quantumPhase : null,
         });
 
         if (now - sim.lastReportedAt >= 900 || isDefeated) {
@@ -5697,6 +6492,7 @@ export function MonsterBrawlArena({
       // ======================================================================
       // RENDER ARENA + CO-OP HEROES + MINI-MAP AT 60FPS
       // ======================================================================
+      if (isHiddenTab) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
@@ -6075,7 +6871,51 @@ export function MonsterBrawlArena({
         }
         ctx.restore();
 
-        // Stunned / Slowed / Elite visual rings
+        // Archetype tactical silhouettes + Stunned / Slowed / Armor Broken / Elite rings
+        if (m.kind === 'juggernaut') {
+          ctx.save();
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 2.5, Math.PI * 0.15, Math.PI * 0.85);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 2.5, Math.PI * 1.15, Math.PI * 1.85);
+          ctx.stroke();
+          ctx.restore();
+        } else if (m.kind === 'swarmer') {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(244, 63, 94, 0.72)';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 4, tSec * 7, tSec * 7 + Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else if (m.kind === 'stalker') {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(219, 39, 119, 0.85)';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 4, tSec * 5, tSec * 5 + Math.PI * 0.7);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 4, tSec * 5 + Math.PI, tSec * 5 + Math.PI * 1.7);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        if (m.armorBroken) {
+          ctx.save();
+          ctx.strokeStyle = '#fb7185';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 3]);
+          ctx.beginPath();
+          ctx.arc(m.x, m.y - hop, m.radius + 6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         if (m.isFinalBoss) {
           ctx.strokeStyle = '#f43f5e';
           ctx.lineWidth = 4;
@@ -6096,7 +6936,7 @@ export function MonsterBrawlArena({
           ctx.arc(m.x, m.y - hop, m.radius + 6, 0, Math.PI * 2);
           ctx.stroke();
         }
-        if (m.stunTimer && m.stunTimer > 0) {
+        if (m.stunTimer && m.stunTimer > 0 && m.kind !== 'juggernaut') {
           ctx.strokeStyle = '#fde047';
           ctx.lineWidth = 2.5;
           ctx.beginPath();
@@ -6769,6 +7609,16 @@ export function MonsterBrawlArena({
                     DMG +25% · {hud.frenzyTimeLeft.toFixed(1)}s
                   </span>
                 )}
+                {hud.chaosWeaponName && (
+                  <span className="font-mono-num animate-pulse rounded border border-fuchsia-400/60 bg-fuchsia-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-fuchsia-200">
+                    CHAOS: {hud.chaosWeaponName}
+                  </span>
+                )}
+                {hud.quantumPhase && (
+                  <span className="font-mono-num rounded border border-violet-400/60 bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-violet-200">
+                    {hud.quantumPhase === 'colossus' ? 'COLOSSUS (+AoE/+DMG)' : 'MICRO (+Spd/+Rate)'}
+                  </span>
+                )}
                 {hud.comboCount >= 3 && (
                   <span
                     className={`font-mono-num rounded border px-1.5 py-0.5 text-[10px] font-black uppercase ${
@@ -7013,6 +7863,31 @@ export function MonsterBrawlArena({
                   <span>SYNERGY: {syn.name}</span>
                 </div>
               ))}
+              {activeTradeoffs.map((tid) => {
+                const mod = TRADEOFF_UPGRADES[tid];
+                return (
+                  <div
+                    key={tid}
+                    className="font-mono-num flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-200 shadow-xs"
+                    title={`${mod.upside} / ${mod.drawback}`}
+                  >
+                    <span>PACT: {mod.name}</span>
+                  </div>
+                );
+              })}
+              {activeWildcards.map((wid) => {
+                const w = WILDCARD_UPGRADES[wid];
+                return (
+                  <div
+                    key={wid}
+                    className="font-mono-num flex items-center gap-1 rounded-lg border border-fuchsia-400/60 bg-fuchsia-500/20 px-2 py-1 text-[10px] font-black text-fuchsia-200 shadow-xs"
+                    title={w.chaosDesc}
+                  >
+                    <Zap className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>WILD: {w.name}</span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -7037,7 +7912,7 @@ export function MonsterBrawlArena({
               <div className="rounded-2xl border border-slate-700 bg-slate-900 p-6 text-center shadow-2xl">
                 <div className="font-display text-xl font-extrabold text-white">Arena Paused</div>
                 <p className="mt-1 text-xs text-slate-400">
-                  Press P / Esc or click Resume to jump back in.
+                  Press P or click Resume to jump back in (Esc opens Study Notes).
                 </p>
                 <div className="mt-4 flex justify-center gap-2">
                   <button
@@ -7052,10 +7927,10 @@ export function MonsterBrawlArena({
             </div>
           )}
 
-          {/* STARTER PICK OR LEVEL-UP 3-CARD ABILITY DRAFT */}
+          {/* STARTER PICK OR LEVEL-UP 3-CARD ABILITY / PACT / WILD CARD DRAFT */}
           {(overlay === 'STARTER_PICK' || overlay === 'LEVEL_UP') && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-2xl rounded-2xl border border-amber-400/40 bg-slate-900 p-6 shadow-2xl">
+              <div className="max-h-[94%] w-full max-w-3xl overflow-y-auto rounded-2xl border border-amber-400/40 bg-slate-900 p-6 shadow-2xl">
                 <div className="text-center">
                   <div className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-300">
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
@@ -7068,12 +7943,12 @@ export function MonsterBrawlArena({
                   <h2 className="font-display mt-1 text-xl font-extrabold text-white">
                     {overlay === 'STARTER_PICK'
                       ? 'Choose Your Starting Weapon (Press 1, 2, or 3)'
-                      : 'Pick an Ability Upgrade (Press 1, 2, or 3)'}
+                      : 'Pick an Upgrade, Trade-Off Pact, or Wild Card (Press 1, 2, or 3)'}
                   </h2>
                   <p className="mt-1 text-xs text-slate-400">
                     {overlay === 'STARTER_PICK'
-                      ? 'Walk around the arena, survive monsters, and collect XP crystals to level up and answer questions.'
-                      : 'Equip one upgrade below to grow stronger against incoming waves.'}
+                      ? 'Balance Single-Target Boss Slayers and Crowd-Control Horde Breakers to survive incoming waves.'
+                      : 'Weigh Single-Target vs Crowd Control, bold Trade-Off Pacts, and chaotic Wild Cards.'}
                   </p>
                   {coopScale.playerCount > 1 && (
                     <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-300">
@@ -7084,7 +7959,94 @@ export function MonsterBrawlArena({
                 </div>
 
                 <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  {upgradeOptions.map((id, idx) => {
+                  {upgradeOptions.map((opt, idx) => {
+                    if (opt.kind === 'tradeoff') {
+                      const mod = TRADEOFF_UPGRADES[opt.modId];
+                      return (
+                        <button
+                          key={`tradeoff:${mod.id}`}
+                          type="button"
+                          onClick={() => applyUpgradeOption(opt)}
+                          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-amber-500/60 bg-gradient-to-b from-amber-950/35 to-slate-950/95 p-4 text-left shadow-[0_0_18px_rgba(245,158,11,0.14)] transition-all hover:-translate-y-0.5 hover:border-amber-300"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-mono-num rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-300">
+                                [{idx + 1}] TRADE-OFF PACT
+                              </span>
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-300">
+                                {mod.roleTag}
+                              </span>
+                            </div>
+                            <div className="font-display mt-2.5 text-base font-extrabold text-white group-hover:text-amber-200">
+                              {mod.name}
+                            </div>
+                            <div className="mt-3 space-y-2">
+                              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-2">
+                                <div className="text-[10px] font-black uppercase tracking-wider text-emerald-300">
+                                  Upside
+                                </div>
+                                <div className="mt-0.5 text-xs font-bold text-emerald-100">
+                                  {mod.upside}
+                                </div>
+                              </div>
+                              <div className="rounded-lg border border-rose-500/45 bg-rose-500/10 px-2.5 py-2">
+                                <div className="text-[10px] font-black uppercase tracking-wider text-rose-300">
+                                  Drawback Cost
+                                </div>
+                                <div className="mt-0.5 text-xs font-bold text-rose-200">
+                                  {mod.drawback}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-2.5 text-xs font-bold text-amber-300">
+                            <span>Accept Pact [Press {idx + 1}]</span>
+                            <span className="text-[11px] text-slate-400">Permanent</span>
+                          </div>
+                        </button>
+                      );
+                    }
+
+                    if (opt.kind === 'wildcard') {
+                      const wild = WILDCARD_UPGRADES[opt.wildId];
+                      return (
+                        <button
+                          key={`wild:${wild.id}`}
+                          type="button"
+                          onClick={() => applyUpgradeOption(opt)}
+                          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-fuchsia-400/75 bg-gradient-to-b from-fuchsia-950/45 via-violet-950/30 to-slate-950/95 p-4 text-left shadow-[0_0_24px_rgba(217,70,239,0.22)] transition-all hover:-translate-y-0.5 hover:border-fuchsia-300"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-mono-num rounded bg-fuchsia-500/25 px-1.5 py-0.5 text-[11px] font-black text-fuchsia-200">
+                                [{idx + 1}] WILD CARD
+                              </span>
+                              <span className="flex items-center gap-1 rounded-full bg-cyan-400/20 px-2 py-0.5 text-[9px] font-black uppercase tracking-wider text-cyan-200">
+                                <Zap className="h-3 w-3" /> CHAOS
+                              </span>
+                            </div>
+                            <div className="font-display mt-2.5 text-base font-extrabold text-white group-hover:text-fuchsia-200">
+                              {wild.name}
+                            </div>
+                            <div className="mt-1 text-[10px] font-black uppercase tracking-wider text-fuchsia-300">
+                              {wild.flair}
+                            </div>
+                            <div className="mt-3 rounded-lg border border-fuchsia-500/40 bg-slate-900/90 p-3">
+                              <p className="text-xs leading-relaxed font-semibold text-fuchsia-100">
+                                {wild.chaosDesc}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="mt-4 flex items-center justify-between border-t border-fuchsia-900/50 pt-2.5 text-xs font-bold text-fuchsia-300">
+                            <span>Unleash Chaos [Press {idx + 1}]</span>
+                            <span className="text-[11px] text-cyan-300">Wild Mod</span>
+                          </div>
+                        </button>
+                      );
+                    }
+
+                    const id = opt.abilityId;
                     const def = ABILITY_CATALOG[id];
                     const curLvl = abilitiesState[id] || 0;
                     const nextLvl = curLvl + 1;
@@ -7107,12 +8069,24 @@ export function MonsterBrawlArena({
                         (abilitiesState[synergyPartner] || 0) >= 2 &&
                         curLvl < 2
                     );
+                    const roleLabel =
+                      def.role === 'single'
+                        ? 'SINGLE-TARGET'
+                        : def.role === 'aoe'
+                        ? 'CROWD CONTROL'
+                        : 'UTILITY';
+                    const roleClass =
+                      def.role === 'single'
+                        ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                        : def.role === 'aoe'
+                        ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
+                        : 'bg-purple-500/20 text-purple-200 border-purple-500/40';
 
                     return (
                       <button
                         key={id}
                         type="button"
-                        onClick={() => applyAbilityUpgrade(id)}
+                        onClick={() => applyUpgradeOption(opt)}
                         className={`group flex cursor-pointer flex-col justify-between rounded-xl border p-4 text-left transition-all hover:-translate-y-0.5 ${
                           isEvolution
                             ? 'border-amber-400/80 bg-gradient-to-b from-amber-950/30 to-slate-950/95 shadow-[0_0_20px_rgba(251,191,36,0.16)] hover:border-amber-300'
@@ -7120,7 +8094,7 @@ export function MonsterBrawlArena({
                         }`}
                       >
                         <div>
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-1">
                             <span
                               className="font-mono-num rounded px-1.5 py-0.5 text-[11px] font-extrabold"
                               style={{ backgroundColor: def.accentBg, color: def.color }}
@@ -7132,11 +8106,9 @@ export function MonsterBrawlArena({
                                 <Sparkles className="h-3 w-3" /> EVO
                               </span>
                             ) : (
-                              curLvl > 0 && (
-                                <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-300">
-                                  +NEW ABILITY
-                                </span>
-                              )
+                              <span className={`rounded border px-1.5 py-0.5 text-[9px] font-black uppercase ${roleClass}`}>
+                                {roleLabel}
+                              </span>
                             )}
                           </div>
                           <div className="font-display mt-2.5 text-base font-extrabold text-white group-hover:text-amber-200">
@@ -7201,32 +8173,32 @@ export function MonsterBrawlArena({
 
           {/* LEVEL-UP QUESTION GATE */}
           {overlay === 'LEVEL_UP_QUIZ' && activeQuestion && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-xl rounded-2xl border border-emerald-400/40 bg-slate-900 p-6 shadow-2xl">
-                <div className="flex items-center justify-between gap-2 text-xs font-bold">
-                  <span className="flex items-center gap-1.5 uppercase tracking-wider text-amber-300">
-                    <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-6">
+              <div className="max-h-[94%] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/45 bg-slate-900 p-6 shadow-2xl sm:p-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
+                  <span className="flex items-center gap-2 uppercase tracking-wider text-amber-300">
+                    <Zap className="h-4 w-4" aria-hidden="true" />
                     {`Level ${hud.level} Reached! Answer to Unlock Upgrade`}
                   </span>
                   <span className="text-slate-400">{activeQuestion.section}</span>
                 </div>
 
                 {coopScale.playerCount > 1 && (
-                  <div className="mt-2 flex items-center gap-1.5 text-[11px] font-semibold text-cyan-300">
-                    <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+                  <div className="mt-2.5 flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
+                    <Shield className="h-4 w-4" aria-hidden="true" />
                     <span>Sanctuary Shield active — your hero is protected while you answer.</span>
                   </div>
                 )}
 
-                <div className="mt-3 rounded-xl border border-slate-700 bg-slate-950 p-4">
-                  <h3 className="font-display text-lg font-bold leading-snug text-white">
+                <div className="mt-4 rounded-2xl border border-slate-700 bg-slate-950 p-5 sm:p-7">
+                  <h3 className="font-display text-xl font-bold leading-snug text-white sm:text-2xl lg:text-[26px]">
                     {activeQuestion.question}
                   </h3>
                 </div>
 
                 {!answerFeedback ? (
                   questionFormat === 'mcq' && activeQuestion.choices?.length ? (
-                    <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+                    <div className="mt-5 grid gap-3 sm:grid-cols-2 sm:gap-4">
                       {activeQuestion.choices.map((choice, idx) => {
                         const letter = String.fromCharCode(65 + idx);
                         const optionStyles = [
@@ -7241,12 +8213,12 @@ export function MonsterBrawlArena({
                             type="button"
                             disabled={submittingAnswer}
                             onClick={() => void submitAnswerChoice(choice)}
-                            className={`flex cursor-pointer items-center gap-3 rounded-xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 ${optionStyles}`}
+                            className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
                           >
-                            <span className="font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-xs font-extrabold text-slate-200">
+                            <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                               {letter}
                             </span>
-                            <span className="flex-1 leading-snug">{choice}</span>
+                            <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
                           </button>
                         );
                       })}
@@ -7257,7 +8229,7 @@ export function MonsterBrawlArena({
                         e.preventDefault();
                         void submitAnswerChoice(typedAnswer);
                       }}
-                      className="mt-4 space-y-3"
+                      className="mt-5 space-y-4"
                     >
                       <input
                         type="text"
@@ -7265,13 +8237,13 @@ export function MonsterBrawlArena({
                         value={typedAnswer}
                         onChange={(e) => setTypedAnswer(e.target.value)}
                         placeholder="Type your answer and press Enter…"
-                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                        className="w-full rounded-2xl border border-slate-700 bg-slate-950 px-5 py-4 text-base text-white outline-none focus:border-emerald-400 sm:text-lg"
                       />
                       <div className="flex justify-end gap-2">
                         <button
                           type="submit"
                           disabled={submittingAnswer || !typedAnswer.trim()}
-                          className="cursor-pointer rounded-lg bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
                         >
                           {submittingAnswer ? 'Checking…' : 'Submit Answer'}
                         </button>
@@ -7279,9 +8251,9 @@ export function MonsterBrawlArena({
                     </form>
                   )
                 ) : (
-                  <div className="mt-4 space-y-3">
+                  <div className="mt-5 space-y-4">
                     <div
-                      className={`rounded-xl border p-4 text-sm ${
+                      className={`rounded-2xl border p-5 text-base ${
                         answerFeedback.correct
                           ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
                           : 'border-rose-500 bg-rose-500/15 text-rose-200'
@@ -7297,13 +8269,13 @@ export function MonsterBrawlArena({
                           : `Incorrect — Official Answer: ${answerFeedback.officialAnswer}`}
                       </div>
                     </div>
-                    <div className="flex flex-wrap justify-end gap-2">
+                    <div className="flex flex-wrap justify-end gap-3">
                       {!answerFeedback.correct ? (
                         <>
                           <button
                             type="button"
                             onClick={continueAfterQuiz}
-                            className="cursor-pointer rounded-lg border border-slate-700 px-4 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                            className="cursor-pointer rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-300 hover:bg-slate-800"
                           >
                             Skip Upgrade
                           </button>
@@ -7311,7 +8283,7 @@ export function MonsterBrawlArena({
                             type="button"
                             autoFocus
                             onClick={retryLevelUpQuestion}
-                            className="cursor-pointer rounded-lg bg-amber-400 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+                            className="cursor-pointer rounded-xl bg-amber-400 px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-amber-300"
                           >
                             Try Next Question [Enter]
                           </button>
@@ -7321,7 +8293,7 @@ export function MonsterBrawlArena({
                           type="button"
                           autoFocus
                           onClick={continueAfterQuiz}
-                          className="cursor-pointer rounded-lg bg-emerald-500 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-emerald-400"
                         >
                           Pick Your Upgrade → [Enter]
                         </button>
@@ -7335,19 +8307,19 @@ export function MonsterBrawlArena({
 
           {/* REVIVE QUESTION TRIAL */}
           {overlay === 'REVIVE_QUIZ' && activeQuestion && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-xl rounded-2xl border border-emerald-400/50 bg-slate-900 p-6 shadow-2xl">
-                <div className="flex items-center justify-between gap-2 text-xs font-bold">
-                  <span className="flex items-center gap-1.5 uppercase tracking-wider text-emerald-300">
-                    <Heart className="h-3.5 w-3.5" aria-hidden="true" />
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm sm:p-6">
+              <div className="max-h-[94%] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/50 bg-slate-900 p-6 shadow-2xl sm:p-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
+                  <span className="flex items-center gap-2 uppercase tracking-wider text-emerald-300">
+                    <Heart className="h-4 w-4" aria-hidden="true" />
                     {coopScale.playerCount > 1 ? 'Team Revive Trial' : 'Second Wind Revive'}
                   </span>
-                  <span className="font-mono-num rounded-md bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                  <span className="font-mono-num rounded-lg bg-emerald-500/20 px-2.5 py-1 text-emerald-300">
                     {reviveCorrectCount} / {reviveTargetCount} Correct
                   </span>
                 </div>
 
-                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
                   <div
                     className="h-full bg-emerald-400 transition-[width] duration-200"
                     style={{
@@ -7356,22 +8328,22 @@ export function MonsterBrawlArena({
                   />
                 </div>
 
-                <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
+                <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
                   <span>
                     Answer {reviveTargetCount} questions correctly to return to the arena at 70% HP.
                   </span>
                   <span className="shrink-0 pl-2">{activeQuestion.section}</span>
                 </div>
 
-                <div className="mt-3 rounded-xl border border-slate-700 bg-slate-950 p-4">
-                  <h3 className="font-display text-lg font-bold leading-snug text-white">
+                <div className="mt-4 rounded-2xl border border-slate-700 bg-slate-950 p-5 sm:p-7">
+                  <h3 className="font-display text-xl font-bold leading-snug text-white sm:text-2xl lg:text-[26px]">
                     {activeQuestion.question}
                   </h3>
                 </div>
 
                 {!answerFeedback ? (
                   questionFormat === 'mcq' && activeQuestion.choices?.length ? (
-                    <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+                    <div className="mt-5 grid gap-3 sm:grid-cols-2 sm:gap-4">
                       {activeQuestion.choices.map((choice, idx) => {
                         const letter = String.fromCharCode(65 + idx);
                         const optionStyles = [
@@ -7386,12 +8358,12 @@ export function MonsterBrawlArena({
                             type="button"
                             disabled={submittingAnswer}
                             onClick={() => void submitAnswerChoice(choice)}
-                            className={`flex cursor-pointer items-center gap-3 rounded-xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 ${optionStyles}`}
+                            className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
                           >
-                            <span className="font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-xs font-extrabold text-slate-200">
+                            <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                               {letter}
                             </span>
-                            <span className="flex-1 leading-snug">{choice}</span>
+                            <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
                           </button>
                         );
                       })}
@@ -7402,7 +8374,7 @@ export function MonsterBrawlArena({
                         e.preventDefault();
                         void submitAnswerChoice(typedAnswer);
                       }}
-                      className="mt-4 space-y-3"
+                      className="mt-5 space-y-4"
                     >
                       <input
                         type="text"
@@ -7410,13 +8382,13 @@ export function MonsterBrawlArena({
                         value={typedAnswer}
                         onChange={(e) => setTypedAnswer(e.target.value)}
                         placeholder="Type your answer and press Enter…"
-                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                        className="w-full rounded-2xl border border-slate-700 bg-slate-950 px-5 py-4 text-base text-white outline-none focus:border-emerald-400 sm:text-lg"
                       />
                       <div className="flex justify-end gap-2">
                         <button
                           type="submit"
                           disabled={submittingAnswer || !typedAnswer.trim()}
-                          className="cursor-pointer rounded-lg bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
                         >
                           {submittingAnswer ? 'Checking…' : 'Submit Answer'}
                         </button>
@@ -7424,9 +8396,9 @@ export function MonsterBrawlArena({
                     </form>
                   )
                 ) : (
-                  <div className="mt-4 space-y-3">
+                  <div className="mt-5 space-y-4">
                     <div
-                      className={`rounded-xl border p-4 text-sm ${
+                      className={`rounded-2xl border p-5 text-base ${
                         answerFeedback.correct
                           ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
                           : 'border-rose-500 bg-rose-500/15 text-rose-200'
@@ -7440,7 +8412,7 @@ export function MonsterBrawlArena({
                           : `Incorrect — Official Answer: ${answerFeedback.officialAnswer}`}
                       </div>
                     </div>
-                    <div className="flex flex-wrap justify-between gap-2">
+                    <div className="flex flex-wrap justify-between gap-3">
                       <button
                         type="button"
                         onClick={() => {
@@ -7448,7 +8420,7 @@ export function MonsterBrawlArena({
                           setAnswerFeedback(null);
                           setOverlay('GAME_OVER');
                         }}
-                        className="cursor-pointer rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                        className="cursor-pointer rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-300 hover:bg-slate-800"
                       >
                         Cancel
                       </button>
@@ -7457,7 +8429,7 @@ export function MonsterBrawlArena({
                           type="button"
                           autoFocus
                           onClick={completeRevive}
-                          className="cursor-pointer rounded-lg bg-emerald-500 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-emerald-400"
                         >
                           Revive &amp; Return to Battle! [Enter]
                         </button>
@@ -7466,7 +8438,7 @@ export function MonsterBrawlArena({
                           type="button"
                           autoFocus
                           onClick={nextReviveQuestion}
-                          className="cursor-pointer rounded-lg bg-amber-400 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+                          className="cursor-pointer rounded-xl bg-amber-400 px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-amber-300"
                         >
                           Next Question → [Enter]
                         </button>
@@ -7476,7 +8448,7 @@ export function MonsterBrawlArena({
                 )}
 
                 {!answerFeedback && (
-                  <div className="mt-4 flex justify-start">
+                  <div className="mt-5 flex justify-start">
                     <button
                       type="button"
                       onClick={() => {
@@ -7484,7 +8456,7 @@ export function MonsterBrawlArena({
                         setAnswerFeedback(null);
                         setOverlay('GAME_OVER');
                       }}
-                      className="cursor-pointer rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-semibold text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                      className="cursor-pointer rounded-xl border border-slate-700 px-4 py-2 text-xs font-semibold text-slate-400 hover:bg-slate-800 hover:text-slate-200"
                     >
                       Back to Summary
                     </button>

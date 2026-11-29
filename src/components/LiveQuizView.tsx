@@ -82,6 +82,7 @@ import {
 } from './MonsterBrawlArena';
 
 interface LiveQuizViewProps {
+  isActiveTab?: boolean;
   deckSnapshot: DeckSnapshot;
   defaultNickname: string;
   onRequestDecks: () => void;
@@ -159,6 +160,7 @@ function playQuizTone(kind: 'submit' | 'correct' | 'wrong' | 'finish', muted: bo
 }
 
 export function LiveQuizView({
+  isActiveTab = true,
   deckSnapshot,
   defaultNickname,
   onRequestDecks,
@@ -1519,6 +1521,7 @@ export function LiveQuizView({
   // Keyboard shortcuts 1-4 / A-D for Classic MCQ questions
   useEffect(() => {
     if (
+      !isActiveTab ||
       !room ||
       room.gameMode === 'monster-brawl' ||
       room.status !== 'question' ||
@@ -1551,7 +1554,7 @@ export function LiveQuizView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [room, playerId, submitAnswerValue]);
+  }, [isActiveTab, room, playerId, submitAnswerValue]);
 
   const handleLeaveRoom = async () => {
     try {
@@ -1628,6 +1631,7 @@ export function LiveQuizView({
     if (room.gameMode === 'monster-brawl' && room.status === 'question') {
       return (
         <MonsterBrawlArena
+          isActiveTab={isActiveTab}
           room={room}
           playerId={playerId}
           isHost={isHost}
@@ -1758,7 +1762,11 @@ export function LiveQuizView({
           </div>
         </div>
 
-        <div className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+        <div
+          className={`mx-auto space-y-5 px-4 py-6 sm:px-6 ${
+            room.status === 'question' ? 'max-w-6xl' : 'max-w-5xl'
+          }`}
+        >
           {errorMsg && (
             <div className="sd-card border-[var(--bad)] p-3 text-sm font-medium text-[var(--bad)]">
               {errorMsg}
@@ -1929,11 +1937,11 @@ export function LiveQuizView({
 
           {/* STAGE 2: ACTIVE QUESTION */}
           {room.status === 'question' && room.currentQuestion && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {/* Progress & Timer Header */}
-              <div className="sd-card p-5">
+              <div className="sd-card p-6 sm:p-8">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--mute)]">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--mute)] sm:text-sm">
                     <span className="font-mono-num font-bold text-[var(--ink)]">
                       Question {room.currentIndex + 1} / {room.totalQuestions}
                     </span>
@@ -1944,22 +1952,22 @@ export function LiveQuizView({
                   </div>
 
                   <div className="flex items-center gap-3">
-                    <span className="font-mono-num text-xs font-semibold text-[var(--mute)]">
+                    <span className="font-mono-num text-xs font-semibold text-[var(--mute)] sm:text-sm">
                       {answeredCount}/{connectedCount} answered
                     </span>
                     <div
-                      className={`font-mono-num flex items-center gap-1.5 text-lg font-extrabold ${
+                      className={`font-mono-num flex items-center gap-1.5 text-xl font-extrabold sm:text-2xl ${
                         secondsRemaining <= 5 ? 'text-[var(--bad)]' : 'text-[var(--ink)]'
                       }`}
                     >
-                      <Clock className="h-4 w-4" aria-hidden="true" />
+                      <Clock className="h-5 w-5" aria-hidden="true" />
                       <span>{secondsRemaining}s</span>
                     </div>
                   </div>
                 </div>
 
                 {/* Countdown Progress Bar */}
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[var(--bg)]">
+                <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg)]">
                   <div
                     className={`h-full transition-[width] duration-100 ${
                       secondsRemaining <= 5 ? 'bg-[var(--bad)]' : 'bg-[var(--e3)]'
@@ -1969,8 +1977,8 @@ export function LiveQuizView({
                 </div>
 
                 {/* Question Prompt */}
-                <div className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-6">
-                  <h2 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                <div className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-7 sm:p-10">
+                  <h2 className="font-display text-2xl font-bold leading-snug text-[var(--ink)] sm:text-3xl">
                     {room.currentQuestion.question}
                   </h2>
                 </div>
@@ -1978,14 +1986,14 @@ export function LiveQuizView({
                 {/* Player / Host Answer Input (MCQ Buttons or Typed Recall) */}
                 {!me?.hasSubmitted ? (
                   room.currentQuestion.choices && room.currentQuestion.choices.length >= 2 ? (
-                    <div className="mt-5 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
+                    <div className="mt-6 space-y-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)] sm:text-sm">
                         <span className="font-semibold">
                           Pick the correct option (press keys 1–4 or A–D)
                         </span>
                         <span className="font-mono-num">Up to 1,000 pts + streak bonus</span>
                       </div>
-                      <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="grid gap-3.5 sm:grid-cols-2 sm:gap-4">
                         {room.currentQuestion.choices.map((choice, idx) => {
                           const letter = String.fromCharCode(65 + idx);
                           const accentClasses = [
@@ -2005,14 +2013,14 @@ export function LiveQuizView({
                               key={`${idx}_${choice}`}
                               type="button"
                               onClick={() => void submitAnswerValue(choice)}
-                              className={`group flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4 text-left transition-all ${accentClasses}`}
+                              className={`group flex cursor-pointer items-center gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-5 text-left transition-all sm:p-6 ${accentClasses}`}
                             >
                               <span
-                                className={`font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-sm font-extrabold ${badgeClasses}`}
+                                className={`font-mono-num flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border text-base font-extrabold ${badgeClasses}`}
                               >
                                 {letter}
                               </span>
-                              <span className="min-w-0 flex-1 text-sm font-semibold leading-snug text-[var(--ink)] sm:text-base">
+                              <span className="min-w-0 flex-1 text-base font-semibold leading-snug text-[var(--ink)] sm:text-lg">
                                 {choice}
                               </span>
                             </button>
@@ -2021,8 +2029,8 @@ export function LiveQuizView({
                       </div>
                     </div>
                   ) : (
-                    <form onSubmit={(e) => void handleSubmitAnswer(e)} className="mt-5 space-y-3">
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                    <form onSubmit={(e) => void handleSubmitAnswer(e)} className="mt-6 space-y-3.5">
+                      <label className="block text-sm font-semibold text-[var(--mute)]">
                         Your Answer (speed counts — up to 1,000 pts + streak bonus)
                         <input
                           type="text"
@@ -2030,17 +2038,17 @@ export function LiveQuizView({
                           value={answerInput}
                           onChange={(e) => setAnswerInput(e.target.value)}
                           placeholder="Type your answer and press Enter…"
-                          className="sd-input mt-1.5 py-3 text-base"
+                          className="sd-input mt-2 py-4 text-lg"
                         />
                       </label>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs text-[var(--mute)]">
+                        <span className="text-xs text-[var(--mute)] sm:text-sm">
                           Exact answers pass in 0ms; close phrasings &amp; dates are checked
                           immediately by Smart + Gemini Flash-Lite Grading.
                         </span>
                         <button
                           type="submit"
-                          className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                          className="sd-btn-pri px-6 py-3 text-base whitespace-nowrap"
                         >
                           Submit Answer
                         </button>

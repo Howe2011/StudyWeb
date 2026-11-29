@@ -17,8 +17,11 @@ export interface BrawlDifficultyProfile {
   rangedCooldownMult: number;
   invulnDuration: number;
   unlockImpWave: number;
+  unlockSwarmerWave: number;
   unlockGolemWave: number;
+  unlockStalkerWave: number;
   unlockDrakeWave: number;
+  unlockJuggernautWave: number;
   dualBossFromWave: number;
 }
 
@@ -34,7 +37,7 @@ export const BRAWL_DIFFICULTIES: Record<BrawlDifficulty, BrawlDifficultyProfile>
     id: 'easy',
     label: 'Easy',
     shortTag: 'Standard',
-    description: 'Classic Monster Brawl pacing. Great for warm-ups and relaxed revision.',
+    description: 'Classic Monster Brawl pacing with +5 HP heal per correct answer.',
     badgeColor: '#10b981',
     hpMult: 1.0,
     speedMult: 1.0,
@@ -47,15 +50,18 @@ export const BRAWL_DIFFICULTIES: Record<BrawlDifficulty, BrawlDifficultyProfile>
     rangedCooldownMult: 1.0,
     invulnDuration: 0.72,
     unlockImpWave: 2,
+    unlockSwarmerWave: 2,
     unlockGolemWave: 3,
+    unlockStalkerWave: 4,
     unlockDrakeWave: 4,
+    unlockJuggernautWave: 5,
     dualBossFromWave: 99,
   },
   medium: {
     id: 'medium',
     label: 'Medium',
     shortTag: 'Stronger Horde',
-    description: 'Tougher, faster monsters and earlier Golems & Drakes.',
+    description: 'Tougher flanks, faster swarmers, armored blockers & +3 HP quiz heal.',
     badgeColor: '#38bdf8',
     hpMult: 1.65,
     speedMult: 1.2,
@@ -68,15 +74,18 @@ export const BRAWL_DIFFICULTIES: Record<BrawlDifficulty, BrawlDifficultyProfile>
     rangedCooldownMult: 0.78,
     invulnDuration: 0.56,
     unlockImpWave: 1,
+    unlockSwarmerWave: 1,
     unlockGolemWave: 2,
+    unlockStalkerWave: 3,
     unlockDrakeWave: 3,
+    unlockJuggernautWave: 4,
     dualBossFromWave: 9,
   },
   hard: {
     id: 'hard',
     label: 'Hard',
     shortTag: 'Tactical Synergy',
-    description: 'Punishing swarms & bosses every 2 waves. Standing still is fatal without skill and movement.',
+    description: 'Punishing swarms, ambushers, armored Juggernauts & +1 HP quiz heal.',
     badgeColor: '#f59e0b',
     hpMult: 2.55,
     speedMult: 1.38,
@@ -89,15 +98,18 @@ export const BRAWL_DIFFICULTIES: Record<BrawlDifficulty, BrawlDifficultyProfile>
     rangedCooldownMult: 0.56,
     invulnDuration: 0.44,
     unlockImpWave: 1,
+    unlockSwarmerWave: 1,
     unlockGolemWave: 2,
+    unlockStalkerWave: 2,
     unlockDrakeWave: 2,
+    unlockJuggernautWave: 3,
     dualBossFromWave: 5,
   },
   impossible: {
     id: 'impossible',
     label: 'Impossible',
     shortTag: 'Flawless Play',
-    description: 'Relentless elites, dense fireballs & double bosses. Demands constant movement, dashing, and buildcraft.',
+    description: 'Zero quiz healing, relentless flankers, swarm packs & armored juggernauts.',
     badgeColor: '#ef4444',
     hpMult: 3.75,
     speedMult: 1.54,
@@ -110,8 +122,11 @@ export const BRAWL_DIFFICULTIES: Record<BrawlDifficulty, BrawlDifficultyProfile>
     rangedCooldownMult: 0.44,
     invulnDuration: 0.36,
     unlockImpWave: 1,
+    unlockSwarmerWave: 1,
     unlockGolemWave: 1,
+    unlockStalkerWave: 2,
     unlockDrakeWave: 2,
+    unlockJuggernautWave: 2,
     dualBossFromWave: 4,
   },
 };

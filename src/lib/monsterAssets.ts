@@ -8,13 +8,19 @@ import arcaneTitanImgUrl from '../assets/images/monster_arcane_lich_179586097293
 export type MonsterArchetypeId =
   | 'slime'
   | 'imp'
+  | 'swarmer'
   | 'golem'
+  | 'stalker'
   | 'drake'
+  | 'juggernaut'
   | 'titan';
+
+export type MonsterTacticalRole = 'grunt' | 'flanker' | 'swarmer' | 'tank' | 'artillery' | 'boss';
 
 export interface MonsterArchetype {
   id: MonsterArchetypeId;
   name: string;
+  role: MonsterTacticalRole;
   imageUrl: string;
   baseHp: number;
   baseSpeed: number;
@@ -27,6 +33,7 @@ export interface MonsterArchetype {
   minWave: number;
   isBoss?: boolean;
   rangedFire?: boolean;
+  tintColor?: string;
 }
 
 export const ARENA_MAP_URL = arenaMapImgUrl;
@@ -35,6 +42,7 @@ export const MONSTER_ARCHETYPES: Record<MonsterArchetypeId, MonsterArchetype> = 
   slime: {
     id: 'slime',
     name: 'Emerald Slime',
+    role: 'grunt',
     imageUrl: slimeGruntImgUrl,
     baseHp: 34,
     baseSpeed: 88,
@@ -49,10 +57,11 @@ export const MONSTER_ARCHETYPES: Record<MonsterArchetypeId, MonsterArchetype> = 
   imp: {
     id: 'imp',
     name: 'Shadow Imp',
+    role: 'flanker',
     imageUrl: shadowImpImgUrl,
     baseHp: 28,
     baseSpeed: 138,
-    radius: 26,
+    radius: 25,
     damage: 12,
     xpValue: 24,
     scoreValue: 35,
@@ -60,25 +69,59 @@ export const MONSTER_ARCHETYPES: Record<MonsterArchetypeId, MonsterArchetype> = 
     accentColor: '#f59e0b',
     minWave: 2,
   },
+  swarmer: {
+    id: 'swarmer',
+    name: 'Razor Mite',
+    role: 'swarmer',
+    imageUrl: shadowImpImgUrl,
+    baseHp: 14,
+    baseSpeed: 158,
+    radius: 17,
+    damage: 8,
+    xpValue: 11,
+    scoreValue: 16,
+    auraColor: '#fb7185',
+    accentColor: '#fda4af',
+    minWave: 2,
+    tintColor: '#f43f5e',
+  },
   golem: {
     id: 'golem',
     name: 'Frost Golem',
+    role: 'tank',
     imageUrl: frostGolemImgUrl,
-    baseHp: 96,
-    baseSpeed: 64,
+    baseHp: 108,
+    baseSpeed: 62,
     radius: 34,
     damage: 18,
-    xpValue: 45,
-    scoreValue: 65,
+    xpValue: 48,
+    scoreValue: 68,
     auraColor: '#06b6d4',
     accentColor: '#bae6fd',
     minWave: 3,
   },
+  stalker: {
+    id: 'stalker',
+    name: 'Rift Stalker',
+    role: 'flanker',
+    imageUrl: shadowImpImgUrl,
+    baseHp: 56,
+    baseSpeed: 148,
+    radius: 24,
+    damage: 17,
+    xpValue: 42,
+    scoreValue: 65,
+    auraColor: '#ec4899',
+    accentColor: '#f472b6',
+    minWave: 3,
+    tintColor: '#db2777',
+  },
   drake: {
     id: 'drake',
     name: 'Magma Drake',
+    role: 'artillery',
     imageUrl: magmaDrakeImgUrl,
-    baseHp: 135,
+    baseHp: 132,
     baseSpeed: 96,
     radius: 36,
     damage: 20,
@@ -89,9 +132,26 @@ export const MONSTER_ARCHETYPES: Record<MonsterArchetypeId, MonsterArchetype> = 
     minWave: 4,
     rangedFire: true,
   },
+  juggernaut: {
+    id: 'juggernaut',
+    name: 'Iron Juggernaut',
+    role: 'tank',
+    imageUrl: frostGolemImgUrl,
+    baseHp: 225,
+    baseSpeed: 54,
+    radius: 40,
+    damage: 24,
+    xpValue: 86,
+    scoreValue: 135,
+    auraColor: '#f59e0b',
+    accentColor: '#fef08a',
+    minWave: 4,
+    tintColor: '#d97706',
+  },
   titan: {
     id: 'titan',
     name: 'Arcane Overlord',
+    role: 'boss',
     imageUrl: arcaneTitanImgUrl,
     baseHp: 460,
     baseSpeed: 74,
@@ -131,7 +191,11 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
  * Flood-fills from the 4 borders of the generated monster artwork to strip the
  * uniform dark slate studio backdrop (#0f172a) into clean transparent alpha.
  */
-function buildTransparentMonsterSprite(img: HTMLImageElement, targetSize = 192): ProcessedMonsterSprite {
+function buildTransparentMonsterSprite(
+  img: HTMLImageElement,
+  targetSize = 192,
+  tintColor?: string
+): ProcessedMonsterSprite {
   const canvas = document.createElement('canvas');
   canvas.width = targetSize;
   canvas.height = targetSize;
@@ -232,6 +296,15 @@ function buildTransparentMonsterSprite(img: HTMLImageElement, targetSize = 192):
 
   ctx.putImageData(imgData, 0, 0);
 
+  if (tintColor) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-atop';
+    ctx.fillStyle = tintColor;
+    ctx.globalAlpha = 0.44;
+    ctx.fillRect(0, 0, targetSize, targetSize);
+    ctx.restore();
+  }
+
   // Build crisp white hit-flash silhouette canvas
   const flash = document.createElement('canvas');
   flash.width = targetSize;
@@ -268,7 +341,11 @@ export function loadMonsterAssetPack(): Promise<LoadedMonsterAssetPack> {
     monsterResults.forEach((res, idx) => {
       if (res.status === 'fulfilled') {
         const archetype = entries[idx];
-        pack.sprites[archetype.id] = buildTransparentMonsterSprite(res.value, archetype.isBoss ? 240 : 192);
+        pack.sprites[archetype.id] = buildTransparentMonsterSprite(
+          res.value,
+          archetype.isBoss ? 240 : 192,
+          archetype.tintColor
+        );
       }
     });
 
