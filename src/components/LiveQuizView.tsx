@@ -988,14 +988,9 @@ export function LiveQuizView({
     });
   }, []);
 
-  // Auto-select newly appearing sections (without overriding manual unchecks)
+  // Start unselected and only prune section IDs that no longer exist in snapshot
   useEffect(() => {
-    const newIds = allSnapshotSecIds.filter((id) => !seenSecIdsRef.current.has(id));
-    if (newIds.length > 0) {
-      newIds.forEach((id) => seenSecIdsRef.current.add(id));
-      setSelectedCurrentSecIds((prev) => Array.from(new Set([...prev, ...newIds])));
-      setImportSecIds((prev) => Array.from(new Set([...prev, ...newIds])));
-    }
+    allSnapshotSecIds.forEach((id) => seenSecIdsRef.current.add(id));
     const validSet = new Set(allSnapshotSecIds);
     setSelectedCurrentSecIds((prev) => prev.filter((id) => validSet.has(id)));
     setImportSecIds((prev) => prev.filter((id) => validSet.has(id)));
@@ -1189,7 +1184,7 @@ export function LiveQuizView({
       });
       await fetchDecks();
       setSelectedDeckId(deck.id);
-      setSelectedSections(deck.sections.map((s) => s.name));
+      setSelectedSections([]);
       setHostSource('saved');
       setShowCurrentImporter(false);
       setImportDeckTitle('');
