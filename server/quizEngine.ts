@@ -606,8 +606,13 @@ function createDefaultBrawlStats(): RoomBrawlStats {
 function rebuildQuestionChoices(room: QuizRoom): void {
   room.questionChoices.clear();
   if (room.questionFormat !== 'mcq') return;
+  const matchSalt = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   room.questions.forEach((card, idx) => {
-    const choices = buildMcqChoices(room.questions, idx, `${room.code}:${room.deckId}:${card.id}`);
+    const choices = buildMcqChoices(
+      room.questions,
+      idx,
+      `${room.code}:${room.deckId}:${card.id}:${matchSalt}`
+    );
     room.questionChoices.set(card.id, choices);
   });
 }

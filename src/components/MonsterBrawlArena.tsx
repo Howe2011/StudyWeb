@@ -23,6 +23,7 @@ import {
   computeBrawlScale,
   normalizeBrawlDifficulty,
 } from '../lib/brawlDifficulty';
+import { shuffleMcqChoices } from '../lib/quizMcq';
 import {
   LoadedMonsterAssetPack,
   loadMonsterAssetPack,
@@ -80,6 +81,7 @@ type BrawlOverlayState =
   | 'PLAYING'
   | 'LEVEL_UP_QUIZ'
   | 'LEVEL_UP'
+  | 'REVIVE_QUIZ'
   | 'VICTORY'
   | 'GAME_OVER';
 
@@ -148,7 +150,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
       },
       2: {
         title: 'Blade Parry & Backswing',
-        desc: '360° whirlwind slice that also parries & destroys incoming enemy projectiles in arc!',
+        desc: '240° whirlwind sweep that also parries & destroys incoming enemy projectiles in arc!',
       },
       3: {
         title: 'Bleed Laceration',
@@ -760,6 +762,8 @@ interface MonsterEntity {
   prismHeated?: boolean;
   chronoNeedles?: number;
   yankTimer?: number;
+  kbImmunity?: number;
+  impDashCooldown?: number;
 }
 
 interface ProjectileEntity {
@@ -1330,8 +1334,12 @@ export function MonsterBrawlArena({
   const [typedAnswer, setTypedAnswer] = useState('');
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [answerFeedback, setAnswerFeedback] = useState<BrawlAnswerFeedback | null>(null);
+  const [reviveCorrectCount, setReviveCorrectCount] = useState(0);
+  const [reviveTargetCount, setReviveTargetCount] = useState(7);
+  const [canReviveRun, setCanReviveRun] = useState(false);
   const questionCursorRef = useRef(0);
   const questionsAnsweredRef = useRef(0);
+  const lastChoiceOrderRef = useRef<Map<string, string[]>>(new Map());
 
   const reducedMotionRef = useRef(false);
   useEffect(() => {
@@ -1507,6 +1515,7 @@ export function MonsterBrawlArena({
     waveTimer: 26,
     spawnAccum: 0,
     bossSpawnedForWave: 0,
+    stillTimer: 0,
     nextUid: 1,
     nextCrystalId: 1,
     nextProjId: 1,
@@ -1677,8 +1686,8 @@ export function MonsterBrawlArena({
           pendingGuestHitsRef.current.push({
             uid: m.uid,
             dmg,
-            kbX: Math.cos(ang) * 320,
-            kbY: Math.sin(ang) * 320,
+            kbX: Math.cos(ang) * 165,
+            kbY: Math.sin(ang) * 165,
             crit: false,
           });
           m.flashTimer = 0.14;
@@ -1689,8 +1698,9 @@ export function MonsterBrawlArena({
         const dist = Math.hypot(m.x - sim.hero.x, m.y - sim.hero.y);
         if (dist < radius) {
           const ang = Math.atan2(m.y - sim.hero.y, m.x - sim.hero.x);
-          m.vx += Math.cos(ang) * 320;
-          m.vy += Math.sin(ang) * 320;
+          const resist = m.isBoss ? 0.15 : m.kind === 'golem' ? 0.35 : 0.7;
+          m.vx += Math.cos(ang) * 165 * resist;
+          m.vy += Math.sin(ang) * 165 * resist;
           m.hp -= dmg;
           m.flashTimer = 0.14;
         }
@@ -1737,7 +1747,11 @@ export function MonsterBrawlArena({
         if (brawlDeck.length > 0) {
           const idx = questionCursorRef.current % brawlDeck.length;
           questionCursorRef.current += 1;
-          setActiveQuestion(brawlDeck[idx]);
+          const rawQ = brawlDeck[idx];
+          const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
+          const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
+          if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
+          setActiveQuestion(shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ);
           setTypedAnswer('');
           setAnswerFeedback(null);
           setSubmittingAnswer(false);
@@ -1755,20 +1769,30 @@ export function MonsterBrawlArena({
     [brawlDeck, pickThreeAbilities, spawnResumeShockwave]
   );
 
+  const presentNextDeckQuestion = useCallback(() => {
+    if (!brawlDeck.length) return null;
+    const idx = questionCursorRef.current % brawlDeck.length;
+    questionCursorRef.current += 1;
+    const rawQ = brawlDeck[idx];
+    const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
+    const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
+    if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
+    return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
+  }, [brawlDeck]);
+
   const openQuizModal = useCallback(() => {
-    if (!brawlDeck.length) {
+    const nextQ = presentNextDeckQuestion();
+    if (!nextQ) {
       triggerUpgradeChoice();
       return;
     }
-    const idx = questionCursorRef.current % brawlDeck.length;
-    questionCursorRef.current += 1;
-    setActiveQuestion(brawlDeck[idx]);
+    setActiveQuestion(nextQ);
     setTypedAnswer('');
     setAnswerFeedback(null);
     setSubmittingAnswer(false);
     audioRef.current?.play('levelup', mutedRef.current);
     setOverlay('LEVEL_UP_QUIZ');
-  }, [brawlDeck, triggerUpgradeChoice]);
+  }, [presentNextDeckQuestion, triggerUpgradeChoice]);
 
   const handleRestartSoloRun = useCallback(() => {
     const sim = simRef.current;
@@ -1865,6 +1889,7 @@ export function MonsterBrawlArena({
     sim.waveTimer = 26;
     sim.spawnAccum = 0;
     sim.bossSpawnedForWave = 0;
+    sim.stillTimer = 0;
     sim.cameraX = initialHeroPos.x;
     sim.cameraY = initialHeroPos.y;
     sim.shakeTimer = 0;
@@ -1884,6 +1909,7 @@ export function MonsterBrawlArena({
     sim.pendingUpgrades = 0;
     questionCursorRef.current = 0;
     questionsAnsweredRef.current = 0;
+    lastChoiceOrderRef.current.clear();
 
     setAbilitiesState({
       slash: 0,
@@ -1905,6 +1931,8 @@ export function MonsterBrawlArena({
     setUpgradeOptions([...OFFENSIVE_STARTERS].sort(() => Math.random() - 0.5).slice(0, 3));
     setActiveQuestion(null);
     setAnswerFeedback(null);
+    setReviveCorrectCount(0);
+    setCanReviveRun(false);
     setSpectating(false);
     setPaused(false);
     setOverlay('STARTER_PICK');
@@ -1979,13 +2007,19 @@ export function MonsterBrawlArena({
         questionsAnsweredRef.current += 1;
         audioRef.current?.play(res.correct ? 'correct' : 'wrong', mutedRef.current);
 
-        const sim = simRef.current;
-        if (res.correct && sim.hero.hp > 0) {
-          const healAmt = getQuizHealAmount(difficultyRef.current);
-          if (healAmt > 0) {
-            sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + healAmt);
+        if (overlayRef.current === 'REVIVE_QUIZ') {
+          if (res.correct) {
+            setReviveCorrectCount((c) => c + 1);
           }
-          sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.5);
+        } else {
+          const sim = simRef.current;
+          if (res.correct && sim.hero.hp > 0) {
+            const healAmt = getQuizHealAmount(difficultyRef.current);
+            if (healAmt > 0) {
+              sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + healAmt);
+            }
+            sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.5);
+          }
         }
       } finally {
         setSubmittingAnswer(false);
@@ -1995,17 +2029,16 @@ export function MonsterBrawlArena({
   );
 
   const retryLevelUpQuestion = useCallback(() => {
-    if (!brawlDeck.length) {
+    const nextQ = presentNextDeckQuestion();
+    if (!nextQ) {
       triggerUpgradeChoice();
       return;
     }
-    const idx = questionCursorRef.current % brawlDeck.length;
-    questionCursorRef.current += 1;
-    setActiveQuestion(brawlDeck[idx]);
+    setActiveQuestion(nextQ);
     setTypedAnswer('');
     setAnswerFeedback(null);
     setSubmittingAnswer(false);
-  }, [brawlDeck, triggerUpgradeChoice]);
+  }, [presentNextDeckQuestion, triggerUpgradeChoice]);
 
   const continueAfterQuiz = useCallback(() => {
     const wasCorrect = Boolean(answerFeedback?.correct);
@@ -2020,6 +2053,61 @@ export function MonsterBrawlArena({
     spawnResumeShockwave(160, 15);
     setOverlay('PLAYING');
   }, [answerFeedback, spawnResumeShockwave, triggerUpgradeChoice]);
+
+  const startReviveTrial = useCallback(() => {
+    const target = connectedCountRef.current > 1 ? 5 : 7;
+    const nextQ = presentNextDeckQuestion();
+    if (!nextQ) return;
+    setReviveTargetCount(target);
+    setReviveCorrectCount(0);
+    setSpectating(false);
+    setActiveQuestion(nextQ);
+    setTypedAnswer('');
+    setAnswerFeedback(null);
+    setSubmittingAnswer(false);
+    audioRef.current?.play('levelup', mutedRef.current);
+    setOverlay('REVIVE_QUIZ');
+  }, [presentNextDeckQuestion]);
+
+  const nextReviveQuestion = useCallback(() => {
+    const nextQ = presentNextDeckQuestion();
+    if (!nextQ) return;
+    setActiveQuestion(nextQ);
+    setTypedAnswer('');
+    setAnswerFeedback(null);
+    setSubmittingAnswer(false);
+  }, [presentNextDeckQuestion]);
+
+  const completeRevive = useCallback(() => {
+    const sim = simRef.current;
+    sim.hero.hp = Math.max(55, Math.round(sim.hero.maxHp * 0.7));
+    sim.hero.invulnTimer = 3.0;
+    sim.hero.vx = 0;
+    sim.hero.vy = 0;
+    sim.stillTimer = 0;
+    // Clear enemy bullets near hero so revive isn't immediately clipped
+    sim.projectiles = sim.projectiles.filter(
+      (p) => !p.fromEnemy || Math.hypot(p.x - sim.hero.x, p.y - sim.hero.y) > 280
+    );
+    spawnResumeShockwave(220, 20);
+    sim.dmgTexts.push({
+      x: sim.hero.x,
+      y: sim.hero.y - 42,
+      vy: -34,
+      text: 'REVIVED!',
+      color: '#34d399',
+      life: 1.4,
+      maxLife: 1.4,
+      big: true,
+    });
+    setActiveQuestion(null);
+    setAnswerFeedback(null);
+    setReviveCorrectCount(0);
+    setCanReviveRun(false);
+    setSpectating(false);
+    audioRef.current?.play('evolution', mutedRef.current);
+    setOverlay('PLAYING');
+  }, [spawnResumeShockwave]);
 
   // Global keyboard shortcuts inside Monster Brawl
   useEffect(() => {
@@ -2046,6 +2134,35 @@ export function MonsterBrawlArena({
             retryLevelUpQuestion();
           } else {
             continueAfterQuiz();
+          }
+          return;
+        }
+        if (!inInput && !answerFeedback && activeQuestion?.choices?.length) {
+          const mapIdx =
+            e.key === '1' || e.key.toLowerCase() === 'a'
+              ? 0
+              : e.key === '2' || e.key.toLowerCase() === 'b'
+              ? 1
+              : e.key === '3' || e.key.toLowerCase() === 'c'
+              ? 2
+              : e.key === '4' || e.key.toLowerCase() === 'd'
+              ? 3
+              : -1;
+          if (mapIdx >= 0 && activeQuestion.choices[mapIdx]) {
+            e.preventDefault();
+            void submitAnswerChoice(activeQuestion.choices[mapIdx]);
+          }
+        }
+        return;
+      }
+
+      if (overlayRef.current === 'REVIVE_QUIZ') {
+        if (answerFeedback && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          if (reviveCorrectCount >= reviveTargetCount) {
+            completeRevive();
+          } else {
+            nextReviveQuestion();
           }
           return;
         }
@@ -2100,6 +2217,10 @@ export function MonsterBrawlArena({
     submitAnswerChoice,
     retryLevelUpQuestion,
     continueAfterQuiz,
+    reviveCorrectCount,
+    reviveTargetCount,
+    nextReviveQuestion,
+    completeRevive,
     handleTriggerDash,
   ]);
 
@@ -2313,9 +2434,26 @@ export function MonsterBrawlArena({
           remaining -= absorbed;
         }
         m.hp -= remaining;
-        const kbResist = m.isBoss ? 0.18 : m.kind === 'golem' ? 0.45 : 1;
-        m.vx += kbX * kbResist;
-        m.vy += kbY * kbResist;
+        const kbResist = m.isBoss
+          ? 0.1
+          : m.isElite
+          ? 0.3
+          : m.kind === 'golem'
+          ? 0.25
+          : m.kind === 'drake'
+          ? 0.48
+          : 0.65;
+        const dimFactor = m.kbImmunity && m.kbImmunity > 0 ? 0.32 : 1.0;
+        if (Math.hypot(kbX, kbY) > 10) {
+          m.kbImmunity = 0.22;
+        }
+        m.vx += kbX * kbResist * dimFactor;
+        m.vy += kbY * kbResist * dimFactor;
+        const kbMag = Math.hypot(m.vx, m.vy);
+        if (kbMag > 215 && (!m.yankTimer || m.yankTimer <= 0)) {
+          m.vx = (m.vx / kbMag) * 215;
+          m.vy = (m.vy / kbMag) * 215;
+        }
       }
 
       sim.dmgTexts.push({
@@ -2386,7 +2524,7 @@ export function MonsterBrawlArena({
         const d = Math.hypot(dx, dy);
         if (d <= 175 + m.radius) {
           const len = d || 1;
-          damageMonster(m, blastDmg, (dx / len) * 420, (dy / len) * 420, true, reportToHost);
+          damageMonster(m, blastDmg, (dx / len) * 240, (dy / len) * 240, true, reportToHost);
         }
       }
       // Chain-detonate nearby barrels
@@ -2528,7 +2666,7 @@ export function MonsterBrawlArena({
               if (rd <= hero.radius + m.radius + 14) {
                 sim.dashHitUids.push(m.uid);
                 const len = rd || 1;
-                damageMonster(m, dashDmg, (rdx / len) * 340, (rdy / len) * 340, true, isGuestCoop);
+                damageMonster(m, dashDmg, (rdx / len) * 210, (rdy / len) * 210, true, isGuestCoop);
               }
             }
 
@@ -2589,13 +2727,41 @@ export function MonsterBrawlArena({
               hero.vx = (mx / mLen) * moveSpeed;
               hero.vy = (my / mLen) * moveSpeed;
               hero.walkPhase += dt * 11;
+              sim.stillTimer = Math.max(0, sim.stillTimer - dt * 2.5);
               if (Math.abs(hero.vx) > 8) {
                 hero.facing = hero.vx >= 0 ? 1 : -1;
               }
             } else {
               hero.vx *= Math.pow(0.001, dt);
               hero.vy *= Math.pow(0.001, dt);
+              // Punish standing still too long in Medium/Hard/Impossible (or any wave 2+) with an Ambush Strike!
+              const campThreshold =
+                difficultyRef.current === 'impossible'
+                  ? 1.55
+                  : difficultyRef.current === 'hard'
+                  ? 1.85
+                  : difficultyRef.current === 'medium'
+                  ? 2.3
+                  : 2.8;
+              if (sim.monsters.length > 0 && sim.wave >= 1) {
+                sim.stillTimer += dt;
+                if (sim.stillTimer >= campThreshold) {
+                  sim.stillTimer = 0.5;
+                  sim.hazards.push({
+                    id: sim.nextUid++,
+                    x: clamp(hero.x + (Math.random() - 0.5) * 28, ARENA_MARGIN + 50, WORLD_W - ARENA_MARGIN - 50),
+                    y: clamp(hero.y + (Math.random() - 0.5) * 28, ARENA_MARGIN + 50, WORLD_H - ARENA_MARGIN - 50),
+                    radius: 56,
+                    timer: difficultyRef.current === 'impossible' ? 0.8 : 0.95,
+                    maxTimer: difficultyRef.current === 'impossible' ? 0.8 : 0.95,
+                    impacted: false,
+                  });
+                }
+              }
             }
+          }
+          if (hero.dashTimer > 0) {
+            sim.stillTimer = 0;
           }
 
           hero.x = clamp(
@@ -3004,11 +3170,11 @@ export function MonsterBrawlArena({
           if (slashLvl > 0) {
             sim.cooldowns.slash -= dt;
             if (sim.cooldowns.slash <= 0 && (nearestDist < 260 || sim.monsters.length > 0)) {
-              sim.cooldowns.slash = Math.max(0.38, 0.84 - (slashLvl - 1) * 0.08);
-              const slashRadius = 100 + (slashLvl - 1) * 18;
+              sim.cooldowns.slash = Math.max(0.5, 0.9 - (slashLvl - 1) * 0.08);
+              const slashRadius = 96 + (slashLvl - 1) * 16;
               const slashDmg = 28 + (slashLvl - 1) * 11;
               const angle = hero.aimAngle;
-              const is360 = slashLvl >= 2;
+              const is360 = slashLvl >= 6;
               const slashObj = {
                 x: hero.x,
                 y: hero.y,
@@ -3020,13 +3186,20 @@ export function MonsterBrawlArena({
               if (isRealtimeCoop) pendingSlashRef.current = slashObj;
               audioRef.current?.play('slash', mutedRef.current);
 
-              // Lv.2+ Blade Parry: destroys incoming enemy bullets in slash radius (Lv.6 reflects counter-bolts!)
+              // Lv.2+ Blade Parry: destroys incoming enemy bullets in slash arc (Lv.6 reflects 360° counter-bolts!)
               if (slashLvl >= 2) {
                 for (let pi = sim.projectiles.length - 1; pi >= 0; pi--) {
                   const pr = sim.projectiles[pi];
                   if (!pr.fromEnemy) continue;
                   const pd = Math.hypot(pr.x - hero.x, pr.y - hero.y);
-                  if (pd <= slashRadius + 10) {
+                  let parryArc = is360 || pd < 34;
+                  if (!parryArc && pd <= slashRadius + 6) {
+                    let pdiff = Math.atan2(pr.y - hero.y, pr.x - hero.x) - angle;
+                    while (pdiff > Math.PI) pdiff -= Math.PI * 2;
+                    while (pdiff < -Math.PI) pdiff += Math.PI * 2;
+                    if (Math.abs(pdiff) <= Math.PI * 0.68) parryArc = true;
+                  }
+                  if (parryArc && pd <= slashRadius + 6) {
                     if (slashLvl >= 6) {
                       pr.fromEnemy = false;
                       pr.vx = -pr.vx * 1.6;
@@ -3109,12 +3282,13 @@ export function MonsterBrawlArena({
                 const dy = m.y - hero.y;
                 const d = Math.hypot(dx, dy);
                 if (d <= slashRadius + m.radius) {
-                  let inArc = is360 || d < 46;
+                  let inArc = is360 || d < 40;
                   if (!inArc) {
                     let diff = Math.atan2(dy, dx) - angle;
                     while (diff > Math.PI) diff -= Math.PI * 2;
                     while (diff < -Math.PI) diff += Math.PI * 2;
-                    if (Math.abs(diff) <= Math.PI * 0.65) inArc = true;
+                    const arcHalf = slashLvl >= 2 ? Math.PI * 0.68 : Math.PI * 0.56;
+                    if (Math.abs(diff) <= arcHalf) inArc = true;
                   }
                   if (inArc) {
                     // Lv.5 Executioner Blade: +45% crit chance, executes non-boss under 20% HP
@@ -3130,15 +3304,15 @@ export function MonsterBrawlArena({
                     }
                     // Lv.6 Cyclone vacuum pull
                     if (slashLvl >= 6 && d > 30) {
-                      m.vx -= (dx / d) * 140;
-                      m.vy -= (dy / d) * 140;
+                      m.vx -= (dx / d) * 90;
+                      m.vy -= (dy / d) * 90;
                     }
                     const dirLen = d || 1;
                     damageMonster(
                       m,
                       finalDmg,
-                      (dx / dirLen) * 250,
-                      (dy / dirLen) * 250,
+                      (dx / dirLen) * 115,
+                      (dy / dirLen) * 115,
                       crit,
                       isGuestCoop
                     );
@@ -3153,7 +3327,7 @@ export function MonsterBrawlArena({
           if (boltLvl > 0) {
             sim.cooldowns.bolt -= dt;
             if (sim.cooldowns.bolt <= 0 && nearest) {
-              sim.cooldowns.bolt = Math.max(0.32, 0.86 - (boltLvl - 1) * 0.09);
+              sim.cooldowns.bolt = Math.max(0.44, 0.92 - (boltLvl - 1) * 0.09);
               const count = boltLvl >= 6 ? 4 : boltLvl >= 4 ? 3 : boltLvl >= 2 ? 2 : 1;
               const targetAngle = Math.atan2(nearest.y - hero.y, nearest.x - hero.x);
               for (let b = 0; b < count; b++) {
@@ -3181,7 +3355,7 @@ export function MonsterBrawlArena({
           // WEAPON 3: Frost Orbitals (chill + brittle + Lv.3 projectile shatter + Lv.4 pulse + Lv.5 icicles)
           const orbitLvl = sim.abilities.orbit;
           if (orbitLvl > 0) {
-            sim.orbitAngle += dt * (2.6 + orbitLvl * 0.35);
+            sim.orbitAngle += dt * (2.25 + orbitLvl * 0.25);
             const orbCount = orbitLvl >= 5 ? 5 : orbitLvl >= 3 ? 3 : 2;
             const orbDist = 74 + orbitLvl * 6;
             for (let o = 0; o < orbCount; o++) {
@@ -3189,11 +3363,11 @@ export function MonsterBrawlArena({
               const ox = hero.x + Math.cos(a) * orbDist;
               const oy = hero.y + Math.sin(a) * orbDist;
 
-              // Lv.3 Glacial Bullet-Shield: shatter enemy bullets touched by crystals
+              // Lv.3 Glacial Bullet-Shield: shatter enemy bullets directly struck by crystals
               if (orbitLvl >= 3) {
                 for (let pi = sim.projectiles.length - 1; pi >= 0; pi--) {
                   const pr = sim.projectiles[pi];
-                  if (pr.fromEnemy && Math.hypot(pr.x - ox, pr.y - oy) < 22 + pr.radius) {
+                  if (pr.fromEnemy && Math.hypot(pr.x - ox, pr.y - oy) < 15 + pr.radius) {
                     sim.projectiles.splice(pi, 1);
                     sim.particles.push({
                       x: pr.x,
@@ -3213,17 +3387,17 @@ export function MonsterBrawlArena({
                 if (m.spawnTimer > 0 || m.flashTimer > 0) continue;
                 const dx = m.x - ox;
                 const dy = m.y - oy;
-                if (Math.hypot(dx, dy) < m.radius + 15) {
+                if (Math.hypot(dx, dy) < m.radius + 14) {
                   const len = Math.hypot(m.x - hero.x, m.y - hero.y) || 1;
                   if (orbitLvl >= 2) {
-                    m.slowTimer = 3.0; // Lv.2 Frostbite Brittle
-                    m.slowFactor = 0.55;
+                    m.slowTimer = 2.6; // Lv.2 Frostbite Brittle
+                    m.slowFactor = 0.62;
                   }
                   damageMonster(
                     m,
-                    20 + orbitLvl * 6,
-                    ((m.x - hero.x) / len) * 220,
-                    ((m.y - hero.y) / len) * 220,
+                    18 + orbitLvl * 6,
+                    ((m.x - hero.x) / len) * 82,
+                    ((m.y - hero.y) / len) * 82,
                     false,
                     isGuestCoop
                   );
@@ -3251,15 +3425,16 @@ export function MonsterBrawlArena({
             }
             // Lv.4 Blizzard Pulse
             if (orbitLvl >= 4) {
-              sim.cooldowns.orbitPulse = (sim.cooldowns.orbitPulse || 3.5) - dt;
+              sim.cooldowns.orbitPulse = (sim.cooldowns.orbitPulse || 4.0) - dt;
               if (sim.cooldowns.orbitPulse <= 0) {
-                sim.cooldowns.orbitPulse = 3.5;
-                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: 165, life: 0.35, maxLife: 0.35, color: '#38bdf8' });
+                sim.cooldowns.orbitPulse = 4.0;
+                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: 155, life: 0.35, maxLife: 0.35, color: '#38bdf8' });
                 for (const m of sim.monsters) {
-                  if (Math.hypot(m.x - hero.x, m.y - hero.y) <= 165 + m.radius) {
-                    m.stunTimer = Math.max(m.stunTimer || 0, 1.0);
-                    m.slowTimer = 3.0;
-                    m.slowFactor = 0.55;
+                  if (Math.hypot(m.x - hero.x, m.y - hero.y) <= 155 + m.radius) {
+                    const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                    m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.35 : 0.7) * stunMult);
+                    m.slowTimer = 2.6;
+                    m.slowFactor = 0.62;
                     damageMonster(m, 22, 0, 0, false, isGuestCoop);
                   }
                 }
@@ -3365,8 +3540,8 @@ export function MonsterBrawlArena({
                   damageMonster(
                     m,
                     sim.novaEchoDmg,
-                    (dx / d) * 340,
-                    (dy / d) * 340,
+                    (dx / d) * 140,
+                    (dy / d) * 140,
                     true,
                     isGuestCoop
                   );
@@ -3377,7 +3552,7 @@ export function MonsterBrawlArena({
           if (novaLvl > 0) {
             sim.cooldowns.nova -= dt;
             if (sim.cooldowns.nova <= 0) {
-              sim.cooldowns.nova = Math.max(1.65, 3.8 - novaLvl * 0.38);
+              sim.cooldowns.nova = Math.max(1.75, 3.85 - novaLvl * 0.38);
               const maxRad = 150 + novaLvl * 26;
               const novaObj = { x: hero.x, y: hero.y, maxRadius: maxRad, color: '#fb7185' };
               sim.novas.push({ ...novaObj, life: 0.42, maxLife: 0.42 });
@@ -3427,7 +3602,7 @@ export function MonsterBrawlArena({
                 );
               }
 
-              const kbMult = novaLvl >= 3 ? 620 : 320;
+              const kbMult = novaLvl >= 3 ? 250 : 155;
               for (const m of sim.monsters) {
                 if (m.spawnTimer > 0) continue;
                 const dx = m.x - hero.x;
@@ -3454,7 +3629,7 @@ export function MonsterBrawlArena({
           if (shurikenLvl > 0) {
             sim.cooldowns.shuriken -= dt;
             if (sim.cooldowns.shuriken <= 0 && (nearest || sim.monsters.length > 0)) {
-              sim.cooldowns.shuriken = Math.max(0.38, 0.84 - (shurikenLvl - 1) * 0.09);
+              sim.cooldowns.shuriken = Math.max(0.48, 0.9 - (shurikenLvl - 1) * 0.09);
               audioRef.current?.play('shuriken', mutedRef.current);
               const isEclipse = shurikenLvl >= 5;
               const count = isEclipse ? 8 : shurikenLvl >= 2 ? 2 : 1;
@@ -3588,7 +3763,7 @@ export function MonsterBrawlArena({
                       m.burnTimer = 2.4;
                       m.burnDmg = 16 + laserLvl * 3;
                     }
-                    damageMonster(m, seg.dmg, Math.cos(seg.a) * 240, Math.sin(seg.a) * 240, true, isGuestCoop);
+                    damageMonster(m, seg.dmg, Math.cos(seg.a) * 105, Math.sin(seg.a) * 105, true, isGuestCoop);
                   }
                 }
               }
@@ -3662,7 +3837,8 @@ export function MonsterBrawlArena({
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
                   if (Math.hypot(m.x - sx, m.y - sy) <= quakeRadius + m.radius) {
-                    m.stunTimer = Math.max(m.stunTimer || 0, m.isBoss ? 0.7 : 1.3);
+                    const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                    m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.45 : 0.85) * stunMult);
                     damageMonster(m, 42, 0, 0, true, isGuestCoop);
                   }
                 }
@@ -3674,10 +3850,11 @@ export function MonsterBrawlArena({
                 const d = Math.hypot(m.x - sx, m.y - sy);
                 if (d <= slamRad + m.radius) {
                   if (hammerLvl >= 3) {
-                    m.stunTimer = Math.max(m.stunTimer || 0, m.isBoss ? 0.65 : 1.2);
+                    const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                    m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.45 : 0.85) * stunMult);
                   }
                   const ang = Math.atan2(m.y - sy, m.x - sx) || hero.aimAngle;
-                  damageMonster(m, 44 + hammerLvl * 16, Math.cos(ang) * 460, Math.sin(ang) * 460, true, isGuestCoop);
+                  damageMonster(m, 44 + hammerLvl * 16, Math.cos(ang) * 210, Math.sin(ang) * 210, true, isGuestCoop);
                 }
               }
             }
@@ -3689,7 +3866,7 @@ export function MonsterBrawlArena({
             const droneCount = dronesLvl >= 5 ? 3 : dronesLvl >= 2 ? 2 : 1;
             sim.cooldowns.dronesPulse -= dt;
             if (sim.cooldowns.dronesPulse <= 0 && nearest) {
-              sim.cooldowns.dronesPulse = dronesLvl >= 3 ? 0.34 : 0.62;
+              sim.cooldowns.dronesPulse = dronesLvl >= 3 ? 0.46 : 0.68;
               let priorityTarget: MonsterEntity | null = null;
               if (dronesLvl >= 2) {
                 let bestPrioDist = 560;
@@ -3765,7 +3942,7 @@ export function MonsterBrawlArena({
                 }
               }
             }
-            // Lv.4 Interceptor Shield: destroy enemy projectiles within 52px of any drone
+            // Lv.4 Interceptor Shield: destroy enemy projectiles within 36px of any drone
             if (dronesLvl >= 4) {
               for (let d = 0; d < droneCount; d++) {
                 const da = (now / 1000) * 2.8 + (d * Math.PI * 2) / droneCount;
@@ -3773,7 +3950,7 @@ export function MonsterBrawlArena({
                 const dy = hero.y + Math.sin(da) * 58;
                 for (let pi = sim.projectiles.length - 1; pi >= 0; pi--) {
                   const pr = sim.projectiles[pi];
-                  if (pr.fromEnemy && Math.hypot(pr.x - dx, pr.y - dy) < 52) {
+                  if (pr.fromEnemy && Math.hypot(pr.x - dx, pr.y - dy) < 36) {
                     sim.projectiles.splice(pi, 1);
                     sim.particles.push({
                       x: pr.x,
@@ -4499,11 +4676,11 @@ export function MonsterBrawlArena({
                     m.yankTimer = 0.6;
                     if (distToHero < 190) {
                       // Close threats get slammed OUTWARD away from hero into the crowd!
-                      m.vx -= Math.cos(pullAng) * 440;
-                      m.vy -= Math.sin(pullAng) * 440;
+                      m.vx -= Math.cos(pullAng) * 260;
+                      m.vy -= Math.sin(pullAng) * 260;
                     } else {
                       // Far monsters are pulled only partway to a safe standoff (~155px), never into hero
-                      const safePull = Math.min(340, (distToHero - 155) * 2.5);
+                      const safePull = Math.min(220, (distToHero - 155) * 2.0);
                       m.vx += Math.cos(pullAng) * safePull;
                       m.vy += Math.sin(pullAng) * safePull;
                     }
@@ -4526,12 +4703,12 @@ export function MonsterBrawlArena({
                           const ody = m.y - om.y;
                           const od = Math.hypot(odx, ody);
                           if (od <= 175 + om.radius && od > 1) {
-                            om.vx += (odx / od) * 320;
-                            om.vy += (ody / od) * 320;
-                            om.stunTimer = Math.max(om.stunTimer || 0, 0.6);
+                            om.vx += (odx / od) * 180;
+                            om.vy += (ody / od) * 180;
+                            om.stunTimer = Math.max(om.stunTimer || 0, 0.45 * (om.kind === 'golem' ? 0.45 : 1));
                             damageMonster(om, 24 + hLvl * 8, 0, 0, false, isGuestCoop);
                           } else if (distToSegment(om.x, om.y, hero.x, hero.y, m.x, m.y) <= om.radius + 16) {
-                            damageMonster(om, 20 + hLvl * 6, -Math.cos(pullAng) * 200, -Math.sin(pullAng) * 200, false, isGuestCoop);
+                            damageMonster(om, 20 + hLvl * 6, -Math.cos(pullAng) * 100, -Math.sin(pullAng) * 100, false, isGuestCoop);
                           }
                         }
                       }
@@ -4572,7 +4749,8 @@ export function MonsterBrawlArena({
                       const detDmg = cLvl >= 4 ? Math.round(baseDet * 1.4) : baseDet;
                       damageMonster(m, detDmg, 0, 0, true, isGuestCoop);
                       if (cLvl >= 3) {
-                        m.stunTimer = Math.max(m.stunTimer || 0, m.isBoss ? 0.35 : 0.75);
+                        const stunMult = m.kind === 'golem' ? 0.45 : 1;
+                        m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.25 : 0.55) * stunMult);
                       }
                       const burstRad = cLvl >= 5 ? 95 : 58;
                       sim.novas.push({ x: m.x, y: m.y, maxRadius: burstRad, life: 0.24, maxLife: 0.24, color: '#818cf8' });
@@ -4582,13 +4760,14 @@ export function MonsterBrawlArena({
                             const rdx = om.x - m.x;
                             const rdy = om.y - m.y;
                             const rd = Math.hypot(rdx, rdy) || 1;
-                            om.stunTimer = Math.max(om.stunTimer || 0, om.isBoss ? 0.3 : 0.65);
+                            const omStunMult = om.kind === 'golem' ? 0.45 : 1;
+                            om.stunTimer = Math.max(om.stunTimer || 0, (om.isBoss ? 0.22 : 0.48) * omStunMult);
                             om.shootCooldown = Math.max(om.shootCooldown, 1.4);
                             if (om.uid !== m.uid) {
-                              damageMonster(om, 32, (rdx / rd) * 180, (rdy / rd) * 180, true, isGuestCoop);
+                              damageMonster(om, 32, (rdx / rd) * 90, (rdy / rd) * 90, true, isGuestCoop);
                             } else {
-                              om.vx += (rdx / rd) * 140;
-                              om.vy += (rdy / rd) * 140;
+                              om.vx += (rdx / rd) * 75;
+                              om.vy += (rdy / rd) * 75;
                             }
                           }
                         }
@@ -4599,8 +4778,8 @@ export function MonsterBrawlArena({
                   damageMonster(
                     m,
                     pr.damage * (crit ? 1.5 : 1),
-                    (pr.vx / (Math.hypot(pr.vx, pr.vy) || 1)) * 140,
-                    (pr.vy / (Math.hypot(pr.vx, pr.vy) || 1)) * 140,
+                    (pr.vx / (Math.hypot(pr.vx, pr.vy) || 1)) * 42,
+                    (pr.vy / (Math.hypot(pr.vx, pr.vy) || 1)) * 42,
                     crit,
                     isGuestCoop
                   );
@@ -4681,8 +4860,8 @@ export function MonsterBrawlArena({
                 const wd = Math.hypot(wdx, wdy);
                 if (wd <= m.radius + om.radius + 8) {
                   const len = wd || 1;
-                  om.stunTimer = Math.max(om.stunTimer || 0, 0.45);
-                  damageMonster(om, 32 + sim.abilities.harpoon * 10, (wdx / len) * 260, (wdy / len) * 260, true, false);
+                  om.stunTimer = Math.max(om.stunTimer || 0, 0.35 * (om.kind === 'golem' ? 0.45 : 1));
+                  damageMonster(om, 32 + sim.abilities.harpoon * 10, (wdx / len) * 125, (wdy / len) * 125, true, false);
                 }
               }
             }
@@ -4696,6 +4875,7 @@ export function MonsterBrawlArena({
             if (m.slowTimer <= 0) m.slowFactor = undefined;
           }
           if (m.stunTimer && m.stunTimer > 0) m.stunTimer = Math.max(0, m.stunTimer - dt);
+          if (m.kbImmunity && m.kbImmunity > 0) m.kbImmunity = Math.max(0, m.kbImmunity - dt);
 
           if (worldAuthority && m.hp <= 0) {
             hero.kills += 1;
@@ -4969,6 +5149,16 @@ export function MonsterBrawlArena({
               effSpeed *= m.slowFactor ?? 0.5;
             }
 
+            if (!isStunned && m.kind === 'imp' && (!m.bossDashTimer || m.bossDashTimer <= 0)) {
+              m.impDashCooldown = (m.impDashCooldown ?? (1.6 + Math.random() * 1.4)) - dt;
+              if (m.impDashCooldown <= 0 && targetDist > 125 && targetDist < 265) {
+                m.bossDashTimer = 0.34;
+                m.bossDashVx = (tdx / tdist) * effSpeed * 2.35;
+                m.bossDashVy = (tdy / tdist) * effSpeed * 2.35;
+                m.impDashCooldown = 3.0 + Math.random() * 1.4;
+              }
+            }
+
             let chaseVx = isStunned ? 0 : (tdx / tdist) * effSpeed;
             let chaseVy = isStunned ? 0 : (tdy / tdist) * effSpeed;
             if (!isStunned && m.bossDashTimer && m.bossDashTimer > 0) {
@@ -4977,8 +5167,8 @@ export function MonsterBrawlArena({
               chaseVy = m.bossDashVy || chaseVy;
             }
 
-            m.vx *= Math.pow(0.02, dt);
-            m.vy *= Math.pow(0.02, dt);
+            m.vx *= Math.pow(0.004, dt);
+            m.vy *= Math.pow(0.004, dt);
             m.x += (chaseVx + m.vx) * dt;
             m.y += (chaseVy + m.vy) * dt;
 
@@ -5089,8 +5279,12 @@ export function MonsterBrawlArena({
               if (m.shootCooldown <= 0) {
                 m.shootCooldown = (m.isBoss ? 2.4 : 3.2) * scale.profile.rangedCooldownMult;
                 const baseAngle = Math.atan2(tdy, tdx);
-                const shots = m.isBoss ? [-0.3, 0, 0.3] : [0];
-                const projSpeed = 230 * (0.95 + scale.speedMult * 0.14);
+                const shots = m.isBoss
+                  ? [-0.3, 0, 0.3]
+                  : difficultyRef.current === 'hard' || difficultyRef.current === 'impossible'
+                  ? [-0.14, 0.14]
+                  : [0];
+                const projSpeed = 265 * (0.95 + scale.speedMult * 0.14);
                 const projDmg = Math.max(
                   8,
                   Math.round((m.isBoss ? 16 : 12) * (1 + (sim.wave - 1) * 0.06) * scale.damageMult)
@@ -5152,11 +5346,17 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Check local hero defeat -> GAME OVER when health runs out!
-        if (hero.hp <= 0 && overlayRef.current !== 'GAME_OVER') {
+        // Check local hero defeat -> GAME OVER (or REVIVE_QUIZ option) when health runs out!
+        if (hero.hp <= 0 && overlayRef.current !== 'GAME_OVER' && overlayRef.current !== 'REVIVE_QUIZ') {
           hero.hp = 0;
           hero.vx = 0;
           hero.vy = 0;
+          const isTeam = cCount > 1;
+          const hasDeck = brawlDeckRef.current.length > 0;
+          const unfinishedDeck = hasDeck && questionsAnsweredRef.current < brawlDeckRef.current.length;
+          setReviveTargetCount(isTeam ? 5 : 7);
+          setReviveCorrectCount(0);
+          setCanReviveRun(isTeam ? hasDeck : unfinishedDeck);
           setSpectating(false);
           setActiveQuestion(null);
           setAnswerFeedback(null);
@@ -7133,6 +7333,167 @@ export function MonsterBrawlArena({
             </div>
           )}
 
+          {/* REVIVE QUESTION TRIAL */}
+          {overlay === 'REVIVE_QUIZ' && activeQuestion && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm">
+              <div className="w-full max-w-xl rounded-2xl border border-emerald-400/50 bg-slate-900 p-6 shadow-2xl">
+                <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                  <span className="flex items-center gap-1.5 uppercase tracking-wider text-emerald-300">
+                    <Heart className="h-3.5 w-3.5" aria-hidden="true" />
+                    {coopScale.playerCount > 1 ? 'Team Revive Trial' : 'Second Wind Revive'}
+                  </span>
+                  <span className="font-mono-num rounded-md bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                    {reviveCorrectCount} / {reviveTargetCount} Correct
+                  </span>
+                </div>
+
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full bg-emerald-400 transition-[width] duration-200"
+                    style={{
+                      width: `${Math.min(100, Math.round((reviveCorrectCount / Math.max(1, reviveTargetCount)) * 100))}%`,
+                    }}
+                  />
+                </div>
+
+                <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>
+                    Answer {reviveTargetCount} questions correctly to return to the arena at 70% HP.
+                  </span>
+                  <span className="shrink-0 pl-2">{activeQuestion.section}</span>
+                </div>
+
+                <div className="mt-3 rounded-xl border border-slate-700 bg-slate-950 p-4">
+                  <h3 className="font-display text-lg font-bold leading-snug text-white">
+                    {activeQuestion.question}
+                  </h3>
+                </div>
+
+                {!answerFeedback ? (
+                  questionFormat === 'mcq' && activeQuestion.choices?.length ? (
+                    <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+                      {activeQuestion.choices.map((choice, idx) => {
+                        const letter = String.fromCharCode(65 + idx);
+                        const optionStyles = [
+                          'border-rose-500/40 hover:border-rose-400 hover:bg-rose-500/15',
+                          'border-sky-500/40 hover:border-sky-400 hover:bg-sky-500/15',
+                          'border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15',
+                          'border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-500/15',
+                        ][idx % 4];
+                        return (
+                          <button
+                            key={`${idx}:${choice}`}
+                            type="button"
+                            disabled={submittingAnswer}
+                            onClick={() => void submitAnswerChoice(choice)}
+                            className={`flex cursor-pointer items-center gap-3 rounded-xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 ${optionStyles}`}
+                          >
+                            <span className="font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-xs font-extrabold text-slate-200">
+                              {letter}
+                            </span>
+                            <span className="flex-1 leading-snug">{choice}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={(e: FormEvent) => {
+                        e.preventDefault();
+                        void submitAnswerChoice(typedAnswer);
+                      }}
+                      className="mt-4 space-y-3"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={typedAnswer}
+                        onChange={(e) => setTypedAnswer(e.target.value)}
+                        placeholder="Type your answer and press Enter…"
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="submit"
+                          disabled={submittingAnswer || !typedAnswer.trim()}
+                          className="cursor-pointer rounded-lg bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                        >
+                          {submittingAnswer ? 'Checking…' : 'Submit Answer'}
+                        </button>
+                      </div>
+                    </form>
+                  )
+                ) : (
+                  <div className="mt-4 space-y-3">
+                    <div
+                      className={`rounded-xl border p-4 text-sm ${
+                        answerFeedback.correct
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
+                          : 'border-rose-500 bg-rose-500/15 text-rose-200'
+                      }`}
+                    >
+                      <div className="font-extrabold">
+                        {answerFeedback.correct
+                          ? reviveCorrectCount >= reviveTargetCount
+                            ? `Revive Trial Complete (${reviveTargetCount}/${reviveTargetCount})!`
+                            : `Correct! (${reviveCorrectCount}/${reviveTargetCount} toward Revive)`
+                          : `Incorrect — Official Answer: ${answerFeedback.officialAnswer}`}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveQuestion(null);
+                          setAnswerFeedback(null);
+                          setOverlay('GAME_OVER');
+                        }}
+                        className="cursor-pointer rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      {reviveCorrectCount >= reviveTargetCount ? (
+                        <button
+                          type="button"
+                          autoFocus
+                          onClick={completeRevive}
+                          className="cursor-pointer rounded-lg bg-emerald-500 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                        >
+                          Revive &amp; Return to Battle! [Enter]
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          autoFocus
+                          onClick={nextReviveQuestion}
+                          className="cursor-pointer rounded-lg bg-amber-400 px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+                        >
+                          Next Question → [Enter]
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {!answerFeedback && (
+                  <div className="mt-4 flex justify-start">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveQuestion(null);
+                        setAnswerFeedback(null);
+                        setOverlay('GAME_OVER');
+                      }}
+                      className="cursor-pointer rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-semibold text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                    >
+                      Back to Summary
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* VICTORY SCREEN AFTER FINAL BOSS DEFEAT */}
           {overlay === 'VICTORY' && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
@@ -7303,11 +7664,30 @@ export function MonsterBrawlArena({
                 </div>
 
                 <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+                  {canReviveRun && (
+                    <button
+                      type="button"
+                      onClick={startReviveTrial}
+                      className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-extrabold text-slate-950 shadow-lg hover:bg-emerald-400"
+                    >
+                      <Heart className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {coopScale.playerCount > 1
+                          ? 'Revive Now (Answer 5 Correct)'
+                          : 'Revive Trial (Answer 7 Correct)'}
+                      </span>
+                    </button>
+                  )}
+
                   {coopScale.playerCount === 1 && (
                     <button
                       type="button"
                       onClick={handleRestartSoloRun}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                      className={`flex cursor-pointer items-center gap-1.5 rounded-xl px-5 py-2.5 text-xs font-extrabold ${
+                        canReviveRun
+                          ? 'border border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700'
+                          : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      }`}
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Play Again</span>
@@ -7345,6 +7725,12 @@ export function MonsterBrawlArena({
                     <span>Leave Room</span>
                   </button>
                 </div>
+
+                {coopScale.playerCount === 1 && !canReviveRun && brawlDeck.length > 0 && (
+                  <p className="mt-3 text-[11px] font-medium text-slate-400">
+                    All flashcards completed — Revive unavailable.
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -7353,6 +7739,15 @@ export function MonsterBrawlArena({
             <div className="absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-500/50 bg-slate-950/90 px-4 py-2 text-xs shadow-lg backdrop-blur-sm">
               <Skull className="h-4 w-4 text-rose-400" aria-hidden="true" />
               <span className="font-bold text-rose-300">GAME OVER · Spectating Squad</span>
+              {canReviveRun && (
+                <button
+                  type="button"
+                  onClick={startReviveTrial}
+                  className="cursor-pointer rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-extrabold text-slate-950 hover:bg-emerald-400"
+                >
+                  Revive ({reviveTargetCount} Qs)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSpectating(false)}

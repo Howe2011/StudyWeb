@@ -659,7 +659,32 @@ export function buildMcqChoices(
   }
 
   const finalChoices = [official, ...distractors.slice(0, 3)];
-  return deterministicShuffle(finalChoices, seed || `${cardIndex}:${card.question}`);
+  return deterministicShuffle(finalChoices, seed);
+}
+
+/**
+ * Randomly shuffles MCQ choice order (Fisher-Yates) so the correct answer
+ * moves to a fresh slot every time a question or round is presented.
+ */
+export function shuffleMcqChoices(choices: string[], previousOrder?: string[]): string[] {
+  if (!Array.isArray(choices) || choices.length < 2) {
+    return Array.isArray(choices) ? [...choices] : [];
+  }
+  const sameOrder = (a: string[], b?: string[]) =>
+    Boolean(b && b.length === a.length && a.every((item, idx) => item === b[idx]));
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const copy = [...choices];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    if (!sameOrder(copy, previousOrder)) {
+      return copy;
+    }
+  }
+  const rotated = [...choices.slice(1), choices[0]];
+  return rotated;
 }
 
 export function isMcqSelectionCorrect(selectedAnswer: string, officialAnswer: string): boolean {

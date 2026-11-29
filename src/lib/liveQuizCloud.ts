@@ -21,6 +21,7 @@ import { fastLocalQuizCheck, smartSemanticFallbackCheck } from './quizGrader';
 import {
   buildMcqChoices,
   isMcqSelectionCorrect,
+  shuffleMcqChoices,
   type QuizGameMode,
   type QuizQuestionFormat,
 } from './quizMcq';
@@ -377,7 +378,13 @@ export async function createCloudRoom(params: {
   const questions: CloudQuizCard[] = baseShuffled.map((q, idx) => ({
     ...q,
     ...(questionFormat === 'mcq'
-      ? { choices: buildMcqChoices(baseShuffled, idx, `${code}:${q.id}`) }
+      ? {
+          choices: buildMcqChoices(
+            baseShuffled,
+            idx,
+            `${code}:${q.id}:${Math.random().toString(36).slice(2)}`
+          ),
+        }
       : {}),
   }));
 
@@ -1030,7 +1037,11 @@ export async function hostRestartCloudRoom(params: {
   questions: CloudQuizCard[];
   players: CloudPlayerDoc[];
 }): Promise<CloudQuizCard[]> {
-  const reshuffled = shuffleCards(params.questions);
+  const reshuffled = shuffleCards(params.questions).map((q) =>
+    q.choices && q.choices.length >= 2
+      ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
+      : q
+  );
   const first = reshuffled[0];
   const batch = writeBatch(db);
 
@@ -1065,6 +1076,19 @@ export async function hostRestartCloudRoom(params: {
           ...(first.choices ? { choices: first.choices } : {}),
         })
       : '{}',
+    ...(reshuffled.length > 0
+      ? {
+          brawlDeckJson: JSON.stringify(
+            reshuffled.map((q) => ({
+              id: q.id,
+              question: q.question,
+              section: q.section,
+              answer: q.answer,
+              ...(q.choices ? { choices: q.choices } : {}),
+            }))
+          ),
+        }
+      : {}),
     updatedAt: serverTimestamp(),
   });
 
