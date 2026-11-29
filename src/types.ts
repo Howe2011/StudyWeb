@@ -619,6 +619,7 @@ export interface BrawlNetMonster {
   facing: 1 | -1;
   spawnTimer: number;
   isBoss: boolean;
+  isFinalBoss?: boolean;
   flashTimer: number;
 }
 
@@ -651,6 +652,8 @@ export interface BrawlWorldSnapshot {
   xpGrants: Record<string, number>;
   healGrants: Record<string, number>;
   coopPlayerCount: number;
+  overdrive?: boolean;
+  finalBossVictory?: boolean;
   serverTs: number;
 }
 
