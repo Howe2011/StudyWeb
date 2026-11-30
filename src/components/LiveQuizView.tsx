@@ -90,6 +90,8 @@ import {
   MonsterBrawlArena,
 } from './MonsterBrawlArena';
 
+import { QuizLaunchRequest } from './QuizView';
+
 interface LiveQuizViewProps {
   isActiveTab?: boolean;
   deckSnapshot: DeckSnapshot;
@@ -97,6 +99,8 @@ interface LiveQuizViewProps {
   onRequestDecks: () => void;
   workspace?: WorkspaceData;
   onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
+  launchRequest?: QuizLaunchRequest | null;
+  onConsumeLaunchRequest?: () => void;
 }
 
 type QuizSubTab = 'flashcards' | 'multiple-choice' | 'join';
@@ -176,6 +180,8 @@ export function LiveQuizView({
   onRequestDecks,
   workspace,
   onUpdateWorkspace,
+  launchRequest,
+  onConsumeLaunchRequest,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
   const [subTab, setSubTab] = useState<QuizSubTab>('flashcards');
@@ -183,6 +189,10 @@ export function LiveQuizView({
   const [loadingDecks, setLoadingDecks] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  // Subject creation state
+  const [showCreateMcqSubject, setShowCreateMcqSubject] = useState(false);
+  const [newMcqSubjectName, setNewMcqSubjectName] = useState('');
 
   // Import / Builder MCQ form state
   const [importTitle, setImportTitle] = useState('');
@@ -208,6 +218,36 @@ export function LiveQuizView({
   const [expandedQuizFolders, setExpandedQuizFolders] = useState<Set<string>>(() => new Set());
   const [collapsedQuizSubjects, setCollapsedQuizSubjects] = useState<Set<string>>(() => new Set());
   const seenSecIdsRef = useRef<Set<string>>(new Set());
+
+  // Listen for launch requests from QuizView
+  useEffect(() => {
+    if (!launchRequest) return;
+    setSubTab('multiple-choice');
+    setMcqSource('custom');
+    if (launchRequest.gameMode) {
+      setGameMode(launchRequest.gameMode);
+    }
+    if (launchRequest.subject) {
+      setCollapsedMcqSubjects((prev) => {
+        const next = new Set(prev);
+        next.delete(launchRequest.subject!);
+        return next;
+      });
+    }
+    if (launchRequest.deckIds.length === 1) {
+      const singleId = launchRequest.deckIds[0];
+      setSelectedDeckId(singleId);
+      setSelectedMcqDeckIds([]);
+      const found = decks.find((d) => d.id === singleId);
+      if (found) {
+        setSelectedSections(found.sections.map((s) => s.name));
+      }
+    } else if (launchRequest.deckIds.length > 1) {
+      setSelectedMcqDeckIds(launchRequest.deckIds);
+      setSelectedDeckId(launchRequest.deckIds[0]);
+    }
+    onConsumeLaunchRequest?.();
+  }, [launchRequest, decks, onConsumeLaunchRequest]);
 
   // Flashcard workspace management state
   const [renamingSecId, setRenamingSecId] = useState<string | null>(null);
@@ -1370,6 +1410,9 @@ export function LiveQuizView({
 
   const mcqSubjectSuggestions = useMemo(() => {
     const names = new Set<string>(['General']);
+    (workspace?.mcqSubjects || []).forEach((s) => {
+      if (s?.trim()) names.add(s.trim());
+    });
     workspace?.subjects.forEach((s) => {
       if (s.name?.trim()) names.add(s.name.trim());
     });
@@ -1377,15 +1420,26 @@ export function LiveQuizView({
       const sub = (d.subject || '').trim();
       if (sub) names.add(sub);
     });
+    (workspace?.mcqFolders || []).forEach((f) => {
+      if (f.subject?.trim()) names.add(f.subject.trim());
+    });
     return Array.from(names).sort((a, b) => {
       if (a === 'General') return 1;
       if (b === 'General') return -1;
       return a.localeCompare(b);
     });
-  }, [workspace?.subjects, decks]);
+  }, [workspace?.subjects, workspace?.mcqSubjects, workspace?.mcqFolders, decks]);
 
   const mcqSubjectGroups = useMemo(() => {
     const map = new Map<string, QuizDeckSummary[]>();
+    (workspace?.mcqSubjects || []).forEach((s) => {
+      if (s?.trim()) map.set(s.trim(), []);
+    });
+    (workspace?.mcqFolders || []).forEach((f) => {
+      if (f.subject?.trim() && !map.has(f.subject.trim())) {
+        map.set(f.subject.trim(), []);
+      }
+    });
     decks.forEach((d) => {
       const sub = (d.subject || 'General').trim() || 'General';
       const arr = map.get(sub) || [];
@@ -1397,13 +1451,14 @@ export function LiveQuizView({
         subject,
         decks: groupDecks,
         totalCards: groupDecks.reduce((sum, d) => sum + d.cardCount, 0),
+        isEmpty: groupDecks.length === 0,
       }))
       .sort((a, b) => {
         if (a.subject === 'General' && b.subject !== 'General') return 1;
         if (b.subject === 'General' && a.subject !== 'General') return -1;
         return a.subject.localeCompare(b.subject);
       });
-  }, [decks]);
+  }, [decks, workspace?.mcqSubjects, workspace?.mcqFolders]);
 
   const toggleMcqSubject = (subjectName: string) => {
     setCollapsedMcqSubjects((prev) => {
@@ -1724,24 +1779,66 @@ export function LiveQuizView({
     const groupDecks = decks.filter(
       (d) => ((d.subject || 'General').trim() || 'General') === oldSubject
     );
-    if (!groupDecks.length) {
-      setRenamingMcqSubject(null);
-      return;
-    }
     setMovingMcqBusy(true);
     setErrorMsg(null);
     try {
       for (const d of groupDecks) {
         await updateQuizDeckMeta(d.id, { subject: newSubject });
       }
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace((prev) => ({
+          ...prev,
+          mcqSubjects: Array.from(
+            new Set((prev.mcqSubjects || []).map((s) => (s === oldSubject ? newSubject : s)))
+          ),
+          mcqFolders: (prev.mcqFolders || []).map((f) =>
+            f.subject === oldSubject ? { ...f, subject: newSubject } : f
+          ),
+        }));
+      }
       await fetchDecks();
       setRenamingMcqSubject(null);
-      setInfoMsg(`Moved ${groupDecks.length} set${groupDecks.length === 1 ? '' : 's'} from "${oldSubject}" to "${newSubject}".`);
+      setInfoMsg(
+        groupDecks.length > 0
+          ? `Moved ${groupDecks.length} set${groupDecks.length === 1 ? '' : 's'} from "${oldSubject}" to "${newSubject}".`
+          : `Renamed subject "${oldSubject}" to "${newSubject}".`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to rename subject.');
     } finally {
       setMovingMcqBusy(false);
     }
+  };
+
+  const handleCreateMcqSubject = (subjectRaw: string) => {
+    const clean = subjectRaw.trim();
+    if (!clean) return;
+    if (onUpdateWorkspace) {
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        mcqSubjects: Array.from(new Set([...(prev.mcqSubjects || []), clean])),
+      }));
+    }
+    setImportSubject(clean);
+    setBuilderSubject(clean);
+    setCollapsedMcqSubjects((prev) => {
+      const next = new Set(prev);
+      next.delete(clean);
+      return next;
+    });
+    setShowCreateMcqSubject(false);
+    setNewMcqSubjectName('');
+    setInfoMsg(`Created subject "${clean}".`);
+  };
+
+  const handleDeleteEmptyMcqSubject = (subjectName: string) => {
+    if (onUpdateWorkspace) {
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        mcqSubjects: (prev.mcqSubjects || []).filter((s) => s !== subjectName),
+      }));
+    }
+    setInfoMsg(`Removed empty subject "${subjectName}".`);
   };
 
   const handleOpenEditMcqDeck = async (deck: QuizDeckSummary) => {
@@ -4424,6 +4521,14 @@ export function LiveQuizView({
                       )}
                       <button
                         type="button"
+                        onClick={() => setShowCreateMcqSubject((v) => !v)}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>+ New Subject</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setShowMcqCreator((v) => !v)}
                         className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
                       >
@@ -4432,6 +4537,43 @@ export function LiveQuizView({
                       </button>
                     </div>
                   </div>
+
+                  {/* Inline New Subject Creator */}
+                  {showCreateMcqSubject && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e2)]/40 bg-[var(--bg)] p-3">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={newMcqSubjectName}
+                        onChange={(e) => setNewMcqSubjectName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleCreateMcqSubject(newMcqSubjectName);
+                          } else if (e.key === 'Escape') {
+                            setShowCreateMcqSubject(false);
+                          }
+                        }}
+                        placeholder="Enter new subject name (e.g. Physics, Law)..."
+                        className="sd-input min-w-[200px] flex-1 py-1.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleCreateMcqSubject(newMcqSubjectName)}
+                        disabled={!newMcqSubjectName.trim()}
+                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                      >
+                        Create Subject
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateMcqSubject(false)}
+                        className="sd-btn px-2.5 py-1.5 text-xs"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
 
                   {/* Collapsible New MCQ Set Builder / Importer */}
                   {showMcqCreator && (
@@ -4999,24 +5141,40 @@ D) Vacuole`}
                                   >
                                     Rename Subject
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setSelectedMcqDeckIds((prev) =>
-                                        allGroupSelected
-                                          ? prev.filter((id) => !groupIds.includes(id))
-                                          : Array.from(new Set([...prev, ...groupIds]))
-                                      )
-                                    }
-                                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
-                                  >
-                                    {allGroupSelected ? 'Uncheck subject' : 'Select subject'}
-                                  </button>
+                                  {group.isEmpty && group.subject !== 'General' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteEmptyMcqSubject(group.subject)}
+                                      className="cursor-pointer text-[11px] font-semibold text-[var(--bad)] hover:underline"
+                                    >
+                                      Delete Subject
+                                    </button>
+                                  )}
+                                  {group.decks.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedMcqDeckIds((prev) =>
+                                          allGroupSelected
+                                            ? prev.filter((id) => !groupIds.includes(id))
+                                            : Array.from(new Set([...prev, ...groupIds]))
+                                        )
+                                      }
+                                      className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                                    >
+                                      {allGroupSelected ? 'Uncheck subject' : 'Select subject'}
+                                    </button>
+                                  )}
                                 </div>
                               )}
                             </div>
 
                             {!isCollapsed && (
+                              group.decks.length === 0 ? (
+                                <div className="mt-3 rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-center text-xs text-[var(--mute)]">
+                                  No sets in this subject yet. Select sets and click &quot;Move to Subject&quot; or create a new set.
+                                </div>
+                              ) : (
                               <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                                 {group.decks.map((deck) => {
                                   const isMassChecked = selectedMcqDeckIds.includes(deck.id);
@@ -5223,6 +5381,7 @@ D) Vacuole`}
                                   );
                                 })}
                               </div>
+                              )
                             )}
                           </div>
                         );

@@ -62,6 +62,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   subjects: 'Subjects',
   notes: 'Study Notes',
   flashcards: 'Flashcards',
+  mcq: 'Quiz',
   calendar: 'Calendar',
   planner: 'Planner',
   timer: 'Focus Timer',

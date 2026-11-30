@@ -143,6 +143,8 @@ export function createEmptyWorkspace(): WorkspaceData {
     topics: [],
     flashcards: [],
     deckGroups: [],
+    mcqSubjects: [],
+    mcqFolders: [],
     sharedFlashcardRefs: [],
     todos: [],
     calendarBlocks: [],
@@ -397,6 +399,26 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
             ? Array.from(new Set(g.linkedTopicIds.map(String).filter(Boolean)))
             : undefined,
           createdAt: String(g.createdAt || new Date().toISOString()),
+        }))
+      : [],
+    mcqSubjects: Array.isArray(r.mcqSubjects)
+      ? Array.from(
+          new Set(
+            r.mcqSubjects
+              .map((s) => String(s || '').trim())
+              .filter(Boolean)
+          )
+        )
+      : [],
+    mcqFolders: Array.isArray(r.mcqFolders)
+      ? r.mcqFolders.map((f: any) => ({
+          id: String(f.id || makeId('mcqf')),
+          name: String(f.name || 'Untitled Folder').trim() || 'Untitled Folder',
+          subject: String(f.subject || 'General').trim() || 'General',
+          deckIds: Array.isArray(f.deckIds)
+            ? Array.from(new Set(f.deckIds.map(String).filter(Boolean)))
+            : [],
+          createdAt: String(f.createdAt || new Date().toISOString()),
         }))
       : [],
     sharedFlashcardRefs: Array.isArray(r.sharedFlashcardRefs)
@@ -1600,6 +1622,32 @@ export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): W
           subjectId: mappedSubjId,
           sectionNames: [...grp.sectionNames],
           ...(mappedTopics && mappedTopics.length > 0 ? { linkedTopicIds: mappedTopics } : {}),
+        },
+      ];
+    }
+  }
+
+  if (incoming.mcqSubjects && incoming.mcqSubjects.length > 0) {
+    next.mcqSubjects = Array.from(
+      new Set([...(next.mcqSubjects || []), ...incoming.mcqSubjects.map((s) => s.trim()).filter(Boolean)])
+    );
+  }
+
+  for (const mf of incoming.mcqFolders || []) {
+    const existing = (next.mcqFolders || []).find(
+      (x) =>
+        x.subject.trim().toLowerCase() === mf.subject.trim().toLowerCase() &&
+        x.name.trim().toLowerCase() === mf.name.trim().toLowerCase()
+    );
+    if (existing) {
+      existing.deckIds = Array.from(new Set([...existing.deckIds, ...mf.deckIds]));
+    } else {
+      next.mcqFolders = [
+        ...(next.mcqFolders || []),
+        {
+          ...mf,
+          id: makeId('mcqf'),
+          deckIds: [...mf.deckIds],
         },
       ];
     }

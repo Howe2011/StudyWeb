@@ -9,6 +9,7 @@ export type WorkspaceTab =
   | 'subjects'
   | 'notes'
   | 'flashcards'
+  | 'mcq'
   | 'calendar'
   | 'planner'
   | 'timer'
@@ -391,6 +392,14 @@ export interface DeckGroup {
   createdAt: string;
 }
 
+export interface McqFolderGroup {
+  id: string;
+  name: string;
+  subject: string;
+  deckIds: string[];
+  createdAt: string;
+}
+
 export interface SharedFlashcardLink {
   shareId: string;
   shareCode: string;
@@ -409,6 +418,8 @@ export interface WorkspaceData {
   topics: StudyTopic[];
   flashcards: StudyFlashcard[];
   deckGroups?: DeckGroup[];
+  mcqSubjects?: string[];
+  mcqFolders?: McqFolderGroup[];
   sharedFlashcardRefs?: SharedFlashcardLink[];
   todos: TodoTaskItem[];
   calendarBlocks: CalendarStudyBlock[];

@@ -33,6 +33,7 @@ import {
 import {
   BrawlCoopActionPacket,
   BrawlDamageEvent,
+  BrawlDifficulty,
   BrawlHeroPacket,
   BrawlWorldSnapshot,
   QuizBrawlQuestion,
@@ -86,6 +87,8 @@ type BrawlOverlayState =
   | 'VICTORY'
   | 'GAME_OVER';
 
+export const DASH_COOLDOWN_SEC = 2.4;
+
 export type AbilityId =
   | 'slash'
   | 'bolt'
@@ -101,7 +104,9 @@ export type AbilityId =
   | 'harpoon'
   | 'chrono'
   | 'decoy'
-  | 'prism';
+  | 'prism'
+  | 'sawblade'
+  | 'pyrojet';
 
 export type AbilityRole = 'single' | 'aoe' | 'utility';
 export type AbilityAimType = 'cursor' | 'movement' | 'auto' | 'utility';
@@ -135,7 +140,9 @@ export interface AbilityDef {
     | 'harpoon'
     | 'chrono'
     | 'decoy'
-    | 'prism';
+    | 'prism'
+    | 'sawblade'
+    | 'pyrojet';
   maxLevel: number;
   perks: Record<number, AbilityPerk>;
 }
@@ -357,8 +364,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'poison',
     name: 'Venom Spore',
     role: 'aoe',
-    aimType: 'movement',
-    tagline: 'Lobs toxic spore clouds ahead along the direction you move.',
+    aimType: 'auto',
+    tagline: 'Lobs toxic spore pods toward nearby monster clusters that burst into corrosive acid.',
     color: '#22c55e',
     accentBg: 'rgba(34, 197, 94, 0.16)',
     icon: 'poison',
@@ -366,7 +373,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Spore Pods',
-        desc: 'Lobs toxic spore pods ahead in your movement direction that burst into poison clouds.',
+        desc: 'Auto-targets toxic spore pods toward nearby enemies that burst into lingering acid pools.',
       },
       2: {
         title: 'Corrosive Acid',
@@ -663,6 +670,74 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
       },
     },
   },
+  sawblade: {
+    id: 'sawblade',
+    name: 'Drift Ripper',
+    role: 'aoe',
+    aimType: 'movement',
+    tagline: 'Launches piercing spinning buzzsaws ahead in the direction you move.',
+    color: '#06b6d4',
+    accentBg: 'rgba(6, 182, 212, 0.16)',
+    icon: 'sawblade',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Drift Blades',
+        desc: 'Launches a heavy spinning buzzsaw ahead in your movement direction that shreds all enemies it passes through.',
+      },
+      2: {
+        title: 'Twin Turbines',
+        desc: 'Fires 2 serrated sawblades in a v-spread that rip through monster ranks.',
+      },
+      3: {
+        title: 'Serrated Laceration',
+        desc: 'Pierced enemies bleed for 45% bonus damage over 3s.',
+      },
+      4: {
+        title: 'Triple Ripper',
+        desc: 'Launches 3 heavy sawblades with +35% projectile velocity.',
+      },
+      5: {
+        title: 'Apex Maelstrom',
+        desc: '★ MAX EVOLUTION: 5 high-speed turbine saws that shred enemy bullets and tear through monster swarms!',
+        isEvolution: true,
+      },
+    },
+  },
+  pyrojet: {
+    id: 'pyrojet',
+    name: 'Blaze Surge',
+    role: 'single',
+    aimType: 'movement',
+    tagline: 'Blasts surging high-pressure dragonfire lances along your movement vector.',
+    color: '#f97316',
+    accentBg: 'rgba(249, 115, 22, 0.16)',
+    icon: 'pyrojet',
+    maxLevel: 5,
+    perks: {
+      1: {
+        title: 'Dragonfire Lance',
+        desc: 'Blasts a searing beam of dragonfire in your movement direction, incinerating the first enemies in your path.',
+      },
+      2: {
+        title: 'Thermal Scorch',
+        desc: 'Leaves a flaming scorch path on the ground beneath the lance dealing lingering fire damage.',
+      },
+      3: {
+        title: 'Twin Surge',
+        desc: 'Blasts dual parallel thermal lances with +30% pierce depth and damage.',
+      },
+      4: {
+        title: 'Combustion Burst',
+        desc: 'Burning enemies struck by the lance detonate in a fiery explosion dealing 60 AoE damage.',
+      },
+      5: {
+        title: 'Infernal Overdrive',
+        desc: '★ MAX EVOLUTION: Blasts 4 blazing meteor-lances in your wake that melt armor and obliterate elite bosses!',
+        isEvolution: true,
+      },
+    },
+  },
 };
 
 export interface WeaponSynergyDef {
@@ -743,6 +818,10 @@ export function getActiveSynergies(abilities: Record<AbilityId, number>): Weapon
   return WEAPON_SYNERGIES.filter(
     (syn) => (abilities[syn.pair[0]] || 0) >= 2 && (abilities[syn.pair[1]] || 0) >= 2
   );
+}
+
+export function getMoveWeaponDashMult(difficulty: BrawlDifficulty): number {
+  return difficulty === 'easy' || difficulty === 'medium' ? 3 : 2;
 }
 
 export type TradeoffUpgradeId =
@@ -1045,7 +1124,9 @@ interface ProjectileEntity {
     | 'icicle'
     | 'chrono_needle'
     | 'decoy_dart'
-    | 'harpoon_spear';
+    | 'harpoon_spear'
+    | 'sawblade'
+    | 'pyrojet_lance';
   pierce?: number;
   ricochet?: number;
   screenBounce?: number;
@@ -1320,6 +1401,8 @@ class BrawlAudioEngine {
       | 'chrono'
       | 'decoy'
       | 'prism'
+      | 'sawblade'
+      | 'pyrojet'
       | 'rune'
       | 'hazard'
       | 'chest'
@@ -1383,6 +1466,11 @@ class BrawlAudioEngine {
       tone(380, 720, 0.16, 0, 'triangle', 0.045);
     } else if (kind === 'prism') {
       tone(1040, 880, 0.12, 0, 'sine', 0.045);
+    } else if (kind === 'sawblade') {
+      tone(340, 680, 0.12, 0, 'sawtooth', 0.045);
+    } else if (kind === 'pyrojet') {
+      tone(220, 110, 0.18, 0, 'sawtooth', 0.055);
+      tone(440, 220, 0.12, 0.04, 'triangle', 0.04);
     } else if (kind === 'rune') {
       tone(523.25, 783.99, 0.16, 0, 'triangle', 0.06);
       tone(1046.5, 1318.5, 0.28, 0.08, 'sine', 0.07);
@@ -1536,6 +1624,8 @@ export function MonsterBrawlArena({
       'harpoon',
       'chrono',
       'prism',
+      'sawblade',
+      'pyrojet',
     ],
     []
   );
@@ -1555,6 +1645,8 @@ export function MonsterBrawlArena({
       'harpoon',
       'chrono',
       'prism',
+      'sawblade',
+      'pyrojet',
     ] as AbilityId[];
     return list
       .sort(() => Math.random() - 0.5)
@@ -1577,6 +1669,8 @@ export function MonsterBrawlArena({
     chrono: 0,
     decoy: 0,
     prism: 0,
+    sawblade: 0,
+    pyrojet: 0,
   });
   const [activeTradeoffs, setActiveTradeoffs] = useState<TradeoffUpgradeId[]>([]);
   const [activeWildcards, setActiveWildcards] = useState<WildcardUpgradeId[]>([]);
@@ -1623,7 +1717,7 @@ export function MonsterBrawlArena({
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [answerFeedback, setAnswerFeedback] = useState<BrawlAnswerFeedback | null>(null);
   const [reviveCorrectCount, setReviveCorrectCount] = useState(0);
-  const [reviveTargetCount, setReviveTargetCount] = useState(7);
+  const [reviveTargetCount, setReviveTargetCount] = useState(5);
   const [canReviveRun, setCanReviveRun] = useState(false);
   const questionCursorRef = useRef(0);
   const questionsAnsweredRef = useRef(0);
@@ -1748,6 +1842,8 @@ export function MonsterBrawlArena({
       chrono: 0,
       decoy: 0,
       prism: 0,
+      sawblade: 0,
+      pyrojet: 0,
     } as Record<AbilityId, number>,
     cooldowns: {
       slash: 0,
@@ -1762,12 +1858,15 @@ export function MonsterBrawlArena({
       chrono: 0,
       decoy: 0,
       prism: 0,
+      sawblade: 0,
+      pyrojet: 0,
       dronesPulse: 0,
       droneRocketPulse: 1.4,
       orbitPulse: 3.5,
       magnetPulse: 14,
       aegisTimer: 0,
     },
+    dashStrikeBuffTimer: 0,
     aegisReady: false,
     orbitAngle: 0,
     adrenalineTimer: 0,
@@ -2480,6 +2579,8 @@ export function MonsterBrawlArena({
       chrono: 0,
       decoy: 0,
       prism: 0,
+      sawblade: 0,
+      pyrojet: 0,
     };
     sim.cooldowns = {
       slash: 0,
@@ -2494,6 +2595,8 @@ export function MonsterBrawlArena({
       chrono: 0,
       decoy: 0,
       prism: 0,
+      sawblade: 0,
+      pyrojet: 0,
       dronesPulse: 0,
       droneRocketPulse: 1.4,
       orbitPulse: 3.5,
@@ -2600,6 +2703,7 @@ export function MonsterBrawlArena({
     sim.particles = [];
     sim.afterImages = [];
     sim.pendingUpgrades = 0;
+    sim.dashStrikeBuffTimer = 0;
     questionCursorRef.current = 0;
     questionsAnsweredRef.current = 0;
     lastChoiceOrderRef.current.clear();
@@ -2620,6 +2724,8 @@ export function MonsterBrawlArena({
       chrono: 0,
       decoy: 0,
       prism: 0,
+      sawblade: 0,
+      pyrojet: 0,
     });
     setActiveTradeoffs([]);
     setActiveWildcards([]);
@@ -2680,8 +2786,8 @@ export function MonsterBrawlArena({
       dy = pointerRef.current.joyDy;
     }
     if (dx === 0 && dy === 0) {
-      dx = Math.cos(sim.hero.aimAngle);
-      dy = Math.sin(sim.hero.aimAngle);
+      dx = Math.cos(sim.hero.moveAngle);
+      dy = Math.sin(sim.hero.moveAngle);
     }
     const len = Math.hypot(dx, dy) || 1;
     sim.hero.moveAngle = Math.atan2(dy, dx);
@@ -2689,8 +2795,22 @@ export function MonsterBrawlArena({
     sim.hero.dashVy = (dy / len) * 720;
     sim.hero.dashTimer = 0.18;
     const comboCdMult = sim.comboCount >= 25 ? 0.75 : 1;
-    sim.hero.dashCooldown = 1.55 * comboCdMult;
-    sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 0.28);
+    sim.hero.dashCooldown = DASH_COOLDOWN_SEC * comboCdMult;
+    sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 0.34);
+
+    const hasMoveWeapon =
+      sim.abilities.slash > 0 ||
+      sim.abilities.hammer > 0 ||
+      sim.abilities.sawblade > 0 ||
+      sim.abilities.pyrojet > 0 ||
+      sim.chaosWeapon === 'slash' ||
+      sim.chaosWeapon === 'hammer' ||
+      sim.chaosWeapon === 'sawblade' ||
+      sim.chaosWeapon === 'pyrojet';
+    if (hasMoveWeapon) {
+      sim.dashStrikeBuffTimer = 0.55;
+    }
+
     sim.dashHitUids = [];
     sim.dashTrailTimer = 0;
     audioRef.current?.play('dash', mutedRef.current);
@@ -5585,6 +5705,7 @@ export function MonsterBrawlArena({
             if (
               !isDefeated &&
               !localShielded &&
+              hero.dashTimer <= 0 &&
               hero.invulnTimer <= 0 &&
               Math.hypot(hero.x - hz.x, hero.y - hz.y) <= hz.radius + hero.radius * 0.6
             ) {
@@ -7387,7 +7508,7 @@ export function MonsterBrawlArena({
           kills: sim.hero.kills,
           wave: sim.wave,
           waveTimeLeft: Math.ceil(sim.waveTimer),
-          dashCooldownRatio: Math.min(1, sim.hero.dashCooldown / 1.55),
+          dashCooldownRatio: Math.min(1, sim.hero.dashCooldown / DASH_COOLDOWN_SEC),
           bossName: finalBoss
             ? 'OVERLORD TITAN'
             : bosses.length > 0
@@ -9117,7 +9238,7 @@ export function MonsterBrawlArena({
             <Shield className="h-4 w-4" aria-hidden="true" />
             <span>
               {hud.dashCooldownRatio > 0
-                ? `Dash ${(hud.dashCooldownRatio * 1.55).toFixed(1)}s`
+                ? `Dash ${(hud.dashCooldownRatio * DASH_COOLDOWN_SEC).toFixed(1)}s`
                 : 'Dash [Space]'}
             </span>
           </button>

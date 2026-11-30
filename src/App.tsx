@@ -20,6 +20,7 @@ import { NotesStudioView } from './components/NotesStudioView';
 import { PlannerView } from './components/PlannerView';
 import { ProfileVaultView, VaultSection } from './components/ProfileVaultView';
 import { ProgressView } from './components/ProgressView';
+import { QuizLaunchRequest, QuizView } from './components/QuizView';
 import { ShareItemModal, ShareTargetConfig } from './components/ShareItemModal';
 import { Sidebar } from './components/Sidebar';
 import { SubjectsView } from './components/SubjectsView';
@@ -244,8 +245,9 @@ export default function App() {
       return false;
     }
   });
+  const [pendingQuizLaunch, setPendingQuizLaunch] = useState<QuizLaunchRequest | null>(null);
   useEffect(() => {
-    if (activeTab === 'quiz') setQuizMounted(true);
+    if (activeTab === 'quiz' || activeTab === 'mcq') setQuizMounted(true);
   }, [activeTab]);
   const [plannerSubTab, setPlannerSubTab] = useState<PlannerSubTab>('todo');
   const [vaultSection, setVaultSection] = useState<VaultSection>('account');
@@ -2394,6 +2396,18 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'mcq' && (
+            <QuizView
+              workspace={workspace}
+              onUpdateWorkspace={updateWorkspace}
+              onLaunchToLiveQuiz={(launch) => {
+                setPendingQuizLaunch(launch);
+                setActiveTab('quiz');
+              }}
+              onNavigate={(tab) => handleNavigate(tab)}
+            />
+          )}
+
           {activeTab === 'calendar' && (
             <CalendarView
               workspace={workspace}
@@ -2568,6 +2582,8 @@ export default function App() {
                   onRequestDecks={() => {
                     // Workspace decks are live-reactive
                   }}
+                  launchRequest={pendingQuizLaunch}
+                  onConsumeLaunchRequest={() => setPendingQuizLaunch(null)}
                 />
               </ErrorBoundary>
             </div>
