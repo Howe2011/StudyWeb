@@ -42,6 +42,7 @@ export interface CloudQuizCard {
   position: number;
   options?: string[];
   choices?: string[];
+  cardId?: string;
 }
 
 export interface CloudQuizDeck extends QuizDeckSummary {
@@ -336,7 +337,7 @@ export async function createCloudRoom(params: {
   questionFormat?: QuizQuestionFormat;
   brawlDifficulty?: BrawlDifficulty;
   nickname: string;
-  cards: Array<{ question: string; answer: string; section: string; options?: string[] }>;
+  cards: Array<{ question: string; answer: string; section: string; options?: string[]; cardId?: string }>;
 }): Promise<{
   code: string;
   playerId: string;
@@ -372,6 +373,7 @@ export async function createCloudRoom(params: {
       section: c.section.trim() || 'General',
       position: idx,
       ...(Array.isArray(c.options) && c.options.length >= 2 ? { options: c.options } : {}),
+      ...(c.cardId ? { cardId: c.cardId } : {}),
     }))
   );
 
@@ -871,6 +873,7 @@ export async function hostStartCloudQuestion(params: {
                 question: lastCard.question,
                 section: lastCard.section,
                 officialAnswer: lastCard.answer,
+                ...(lastCard.cardId ? { cardId: lastCard.cardId } : {}),
               }),
             }
           : {}),
@@ -905,6 +908,7 @@ export async function hostStartCloudQuestion(params: {
         question: card.question,
         section: card.section,
         ...(card.choices ? { choices: card.choices } : {}),
+        ...(card.cardId ? { cardId: card.cardId } : {}),
       }),
       updatedAt: serverTimestamp(),
     });
@@ -1021,6 +1025,7 @@ export async function hostRevealCloudRound(params: {
               question: card.question,
               section: card.section,
               officialAnswer: card.answer,
+              ...(card.cardId ? { cardId: card.cardId } : {}),
             }),
           }
         : {}),

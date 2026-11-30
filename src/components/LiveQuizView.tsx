@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,12 +16,15 @@ import {
   Layers,
   ListChecks,
   LogOut,
+  Merge,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   SkipForward,
   Sparkles,
+  Star,
   Swords,
   Trash2,
   Trophy,
@@ -28,6 +32,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -35,7 +40,6 @@ import { getByokConfig, useByokConfig } from '../lib/byokStore';
 import {
   CloudPlayerDoc,
   CloudQuizCard,
-  CloudQuizDeck,
   createCloudRoom,
   deleteCloudDeck,
   gradeBrawlAnswerLocalOrCloud,
@@ -49,10 +53,12 @@ import {
   leaveCloudRoom,
   loadCloudDecks,
   saveCloudDeck,
+  shuffleCards,
   submitCloudAnswer,
   submitCloudBrawlProgress,
   subscribeCloudRoom,
 } from '../lib/liveQuizCloud';
+import { applyFlashcardReview } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
 import {
@@ -92,8 +98,7 @@ interface LiveQuizViewProps {
   onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
 }
 
-type QuizSubTab = 'decks' | 'host' | 'join';
-type HostQuestionSource = 'current' | 'saved';
+type QuizSubTab = 'flashcards' | 'multiple-choice' | 'join';
 type FlashcardFilterMode = 'all' | 'due' | 'flagged' | 'weak';
 
 interface SnapshotSectionGroup {
@@ -172,25 +177,22 @@ export function LiveQuizView({
   onUpdateWorkspace,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
-  const [subTab, setSubTab] = useState<QuizSubTab>('host');
+  const [subTab, setSubTab] = useState<QuizSubTab>('flashcards');
   const [decks, setDecks] = useState<QuizDeckSummary[]>([]);
   const [loadingDecks, setLoadingDecks] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
-  // Import CSV form state
+  // Import / Builder MCQ form state
   const [importTitle, setImportTitle] = useState('');
   const [csvText, setCsvText] = useState('');
   const [savingDeck, setSavingDeck] = useState(false);
   const [confirmDeleteDeckId, setConfirmDeleteDeckId] = useState<string | null>(null);
-  const [showCurrentImporter, setShowCurrentImporter] = useState(false);
-  const [importDeckTitle, setImportDeckTitle] = useState('');
-  const [importSecIds, setImportSecIds] = useState<string[]>([]);
-  const [showFormatGuide, setShowFormatGuide] = useState(true);
+  const [showFormatGuide, setShowFormatGuide] = useState(false);
   const csvFileRef = useRef<HTMLInputElement | null>(null);
 
-  // Host setup state
-  const [hostSource, setHostSource] = useState<HostQuestionSource>('current');
+  // Flashcards & Multiple Choice host setup state
+  const [mcqSource, setMcqSource] = useState<'flashcards' | 'custom'>('custom');
   const [gameMode, setGameMode] = useState<QuizGameMode>('classic');
   const [questionFormat, setQuestionFormat] = useState<QuizQuestionFormat>('mcq');
   const [brawlDifficulty, setBrawlDifficulty] = useState<BrawlDifficulty>('easy');
@@ -199,12 +201,63 @@ export function LiveQuizView({
   const [selectedCurrentSecIds, setSelectedCurrentSecIds] = useState<string[]>([]);
   const [flashcardFilter, setFlashcardFilter] = useState<FlashcardFilterMode>('all');
   const [currentQuizTitle, setCurrentQuizTitle] = useState('');
-  const [saveCurrentToDb, setSaveCurrentToDb] = useState(false);
   const [timerSeconds, setTimerSeconds] = useState<15 | 20 | 30>(20);
   const [hostNickname, setHostNickname] = useState<string>(defaultNickname || 'Host');
   const [expandedQuizFolders, setExpandedQuizFolders] = useState<Set<string>>(() => new Set());
-  const hostSourceInitializedRef = useRef(false);
+  const [collapsedQuizSubjects, setCollapsedQuizSubjects] = useState<Set<string>>(() => new Set());
   const seenSecIdsRef = useRef<Set<string>>(new Set());
+
+  // Flashcard workspace management state
+  const [renamingSecId, setRenamingSecId] = useState<string | null>(null);
+  const [renameSecDraft, setRenameSecDraft] = useState('');
+  const [editingSecId, setEditingSecId] = useState<string | null>(null);
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [editCardQ, setEditCardQ] = useState('');
+  const [editCardA, setEditCardA] = useState('');
+  const [newCardQ, setNewCardQ] = useState('');
+  const [newCardA, setNewCardA] = useState('');
+  const [showFlashcardMergeBar, setShowFlashcardMergeBar] = useState(false);
+  const [mergeFlashcardTargetName, setMergeFlashcardTargetName] = useState('');
+  const [confirmBulkDeleteFlashcards, setConfirmBulkDeleteFlashcards] = useState(false);
+
+  // Multiple Choice set management state
+  const [selectedMcqDeckIds, setSelectedMcqDeckIds] = useState<string[]>([]);
+  const [showMcqCreator, setShowMcqCreator] = useState(false);
+  const [mcqCreatorTab, setMcqCreatorTab] = useState<'builder' | 'paste'>('builder');
+  const [builderTitle, setBuilderTitle] = useState('');
+  const [builderSection, setBuilderSection] = useState('General');
+  const [builderQ, setBuilderQ] = useState('');
+  const [builderOpts, setBuilderOpts] = useState<[string, string, string, string]>(['', '', '', '']);
+  const [builderCorrectIdx, setBuilderCorrectIdx] = useState<number>(0);
+  const [builderCards, setBuilderCards] = useState<
+    Array<{
+      id: string;
+      question: string;
+      answer: string;
+      section: string;
+      options: [string, string, string, string];
+    }>
+  >([]);
+  const [renamingMcqDeckId, setRenamingMcqDeckId] = useState<string | null>(null);
+  const [renameMcqTitleDraft, setRenameMcqTitleDraft] = useState('');
+  const [editingMcqDeckId, setEditingMcqDeckId] = useState<string | null>(null);
+  const [editingMcqTitle, setEditingMcqTitle] = useState('');
+  const [editingMcqCards, setEditingMcqCards] = useState<
+    Array<{
+      id: string;
+      question: string;
+      answer: string;
+      section: string;
+      options: [string, string, string, string];
+    }>
+  >([]);
+  const [loadingEditMcq, setLoadingEditMcq] = useState(false);
+  const [savingMcqEdit, setSavingMcqEdit] = useState(false);
+  const [showMcqMergeBar, setShowMcqMergeBar] = useState(false);
+  const [mergeMcqTitle, setMergeMcqTitle] = useState('');
+  const [mergeMcqDeleteOriginals, setMergeMcqDeleteOriginals] = useState(false);
+  const [mergingMcq, setMergingMcq] = useState(false);
+  const [confirmBulkDeleteMcq, setConfirmBulkDeleteMcq] = useState(false);
 
   // Join setup state
   const [joinCode, setJoinCode] = useState('');
@@ -266,17 +319,14 @@ export function LiveQuizView({
   const applyFetchedDecks = useCallback(
     (list: QuizDeckSummary[]) => {
       setDecks(list);
-      if (list.length > 0 && (!selectedDeckId || !list.some((d) => d.id === selectedDeckId))) {
+      const validIds = new Set(list.map((d) => d.id));
+      setSelectedMcqDeckIds((prev) => prev.filter((id) => validIds.has(id)));
+      if (list.length > 0 && (!selectedDeckId || !validIds.has(selectedDeckId))) {
         setSelectedDeckId(list[0].id);
-        setSelectedSections([]);
+        setSelectedSections(list[0].sections.map((s) => s.name));
       }
-      if (!hostSourceInitializedRef.current) {
-        hostSourceInitializedRef.current = true;
-        if (deckSnapshot.cards.length > 0) {
-          setHostSource('current');
-        } else if (list.length > 0) {
-          setHostSource('saved');
-        }
+      if (list.length === 0 && deckSnapshot.cards.length > 0) {
+        setShowMcqCreator(true);
       }
     },
     [selectedDeckId, deckSnapshot.cards.length]
@@ -646,6 +696,22 @@ export function LiveQuizView({
     };
   }, []);
 
+  const handleRecordCorrectAnswerCard = useCallback(
+    (cardId?: string, questionText?: string) => {
+      if (!onUpdateWorkspace || (!cardId && !questionText)) return;
+      onUpdateWorkspace((prev: WorkspaceData) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc: StudyFlashcard) => {
+          const matches =
+            (cardId && fc.id === cardId) ||
+            (!cardId && fc.q.trim().toLowerCase() === questionText?.trim().toLowerCase());
+          return matches ? applyFlashcardReview(fc, 3) : fc;
+        }),
+      }));
+    },
+    [onUpdateWorkspace]
+  );
+
   // Clear answer input when advancing to a new round + trigger audio cue on reveal/finish
   useEffect(() => {
     if (!room) {
@@ -667,12 +733,15 @@ export function LiveQuizView({
         const me = room.players.find((p) => p.id === playerId);
         if (me?.lastSubmission) {
           playQuizTone(me.lastSubmission.correct ? 'correct' : 'wrong', muted);
+          if (me.lastSubmission.correct && room.currentQuestion) {
+            handleRecordCorrectAnswerCard(room.currentQuestion.cardId, room.currentQuestion.question);
+          }
         }
       } else if (room.status === 'finished') {
         playQuizTone('finish', muted);
       }
     }
-  }, [room, playerId, muted]);
+  }, [room, playerId, muted, handleRecordCorrectAnswerCard]);
 
   // Clock-skew resilient countdown timer anchored per round
   useEffect(() => {
@@ -996,13 +1065,24 @@ export function LiveQuizView({
     });
   }, []);
 
+  const toggleQuizSubject = useCallback((subjId: string) => {
+    setCollapsedQuizSubjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(subjId)) next.delete(subjId);
+      else next.add(subjId);
+      return next;
+    });
+  }, []);
+
   // Start unselected and only prune section IDs that no longer exist in snapshot
   useEffect(() => {
     allSnapshotSecIds.forEach((id) => seenSecIdsRef.current.add(id));
     const validSet = new Set(allSnapshotSecIds);
     setSelectedCurrentSecIds((prev) => prev.filter((id) => validSet.has(id)));
-    setImportSecIds((prev) => prev.filter((id) => validSet.has(id)));
-  }, [allSnapshotSecIds]);
+    if (editingSecId && !validSet.has(editingSecId)) {
+      setEditingSecId(null);
+    }
+  }, [allSnapshotSecIds, editingSecId]);
 
   const snapshotFilterCounts = useMemo(() => {
     let due = 0;
@@ -1029,7 +1109,8 @@ export function LiveQuizView({
   const selectedCurrentCards = useMemo(() => {
     const secSet = new Set(selectedCurrentSecIds);
     return validSnapshotCards.filter((c) => {
-      const secId = c.secId || `${c.subjId || 'general_subj'}__${c.topicId || 'topic'}__${c.secName || 'General'}`;
+      const secId =
+        c.secId || `${c.subjId || 'general_subj'}__${c.topicId || 'topic'}__${c.secName || 'General'}`;
       return secSet.has(secId) && cardMatchesFilter(c);
     });
   }, [validSnapshotCards, selectedCurrentSecIds, cardMatchesFilter]);
@@ -1046,13 +1127,20 @@ export function LiveQuizView({
     return 'StudyWeb Flashcards';
   }, [currentQuizTitle, selectedCurrentSecIds, snapshotSubjectGroups]);
 
-  const selectedImportCards = useMemo(() => {
-    const secSet = new Set(importSecIds);
-    return validSnapshotCards.filter((c) => {
-      const secId = c.secId || `${c.subjId || 'general_subj'}__${c.topicId || 'topic'}__${c.secName || 'General'}`;
-      return secSet.has(secId);
+  const allSectionLookup = useMemo(() => {
+    const map = new Map<string, SnapshotSectionGroup>();
+    snapshotSubjectGroups.forEach((subj) => {
+      subj.sections.forEach((sec) => {
+        map.set(sec.secId, sec);
+      });
     });
-  }, [validSnapshotCards, importSecIds]);
+    return map;
+  }, [snapshotSubjectGroups]);
+
+  const editingSectionObj = useMemo(
+    () => (editingSecId ? allSectionLookup.get(editingSecId) || null : null),
+    [editingSecId, allSectionLookup]
+  );
 
   const buildQuizCardsFromFlashcards = useCallback((cards: DeckFlashcard[]) => {
     // Disambiguate section labels if the same section name exists under multiple subjects/topics
@@ -1077,28 +1165,191 @@ export function LiveQuizView({
       };
     });
     // Always shuffle cards when starting
-    return mapped.sort(() => Math.random() - 0.5);
+    return shuffleCards(mapped);
   }, []);
 
-  const handleRecordCorrectAnswerCard = useCallback((cardId?: string, questionText?: string) => {
-    if (!onUpdateWorkspace || (!cardId && !questionText)) return;
-    onUpdateWorkspace((prev: WorkspaceData) => ({
-      ...prev,
-      flashcards: prev.flashcards.map((fc: StudyFlashcard) => {
-        const matches = (cardId && fc.id === cardId) || (!cardId && fc.q.trim().toLowerCase() === questionText?.trim().toLowerCase());
-        if (matches) {
-          const nextBox = Math.min(5, (fc.box || 1) + 1) as 1 | 2 | 3 | 4 | 5;
-          return {
-            ...fc,
-            box: nextBox,
-            dueAt: Date.now() + (nextBox >= 4 ? 16 * 86400000 : 4 * 86400000),
-            lastReviewedAt: Date.now(),
-          };
-        }
-        return fc;
-      }),
-    }));
-  }, [onUpdateWorkspace]);
+  // ---- Workspace Flashcard Management (Rename, Edit/Add/Delete Cards, Merge, Mass Delete) ----
+  const handleRenameFlashcardSection = useCallback(
+    (sec: SnapshotSectionGroup, nextNameRaw: string) => {
+      const nextName = nextNameRaw.trim();
+      if (!nextName || !onUpdateWorkspace) {
+        setRenamingSecId(null);
+        return;
+      }
+      if (nextName === sec.secName) {
+        setRenamingSecId(null);
+        return;
+      }
+      const cardIds = new Set(sec.cards.map((c) => c.id));
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc) =>
+          cardIds.has(fc.id) ? { ...fc, sectionName: nextName } : fc
+        ),
+        deckGroups: (prev.deckGroups || []).map((g) => {
+          if (g.subjectId !== sec.subjId) return g;
+          if (!g.sectionNames.includes(sec.secName)) return g;
+          const updatedNames = Array.from(
+            new Set(g.sectionNames.map((n) => (n === sec.secName ? nextName : n)))
+          );
+          return { ...g, sectionNames: updatedNames };
+        }),
+      }));
+      const nextSecId = `${sec.subjId}__${sec.topicId || 'deck'}__${nextName}`;
+      setSelectedCurrentSecIds((prev) => prev.map((id) => (id === sec.secId ? nextSecId : id)));
+      if (editingSecId === sec.secId) setEditingSecId(nextSecId);
+      setRenamingSecId(null);
+      setInfoMsg(`Renamed flashcard deck "${sec.secName}" to "${nextName}".`);
+    },
+    [onUpdateWorkspace, editingSecId]
+  );
+
+  const handleUpdateFlashcardItem = useCallback(
+    (cardId: string, qRaw: string, aRaw: string) => {
+      const q = qRaw.trim();
+      const a = aRaw.trim();
+      if (!q || !a || !onUpdateWorkspace) return;
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc) => (fc.id === cardId ? { ...fc, q, a } : fc)),
+      }));
+      setEditingCardId(null);
+    },
+    [onUpdateWorkspace]
+  );
+
+  const handleToggleFlashcardFlag = useCallback(
+    (cardId: string) => {
+      if (!onUpdateWorkspace) return;
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc) =>
+          fc.id === cardId ? { ...fc, flagged: !fc.flagged } : fc
+        ),
+      }));
+    },
+    [onUpdateWorkspace]
+  );
+
+  const handleDeleteFlashcardItem = useCallback(
+    (cardId: string) => {
+      if (!onUpdateWorkspace) return;
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.filter((fc) => fc.id !== cardId),
+      }));
+      if (editingCardId === cardId) setEditingCardId(null);
+    },
+    [onUpdateWorkspace, editingCardId]
+  );
+
+  const handleAddFlashcardToSection = useCallback(
+    (sec: SnapshotSectionGroup, qRaw: string, aRaw: string) => {
+      const q = qRaw.trim();
+      const a = aRaw.trim();
+      if (!q || !a || !onUpdateWorkspace) return;
+      const newCard: StudyFlashcard = {
+        id: `fc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        subjectId: sec.subjId,
+        ...(sec.topicId ? { topicId: sec.topicId } : {}),
+        sectionName: sec.secName,
+        q,
+        a,
+        box: 1,
+        dueAt: Date.now(),
+        flagged: false,
+        createdAt: new Date().toISOString(),
+      };
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: [...prev.flashcards, newCard],
+      }));
+      setNewCardQ('');
+      setNewCardA('');
+    },
+    [onUpdateWorkspace]
+  );
+
+  const handleMergeFlashcardSections = useCallback(
+    (secIds: string[], targetNameRaw: string) => {
+      if (!onUpdateWorkspace || secIds.length < 2) return;
+      const sections = secIds
+        .map((id) => allSectionLookup.get(id))
+        .filter((s): s is SnapshotSectionGroup => Boolean(s));
+      if (sections.length < 2) return;
+      const targetAnchor = sections[0];
+      const targetName = targetNameRaw.trim() || `${targetAnchor.secName} (Merged)`;
+      const cardIdsToMerge = new Set(sections.flatMap((s) => s.cards.map((c) => c.id)));
+      const oldNamesBySubj = new Map<string, Set<string>>();
+      sections.forEach((s) => {
+        const set = oldNamesBySubj.get(s.subjId) || new Set<string>();
+        set.add(s.secName);
+        oldNamesBySubj.set(s.subjId, set);
+      });
+
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc) =>
+          cardIdsToMerge.has(fc.id)
+            ? {
+                ...fc,
+                subjectId: targetAnchor.subjId,
+                ...(targetAnchor.topicId ? { topicId: targetAnchor.topicId } : { topicId: undefined }),
+                sectionName: targetName,
+              }
+            : fc
+        ),
+        deckGroups: (prev.deckGroups || []).map((g) => {
+          const oldSet = oldNamesBySubj.get(g.subjectId);
+          if (!oldSet) return g;
+          const hadAnchor = g.subjectId === targetAnchor.subjId && g.sectionNames.includes(targetAnchor.secName);
+          const filtered = g.sectionNames.filter((n) => !oldSet.has(n));
+          if (hadAnchor && !filtered.includes(targetName)) {
+            filtered.push(targetName);
+          }
+          return { ...g, sectionNames: filtered };
+        }),
+      }));
+
+      const mergedSecId = `${targetAnchor.subjId}__${targetAnchor.topicId || 'deck'}__${targetName}`;
+      setSelectedCurrentSecIds([mergedSecId]);
+      setShowFlashcardMergeBar(false);
+      setMergeFlashcardTargetName('');
+      setEditingSecId(null);
+      setInfoMsg(`Merged ${sections.length} flashcard decks (${cardIdsToMerge.size} cards) into "${targetName}".`);
+    },
+    [onUpdateWorkspace, allSectionLookup]
+  );
+
+  const handleBulkDeleteFlashcardSections = useCallback(
+    (secIds: string[]) => {
+      if (!onUpdateWorkspace || secIds.length === 0) return;
+      const sections = secIds
+        .map((id) => allSectionLookup.get(id))
+        .filter((s): s is SnapshotSectionGroup => Boolean(s));
+      if (!sections.length) return;
+      const cardIdsToDelete = new Set(sections.flatMap((s) => s.cards.map((c) => c.id)));
+      onUpdateWorkspace((prev) => {
+        const remainingCards = prev.flashcards.filter((fc) => !cardIdsToDelete.has(fc.id));
+        const remainingSecKeys = new Set(
+          remainingCards.map((c) => `${c.subjectId}::${(c.sectionName || 'Core Deck').trim()}`)
+        );
+        return {
+          ...prev,
+          flashcards: remainingCards,
+          deckGroups: (prev.deckGroups || []).map((g) => ({
+            ...g,
+            sectionNames: g.sectionNames.filter((n) => remainingSecKeys.has(`${g.subjectId}::${n}`)),
+          })),
+        };
+      });
+      setSelectedCurrentSecIds([]);
+      setConfirmBulkDeleteFlashcards(false);
+      if (editingSecId && secIds.includes(editingSecId)) setEditingSecId(null);
+      setInfoMsg(`Deleted ${sections.length} flashcard deck${sections.length === 1 ? '' : 's'}.`);
+    },
+    [onUpdateWorkspace, allSectionLookup, editingSecId]
+  );
 
   const selectedDeck = useMemo(
     () => decks.find((d) => d.id === selectedDeckId) || null,
@@ -1107,11 +1358,18 @@ export function LiveQuizView({
 
   const selectedSectionCardCount = useMemo(() => {
     if (!selectedDeck) return 0;
+    if (selectedSections.length === 0) return selectedDeck.cardCount;
     const set = new Set(selectedSections);
     return selectedDeck.sections
       .filter((s) => set.has(s.name))
       .reduce((sum, s) => sum + s.count, 0);
   }, [selectedDeck, selectedSections]);
+
+  const selectedMcqCombinedCardCount = useMemo(() => {
+    if (selectedMcqDeckIds.length === 0) return selectedSectionCardCount;
+    const idSet = new Set(selectedMcqDeckIds);
+    return decks.filter((d) => idSet.has(d.id)).reduce((sum, d) => sum + d.cardCount, 0);
+  }, [selectedMcqDeckIds, decks, selectedSectionCardCount]);
 
   const handleCsvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1157,13 +1415,46 @@ export function LiveQuizView({
     return await saveCloudDeck(title, cards);
   };
 
+  const loadDeckCards = async (deckId: string): Promise<CloudQuizCard[]> => {
+    if (backendMode === 'server') {
+      try {
+        const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as { deck?: { cards?: CloudQuizCard[] } };
+          if (data.deck && Array.isArray(data.deck.cards)) {
+            return data.deck.cards;
+          }
+        }
+      } catch {
+        // fallback to cloud
+      }
+    }
+    const cloudList = await loadCloudDecks();
+    const found = cloudList.find((d) => d.id === deckId);
+    return found?.cards || [];
+  };
+
+  const deleteDeckSilently = async (id: string) => {
+    if (backendMode === 'server') {
+      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (!res.ok) throw new Error('Delete failed.');
+        return;
+      }
+      setBackendMode('cloud');
+    }
+    await deleteCloudDeck(id);
+  };
+
   const handleSaveDeck = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
     const title = importTitle.trim();
     if (!title) {
-      setErrorMsg('Enter a Deck Title before saving.');
+      setErrorMsg('Enter a Set Title before saving.');
       return;
     }
     if (!csvPreviewCards.length) {
@@ -1182,48 +1473,97 @@ export function LiveQuizView({
       await fetchDecks();
       setSelectedDeckId(deck.id);
       setSelectedSections(deck.sections.map((s) => s.name));
-      setHostSource('saved');
+      setSelectedMcqDeckIds([]);
+      setMcqSource('custom');
+      setShowMcqCreator(false);
       setImportTitle('');
       setCsvText('');
       setInfoMsg(
-        `Saved "${deck.title}" permanently (${deck.cardCount} cards across ${deck.sections.length} section${
+        `Saved "${deck.title}" (${deck.cardCount} questions across ${deck.sections.length} section${
           deck.sections.length === 1 ? '' : 's'
-        }${parsedImport.mcqCount > 0 ? `, including ${parsedImport.mcqCount} MCQ cards` : ''}). Ready to host!`
+        }). Ready to play!`
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save deck.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save set.');
     } finally {
       setSavingDeck(false);
     }
   };
 
-  const handleImportWorkspaceFlashcards = async (cardsToImport?: DeckFlashcard[], customTitle?: string) => {
-    const sourceCards = cardsToImport ?? validSnapshotCards;
-    if (!sourceCards.length) {
-      setErrorMsg('Select at least one StudyWeb flashcard section to import.');
+  const handleAddBuilderQuestion = () => {
+    const q = builderQ.trim();
+    const cleanedOpts = builderOpts.map((o) => o.trim()) as [string, string, string, string];
+    if (!q) {
+      setErrorMsg('Enter the question prompt first.');
+      return;
+    }
+    if (cleanedOpts.some((o) => !o)) {
+      setErrorMsg('Fill in all 4 options (A, B, C, D).');
+      return;
+    }
+    setErrorMsg(null);
+    setBuilderCards((prev) => [
+      ...prev,
+      {
+        id: `bq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        question: q,
+        answer: cleanedOpts[builderCorrectIdx] || cleanedOpts[0],
+        section: builderSection.trim() || 'General',
+        options: cleanedOpts,
+      },
+    ]);
+    setBuilderQ('');
+    setBuilderOpts(['', '', '', '']);
+    setBuilderCorrectIdx(0);
+  };
+
+  const handleSaveBuilderSet = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+    const title = builderTitle.trim();
+    if (!title) {
+      setErrorMsg('Enter a Set Name before saving.');
+      return;
+    }
+    let cardsToSave = [...builderCards];
+    if (builderQ.trim() && builderOpts.every((o) => o.trim())) {
+      const cleanedOpts = builderOpts.map((o) => o.trim()) as [string, string, string, string];
+      cardsToSave.push({
+        id: `bq_${Date.now().toString(36)}`,
+        question: builderQ.trim(),
+        answer: cleanedOpts[builderCorrectIdx] || cleanedOpts[0],
+        section: builderSection.trim() || 'General',
+        options: cleanedOpts,
+      });
+    }
+    if (!cardsToSave.length) {
+      setErrorMsg('Add at least 1 multiple-choice question before saving.');
       return;
     }
     setSavingDeck(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
     try {
-      const uniqueSubjects = Array.from(new Set(sourceCards.map((c) => c.subjName).filter(Boolean)));
-      const subjectLabel = uniqueSubjects.slice(0, 2).join(' & ') || 'My Flashcards';
-      const title = (customTitle || '').trim() || `StudyWeb · ${subjectLabel}`;
       const deck = await persistQuizDeck(title, {
-        cards: buildQuizCardsFromFlashcards(sourceCards),
+        cards: cardsToSave.map((c) => ({
+          question: c.question,
+          answer: c.answer,
+          section: c.section,
+          options: c.options,
+        })),
       });
       await fetchDecks();
       setSelectedDeckId(deck.id);
-      setSelectedSections([]);
-      setHostSource('saved');
-      setShowCurrentImporter(false);
-      setImportDeckTitle('');
-      setInfoMsg(
-        `Saved ${deck.cardCount} StudyWeb flashcards into "${deck.title}".`
-      );
+      setSelectedSections(deck.sections.map((s) => s.name));
+      setSelectedMcqDeckIds([]);
+      setMcqSource('custom');
+      setShowMcqCreator(false);
+      setBuilderTitle('');
+      setBuilderQ('');
+      setBuilderOpts(['', '', '', '']);
+      setBuilderCards([]);
+      setInfoMsg(`Saved Multiple Choice set "${deck.title}" (${deck.cardCount} questions).`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to import StudyWeb cards.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save Multiple Choice set.');
     } finally {
       setSavingDeck(false);
     }
@@ -1231,31 +1571,186 @@ export function LiveQuizView({
 
   const handleDeleteDeck = async (id: string) => {
     try {
-      if (backendMode === 'server') {
-        const res = await fetch(`/api/quiz/decks/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          if (!res.ok) throw new Error('Delete failed.');
-        } else {
-          setBackendMode('cloud');
-          await deleteCloudDeck(id);
-        }
-      } else {
-        await deleteCloudDeck(id);
-      }
+      await deleteDeckSilently(id);
       setConfirmDeleteDeckId(null);
+      if (editingMcqDeckId === id) setEditingMcqDeckId(null);
+      setSelectedMcqDeckIds((prev) => prev.filter((x) => x !== id));
       await fetchDecks();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not delete deck.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete set.');
     }
   };
 
-  const handleSelectDeckForHost = (deck: QuizDeckSummary) => {
-    setHostSource('saved');
-    setSelectedDeckId(deck.id);
-    setSelectedSections([]);
-    setSubTab('host');
+  const handleRenameMcqDeck = async (deck: QuizDeckSummary, newTitleRaw: string) => {
+    const newTitle = newTitleRaw.trim();
+    if (!newTitle || newTitle === deck.title) {
+      setRenamingMcqDeckId(null);
+      return;
+    }
     setErrorMsg(null);
+    try {
+      const cards = await loadDeckCards(deck.id);
+      const created = await persistQuizDeck(newTitle, {
+        cards: cards.map((c) => ({
+          question: c.question,
+          answer: c.answer,
+          section: c.section,
+          ...(c.options?.length ? { options: c.options } : {}),
+        })),
+      });
+      await deleteDeckSilently(deck.id);
+      await fetchDecks();
+      if (selectedDeckId === deck.id) {
+        setSelectedDeckId(created.id);
+        setSelectedSections(created.sections.map((s) => s.name));
+      }
+      setSelectedMcqDeckIds((prev) => prev.map((x) => (x === deck.id ? created.id : x)));
+      setRenamingMcqDeckId(null);
+      setInfoMsg(`Renamed "${deck.title}" to "${created.title}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to rename set.');
+    }
+  };
+
+  const handleOpenEditMcqDeck = async (deck: QuizDeckSummary) => {
+    setErrorMsg(null);
+    setLoadingEditMcq(true);
+    setEditingMcqDeckId(deck.id);
+    setEditingMcqTitle(deck.title);
+    try {
+      const cards = await loadDeckCards(deck.id);
+      setEditingMcqCards(
+        cards.map((c, idx) => {
+          const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
+          while (opts.length < 4) opts.push('');
+          return {
+            id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
+            question: c.question,
+            answer: c.answer,
+            section: c.section || 'General',
+            options: [opts[0] || '', opts[1] || '', opts[2] || '', opts[3] || ''],
+          };
+        })
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not load questions for editing.');
+      setEditingMcqDeckId(null);
+    } finally {
+      setLoadingEditMcq(false);
+    }
+  };
+
+  const handleSaveEditedMcqDeck = async () => {
+    if (!editingMcqDeckId) return;
+    const title = editingMcqTitle.trim();
+    if (!title) {
+      setErrorMsg('Enter a set name before saving.');
+      return;
+    }
+    const validCards = editingMcqCards
+      .map((c) => {
+        const cleanOpts = c.options.map((o) => o.trim()).filter(Boolean);
+        const answer = c.answer.trim() || cleanOpts[0] || '';
+        return {
+          question: c.question.trim(),
+          answer,
+          section: c.section.trim() || 'General',
+          ...(cleanOpts.length >= 2 ? { options: cleanOpts } : {}),
+        };
+      })
+      .filter((c) => c.question && c.answer);
+
+    if (!validCards.length) {
+      setErrorMsg('Add at least one valid question with an answer.');
+      return;
+    }
+
+    setSavingMcqEdit(true);
+    setErrorMsg(null);
+    try {
+      const oldId = editingMcqDeckId;
+      const created = await persistQuizDeck(title, { cards: validCards });
+      await deleteDeckSilently(oldId);
+      await fetchDecks();
+      setSelectedDeckId(created.id);
+      setSelectedSections(created.sections.map((s) => s.name));
+      setSelectedMcqDeckIds((prev) => prev.map((x) => (x === oldId ? created.id : x)));
+      setEditingMcqDeckId(null);
+      setInfoMsg(`Saved updates to "${created.title}" (${created.cardCount} questions).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save changes.');
+    } finally {
+      setSavingMcqEdit(false);
+    }
+  };
+
+  const handleMergeMcqDecks = async () => {
+    if (selectedMcqDeckIds.length < 2) return;
+    const targetTitle =
+      mergeMcqTitle.trim() ||
+      decks
+        .filter((d) => selectedMcqDeckIds.includes(d.id))
+        .slice(0, 2)
+        .map((d) => d.title)
+        .join(' + ') + (selectedMcqDeckIds.length > 2 ? ` +${selectedMcqDeckIds.length - 2}` : '');
+
+    setMergingMcq(true);
+    setErrorMsg(null);
+    try {
+      const combined: Array<{ question: string; answer: string; section: string; options?: string[] }> = [];
+      for (const id of selectedMcqDeckIds) {
+        const cards = await loadDeckCards(id);
+        cards.forEach((c) => {
+          combined.push({
+            question: c.question,
+            answer: c.answer,
+            section: c.section || 'General',
+            ...(c.options?.length ? { options: c.options } : {}),
+          });
+        });
+      }
+      if (!combined.length) {
+        setErrorMsg('Selected sets have no questions to merge.');
+        return;
+      }
+      const created = await persistQuizDeck(targetTitle, { cards: combined });
+      if (mergeMcqDeleteOriginals) {
+        for (const id of selectedMcqDeckIds) {
+          await deleteDeckSilently(id);
+        }
+      }
+      await fetchDecks();
+      setSelectedDeckId(created.id);
+      setSelectedSections(created.sections.map((s) => s.name));
+      setSelectedMcqDeckIds([]);
+      setShowMcqMergeBar(false);
+      setMergeMcqTitle('');
+      setInfoMsg(`Merged into "${created.title}" (${created.cardCount} questions).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to merge MCQ sets.');
+    } finally {
+      setMergingMcq(false);
+    }
+  };
+
+  const handleBulkDeleteMcqDecks = async () => {
+    if (!selectedMcqDeckIds.length) return;
+    setErrorMsg(null);
+    try {
+      for (const id of selectedMcqDeckIds) {
+        await deleteDeckSilently(id);
+      }
+      const count = selectedMcqDeckIds.length;
+      setSelectedMcqDeckIds([]);
+      setConfirmBulkDeleteMcq(false);
+      if (editingMcqDeckId && selectedMcqDeckIds.includes(editingMcqDeckId)) {
+        setEditingMcqDeckId(null);
+      }
+      await fetchDecks();
+      setInfoMsg(`Deleted ${count} Multiple Choice set${count === 1 ? '' : 's'}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete selected sets.');
+    }
   };
 
   const handleCreateRoom = async (e: FormEvent) => {
@@ -1266,36 +1761,81 @@ export function LiveQuizView({
       return;
     }
 
+    const useFlashcardsSource = subTab === 'flashcards' || mcqSource === 'flashcards';
+    const effectiveFormat: QuizQuestionFormat =
+      subTab === 'multiple-choice' ? 'mcq' : questionFormat;
+
     let deckIdToUse = selectedDeck?.id || '';
     let deckTitleToUse = selectedDeck?.title || '';
     let sectionsToUse = selectedSections;
-    let inlineCards: Array<{ question: string; answer: string; section: string }> | null = null;
+    let inlineCards: Array<{
+      question: string;
+      answer: string;
+      section: string;
+      options?: string[];
+      cardId?: string;
+    }> | null = null;
 
-    if (hostSource === 'current') {
+    if (useFlashcardsSource) {
       if (!selectedCurrentCards.length) {
-        setErrorMsg('Select at least one flashcard section with matching cards to play.');
+        setErrorMsg('Select at least one flashcard deck with matching cards to play.');
         return;
       }
       inlineCards = buildQuizCardsFromFlashcards(selectedCurrentCards);
       deckTitleToUse = derivedCurrentQuizTitle;
       deckIdToUse = `live_${Date.now().toString(36)}`;
       sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
-
-      if (saveCurrentToDb) {
-        try {
-          await persistQuizDeck(deckTitleToUse, { cards: inlineCards });
-          void fetchDecks();
-        } catch {
-          // Non-fatal: still launch live quiz with inline cards
+    } else if (selectedMcqDeckIds.length >= 2) {
+      try {
+        const chosenDecks = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+        const allCards: Array<{
+          question: string;
+          answer: string;
+          section: string;
+          options?: string[];
+        }> = [];
+        for (const d of chosenDecks) {
+          const dCards = await loadDeckCards(d.id);
+          dCards.forEach((c) => {
+            allCards.push({
+              question: c.question,
+              answer: c.answer,
+              section: c.section || d.title,
+              ...(c.options?.length ? { options: c.options } : {}),
+            });
+          });
         }
-      }
-    } else {
-      if (!selectedDeck) {
-        setErrorMsg('Create or pick a saved deck first, or switch to My Current Flashcards.');
+        if (!allCards.length) {
+          setErrorMsg('No questions found in the selected Multiple Choice sets.');
+          return;
+        }
+        inlineCards = shuffleCards(allCards);
+        deckTitleToUse = chosenDecks.map((d) => d.title).slice(0, 2).join(' + ') + (chosenDecks.length > 2 ? ` +${chosenDecks.length - 2}` : '');
+        deckIdToUse = `mcq_${Date.now().toString(36)}`;
+        sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not load selected MCQ sets.');
         return;
       }
-      if (!selectedSections.length) {
-        setErrorMsg('Select at least one Section to include in the quiz.');
+    } else {
+      const targetDeck =
+        selectedMcqDeckIds.length === 1
+          ? decks.find((d) => d.id === selectedMcqDeckIds[0]) || selectedDeck
+          : selectedDeck;
+      if (!targetDeck) {
+        setErrorMsg('Create or pick a Multiple Choice set first, or switch to StudyWeb Flashcards.');
+        return;
+      }
+      deckIdToUse = targetDeck.id;
+      deckTitleToUse = targetDeck.title;
+      sectionsToUse =
+        selectedMcqDeckIds.length === 1
+          ? targetDeck.sections.map((s) => s.name)
+          : selectedSections.length > 0
+            ? selectedSections
+            : targetDeck.sections.map((s) => s.name);
+      if (!sectionsToUse.length && targetDeck.cardCount === 0) {
+        setErrorMsg('The selected Multiple Choice set has no questions.');
         return;
       }
     }
@@ -1313,7 +1853,7 @@ export function LiveQuizView({
                   inlineCards,
                   timerSeconds,
                   gameMode,
-                  questionFormat,
+                  questionFormat: effectiveFormat,
                   brawlDifficulty,
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
@@ -1324,7 +1864,7 @@ export function LiveQuizView({
                   selectedSections: sectionsToUse,
                   timerSeconds,
                   gameMode,
-                  questionFormat,
+                  questionFormat: effectiveFormat,
                   brawlDifficulty,
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
@@ -1333,7 +1873,6 @@ export function LiveQuizView({
         );
         return;
       } catch {
-        // Fallback transparently to Cloud Mode if WebSocket server isn't running
         setBackendMode('cloud');
       }
     }
@@ -1344,22 +1883,24 @@ export function LiveQuizView({
         answer: string;
         section: string;
         options?: string[];
-      }> = inlineCards || [];
-      if (!inlineCards && selectedDeck) {
-        const cloudDecks = await loadCloudDecks();
-        const found = cloudDecks.find((d) => d.id === selectedDeck.id) as CloudQuizDeck | undefined;
+        cardId?: string;
+      }> = inlineCards ? shuffleCards(inlineCards) : [];
+      if (!inlineCards && deckIdToUse) {
+        const loaded = await loadDeckCards(deckIdToUse);
         const secSet = new Set(sectionsToUse);
-        cardsForCloud = (found?.cards || [])
-          .filter((c) => secSet.size === 0 || secSet.has(c.section))
-          .map((c) => ({
-            question: c.question,
-            answer: c.answer,
-            section: c.section,
-            ...(c.options?.length ? { options: c.options } : {}),
-          }));
+        cardsForCloud = shuffleCards(
+          loaded
+            .filter((c) => secSet.size === 0 || secSet.has(c.section))
+            .map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              section: c.section,
+              ...(c.options?.length ? { options: c.options } : {}),
+            }))
+        );
       }
       if (!cardsForCloud.length) {
-        setErrorMsg('No flashcards found in the selected deck/sections.');
+        setErrorMsg('No questions found in the selected set/sections.');
         return;
       }
       const created = await createCloudRoom({
@@ -1368,7 +1909,7 @@ export function LiveQuizView({
         selectedSections: sectionsToUse,
         timerSeconds,
         gameMode,
-        questionFormat,
+        questionFormat: effectiveFormat,
         brawlDifficulty,
         nickname: hostNickname.trim(),
         cards: cardsForCloud,
@@ -2413,7 +2954,921 @@ export function LiveQuizView({
   }
 
   // ============================================================================
-  // PRE-GAME VIEW: Decks & CSV Import | Host Game | Join Game
+  // SHARED PRE-GAME RENDER HELPERS (Game Mode Settings & Flashcards Manager)
+  // ============================================================================
+  const renderGameModeSettings = (allowTypedFormat: boolean) => (
+    <div className="grid gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4 lg:grid-cols-12">
+      <div className={`space-y-2 ${allowTypedFormat ? 'lg:col-span-7' : 'lg:col-span-12'}`}>
+        <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+          Game Mode
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            aria-pressed={gameMode === 'classic'}
+            onClick={() => setGameMode('classic')}
+            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+              gameMode === 'classic'
+                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] shadow-sm'
+                : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+            }`}
+          >
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--bg)] text-[var(--e3)]">
+              <Gamepad2 className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-display text-sm font-bold text-[var(--ink)]">
+                  Classic Live Quiz
+                </span>
+                {gameMode === 'classic' && (
+                  <span className="text-[11px] font-bold text-[var(--e3)]">Selected</span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs leading-snug text-[var(--mute)]">
+                Round-by-round speed &amp; streak leaderboard with instant grading.
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={gameMode === 'monster-brawl'}
+            onClick={() => setGameMode('monster-brawl')}
+            className={`relative flex cursor-pointer items-start gap-3 overflow-hidden rounded-xl border p-3.5 text-left transition-all ${
+              gameMode === 'monster-brawl'
+                ? 'border-emerald-500 bg-slate-950 text-slate-100 shadow-sm'
+                : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+            }`}
+          >
+            <img
+              src={ARENA_MAP_URL}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                gameMode === 'monster-brawl' ? 'opacity-25' : 'opacity-10'
+              }`}
+            />
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-emerald-400/35 bg-slate-900">
+              <img
+                src={MONSTER_ARCHETYPES.slime.imageUrl}
+                alt="Emerald Slime monster preview"
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+            </div>
+            <div className="relative min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`font-display flex items-center gap-1.5 text-sm font-bold ${
+                    gameMode === 'monster-brawl' ? 'text-white' : 'text-[var(--ink)]'
+                  }`}
+                >
+                  <Swords className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                  <span>Monster Brawl</span>
+                </span>
+                <div className="flex h-6 w-6 shrink-0 overflow-hidden rounded-md border border-amber-400/35 bg-slate-900">
+                  <img
+                    src={MONSTER_ARCHETYPES.drake.imageUrl}
+                    alt="Magma Drake monster preview"
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+              </div>
+              <p
+                className={`mt-0.5 text-xs leading-snug ${
+                  gameMode === 'monster-brawl' ? 'text-slate-300' : 'text-[var(--mute)]'
+                }`}
+              >
+                2D survival arena with waves, bosses, XP upgrades &amp; quiz power-ups.
+              </p>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      {allowTypedFormat && (
+        <div className="space-y-2 lg:col-span-5">
+          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+            Question Format
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
+            <button
+              type="button"
+              aria-pressed={questionFormat === 'mcq'}
+              onClick={() => setQuestionFormat('mcq')}
+              className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                questionFormat === 'mcq'
+                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
+                  : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
+                  <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                  <span>Multiple Choice (4 Options)</span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                  Auto-converts flashcards into 4-choice A/B/C/D options.
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={questionFormat === 'typed'}
+              onClick={() => setQuestionFormat('typed')}
+              className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                questionFormat === 'typed'
+                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
+                  : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                  <span>Typed Recall (AI Graded)</span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                  Players type free-text answers checked by Smart + Gemini grading.
+                </div>
+              </div>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {gameMode === 'monster-brawl' && (
+        <div className="space-y-2 border-t border-[var(--line)] pt-3 lg:col-span-12">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+              Monster Brawl Difficulty (Co-op Scaled by Players)
+            </span>
+            <span className="text-[11px] text-[var(--mute)]">
+              More players = stronger monsters &amp; larger waves
+            </span>
+          </div>
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {BRAWL_DIFFICULTY_ORDER.map((diffId) => {
+              const prof = BRAWL_DIFFICULTIES[diffId];
+              const active = brawlDifficulty === diffId;
+              return (
+                <button
+                  key={diffId}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setBrawlDifficulty(diffId)}
+                  className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-all ${
+                    active
+                      ? 'border-[var(--ink)] bg-[var(--card)] shadow-sm'
+                      : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
+                  }`}
+                  style={
+                    active
+                      ? {
+                          borderColor: prof.badgeColor,
+                          boxShadow: `0 0 0 1px ${prof.badgeColor}40`,
+                        }
+                      : undefined
+                  }
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="font-display text-sm font-extrabold"
+                        style={{ color: prof.badgeColor }}
+                      >
+                        {prof.label}
+                      </span>
+                      <span className="font-mono-num text-[10px] font-bold uppercase text-[var(--mute)]">
+                        {prof.shortTag}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
+                      {prof.description}
+                    </p>
+                  </div>
+                  <div className="font-mono-num mt-2 text-[10px] font-semibold text-[var(--ink)]">
+                    {prof.hpMult}x HP · {prof.damageMult}x DMG · Boss q{prof.bossWaveInterval}W
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const renderFlashcardsPickerAndManager = () => {
+    const canEditWorkspace = Boolean(onUpdateWorkspace);
+    const selectUnknownDecks = () => {
+      const unknownSecIds = snapshotSubjectGroups
+        .flatMap((g) => g.sections)
+        .filter((s) => s.cards.some((c) => c.due || c.box <= 2 || c.flagged))
+        .map((s) => s.secId);
+      setSelectedCurrentSecIds(unknownSecIds);
+      setFlashcardFilter('weak');
+    };
+
+    return (
+      <div className="space-y-3">
+        {/* Filter chips + Expand/Collapse + Mass Select */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `All cards (${snapshotFilterCounts.all})` },
+                { id: 'due', label: `Due (${snapshotFilterCounts.due})` },
+                { id: 'flagged', label: `Flagged (${snapshotFilterCounts.flagged})` },
+                { id: 'weak', label: `Don't Know / Box 1–2 (${snapshotFilterCounts.weak})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setFlashcardFilter(opt.id)}
+                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  flashcardFilter === opt.id
+                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
+                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+            {snapshotFilterCounts.weak > 0 && (
+              <button
+                type="button"
+                onClick={selectUnknownDecks}
+                className="cursor-pointer rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+              >
+                Pull Unknown Cards
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
+            <span className="font-mono-num text-[var(--mute)]">
+              <strong className="text-[var(--ink)]">{selectedCurrentCards.length}</strong> Qs selected
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setCollapsedQuizSubjects(new Set());
+                setExpandedQuizFolders(new Set(allQuizFolderKeys));
+              }}
+              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
+            >
+              Expand all
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCollapsedQuizSubjects(new Set(snapshotSubjectGroups.map((s) => s.subjId)));
+                setExpandedQuizFolders(new Set());
+              }}
+              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
+            >
+              Collapse all
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedCurrentSecIds(allSnapshotSecIds)}
+              className="cursor-pointer text-[var(--e3)] hover:underline"
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCurrentSecIds([]);
+                setShowFlashcardMergeBar(false);
+                setConfirmBulkDeleteFlashcards(false);
+              }}
+              className="cursor-pointer text-[var(--mute)] hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        {/* Mass-Select Bulk Management Toolbar */}
+        {canEditWorkspace && selectedCurrentSecIds.length > 0 && (
+          <div className="rounded-xl border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_7%,var(--bg))] p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--ink)]">
+                Mass Selection: <strong>{selectedCurrentSecIds.length}</strong> deck
+                {selectedCurrentSecIds.length === 1 ? '' : 's'} ({selectedCurrentCards.length}{' '}
+                matching cards)
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedCurrentSecIds.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const firstSec = allSectionLookup.get(selectedCurrentSecIds[0]);
+                      setMergeFlashcardTargetName(firstSec ? `${firstSec.secName} (Merged)` : 'Merged Deck');
+                      setShowFlashcardMergeBar((v) => !v);
+                      setConfirmBulkDeleteFlashcards(false);
+                    }}
+                    className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                  >
+                    <Merge className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>Merge Selected ({selectedCurrentSecIds.length})</span>
+                  </button>
+                )}
+
+                {!confirmBulkDeleteFlashcards ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmBulkDeleteFlashcards(true);
+                      setShowFlashcardMergeBar(false);
+                    }}
+                    className="sd-btn px-2.5 py-1 text-xs text-[var(--bad)] whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Delete Selected</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleBulkDeleteFlashcardSections(selectedCurrentSecIds)}
+                      className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-2.5 py-1 text-xs font-bold text-white whitespace-nowrap"
+                    >
+                      Confirm Delete ({selectedCurrentSecIds.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBulkDeleteFlashcards(false)}
+                      className="sd-btn px-2 py-1 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {showFlashcardMergeBar && selectedCurrentSecIds.length >= 2 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-2.5">
+                <input
+                  type="text"
+                  value={mergeFlashcardTargetName}
+                  onChange={(e) => setMergeFlashcardTargetName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleMergeFlashcardSections(selectedCurrentSecIds, mergeFlashcardTargetName);
+                    }
+                  }}
+                  placeholder="New merged deck name"
+                  className="sd-input max-w-xs py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleMergeFlashcardSections(selectedCurrentSecIds, mergeFlashcardTargetName)
+                  }
+                  className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Confirm Merge</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowFlashcardMergeBar(false)}
+                  className="sd-btn px-2.5 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Subject -> Collapsible Folder -> Section Cards */}
+        <div className="space-y-3">
+          {snapshotSubjectGroups.map((subj) => {
+            const subjSecIds = subj.sections.map((s) => s.secId);
+            const allSubjSelected =
+              subjSecIds.length > 0 && subjSecIds.every((id) => selectedCurrentSecIds.includes(id));
+            const isSubjCollapsed = collapsedQuizSubjects.has(subj.subjId);
+            const subjFolders = deckGroupsBySubject.get(subj.subjId) || [];
+            const folderedNames = new Set(subjFolders.flatMap((f) => f.sectionNames));
+            const unfolderedSections = subj.sections.filter((s) => !folderedNames.has(s.secName));
+
+            const renderHostSecCard = (sec: SnapshotSectionGroup) => {
+              const checked = selectedCurrentSecIds.includes(sec.secId);
+              const matchingCount = sec.cards.filter(cardMatchesFilter).length;
+              const isRenaming = renamingSecId === sec.secId;
+              const isEditing = editingSecId === sec.secId;
+
+              return (
+                <div
+                  key={sec.secId}
+                  className={`flex flex-col justify-between gap-2 rounded-xl border p-3 text-xs transition-colors ${
+                    isEditing
+                      ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_9%,var(--card))]'
+                      : checked
+                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
+                      : 'border-[var(--line)] bg-[var(--card)]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        className="mt-0.5"
+                        onChange={() =>
+                          setSelectedCurrentSecIds((prev) =>
+                            checked ? prev.filter((id) => id !== sec.secId) : [...prev, sec.secId]
+                          )
+                        }
+                      />
+                      <span className="min-w-0 flex-1">
+                        {isRenaming ? (
+                          <div
+                            className="flex items-center gap-1"
+                            onClick={(e) => e.preventDefault()}
+                          >
+                            <input
+                              type="text"
+                              autoFocus
+                              value={renameSecDraft}
+                              onChange={(e) => setRenameSecDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleRenameFlashcardSection(sec, renameSecDraft);
+                                } else if (e.key === 'Escape') {
+                                  setRenamingSecId(null);
+                                }
+                              }}
+                              className="sd-input py-1 text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleRenameFlashcardSection(sec, renameSecDraft)}
+                              className="sd-btn-pri p-1"
+                              title="Save name"
+                            >
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingSecId(null)}
+                              className="sd-btn p-1"
+                              title="Cancel"
+                            >
+                              <X className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="block truncate font-semibold text-[var(--ink)]">
+                              {sec.secName}
+                            </span>
+                            {sec.topicName && sec.topicName !== sec.secName && (
+                              <span className="block truncate text-[11px] text-[var(--mute)]">
+                                {sec.topicName}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </span>
+                    </label>
+
+                    <span
+                      className={`font-mono-num shrink-0 ${
+                        matchingCount === 0 ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
+                      }`}
+                    >
+                      {matchingCount}
+                      {flashcardFilter !== 'all' ? `/${sec.cards.length}` : ''}
+                    </span>
+                  </div>
+
+                  {canEditWorkspace && !isRenaming && (
+                    <div className="flex items-center justify-end gap-1.5 border-t border-[var(--line)]/60 pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingSecId(sec.secId);
+                          setRenameSecDraft(sec.secName);
+                        }}
+                        className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-semibold text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+                        title="Rename deck"
+                      >
+                        Rename
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSecId(isEditing ? null : sec.secId);
+                          setEditingCardId(null);
+                          setNewCardQ('');
+                          setNewCardA('');
+                        }}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                          isEditing
+                            ? 'bg-[var(--e2)] text-white'
+                            : 'text-[var(--e3)] hover:bg-[var(--bg)]'
+                        }`}
+                      >
+                        {isEditing ? 'Close Editor' : 'Edit Cards'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <div
+                key={subj.subjId}
+                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => toggleQuizSubject(subj.subjId)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                  >
+                    {isSubjCollapsed ? (
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                    )}
+                    <span className="font-display truncate text-sm font-bold text-[var(--ink)]">
+                      {subj.subjName}
+                    </span>
+                    <span className="font-mono-num shrink-0 text-xs text-[var(--mute)]">
+                      ({subj.sections.length} deck{subj.sections.length === 1 ? '' : 's'} ·{' '}
+                      {subj.totalCards} cards)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCurrentSecIds((prev) =>
+                        allSubjSelected
+                          ? prev.filter((id) => !subjSecIds.includes(id))
+                          : Array.from(new Set([...prev, ...subjSecIds]))
+                      )
+                    }
+                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                  >
+                    {allSubjSelected ? 'Uncheck subject' : 'Select subject'}
+                  </button>
+                </div>
+
+                {!isSubjCollapsed && (
+                  <div className="mt-2.5 space-y-2">
+                    {subjFolders.map((folder) => {
+                      const folderSections = subj.sections.filter((s) =>
+                        folder.sectionNames.includes(s.secName)
+                      );
+                      if (folderSections.length === 0) return null;
+                      const folderSecIds = folderSections.map((s) => s.secId);
+                      const selectedCount = folderSecIds.filter((id) =>
+                        selectedCurrentSecIds.includes(id)
+                      ).length;
+                      const allFolderSelected =
+                        folderSecIds.length > 0 && selectedCount === folderSecIds.length;
+                      const totalMatching = folderSections.reduce(
+                        (sum, s) => sum + s.cards.filter(cardMatchesFilter).length,
+                        0
+                      );
+                      const totalInFolder = folderSections.reduce(
+                        (sum, s) => sum + s.cards.length,
+                        0
+                      );
+                      const folderKey = `folder:${folder.id}`;
+                      const isOpen = expandedQuizFolders.has(folderKey);
+
+                      return (
+                        <div
+                          key={folder.id}
+                          className="rounded-xl border border-[var(--line)] bg-[var(--card)]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() => toggleQuizFolder(folderKey)}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                            >
+                              {isOpen ? (
+                                <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                              )}
+                              {isOpen ? (
+                                <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                              ) : (
+                                <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                              )}
+                              <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                {folder.name}
+                              </span>
+                              <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
+                                {folderSections.length} deck{folderSections.length === 1 ? '' : 's'}{' '}
+                                · {totalMatching}
+                                {flashcardFilter !== 'all' ? `/${totalInFolder}` : ''} cards
+                              </span>
+                            </button>
+
+                            <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
+                              <input
+                                type="checkbox"
+                                checked={allFolderSelected}
+                                onChange={() =>
+                                  setSelectedCurrentSecIds((prev) =>
+                                    allFolderSelected
+                                      ? prev.filter((id) => !folderSecIds.includes(id))
+                                      : Array.from(new Set([...prev, ...folderSecIds]))
+                                  )
+                                }
+                              />
+                              <span>
+                                {allFolderSelected
+                                  ? 'Folder Selected'
+                                  : selectedCount > 0
+                                    ? `${selectedCount}/${folderSecIds.length} Decks`
+                                    : 'Select Folder'}
+                              </span>
+                            </label>
+                          </div>
+
+                          {isOpen && (
+                            <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                              {folderSections.map(renderHostSecCard)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {unfolderedSections.length > 0 &&
+                      (subjFolders.length > 0 ? (
+                        (() => {
+                          const otherKey = `other:${subj.subjId}`;
+                          const isOpen = expandedQuizFolders.has(otherKey);
+                          const otherIds = unfolderedSections.map((s) => s.secId);
+                          const selectedCount = otherIds.filter((id) =>
+                            selectedCurrentSecIds.includes(id)
+                          ).length;
+                          const allOtherSelected =
+                            otherIds.length > 0 && selectedCount === otherIds.length;
+                          const totalMatching = unfolderedSections.reduce(
+                            (sum, s) => sum + s.cards.filter(cardMatchesFilter).length,
+                            0
+                          );
+                          const totalInOther = unfolderedSections.reduce(
+                            (sum, s) => sum + s.cards.length,
+                            0
+                          );
+
+                          return (
+                            <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--card)]">
+                              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleQuizFolder(otherKey)}
+                                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                >
+                                  {isOpen ? (
+                                    <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                  ) : (
+                                    <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                  )}
+                                  <Layers className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                  <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                    Other Decks
+                                  </span>
+                                  <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
+                                    {unfolderedSections.length} deck
+                                    {unfolderedSections.length === 1 ? '' : 's'} · {totalMatching}
+                                    {flashcardFilter !== 'all' ? `/${totalInOther}` : ''} cards
+                                  </span>
+                                </button>
+
+                                <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
+                                  <input
+                                    type="checkbox"
+                                    checked={allOtherSelected}
+                                    onChange={() =>
+                                      setSelectedCurrentSecIds((prev) =>
+                                        allOtherSelected
+                                          ? prev.filter((id) => !otherIds.includes(id))
+                                          : Array.from(new Set([...prev, ...otherIds]))
+                                      )
+                                    }
+                                  />
+                                  <span>
+                                    {allOtherSelected
+                                      ? 'All Selected'
+                                      : selectedCount > 0
+                                        ? `${selectedCount}/${otherIds.length} Decks`
+                                        : 'Select All'}
+                                  </span>
+                                </label>
+                              </div>
+
+                              {isOpen && (
+                                <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                  {unfolderedSections.map(renderHostSecCard)}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                          {unfolderedSections.map(renderHostSecCard)}
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Inline Flashcard Section Card Editor */}
+        {canEditWorkspace && editingSectionObj && (
+          <div className="rounded-2xl border border-[var(--e2)]/50 bg-[var(--bg)] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--e2)]">
+                  Editing Flashcards · {editingSectionObj.subjName}
+                </div>
+                <h3 className="font-display text-base font-bold text-[var(--ink)]">
+                  {editingSectionObj.secName} ({editingSectionObj.cards.length} cards)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingSecId(null);
+                  setEditingCardId(null);
+                }}
+                className="sd-btn px-2.5 py-1 text-xs"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Done Editing</span>
+              </button>
+            </div>
+
+            {/* Add New Card */}
+            <div className="grid gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 sm:grid-cols-12">
+              <input
+                type="text"
+                value={newCardQ}
+                onChange={(e) => setNewCardQ(e.target.value)}
+                placeholder="New question / front…"
+                className="sd-input py-1.5 text-xs sm:col-span-5"
+              />
+              <input
+                type="text"
+                value={newCardA}
+                onChange={(e) => setNewCardA(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddFlashcardToSection(editingSectionObj, newCardQ, newCardA);
+                  }
+                }}
+                placeholder="New answer / back…"
+                className="sd-input py-1.5 text-xs sm:col-span-5"
+              />
+              <button
+                type="button"
+                disabled={!newCardQ.trim() || !newCardA.trim()}
+                onClick={() => handleAddFlashcardToSection(editingSectionObj, newCardQ, newCardA)}
+                className="sd-btn-pri py-1.5 text-xs sm:col-span-2 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add Card</span>
+              </button>
+            </div>
+
+            {/* Cards List */}
+            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+              {editingSectionObj.cards.map((fc, idx) => {
+                const isEditingRow = editingCardId === fc.id;
+                return (
+                  <div
+                    key={fc.id}
+                    className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-2.5 text-xs"
+                  >
+                    {isEditingRow ? (
+                      <div className="grid gap-2 sm:grid-cols-12">
+                        <input
+                          type="text"
+                          value={editCardQ}
+                          onChange={(e) => setEditCardQ(e.target.value)}
+                          className="sd-input py-1 text-xs sm:col-span-5"
+                          placeholder="Question"
+                        />
+                        <input
+                          type="text"
+                          value={editCardA}
+                          onChange={(e) => setEditCardA(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleUpdateFlashcardItem(fc.id, editCardQ, editCardA);
+                            }
+                          }}
+                          className="sd-input py-1 text-xs sm:col-span-5"
+                          placeholder="Answer"
+                        />
+                        <div className="flex items-center gap-1 sm:col-span-2">
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateFlashcardItem(fc.id, editCardQ, editCardA)}
+                            className="sd-btn-pri flex-1 py-1 text-xs"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCardId(null)}
+                            className="sd-btn px-2 py-1 text-xs"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-semibold text-[var(--ink)]">
+                            <span className="font-mono-num mr-1.5 text-[var(--mute)]">
+                              {idx + 1}.
+                            </span>
+                            {fc.q}
+                          </div>
+                          <div className="text-[var(--ok)]">→ {fc.a}</div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="font-mono-num rounded bg-[var(--bg)] px-1.5 py-0.5 text-[10px] text-[var(--mute)]">
+                            Box {fc.box}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFlashcardFlag(fc.id)}
+                            title={fc.flagged ? 'Unflag card' : 'Flag card'}
+                            className={`sd-btn p-1 ${
+                              fc.flagged ? 'text-amber-500' : 'text-[var(--mute)]'
+                            }`}
+                          >
+                            <Star
+                              className={`h-3.5 w-3.5 ${fc.flagged ? 'fill-current' : ''}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCardId(fc.id);
+                              setEditCardQ(fc.q);
+                              setEditCardA(fc.a);
+                            }}
+                            className="sd-btn p-1 text-[var(--ink)]"
+                            title="Edit card"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteFlashcardItem(fc.id)}
+                            className="sd-btn p-1 text-[var(--bad)]"
+                            title="Delete card"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // ============================================================================
+  // PRE-GAME VIEW: Flashcards | Multiple Choice | Join Code
   // ============================================================================
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
@@ -2424,7 +3879,7 @@ export function LiveQuizView({
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--e3)]">
               <Gamepad2 className="h-4 w-4" aria-hidden="true" />
               <span>
-                Multiplayer Flashcard Arena ·{' '}
+                Multiplayer Study Arena ·{' '}
                 {byokConfig
                   ? `Marking with Your ${
                       byokConfig.provider === 'gemini'
@@ -2440,20 +3895,31 @@ export function LiveQuizView({
               Live Quiz
             </h1>
             <p className="mt-1 max-w-2xl text-sm text-[var(--mute)]">
-              Play directly from your current StudyWeb flashcards or import CSV decks into the
-              built-in database, launch a 4-letter lobby alongside friends, and score speed + streak
-              points with instant semantic grading.
+              Play directly from your StudyWeb Flashcards or build &amp; manage Multiple Choice sets,
+              launch a 4-letter lobby alongside friends, and boost card mastery automatically when you
+              answer right.
             </p>
           </div>
 
-          <div className="sd-seg shrink-0">
+          <div className="sd-seg shrink-0 flex flex-wrap gap-1">
             <button
               type="button"
-              aria-pressed={subTab === 'host'}
-              onClick={() => setSubTab('host')}
+              aria-pressed={subTab === 'flashcards'}
+              onClick={() => setSubTab('flashcards')}
               className="sd-seg-btn"
             >
-              Host Game
+              Flashcards
+            </button>
+            <button
+              type="button"
+              aria-pressed={subTab === 'multiple-choice'}
+              onClick={() => {
+                setSubTab('multiple-choice');
+                setQuestionFormat('mcq');
+              }}
+              className="sd-seg-btn"
+            >
+              Multiple Choice
             </button>
             <button
               type="button"
@@ -2463,23 +3929,23 @@ export function LiveQuizView({
             >
               Join Code
             </button>
-            <button
-              type="button"
-              aria-pressed={subTab === 'decks'}
-              onClick={() => setSubTab('decks')}
-              className="sd-seg-btn"
-            >
-              Decks &amp; CSV ({decks.length})
-            </button>
           </div>
         </div>
 
         {errorMsg && (
           <div
             role="alert"
-            className="sd-card border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_9%,var(--card))] p-3.5 text-sm font-medium text-[var(--bad)]"
+            className="sd-card flex items-center justify-between gap-3 border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_9%,var(--card))] p-3.5 text-sm font-medium text-[var(--bad)]"
           >
-            {errorMsg}
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg(null)}
+              className="sd-btn p-1 text-xs"
+              aria-label="Dismiss error"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
           </div>
         )}
 
@@ -2491,1351 +3957,62 @@ export function LiveQuizView({
             <span className="font-medium text-[var(--ink)]">{infoMsg}</span>
             <button
               type="button"
-              onClick={() => {
-                setHostSource('saved');
-                setSubTab('host');
-              }}
-              className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+              onClick={() => setInfoMsg(null)}
+              className="sd-btn p-1 text-xs"
+              aria-label="Dismiss notice"
             >
-              Host This Deck
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
         )}
 
-        {/* TAB 1: DECKS & CSV IMPORT */}
-        {subTab === 'decks' && (
-          <div className="grid gap-5 lg:grid-cols-5">
-            {/* Import & Auto-Sections Form */}
-            <div className="space-y-5 lg:col-span-3">
-              <form onSubmit={(e) => void handleSaveDeck(e)} className="sd-card space-y-4 p-5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                      Import MCQ Text or CSV Decks
-                    </h2>
-                    <p className="mt-0.5 text-xs text-[var(--mute)]">
-                      Paste formatted Multiple Choice question blocks, MCQ CSV files, or standard
-                      <code> Question, Answer, Section</code> flashcard CSVs.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      ref={csvFileRef}
-                      type="file"
-                      accept=".csv,.txt,text/csv,text/plain"
-                      className="hidden"
-                      onChange={(e) => void handleCsvFileUpload(e)}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => csvFileRef.current?.click()}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Upload .csv / .txt</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!importTitle.trim()) setImportTitle('MCQ Revision Pack');
-                        setCsvText(SAMPLE_MCQ_TEXT);
-                      }}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                      <span>Sample MCQ Text</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!importTitle.trim()) setImportTitle('STEM & History MCQ CSV');
-                        setCsvText(SAMPLE_MCQ_CSV);
-                      }}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                      <span>Sample MCQ CSV</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!importTitle.trim()) setImportTitle('Weimar Germany Revision');
-                        setCsvText(SAMPLE_CSV);
-                      }}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Sample CSV</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowFormatGuide((v) => !v)}
-                      aria-expanded={showFormatGuide}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Format Guide</span>
-                    </button>
-                  </div>
-                </div>
-
-                {showFormatGuide && (
-                  <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-[11px] sm:grid-cols-2">
-                    <div>
-                      <div className="font-bold text-[var(--ink)]">
-                        1. Pasted MCQ Text Block Format
-                      </div>
-                      <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
-{`Section: Biology
-Q: Which organelle produces ATP?
-A) Ribosome
-B) Mitochondrion *
-C) Lysosome
-D) Vacuole
-(Or put "Answer: B" below options)`}
-                      </pre>
-                    </div>
-                    <div>
-                      <div className="font-bold text-[var(--ink)]">
-                        2. Multiple Choice CSV Headers
-                      </div>
-                      <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
-{`Question,A,B,C,D,Correct,Section
-"Gas ~78% of air?","O2","N2","CO2","Ar",B,Chem
-Also supports Question,CorrectAnswer,
-Distractor1,Distractor2,Distractor3,Section`}
-                      </pre>
-                    </div>
-                  </div>
-                )}
-
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Deck Title *
-                  <input
-                    type="text"
-                    value={importTitle}
-                    onChange={(e) => setImportTitle(e.target.value)}
-                    placeholder="e.g. GCSE Biology Multiple Choice"
-                    className="sd-input mt-1 text-sm"
-                  />
-                </label>
-
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Paste MCQ Text, MCQ CSV, or Question/Answer CSV *
-                  <textarea
-                    rows={9}
-                    value={csvText}
-                    onChange={(e) => setCsvText(e.target.value)}
-                    placeholder={
-                      'Section: History\nQ: When was the Armistice signed?\nA) 11 November 1918 *\nB) 28 June 1919\nC) 4 August 1914\nD) 9 November 1918'
-                    }
-                    className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
-                  />
-                </label>
-
-                {/* Live Section & MCQ Grouping Preview */}
-                {csvPreviewCards.length > 0 && (
-                  <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="font-bold text-[var(--ink)]">
-                        Parsed Preview: {csvPreviewCards.length} cards across{' '}
-                        {csvPreviewSections.length} section
-                        {csvPreviewSections.length === 1 ? '' : 's'}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono-num rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink)]">
-                          {parsedImport.formatDetected === 'mcq-text'
-                            ? 'MCQ Text Blocks'
-                            : parsedImport.formatDetected === 'mcq-csv'
-                              ? 'MCQ CSV'
-                              : 'Standard Q&A CSV'}
-                        </span>
-                        {parsedImport.mcqCount > 0 && (
-                          <span className="font-mono-num rounded-md border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] px-2 py-0.5 text-[11px] font-bold text-[var(--e3)]">
-                            {parsedImport.mcqCount} MCQ cards
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-3 text-[var(--mute)]">
-                      {csvPreviewSections.map((s) => (
-                        <span key={s.name} className="font-mono-num">
-                          <strong className="text-[var(--e3)]">{s.name}</strong> ({s.count})
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="space-y-2 border-t border-[var(--line)] pt-2.5">
-                      {csvPreviewCards.slice(0, 3).map((card, idx) => (
-                        <div
-                          key={`${idx}_${card.question.slice(0, 20)}`}
-                          className="rounded-lg border border-[var(--line)] bg-[var(--card)] p-2.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <span className="font-semibold text-[var(--ink)]">
-                              {idx + 1}. {card.question}
-                            </span>
-                            <span className="shrink-0 text-[11px] text-[var(--mute)]">
-                              {card.section}
-                            </span>
-                          </div>
-                          {card.options && card.options.length > 0 ? (
-                            <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
-                              {card.options.map((opt, optIdx) => {
-                                const isAns =
-                                  opt.trim().toLowerCase() === card.answer.trim().toLowerCase();
-                                return (
-                                  <div
-                                    key={`${optIdx}_${opt}`}
-                                    className={`rounded-md border px-2 py-1 text-[11px] ${
-                                      isAns
-                                        ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_10%,var(--bg))] font-bold text-[var(--ok)]'
-                                        : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)]'
-                                    }`}
-                                  >
-                                    {String.fromCharCode(65 + optIdx)}) {opt}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="mt-1 text-[11px] text-[var(--ok)]">
-                              Answer: {card.answer}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <span className="text-xs text-[var(--mute)]">
-                    {backendMode === 'cloud'
-                      ? 'Saved permanently in your Cloud Quiz library & browser.'
-                      : 'Saved permanently in the built-in SQLite database.'}
-                  </span>
-
-                  <button
-                    type="submit"
-                    disabled={savingDeck}
-                    className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
-                  >
-                    <Database className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      {savingDeck
-                        ? 'Saving Deck…'
-                        : backendMode === 'cloud'
-                        ? 'Save Cloud Deck'
-                        : 'Save Deck to Database'}
-                    </span>
-                  </button>
-                </div>
-              </form>
-
-              {/* Selective Import from Current StudyWeb Flashcards */}
-              <div className="sd-card space-y-3 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-display text-base font-bold text-[var(--ink)]">
-                      Save Current Flashcards as a Quiz Deck
-                    </h3>
-                    <p className="mt-0.5 text-xs text-[var(--mute)]">
-                      Pick specific sections from your active StudyWeb flashcards ({validSnapshotCards.length}{' '}
-                      available) to save permanently into the quiz database.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onRequestDecks()}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                      title="Refresh flashcards from workspace"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Refresh</span>
-                    </button>
-                    {validSnapshotCards.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowCurrentImporter((v) => !v)}
-                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                      >
-                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{showCurrentImporter ? 'Hide Picker' : 'Choose Sections'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {validSnapshotCards.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-xs text-[var(--mute)]">
-                    No current flashcards found in StudyWeb yet. Add cards in Flashcards, use Universal Import, or copy a shared deck from Community.
-                  </div>
-                ) : showCurrentImporter ? (
-                  <div className="space-y-3 border-t border-[var(--line)] pt-3">
-                    <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Saved Deck Title
-                      <input
-                        type="text"
-                        value={importDeckTitle}
-                        onChange={(e) => setImportDeckTitle(e.target.value)}
-                        placeholder="Leave blank to auto-name from selected subjects"
-                        className="sd-input mt-1 text-sm"
-                      />
-                    </label>
-
-                    <div className="flex items-center justify-between text-xs text-[var(--mute)]">
-                      <span>
-                        Selected <strong className="text-[var(--ink)]">{selectedImportCards.length}</strong>{' '}
-                        of {validSnapshotCards.length} cards
-                      </span>
-                      <div className="flex flex-wrap items-center gap-3 font-semibold">
-                        {allQuizFolderKeys.length > 0 && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setExpandedQuizFolders(new Set(allQuizFolderKeys))}
-                              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
-                            >
-                              Expand all
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setExpandedQuizFolders(new Set())}
-                              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
-                            >
-                              Collapse all
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setImportSecIds(allSnapshotSecIds)}
-                          className="cursor-pointer text-[var(--e3)] hover:underline"
-                        >
-                          Select all
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setImportSecIds([])}
-                          className="cursor-pointer text-[var(--mute)] hover:underline"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
-                      {snapshotSubjectGroups.map((subj) => {
-                        const subjFolders = deckGroupsBySubject.get(subj.subjId) || [];
-                        const folderedNames = new Set(subjFolders.flatMap((f) => f.sectionNames));
-                        const unfolderedSections = subj.sections.filter(
-                          (s) => !folderedNames.has(s.secName)
-                        );
-                        const renderImportSecCard = (sec: SnapshotSectionGroup) => {
-                          const checked = importSecIds.includes(sec.secId);
-                          return (
-                            <label
-                              key={sec.secId}
-                              className={`flex cursor-pointer items-center justify-between rounded-lg border px-2.5 py-2 text-xs transition-colors ${
-                                checked
-                                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--bg))]'
-                                  : 'border-[var(--line)] bg-[var(--bg)]'
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() =>
-                                    setImportSecIds((prev) =>
-                                      checked
-                                        ? prev.filter((id) => id !== sec.secId)
-                                        : [...prev, sec.secId]
-                                    )
-                                  }
-                                />
-                                <span className="truncate font-semibold text-[var(--ink)]">
-                                  {sec.secName}
-                                </span>
-                              </span>
-                              <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
-                                {sec.cards.length}
-                              </span>
-                            </label>
-                          );
-                        };
-
-                        return (
-                          <div key={subj.subjId} className="space-y-1.5">
-                            <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                              {subj.subjName}
-                            </div>
-
-                            {subjFolders.map((folder) => {
-                              const folderSections = subj.sections.filter((s) =>
-                                folder.sectionNames.includes(s.secName)
-                              );
-                              if (folderSections.length === 0) return null;
-                              const folderSecIds = folderSections.map((s) => s.secId);
-                              const selectedCount = folderSecIds.filter((id) =>
-                                importSecIds.includes(id)
-                              ).length;
-                              const allSelected =
-                                folderSecIds.length > 0 && selectedCount === folderSecIds.length;
-                              const totalCards = folderSections.reduce(
-                                (sum, s) => sum + s.cards.length,
-                                0
-                              );
-                              const folderKey = `folder:${folder.id}`;
-                              const isOpen = expandedQuizFolders.has(folderKey);
-                              return (
-                                <div
-                                  key={folder.id}
-                                  className="rounded-lg border border-[var(--line)] bg-[var(--bg)]"
-                                >
-                                  <div className="flex items-center justify-between gap-2 px-2.5 py-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleQuizFolder(folderKey)}
-                                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                    >
-                                      {isOpen ? (
-                                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
-                                      ) : (
-                                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
-                                      )}
-                                      {isOpen ? (
-                                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" />
-                                      ) : (
-                                        <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" />
-                                      )}
-                                      <span className="truncate text-xs font-bold text-[var(--ink)]">
-                                        {folder.name}
-                                      </span>
-                                      <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
-                                        {folderSections.length} decks · {totalCards} cards
-                                      </span>
-                                    </button>
-                                    <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--e3)]">
-                                      <input
-                                        type="checkbox"
-                                        checked={allSelected}
-                                        onChange={() =>
-                                          setImportSecIds((prev) =>
-                                            allSelected
-                                              ? prev.filter((id) => !folderSecIds.includes(id))
-                                              : Array.from(new Set([...prev, ...folderSecIds]))
-                                          )
-                                        }
-                                      />
-                                      <span>
-                                        {allSelected
-                                          ? 'Folder Selected'
-                                          : selectedCount > 0
-                                            ? `${selectedCount}/${folderSecIds.length}`
-                                            : 'Select Folder'}
-                                      </span>
-                                    </label>
-                                  </div>
-                                  {isOpen && (
-                                    <div className="grid gap-1.5 border-t border-[var(--line)] p-2 sm:grid-cols-2">
-                                      {folderSections.map(renderImportSecCard)}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
-
-                            {unfolderedSections.length > 0 &&
-                              (subjFolders.length > 0 ? (
-                                (() => {
-                                  const otherKey = `other:${subj.subjId}`;
-                                  const isOpen = expandedQuizFolders.has(otherKey);
-                                  const otherIds = unfolderedSections.map((s) => s.secId);
-                                  const selectedCount = otherIds.filter((id) =>
-                                    importSecIds.includes(id)
-                                  ).length;
-                                  const allSelected =
-                                    otherIds.length > 0 && selectedCount === otherIds.length;
-                                  const totalCards = unfolderedSections.reduce(
-                                    (sum, s) => sum + s.cards.length,
-                                    0
-                                  );
-                                  return (
-                                    <div className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)]">
-                                      <div className="flex items-center justify-between gap-2 px-2.5 py-2">
-                                        <button
-                                          type="button"
-                                          onClick={() => toggleQuizFolder(otherKey)}
-                                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                        >
-                                          {isOpen ? (
-                                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
-                                          ) : (
-                                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
-                                          )}
-                                          <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
-                                          <span className="truncate text-xs font-semibold text-[var(--ink)]">
-                                            Other Decks
-                                          </span>
-                                          <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
-                                            {unfolderedSections.length} decks · {totalCards} cards
-                                          </span>
-                                        </button>
-                                        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--e3)]">
-                                          <input
-                                            type="checkbox"
-                                            checked={allSelected}
-                                            onChange={() =>
-                                              setImportSecIds((prev) =>
-                                                allSelected
-                                                  ? prev.filter((id) => !otherIds.includes(id))
-                                                  : Array.from(new Set([...prev, ...otherIds]))
-                                              )
-                                            }
-                                          />
-                                          <span>{allSelected ? 'Selected' : 'Select'}</span>
-                                        </label>
-                                      </div>
-                                      {isOpen && (
-                                        <div className="grid gap-1.5 border-t border-[var(--line)] p-2 sm:grid-cols-2">
-                                          {unfolderedSections.map(renderImportSecCard)}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })()
-                              ) : (
-                                <div className="grid gap-1.5 sm:grid-cols-2">
-                                  {unfolderedSections.map(renderImportSecCard)}
-                                </div>
-                              ))}
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        disabled={savingDeck || selectedImportCards.length === 0}
-                        onClick={() =>
-                          void handleImportWorkspaceFlashcards(selectedImportCards, importDeckTitle)
-                        }
-                        className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
-                      >
-                        <Database className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>
-                          {savingDeck
-                            ? 'Saving…'
-                            : `Save Selected (${selectedImportCards.length} cards)`}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs text-[var(--mute)]">
-                      Quick-import all {validSnapshotCards.length} cards or click &ldquo;Choose
-                      Sections&rdquo; to pick specific topics.
-                    </span>
-                    <button
-                      type="button"
-                      disabled={savingDeck}
-                      onClick={() => void handleImportWorkspaceFlashcards()}
-                      className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <Database className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Import All ({validSnapshotCards.length})</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Saved Decks List */}
-            <div className="sd-card flex flex-col p-5 lg:col-span-2">
-              <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
-                <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  Saved Decks
-                </h2>
-                <span className="font-mono-num text-xs font-semibold text-[var(--mute)]">
-                  {decks.length} total
-                </span>
-              </div>
-
-              {loadingDecks ? (
-                <div className="py-8 text-center text-xs text-[var(--mute)]">
-                  Loading saved decks…
-                </div>
-              ) : decks.length === 0 ? (
-                <div className="py-8 text-center text-xs text-[var(--mute)]">
-                  No quiz decks saved yet. Paste CSV rows on the left, upload a <code>.csv</code>,
-                  or save sections from your current flashcards.
-                </div>
-              ) : (
-                <div className="mt-3 space-y-3">
-                  {decks.map((deck) => (
-                    <div
-                      key={deck.id}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate font-display text-sm font-bold text-[var(--ink)]">
-                            {deck.title}
-                          </div>
-                          <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
-                            {deck.cardCount} cards · {deck.sections.length} section
-                            {deck.sections.length === 1 ? '' : 's'}
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleSelectDeckForHost(deck)}
-                            className="sd-btn-pri px-2.5 py-1.5 text-xs whitespace-nowrap"
-                          >
-                            Host
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (confirmDeleteDeckId === deck.id) {
-                                void handleDeleteDeck(deck.id);
-                              } else {
-                                setConfirmDeleteDeckId(deck.id);
-                              }
-                            }}
-                            title="Delete deck"
-                            aria-label={`Delete ${deck.title}`}
-                            className="sd-btn px-2 py-1.5 text-xs text-[var(--bad)] whitespace-nowrap"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            {confirmDeleteDeckId === deck.id && <span>Confirm</span>}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[var(--mute)]">
-                        {deck.sections.map((s) => (
-                          <span key={s.name} className="font-mono-num">
-                            {s.name} ({s.count})
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 2: HOST GAME */}
-        {subTab === 'host' && (
+        {/* TAB 1: FLASHCARDS */}
+        {subTab === 'flashcards' && (
           <form onSubmit={(e) => void handleCreateRoom(e)} className="sd-card space-y-5 p-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  Host a Multiplayer Live Quiz
+                  Flashcards Arena &amp; Deck Manager
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Select from your current StudyWeb flashcards or pick a saved quiz deck, set your
-                  round timer, and play alongside friends.
+                  Always shuffles on start. Pull unknown Box 1–2 or due cards, edit/rename/merge
+                  decks inline, and every correct answer marks the card &ldquo;Good&rdquo; (+1 Box).
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => onRequestDecks()}
+                className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Refresh Cards</span>
+              </button>
+            </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="sd-seg">
-                  <button
-                    type="button"
-                    aria-pressed={hostSource === 'current'}
-                    onClick={() => setHostSource('current')}
-                    className="sd-seg-btn"
-                  >
-                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>My Flashcards ({validSnapshotCards.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={hostSource === 'saved'}
-                    onClick={() => setHostSource('saved')}
-                    className="sd-seg-btn"
-                  >
-                    <Database className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Saved Decks ({decks.length})</span>
-                  </button>
-                </div>
+            {renderGameModeSettings(true)}
 
-                {hostSource === 'current' && (
+            {validSnapshotCards.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-sm text-[var(--mute)]">
+                You don&apos;t have any flashcards in StudyWeb yet. Add cards in the Flashcards tab,
+                copy from Community, or switch to the Multiple Choice tab to build a custom quiz set.
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
                   <button
                     type="button"
                     onClick={() => onRequestDecks()}
-                    title="Sync latest flashcards from StudyWeb"
-                    className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                    className="sd-btn px-3.5 py-2 text-xs"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Refresh Cards</span>
+                    <span>Check Again</span>
                   </button>
-                )}
-              </div>
-            </div>
-
-            {/* Game Mode & Question Format Selection */}
-            <div className="grid gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4 lg:grid-cols-12">
-              <div className="space-y-2 lg:col-span-7">
-                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-                  Game Mode
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
                   <button
                     type="button"
-                    aria-pressed={gameMode === 'classic'}
-                    onClick={() => setGameMode('classic')}
-                    className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
-                      gameMode === 'classic'
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] shadow-sm'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
+                    onClick={() => {
+                      setSubTab('multiple-choice');
+                      setQuestionFormat('mcq');
+                    }}
+                    className="sd-btn-pri px-4 py-2 text-xs"
                   >
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--bg)] text-[var(--e3)]">
-                      <Gamepad2 className="h-5 w-5" aria-hidden="true" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-display text-sm font-bold text-[var(--ink)]">
-                          Classic Live Quiz
-                        </span>
-                        {gameMode === 'classic' && (
-                          <span className="text-[11px] font-bold text-[var(--e3)]">Selected</span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-xs leading-snug text-[var(--mute)]">
-                        Round-by-round speed &amp; streak leaderboard with instant grading.
-                      </p>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-pressed={gameMode === 'monster-brawl'}
-                    onClick={() => setGameMode('monster-brawl')}
-                    className={`relative flex cursor-pointer items-start gap-3 overflow-hidden rounded-xl border p-3.5 text-left transition-all ${
-                      gameMode === 'monster-brawl'
-                        ? 'border-emerald-500 bg-slate-950 text-slate-100 shadow-sm'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <img
-                      src={ARENA_MAP_URL}
-                      alt=""
-                      aria-hidden="true"
-                      referrerPolicy="no-referrer"
-                      className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
-                        gameMode === 'monster-brawl' ? 'opacity-25' : 'opacity-10'
-                      }`}
-                    />
-                    <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-emerald-400/35 bg-slate-900">
-                      <img
-                        src={MONSTER_ARCHETYPES.slime.imageUrl}
-                        alt="Emerald Slime monster preview"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover"
-                      />
-                    </div>
-                    <div className="relative min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`font-display flex items-center gap-1.5 text-sm font-bold ${
-                            gameMode === 'monster-brawl' ? 'text-white' : 'text-[var(--ink)]'
-                          }`}
-                        >
-                          <Swords className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                          <span>Monster Brawl</span>
-                        </span>
-                        <div className="flex h-6 w-6 shrink-0 overflow-hidden rounded-md border border-amber-400/35 bg-slate-900">
-                          <img
-                            src={MONSTER_ARCHETYPES.drake.imageUrl}
-                            alt="Magma Drake monster preview"
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
-                        </div>
-                      </div>
-                      <p
-                        className={`mt-0.5 text-xs leading-snug ${
-                          gameMode === 'monster-brawl' ? 'text-slate-300' : 'text-[var(--mute)]'
-                        }`}
-                      >
-                        2D survival arena with waves, bosses, XP upgrades &amp; quiz power-ups.
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-2 lg:col-span-5">
-                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-                  Question Format
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
-                  <button
-                    type="button"
-                    aria-pressed={questionFormat === 'mcq'}
-                    onClick={() => setQuestionFormat('mcq')}
-                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                      questionFormat === 'mcq'
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                        <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                        <span>Multiple Choice (4 Options)</span>
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                        Auto-converts flashcards into 4-choice A/B/C/D options or uses imported MCQ choices.
-                      </div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-pressed={questionFormat === 'typed'}
-                    onClick={() => setQuestionFormat('typed')}
-                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                      questionFormat === 'typed'
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                        <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                        <span>Typed Recall (AI Graded)</span>
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                        Players type free-text answers checked by Smart + Gemini grading.
-                      </div>
-                    </div>
-                  </button>
-                </div>
-                {gameMode === 'monster-brawl' && (
-                  <p className="text-[11px] text-[var(--mute)]">
-                    In Monster Brawl, players fight side-by-side on a shared arena map and difficulty
-                    scales with player count.
-                  </p>
-                )}
-              </div>
-
-              {gameMode === 'monster-brawl' && (
-                <div className="space-y-2 border-t border-[var(--line)] pt-3 lg:col-span-12">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-                      Monster Brawl Difficulty (Co-op Scaled by Players)
-                    </span>
-                    <span className="text-[11px] text-[var(--mute)]">
-                      More players = stronger monsters &amp; larger waves
-                    </span>
-                  </div>
-                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                    {BRAWL_DIFFICULTY_ORDER.map((diffId) => {
-                      const prof = BRAWL_DIFFICULTIES[diffId];
-                      const active = brawlDifficulty === diffId;
-                      return (
-                        <button
-                          key={diffId}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setBrawlDifficulty(diffId)}
-                          className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-all ${
-                            active
-                              ? 'border-[var(--ink)] bg-[var(--card)] shadow-sm'
-                              : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
-                          }`}
-                          style={
-                            active
-                              ? {
-                                  borderColor: prof.badgeColor,
-                                  boxShadow: `0 0 0 1px ${prof.badgeColor}40`,
-                                }
-                              : undefined
-                          }
-                        >
-                          <div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span
-                                className="font-display text-sm font-extrabold"
-                                style={{ color: prof.badgeColor }}
-                              >
-                                {prof.label}
-                              </span>
-                              <span className="font-mono-num text-[10px] font-bold uppercase text-[var(--mute)]">
-                                {prof.shortTag}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
-                              {prof.description}
-                            </p>
-                          </div>
-                          <div className="font-mono-num mt-2 text-[10px] font-semibold text-[var(--ink)]">
-                            {prof.hpMult}x HP · {prof.damageMult}x DMG · Boss q{prof.bossWaveInterval}W
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {hostSource === 'current' ? (
-              validSnapshotCards.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-sm text-[var(--mute)]">
-                  You don&apos;t have any current flashcards in StudyWeb yet. Add cards in
-                  Flashcards, copy from Community, use Universal Import, or import a CSV deck.
-                  <div className="mt-3 flex flex-wrap justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onRequestDecks()}
-                      className="sd-btn px-3.5 py-2 text-xs"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Check Again</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('decks')}
-                      className="sd-btn-pri px-4 py-2 text-xs"
-                    >
-                      Go to Decks &amp; CSV Import
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Lobby Title (Optional)
-                      <input
-                        type="text"
-                        maxLength={60}
-                        value={currentQuizTitle}
-                        onChange={(e) => setCurrentQuizTitle(e.target.value)}
-                        placeholder={derivedCurrentQuizTitle}
-                        className="sd-input mt-1 text-sm"
-                      />
-                    </label>
-
-                    <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Your Host Nickname *
-                      <input
-                        type="text"
-                        maxLength={24}
-                        value={hostNickname}
-                        onChange={(e) => setHostNickname(e.target.value)}
-                        placeholder="Enter nickname"
-                        className="sd-input mt-1 text-sm"
-                      />
-                    </label>
-
-                    <div>
-                      <div className="text-xs font-semibold text-[var(--mute)]">Round Timer</div>
-                      <div className="mt-1 grid grid-cols-3 gap-2">
-                        {([15, 20, 30] as const).map((sec) => (
-                          <button
-                            key={sec}
-                            type="button"
-                            onClick={() => setTimerSeconds(sec)}
-                            className={`font-mono-num cursor-pointer rounded-lg border py-2 text-sm font-bold transition-colors ${
-                              timerSeconds === sec
-                                ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
-                                : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
-                            }`}
-                          >
-                            {sec}s
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card Filter & Section Selection Controls */}
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {(
-                          [
-                            { id: 'all', label: `All cards (${snapshotFilterCounts.all})` },
-                            { id: 'due', label: `Due (${snapshotFilterCounts.due})` },
-                            { id: 'flagged', label: `Flagged (${snapshotFilterCounts.flagged})` },
-                            { id: 'weak', label: `Box 1–2 (${snapshotFilterCounts.weak})` },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setFlashcardFilter(opt.id)}
-                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                              flashcardFilter === opt.id
-                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
-                                : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
-                        <span className="font-mono-num text-[var(--mute)]">
-                          <strong className="text-[var(--ink)]">{selectedCurrentCards.length}</strong>{' '}
-                          questions selected
-                        </span>
-                        {allQuizFolderKeys.length > 0 && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setExpandedQuizFolders(new Set(allQuizFolderKeys))}
-                              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
-                            >
-                              Expand all
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setExpandedQuizFolders(new Set())}
-                              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
-                            >
-                              Collapse all
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCurrentSecIds(allSnapshotSecIds)}
-                          className="cursor-pointer text-[var(--e3)] hover:underline"
-                        >
-                          Select all
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCurrentSecIds([])}
-                          className="cursor-pointer text-[var(--mute)] hover:underline"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-3">
-                      {snapshotSubjectGroups.map((subj) => {
-                        const subjSecIds = subj.sections.map((s) => s.secId);
-                        const allSubjSelected = subjSecIds.every((id) =>
-                          selectedCurrentSecIds.includes(id)
-                        );
-                        const subjFolders = deckGroupsBySubject.get(subj.subjId) || [];
-                        const folderedNames = new Set(subjFolders.flatMap((f) => f.sectionNames));
-                        const unfolderedSections = subj.sections.filter(
-                          (s) => !folderedNames.has(s.secName)
-                        );
-
-                        const renderHostSecCard = (sec: SnapshotSectionGroup) => {
-                          const checked = selectedCurrentSecIds.includes(sec.secId);
-                          const matchingCount = sec.cards.filter(cardMatchesFilter).length;
-                          return (
-                            <label
-                              key={sec.secId}
-                              className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border p-3 text-xs transition-colors ${
-                                checked
-                                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
-                                  : 'border-[var(--line)] bg-[var(--card)]'
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() =>
-                                    setSelectedCurrentSecIds((prev) =>
-                                      checked
-                                        ? prev.filter((id) => id !== sec.secId)
-                                        : [...prev, sec.secId]
-                                    )
-                                  }
-                                />
-                                <span className="min-w-0">
-                                  <span className="block truncate font-semibold text-[var(--ink)]">
-                                    {sec.secName}
-                                  </span>
-                                  {sec.topicName && sec.topicName !== sec.secName && (
-                                    <span className="block truncate text-[11px] text-[var(--mute)]">
-                                      {sec.topicName}
-                                    </span>
-                                  )}
-                                </span>
-                              </span>
-                              <span
-                                className={`font-mono-num shrink-0 ${
-                                  matchingCount === 0 ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
-                                }`}
-                              >
-                                {matchingCount}
-                                {flashcardFilter !== 'all' ? `/${sec.cards.length}` : ''} cards
-                              </span>
-                            </label>
-                          );
-                        };
-
-                        return (
-                          <div
-                            key={subj.subjId}
-                            className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
-                          >
-                            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <span className="font-display text-sm font-bold text-[var(--ink)]">
-                                  {subj.subjName}
-                                </span>
-                                <span className="font-mono-num text-xs text-[var(--mute)]">
-                                  ({subj.sections.length} section
-                                  {subj.sections.length === 1 ? '' : 's'} · {subj.totalCards} cards)
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSelectedCurrentSecIds((prev) =>
-                                    allSubjSelected
-                                      ? prev.filter((id) => !subjSecIds.includes(id))
-                                      : Array.from(new Set([...prev, ...subjSecIds]))
-                                  )
-                                }
-                                className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
-                              >
-                                {allSubjSelected ? 'Uncheck subject' : 'Select subject'}
-                              </button>
-                            </div>
-
-                            <div className="space-y-2">
-                              {subjFolders.map((folder) => {
-                                const folderSections = subj.sections.filter((s) =>
-                                  folder.sectionNames.includes(s.secName)
-                                );
-                                if (folderSections.length === 0) return null;
-                                const folderSecIds = folderSections.map((s) => s.secId);
-                                const selectedCount = folderSecIds.filter((id) =>
-                                  selectedCurrentSecIds.includes(id)
-                                ).length;
-                                const allFolderSelected =
-                                  folderSecIds.length > 0 && selectedCount === folderSecIds.length;
-                                const totalMatching = folderSections.reduce(
-                                  (sum, s) => sum + s.cards.filter(cardMatchesFilter).length,
-                                  0
-                                );
-                                const totalInFolder = folderSections.reduce(
-                                  (sum, s) => sum + s.cards.length,
-                                  0
-                                );
-                                const folderKey = `folder:${folder.id}`;
-                                const isOpen = expandedQuizFolders.has(folderKey);
-
-                                return (
-                                  <div
-                                    key={folder.id}
-                                    className="rounded-xl border border-[var(--line)] bg-[var(--card)]"
-                                  >
-                                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleQuizFolder(folderKey)}
-                                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                      >
-                                        {isOpen ? (
-                                          <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
-                                        ) : (
-                                          <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
-                                        )}
-                                        {isOpen ? (
-                                          <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" />
-                                        ) : (
-                                          <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" />
-                                        )}
-                                        <span className="truncate text-xs font-bold text-[var(--ink)]">
-                                          {folder.name}
-                                        </span>
-                                        <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
-                                          {folderSections.length} deck
-                                          {folderSections.length === 1 ? '' : 's'} · {totalMatching}
-                                          {flashcardFilter !== 'all' ? `/${totalInFolder}` : ''} cards
-                                        </span>
-                                      </button>
-
-                                      <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
-                                        <input
-                                          type="checkbox"
-                                          checked={allFolderSelected}
-                                          onChange={() =>
-                                            setSelectedCurrentSecIds((prev) =>
-                                              allFolderSelected
-                                                ? prev.filter((id) => !folderSecIds.includes(id))
-                                                : Array.from(new Set([...prev, ...folderSecIds]))
-                                            )
-                                          }
-                                        />
-                                        <span>
-                                          {allFolderSelected
-                                            ? 'Folder Selected'
-                                            : selectedCount > 0
-                                              ? `${selectedCount}/${folderSecIds.length} Decks`
-                                              : 'Select Folder'}
-                                        </span>
-                                      </label>
-                                    </div>
-
-                                    {isOpen && (
-                                      <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                                        {folderSections.map(renderHostSecCard)}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-
-                              {unfolderedSections.length > 0 &&
-                                (subjFolders.length > 0 ? (
-                                  (() => {
-                                    const otherKey = `other:${subj.subjId}`;
-                                    const isOpen = expandedQuizFolders.has(otherKey);
-                                    const otherIds = unfolderedSections.map((s) => s.secId);
-                                    const selectedCount = otherIds.filter((id) =>
-                                      selectedCurrentSecIds.includes(id)
-                                    ).length;
-                                    const allOtherSelected =
-                                      otherIds.length > 0 && selectedCount === otherIds.length;
-                                    const totalMatching = unfolderedSections.reduce(
-                                      (sum, s) => sum + s.cards.filter(cardMatchesFilter).length,
-                                      0
-                                    );
-                                    const totalInOther = unfolderedSections.reduce(
-                                      (sum, s) => sum + s.cards.length,
-                                      0
-                                    );
-
-                                    return (
-                                      <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--card)]">
-                                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                                          <button
-                                            type="button"
-                                            onClick={() => toggleQuizFolder(otherKey)}
-                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                          >
-                                            {isOpen ? (
-                                              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
-                                            ) : (
-                                              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
-                                            )}
-                                            <Layers className="h-4 w-4 shrink-0 text-[var(--mute)]" />
-                                            <span className="truncate text-xs font-bold text-[var(--ink)]">
-                                              Other Decks
-                                            </span>
-                                            <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
-                                              {unfolderedSections.length} deck
-                                              {unfolderedSections.length === 1 ? '' : 's'} ·{' '}
-                                              {totalMatching}
-                                              {flashcardFilter !== 'all'
-                                                ? `/${totalInOther}`
-                                                : ''}{' '}
-                                              cards
-                                            </span>
-                                          </button>
-
-                                          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
-                                            <input
-                                              type="checkbox"
-                                              checked={allOtherSelected}
-                                              onChange={() =>
-                                                setSelectedCurrentSecIds((prev) =>
-                                                  allOtherSelected
-                                                    ? prev.filter((id) => !otherIds.includes(id))
-                                                    : Array.from(new Set([...prev, ...otherIds]))
-                                                )
-                                              }
-                                            />
-                                            <span>
-                                              {allOtherSelected
-                                                ? 'All Selected'
-                                                : selectedCount > 0
-                                                  ? `${selectedCount}/${otherIds.length} Decks`
-                                                  : 'Select All'}
-                                            </span>
-                                          </label>
-                                        </div>
-
-                                        {isOpen && (
-                                          <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                                            {unfolderedSections.map(renderHostSecCard)}
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
-                                  })()
-                                ) : (
-                                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                                    {unfolderedSections.map(renderHostSecCard)}
-                                  </div>
-                                ))}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--mute)]">
-                      <input
-                        type="checkbox"
-                        checked={saveCurrentToDb}
-                        onChange={(e) => setSaveCurrentToDb(e.target.checked)}
-                      />
-                      <span>Also save selected cards permanently to Saved Decks</span>
-                    </label>
-                    <button
-                      type="submit"
-                      disabled={selectedCurrentCards.length === 0}
-                      className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
-                    >
-                      Create Lobby ({selectedCurrentCards.length} Qs)
-                    </button>
-                  </div>
-                </>
-              )
-            ) : decks.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-sm text-[var(--mute)]">
-                You don&apos;t have any saved quiz decks yet. Switch to{' '}
-                <strong>My Flashcards</strong> above to play directly, or import a CSV deck.
-                <div className="mt-3 flex flex-wrap justify-center gap-2">
-                  {validSnapshotCards.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setHostSource('current')}
-                      className="sd-btn-pri px-4 py-2 text-xs"
-                    >
-                      Use My Current Flashcards ({validSnapshotCards.length})
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setSubTab('decks')}
-                    className="sd-btn px-4 py-2 text-xs"
-                  >
-                    Go to Decks &amp; CSV Import
+                    Switch to Multiple Choice
                   </button>
                 </div>
               </div>
@@ -3843,22 +4020,15 @@ Distractor1,Distractor2,Distractor3,Section`}
               <>
                 <div className="grid gap-4 sm:grid-cols-3">
                   <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Saved Deck
-                    <select
-                      value={selectedDeckId}
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setSelectedDeckId(nextId);
-                        setSelectedSections([]);
-                      }}
+                    Lobby Title (Optional)
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={currentQuizTitle}
+                      onChange={(e) => setCurrentQuizTitle(e.target.value)}
+                      placeholder={derivedCurrentQuizTitle}
                       className="sd-input mt-1 text-sm"
-                    >
-                      {decks.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.title} ({d.cardCount} cards)
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </label>
 
                   <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -3894,89 +4064,1104 @@ Distractor1,Distractor2,Distractor3,Section`}
                   </div>
                 </div>
 
-                {selectedDeck && (
-                  <div>
-                    <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--mute)]">
-                      <span>
-                        Sections to Play ({selectedSections.length}/{selectedDeck.sections.length} ·{' '}
-                        {selectedSectionCardCount} questions)
-                      </span>
-                      <div className="flex gap-3">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSelectedSections(selectedDeck.sections.map((s) => s.name))
-                          }
-                          className="cursor-pointer text-[var(--e3)] hover:underline"
-                        >
-                          Select all
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSections([])}
-                          className="cursor-pointer text-[var(--mute)] hover:underline"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                      {selectedDeck.sections.map((sec) => {
-                        const checked = selectedSections.includes(sec.name);
-                        return (
-                          <label
-                            key={sec.name}
-                            className={`flex cursor-pointer items-center justify-between rounded-xl border p-3 text-xs transition-colors ${
-                              checked
-                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--bg))]'
-                                : 'border-[var(--line)] bg-[var(--bg)]'
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() =>
-                                  setSelectedSections((prev) =>
-                                    checked
-                                      ? prev.filter((x) => x !== sec.name)
-                                      : [...prev, sec.name]
-                                  )
-                                }
-                              />
-                              <span className="truncate font-semibold text-[var(--ink)]">
-                                {sec.name}
-                              </span>
-                            </span>
-                            <span className="font-mono-num shrink-0 text-[var(--mute)]">
-                              {sec.count} cards
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
+                {renderFlashcardsPickerAndManager()}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
-                  <div className="flex items-center gap-2 text-xs text-[var(--mute)]">
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                    <span>
-                      Smart local + Gemini Flash-Lite semantic grading runs live on submit only during
-                      matches.
-                    </span>
-                  </div>
+                  <span className="text-xs text-[var(--mute)]">
+                    {selectedCurrentCards.length} shuffled card
+                    {selectedCurrentCards.length === 1 ? '' : 's'} ready · Correct answers level up
+                    StudyWeb flashcards automatically
+                  </span>
                   <button
                     type="submit"
-                    className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                    disabled={selectedCurrentCards.length === 0}
+                    className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
                   >
-                    Create Lobby &amp; Get 4-Letter Code
+                    {gameMode === 'monster-brawl' ? (
+                      <Swords className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Play className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>
+                      {gameMode === 'monster-brawl'
+                        ? `Launch Monster Brawl (${selectedCurrentCards.length} Qs)`
+                        : `Create Lobby (${selectedCurrentCards.length} Qs)`}
+                    </span>
                   </button>
                 </div>
               </>
             )}
           </form>
+        )}
+
+        {/* TAB 2: MULTIPLE CHOICE */}
+        {subTab === 'multiple-choice' && (
+          <div className="space-y-5">
+            {/* Source Switcher: Custom MCQ Sets vs Auto-MCQ from Flashcards */}
+            <div className="sd-card flex flex-wrap items-center justify-between gap-3 p-4">
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--ink)]">
+                  Multiple Choice Question Source
+                </h2>
+                <p className="text-xs text-[var(--mute)]">
+                  Create, edit, merge, or mass-select custom 4-option MCQ sets, or auto-generate
+                  4-choice questions from your StudyWeb Flashcards.
+                </p>
+              </div>
+              <div className="sd-seg shrink-0">
+                <button
+                  type="button"
+                  aria-pressed={mcqSource === 'custom'}
+                  onClick={() => setMcqSource('custom')}
+                  className="sd-seg-btn"
+                >
+                  <Database className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Custom MCQ Sets ({decks.length})</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={mcqSource === 'flashcards'}
+                  onClick={() => setMcqSource('flashcards')}
+                  className="sd-seg-btn"
+                >
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Auto-MCQ from Flashcards ({validSnapshotCards.length})</span>
+                </button>
+              </div>
+            </div>
+
+            {mcqSource === 'flashcards' ? (
+              <form onSubmit={(e) => void handleCreateRoom(e)} className="sd-card space-y-5 p-6">
+                {renderGameModeSettings(false)}
+
+                {validSnapshotCards.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-sm text-[var(--mute)]">
+                    No StudyWeb flashcards found yet. Switch to{' '}
+                    <strong>Custom MCQ Sets</strong> above to build or paste multiple-choice
+                    questions directly.
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid gap-4 sm:grid-cols-3">
+                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                        Lobby Title (Optional)
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={currentQuizTitle}
+                          onChange={(e) => setCurrentQuizTitle(e.target.value)}
+                          placeholder={derivedCurrentQuizTitle}
+                          className="sd-input mt-1 text-sm"
+                        />
+                      </label>
+
+                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                        Your Host Nickname *
+                        <input
+                          type="text"
+                          maxLength={24}
+                          value={hostNickname}
+                          onChange={(e) => setHostNickname(e.target.value)}
+                          placeholder="Enter nickname"
+                          className="sd-input mt-1 text-sm"
+                        />
+                      </label>
+
+                      <div>
+                        <div className="text-xs font-semibold text-[var(--mute)]">Round Timer</div>
+                        <div className="mt-1 grid grid-cols-3 gap-2">
+                          {([15, 20, 30] as const).map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => setTimerSeconds(sec)}
+                              className={`font-mono-num cursor-pointer rounded-lg border py-2 text-sm font-bold transition-colors ${
+                                timerSeconds === sec
+                                  ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                                  : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
+                              }`}
+                            >
+                              {sec}s
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {renderFlashcardsPickerAndManager()}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
+                      <span className="text-xs text-[var(--mute)]">
+                        Auto-converts selected flashcards into shuffled 4-option A/B/C/D questions.
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={selectedCurrentCards.length === 0}
+                        className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
+                      >
+                        {gameMode === 'monster-brawl' ? (
+                          <Swords className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Play className="h-4 w-4" aria-hidden="true" />
+                        )}
+                        <span>
+                          {gameMode === 'monster-brawl'
+                            ? `Launch Monster Brawl MCQ (${selectedCurrentCards.length} Qs)`
+                            : `Create MCQ Lobby (${selectedCurrentCards.length} Qs)`}
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+            ) : (
+              <>
+                {/* Custom MCQ Sets Manager & Creator */}
+                <div className="sd-card space-y-4 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                        Saved Multiple Choice Sets ({decks.length})
+                      </h2>
+                      <p className="text-xs text-[var(--mute)]">
+                        Click a set to select its sections below, or check multiple sets to merge,
+                        delete, or play them combined.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {decks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedMcqDeckIds(decks.map((d) => d.id))}
+                            className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                          >
+                            Select all
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMcqDeckIds([]);
+                              setShowMcqMergeBar(false);
+                              setConfirmBulkDeleteMcq(false);
+                            }}
+                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:underline"
+                          >
+                            Clear
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowMcqCreator((v) => !v)}
+                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{showMcqCreator ? 'Hide Builder / Import' : 'New MCQ Set'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Collapsible New MCQ Set Builder / Importer */}
+                  {showMcqCreator && (
+                    <div className="space-y-4 rounded-2xl border border-[var(--e3)]/40 bg-[var(--bg)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="sd-seg">
+                          <button
+                            type="button"
+                            aria-pressed={mcqCreatorTab === 'builder'}
+                            onClick={() => setMcqCreatorTab('builder')}
+                            className="sd-seg-btn text-xs"
+                          >
+                            Visual Question Builder
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={mcqCreatorTab === 'paste'}
+                            onClick={() => setMcqCreatorTab('paste')}
+                            className="sd-seg-btn text-xs"
+                          >
+                            Paste MCQ Text / CSV
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowMcqCreator(false)}
+                          className="sd-btn px-2.5 py-1 text-xs"
+                        >
+                          Close
+                        </button>
+                      </div>
+
+                      {mcqCreatorTab === 'builder' ? (
+                        <form onSubmit={(e) => void handleSaveBuilderSet(e)} className="space-y-3">
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <label className="block text-xs font-semibold text-[var(--mute)]">
+                              Set Name *
+                              <input
+                                type="text"
+                                value={builderTitle}
+                                onChange={(e) => setBuilderTitle(e.target.value)}
+                                placeholder="e.g. Biology Cell Structure MCQ"
+                                className="sd-input mt-1 text-sm"
+                              />
+                            </label>
+                            <label className="block text-xs font-semibold text-[var(--mute)]">
+                              Section Tag
+                              <input
+                                type="text"
+                                value={builderSection}
+                                onChange={(e) => setBuilderSection(e.target.value)}
+                                placeholder="General"
+                                className="sd-input mt-1 text-sm"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3.5">
+                            <label className="block text-xs font-semibold text-[var(--mute)]">
+                              Question Prompt
+                              <input
+                                type="text"
+                                value={builderQ}
+                                onChange={(e) => setBuilderQ(e.target.value)}
+                                placeholder="Which organelle produces ATP?"
+                                className="sd-input mt-1 text-sm"
+                              />
+                            </label>
+                            <div className="grid gap-2 sm:grid-cols-2">
+                              {([0, 1, 2, 3] as const).map((optIdx) => {
+                                const isCorrect = builderCorrectIdx === optIdx;
+                                return (
+                                  <div
+                                    key={optIdx}
+                                    className={`flex items-center gap-2 rounded-lg border p-2 ${
+                                      isCorrect
+                                        ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--bg))]'
+                                        : 'border-[var(--line)] bg-[var(--bg)]'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setBuilderCorrectIdx(optIdx)}
+                                      title="Mark as correct answer"
+                                      className={`font-mono-num flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border text-xs font-bold ${
+                                        isCorrect
+                                          ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                                          : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
+                                      }`}
+                                    >
+                                      {String.fromCharCode(65 + optIdx)}
+                                    </button>
+                                    <input
+                                      type="text"
+                                      value={builderOpts[optIdx]}
+                                      onChange={(e) => {
+                                        const next = [...builderOpts] as [string, string, string, string];
+                                        next[optIdx] = e.target.value;
+                                        setBuilderOpts(next);
+                                      }}
+                                      placeholder={`Option ${String.fromCharCode(65 + optIdx)}${
+                                        isCorrect ? ' (Correct)' : ''
+                                      }`}
+                                      className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none"
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] text-[var(--mute)]">
+                                Click A/B/C/D badge to mark the correct choice.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleAddBuilderQuestion}
+                                className="sd-btn px-3 py-1.5 text-xs"
+                              >
+                                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Add Question to Set ({builderCards.length} queued)</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {builderCards.length > 0 && (
+                            <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                              {builderCards.map((c, idx) => (
+                                <div
+                                  key={c.id}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1 truncate">
+                                    <span className="font-mono-num mr-1.5 text-[var(--mute)]">
+                                      {idx + 1}.
+                                    </span>
+                                    <strong className="text-[var(--ink)]">{c.question}</strong>{' '}
+                                    <span className="text-[var(--ok)]">({c.answer})</span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setBuilderCards((prev) => prev.filter((x) => x.id !== c.id))
+                                    }
+                                    className="text-[var(--bad)] hover:underline"
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              disabled={savingDeck}
+                              className="sd-btn-pri px-4 py-2 text-xs"
+                            >
+                              <Database className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{savingDeck ? 'Saving…' : 'Save Multiple Choice Set'}</span>
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <form onSubmit={(e) => void handleSaveDeck(e)} className="space-y-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              ref={csvFileRef}
+                              type="file"
+                              accept=".csv,.txt,text/csv,text/plain"
+                              className="hidden"
+                              onChange={(e) => void handleCsvFileUpload(e)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => csvFileRef.current?.click()}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Upload .csv / .txt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!importTitle.trim()) setImportTitle('MCQ Revision Pack');
+                                setCsvText(SAMPLE_MCQ_TEXT);
+                              }}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                              <span>Sample MCQ Text</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!importTitle.trim()) setImportTitle('STEM & History MCQ CSV');
+                                setCsvText(SAMPLE_MCQ_CSV);
+                              }}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                              <span>Sample MCQ CSV</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!importTitle.trim()) setImportTitle('Weimar Germany Revision');
+                                setCsvText(SAMPLE_CSV);
+                              }}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Sample Q&amp;A CSV</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowFormatGuide((v) => !v)}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Format Guide</span>
+                            </button>
+                          </div>
+
+                          {showFormatGuide && (
+                            <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 text-[11px] sm:grid-cols-2">
+                              <div>
+                                <div className="font-bold text-[var(--ink)]">
+                                  1. Pasted MCQ Text Block Format
+                                </div>
+                                <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
+{`Section: Biology
+Q: Which organelle produces ATP?
+A) Ribosome
+B) Mitochondrion *
+C) Lysosome
+D) Vacuole`}
+                                </pre>
+                              </div>
+                              <div>
+                                <div className="font-bold text-[var(--ink)]">
+                                  2. Multiple Choice CSV Headers
+                                </div>
+                                <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
+{`Question,A,B,C,D,Correct,Section
+"Gas ~78% of air?","O2","N2","CO2","Ar",B,Chem`}
+                                </pre>
+                              </div>
+                            </div>
+                          )}
+
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            Set Title *
+                            <input
+                              type="text"
+                              value={importTitle}
+                              onChange={(e) => setImportTitle(e.target.value)}
+                              placeholder="e.g. GCSE Biology Multiple Choice"
+                              className="sd-input mt-1 text-sm"
+                            />
+                          </label>
+
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            Paste MCQ Text or CSV *
+                            <textarea
+                              rows={6}
+                              value={csvText}
+                              onChange={(e) => setCsvText(e.target.value)}
+                              placeholder={
+                                'Section: History\nQ: When was the Armistice signed?\nA) 11 November 1918 *\nB) 28 June 1919\nC) 4 August 1914\nD) 9 November 1918'
+                              }
+                              className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
+                            />
+                          </label>
+
+                          {csvPreviewCards.length > 0 && (
+                            <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 text-xs">
+                              <div className="font-bold text-[var(--ink)]">
+                                Parsed Preview: {csvPreviewCards.length} questions across{' '}
+                                {csvPreviewSections.length} section
+                                {csvPreviewSections.length === 1 ? '' : 's'}
+                              </div>
+                              <div className="mt-1 flex flex-wrap gap-3 text-[var(--mute)]">
+                                {csvPreviewSections.map((s) => (
+                                  <span key={s.name} className="font-mono-num">
+                                    <strong className="text-[var(--e3)]">{s.name}</strong> ({s.count})
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              disabled={savingDeck}
+                              className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
+                            >
+                              <Database className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{savingDeck ? 'Saving…' : 'Save Imported Set'}</span>
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Mass-Select Bulk Action Bar for Saved MCQ Sets */}
+                  {selectedMcqDeckIds.length > 0 && (
+                    <div className="rounded-xl border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_7%,var(--bg))] p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--ink)]">
+                          Mass Selection: <strong>{selectedMcqDeckIds.length}</strong> set
+                          {selectedMcqDeckIds.length === 1 ? '' : 's'} ({selectedMcqCombinedCardCount}{' '}
+                          questions)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {selectedMcqDeckIds.length >= 2 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowMcqMergeBar((v) => !v);
+                                setConfirmBulkDeleteMcq(false);
+                              }}
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                            >
+                              <Merge className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                              <span>Merge Selected ({selectedMcqDeckIds.length})</span>
+                            </button>
+                          )}
+
+                          {!confirmBulkDeleteMcq ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmBulkDeleteMcq(true);
+                                setShowMcqMergeBar(false);
+                              }}
+                              className="sd-btn px-2.5 py-1 text-xs text-[var(--bad)] whitespace-nowrap"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Delete Selected</span>
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleBulkDeleteMcqDecks()}
+                                className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-2.5 py-1 text-xs font-bold text-white"
+                              >
+                                Confirm Delete ({selectedMcqDeckIds.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmBulkDeleteMcq(false)}
+                                className="sd-btn px-2 py-1 text-xs"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {showMcqMergeBar && selectedMcqDeckIds.length >= 2 && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-3 border-t border-[var(--line)] pt-2.5">
+                          <input
+                            type="text"
+                            value={mergeMcqTitle}
+                            onChange={(e) => setMergeMcqTitle(e.target.value)}
+                            placeholder="Merged MCQ Set Name"
+                            className="sd-input max-w-xs py-1.5 text-xs"
+                          />
+                          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--mute)]">
+                            <input
+                              type="checkbox"
+                              checked={mergeMcqDeleteOriginals}
+                              onChange={(e) => setMergeMcqDeleteOriginals(e.target.checked)}
+                            />
+                            <span>Remove original sets after merge</span>
+                          </label>
+                          <button
+                            type="button"
+                            disabled={mergingMcq}
+                            onClick={() => void handleMergeMcqDecks()}
+                            className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{mergingMcq ? 'Merging…' : 'Confirm Merge'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Saved MCQ Sets Grid */}
+                  {loadingDecks ? (
+                    <div className="py-6 text-center text-xs text-[var(--mute)]">
+                      Loading Multiple Choice sets…
+                    </div>
+                  ) : decks.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-xs text-[var(--mute)]">
+                      No custom Multiple Choice sets saved yet. Click <strong>New MCQ Set</strong>{' '}
+                      above to build questions or paste CSV/MCQ blocks, or switch to{' '}
+                      <strong>Auto-MCQ from Flashcards</strong>.
+                    </div>
+                  ) : (
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {decks.map((deck) => {
+                        const isMassChecked = selectedMcqDeckIds.includes(deck.id);
+                        const isFocused =
+                          selectedMcqDeckIds.length === 0 && selectedDeckId === deck.id;
+                        const isRenaming = renamingMcqDeckId === deck.id;
+                        const isEditing = editingMcqDeckId === deck.id;
+
+                        return (
+                          <div
+                            key={deck.id}
+                            className={`flex flex-col justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
+                              isEditing
+                                ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_8%,var(--bg))]'
+                                : isMassChecked || isFocused
+                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--bg))]'
+                                : 'border-[var(--line)] bg-[var(--bg)]'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={isMassChecked}
+                                aria-label={`Select ${deck.title}`}
+                                className="mt-1 cursor-pointer"
+                                onChange={() =>
+                                  setSelectedMcqDeckIds((prev) =>
+                                    isMassChecked
+                                      ? prev.filter((id) => id !== deck.id)
+                                      : [...prev, deck.id]
+                                  )
+                                }
+                              />
+                              <div className="min-w-0 flex-1">
+                                {isRenaming ? (
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      value={renameMcqTitleDraft}
+                                      onChange={(e) => setRenameMcqTitleDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleRenameMcqDeck(deck, renameMcqTitleDraft);
+                                        } else if (e.key === 'Escape') {
+                                          setRenamingMcqDeckId(null);
+                                        }
+                                      }}
+                                      className="sd-input py-1 text-xs"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRenameMcqDeck(deck, renameMcqTitleDraft)}
+                                      className="sd-btn-pri p-1"
+                                    >
+                                      <Check className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRenamingMcqDeckId(null)}
+                                      className="sd-btn p-1"
+                                    >
+                                      <X className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedMcqDeckIds([]);
+                                      setSelectedDeckId(deck.id);
+                                      setSelectedSections(deck.sections.map((s) => s.name));
+                                    }}
+                                    className="w-full cursor-pointer text-left"
+                                  >
+                                    <div className="truncate font-display text-sm font-bold text-[var(--ink)]">
+                                      {deck.title}
+                                    </div>
+                                    <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
+                                      {deck.cardCount} Qs · {deck.sections.length} section
+                                      {deck.sections.length === 1 ? '' : 's'}
+                                    </div>
+                                  </button>
+                                )}
+
+                                <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--mute)]">
+                                  {deck.sections.slice(0, 4).map((s) => (
+                                    <span key={s.name} className="font-mono-num">
+                                      {s.name} ({s.count})
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--line)]/60 pt-2 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingMcqDeckId(deck.id);
+                                  setRenameMcqTitleDraft(deck.title);
+                                }}
+                                className="sd-btn px-2 py-1 text-[11px]"
+                                title="Rename set"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                <span>Rename</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  isEditing
+                                    ? setEditingMcqDeckId(null)
+                                    : void handleOpenEditMcqDeck(deck)
+                                }
+                                className={`sd-btn px-2 py-1 text-[11px] ${
+                                  isEditing ? 'border-[var(--e2)] text-[var(--e2)]' : ''
+                                }`}
+                              >
+                                <ListChecks className="h-3 w-3" aria-hidden="true" />
+                                <span>{isEditing ? 'Close' : 'Edit Qs'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (confirmDeleteDeckId === deck.id) {
+                                    void handleDeleteDeck(deck.id);
+                                  } else {
+                                    setConfirmDeleteDeckId(deck.id);
+                                  }
+                                }}
+                                className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)]"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                {confirmDeleteDeckId === deck.id && <span>Confirm</span>}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Inline MCQ Question Set Editor */}
+                  {editingMcqDeckId && (
+                    <div className="space-y-3 rounded-2xl border border-[var(--e2)]/50 bg-[var(--bg)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold uppercase tracking-wider text-[var(--e2)]">
+                            Editing MCQ Set:
+                          </span>
+                          <input
+                            type="text"
+                            value={editingMcqTitle}
+                            onChange={(e) => setEditingMcqTitle(e.target.value)}
+                            className="sd-input max-w-sm py-1.5 text-sm font-bold"
+                            placeholder="Set title"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingMcqCards((prev) => [
+                                ...prev,
+                                {
+                                  id: `new_mc_${Date.now().toString(36)}`,
+                                  question: '',
+                                  answer: '',
+                                  section: 'General',
+                                  options: ['', '', '', ''],
+                                },
+                              ])
+                            }
+                            className="sd-btn px-2.5 py-1.5 text-xs"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Add Question</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingMcqEdit || loadingEditMcq}
+                            onClick={() => void handleSaveEditedMcqDeck()}
+                            className="sd-btn-pri px-3 py-1.5 text-xs"
+                          >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{savingMcqEdit ? 'Saving…' : 'Save Changes'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingMcqDeckId(null)}
+                            className="sd-btn px-2.5 py-1.5 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+
+                      {loadingEditMcq ? (
+                        <div className="py-6 text-center text-xs text-[var(--mute)]">
+                          Loading questions…
+                        </div>
+                      ) : (
+                        <div className="max-h-96 space-y-3 overflow-y-auto pr-1">
+                          {editingMcqCards.map((mc, qIdx) => (
+                            <div
+                              key={mc.id}
+                              className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono-num font-bold text-[var(--mute)]">
+                                  Question {qIdx + 1}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={mc.section}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setEditingMcqCards((prev) =>
+                                        prev.map((row) =>
+                                          row.id === mc.id ? { ...row, section: val } : row
+                                        )
+                                      );
+                                    }}
+                                    placeholder="Section"
+                                    className="sd-input w-36 py-1 text-[11px]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingMcqCards((prev) =>
+                                        prev.filter((row) => row.id !== mc.id)
+                                      )
+                                    }
+                                    className="sd-btn p-1 text-[var(--bad)]"
+                                    title="Delete question"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <input
+                                type="text"
+                                value={mc.question}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setEditingMcqCards((prev) =>
+                                    prev.map((row) =>
+                                      row.id === mc.id ? { ...row, question: val } : row
+                                    )
+                                  );
+                                }}
+                                placeholder="Enter question prompt…"
+                                className="sd-input py-1.5 text-xs font-semibold"
+                              />
+
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                {([0, 1, 2, 3] as const).map((optIdx) => {
+                                  const optVal = mc.options[optIdx] || '';
+                                  const isAns =
+                                    optVal.trim().length > 0 &&
+                                    optVal.trim().toLowerCase() === mc.answer.trim().toLowerCase();
+                                  return (
+                                    <div
+                                      key={optIdx}
+                                      className={`flex items-center gap-2 rounded-lg border p-1.5 ${
+                                        isAns
+                                          ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--bg))]'
+                                          : 'border-[var(--line)] bg-[var(--bg)]'
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setEditingMcqCards((prev) =>
+                                            prev.map((row) =>
+                                              row.id === mc.id
+                                                ? { ...row, answer: row.options[optIdx] || '' }
+                                                : row
+                                            )
+                                          )
+                                        }
+                                        title="Set as correct option"
+                                        className={`font-mono-num flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border text-[11px] font-bold ${
+                                          isAns
+                                            ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                                            : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
+                                        }`}
+                                      >
+                                        {String.fromCharCode(65 + optIdx)}
+                                      </button>
+                                      <input
+                                        type="text"
+                                        value={optVal}
+                                        onChange={(e) => {
+                                          const nextText = e.target.value;
+                                          setEditingMcqCards((prev) =>
+                                            prev.map((row) => {
+                                              if (row.id !== mc.id) return row;
+                                              const wasAnswer =
+                                                row.options[optIdx]?.trim().toLowerCase() ===
+                                                row.answer.trim().toLowerCase();
+                                              const nextOpts = [...row.options] as [
+                                                string,
+                                                string,
+                                                string,
+                                                string,
+                                              ];
+                                              nextOpts[optIdx] = nextText;
+                                              return {
+                                                ...row,
+                                                options: nextOpts,
+                                                answer: wasAnswer ? nextText : row.answer,
+                                              };
+                                            })
+                                          );
+                                        }}
+                                        placeholder={`Option ${String.fromCharCode(65 + optIdx)}`}
+                                        className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Launch Controls for Custom MCQ Sets */}
+                {decks.length > 0 && (
+                  <form
+                    onSubmit={(e) => void handleCreateRoom(e)}
+                    className="sd-card space-y-5 p-6"
+                  >
+                    {renderGameModeSettings(false)}
+
+                    <div className="grid gap-4 sm:grid-cols-3">
+                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                        Active MCQ Set
+                        {selectedMcqDeckIds.length >= 2 ? (
+                          <div className="mt-1 rounded-lg border border-[var(--e3)] bg-[var(--bg)] px-3 py-2 text-xs font-semibold text-[var(--e3)]">
+                            {selectedMcqDeckIds.length} Sets Combined ({selectedMcqCombinedCardCount} Qs)
+                          </div>
+                        ) : (
+                          <select
+                            value={selectedDeckId}
+                            onChange={(e) => {
+                              const nextId = e.target.value;
+                              setSelectedMcqDeckIds([]);
+                              setSelectedDeckId(nextId);
+                              const found = decks.find((d) => d.id === nextId);
+                              setSelectedSections(found ? found.sections.map((s) => s.name) : []);
+                            }}
+                            className="sd-input mt-1 text-sm"
+                          >
+                            {decks.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.title} ({d.cardCount} Qs)
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </label>
+
+                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                        Your Host Nickname *
+                        <input
+                          type="text"
+                          maxLength={24}
+                          value={hostNickname}
+                          onChange={(e) => setHostNickname(e.target.value)}
+                          placeholder="Enter nickname"
+                          className="sd-input mt-1 text-sm"
+                        />
+                      </label>
+
+                      <div>
+                        <div className="text-xs font-semibold text-[var(--mute)]">Round Timer</div>
+                        <div className="mt-1 grid grid-cols-3 gap-2">
+                          {([15, 20, 30] as const).map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => setTimerSeconds(sec)}
+                              className={`font-mono-num cursor-pointer rounded-lg border py-2 text-sm font-bold transition-colors ${
+                                timerSeconds === sec
+                                  ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                                  : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
+                              }`}
+                            >
+                              {sec}s
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {selectedMcqDeckIds.length < 2 && selectedDeck && (
+                      <div>
+                        <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[var(--mute)]">
+                          <span>
+                            Sections to Play ({selectedSections.length}/{selectedDeck.sections.length}{' '}
+                            · {selectedSectionCardCount} questions)
+                          </span>
+                          <div className="flex gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedSections(selectedDeck.sections.map((s) => s.name))
+                              }
+                              className="cursor-pointer text-[var(--e3)] hover:underline"
+                            >
+                              Select all
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSections([])}
+                              className="cursor-pointer text-[var(--mute)] hover:underline"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                          {selectedDeck.sections.map((sec) => {
+                            const checked = selectedSections.includes(sec.name);
+                            return (
+                              <label
+                                key={sec.name}
+                                className={`flex cursor-pointer items-center justify-between rounded-xl border p-3 text-xs transition-colors ${
+                                  checked
+                                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--bg))]'
+                                    : 'border-[var(--line)] bg-[var(--bg)]'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedSections((prev) =>
+                                        checked
+                                          ? prev.filter((x) => x !== sec.name)
+                                          : [...prev, sec.name]
+                                      )
+                                    }
+                                  />
+                                  <span className="truncate font-semibold text-[var(--ink)]">
+                                    {sec.name}
+                                  </span>
+                                </span>
+                                <span className="font-mono-num shrink-0 text-[var(--mute)]">
+                                  {sec.count} Qs
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
+                      <span className="text-xs text-[var(--mute)]">
+                        Questions &amp; choices are always shuffled when launching a match.
+                      </span>
+                      <button
+                        type="submit"
+                        className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                      >
+                        {gameMode === 'monster-brawl' ? (
+                          <Swords className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Play className="h-4 w-4" aria-hidden="true" />
+                        )}
+                        <span>
+                          {gameMode === 'monster-brawl'
+                            ? `Launch Monster Brawl (${selectedMcqCombinedCardCount} Qs)`
+                            : `Create MCQ Lobby (${selectedMcqCombinedCardCount} Qs)`}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
+            )}
+          </div>
         )}
 
         {/* TAB 3: JOIN BY CODE */}

@@ -636,7 +636,7 @@ export interface BrawlNetCrystal {
   x: number;
   y: number;
   value: number;
-  kind: 'emerald' | 'cyan' | 'gold' | 'heart';
+  kind: 'emerald' | 'cyan' | 'gold' | 'heart' | 'blood';
 }
 
 export interface BrawlNetProjectile {
@@ -760,6 +760,7 @@ export interface QuizRoomState {
     section: string;
     choices?: string[];
     officialAnswer?: string;
+    cardId?: string;
   } | null;
   brawlDeck?: QuizBrawlQuestion[];
   players: QuizPlayerState[];
