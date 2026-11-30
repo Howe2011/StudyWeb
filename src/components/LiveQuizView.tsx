@@ -2251,15 +2251,14 @@ export function LiveQuizView({
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      const lower = e.key.toLowerCase();
       const idx =
-        lower === '1' || lower === 'a'
+        e.key === '1'
           ? 0
-          : lower === '2' || lower === 'b'
+          : e.key === '2'
           ? 1
-          : lower === '3' || lower === 'c'
+          : e.key === '3'
           ? 2
-          : lower === '4' || lower === 'd'
+          : e.key === '4'
           ? 3
           : -1;
       if (idx >= 0 && choices[idx]) {
@@ -2704,13 +2703,13 @@ export function LiveQuizView({
                     <div className="mt-6 space-y-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)] sm:text-sm">
                         <span className="font-semibold">
-                          Pick the correct option (press keys 1–4 or A–D)
+                          Pick the correct option (press keys 1–4)
                         </span>
                         <span className="font-mono-num">Up to 1,000 pts + streak bonus</span>
                       </div>
                       <div className="grid gap-3.5 sm:grid-cols-2 sm:gap-4">
                         {room.currentQuestion.choices.map((choice, idx) => {
-                          const letter = String.fromCharCode(65 + idx);
+                          const optionNum = idx + 1;
                           const accentClasses = [
                             'hover:border-emerald-500/70 hover:bg-emerald-500/10',
                             'hover:border-sky-500/70 hover:bg-sky-500/10',
@@ -2733,7 +2732,7 @@ export function LiveQuizView({
                               <span
                                 className={`font-mono-num flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border text-base font-extrabold ${badgeClasses}`}
                               >
-                                {letter}
+                                {optionNum}
                               </span>
                               <span className="min-w-0 flex-1 text-base font-semibold leading-snug text-[var(--ink)] sm:text-lg">
                                 {choice}

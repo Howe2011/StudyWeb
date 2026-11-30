@@ -104,7 +104,7 @@ export type AbilityId =
   | 'prism';
 
 export type AbilityRole = 'single' | 'aoe' | 'utility';
-export type AbilityAimType = 'manual' | 'auto' | 'utility';
+export type AbilityAimType = 'cursor' | 'movement' | 'auto' | 'utility';
 
 export interface AbilityPerk {
   title: string;
@@ -145,8 +145,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'slash',
     name: 'Emerald Crescent',
     role: 'aoe',
-    aimType: 'manual',
-    tagline: 'Wide, fast blade arc that cleaves swarms in your aim direction.',
+    aimType: 'movement',
+    tagline: 'Wide, fast blade arc that cleaves swarms in the direction you move.',
     color: '#10b981',
     accentBg: 'rgba(16, 185, 129, 0.16)',
     icon: 'sword',
@@ -154,7 +154,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Crescent Edge',
-        desc: 'Wide frontal blade arc cleaves all monsters in your aim direction.',
+        desc: 'Wide frontal blade arc cleaves all monsters in your movement direction.',
       },
       2: {
         title: 'Blade Parry & Backswing',
@@ -323,8 +323,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'shuriken',
     name: 'Shadow Shuriken',
     role: 'aoe',
-    aimType: 'manual',
-    tagline: 'High-damage piercing boomerang ninja stars thrown along your aim.',
+    aimType: 'cursor',
+    tagline: 'High-damage piercing boomerang ninja stars thrown toward your cursor.',
     color: '#c084fc',
     accentBg: 'rgba(192, 132, 252, 0.16)',
     icon: 'shuriken',
@@ -332,7 +332,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Phantom Star',
-        desc: 'Rapidly hurls high-velocity piercing steel shurikens along your aim direction.',
+        desc: 'Rapidly hurls high-velocity piercing steel shurikens toward your cursor.',
       },
       2: {
         title: 'Boomerang Twin',
@@ -357,8 +357,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'poison',
     name: 'Venom Spore',
     role: 'aoe',
-    aimType: 'auto',
-    tagline: 'Bubbling toxic pools that slow swarms and amplify all weapon damage.',
+    aimType: 'movement',
+    tagline: 'Lobs toxic spore clouds ahead along the direction you move.',
     color: '#22c55e',
     accentBg: 'rgba(34, 197, 94, 0.16)',
     icon: 'poison',
@@ -366,7 +366,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Spore Pods',
-        desc: 'Spits toxic spore pods on the floor that burst into lingering poison clouds.',
+        desc: 'Lobs toxic spore pods ahead in your movement direction that burst into poison clouds.',
       },
       2: {
         title: 'Corrosive Acid',
@@ -391,8 +391,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'laser',
     name: 'Solar Beam',
     role: 'single',
-    aimType: 'manual',
-    tagline: 'High-penetration thermal ray aimed by you to melt Tanks & Bosses.',
+    aimType: 'cursor',
+    tagline: 'High-penetration thermal ray aimed at your cursor to melt Tanks & Bosses.',
     color: '#f97316',
     accentBg: 'rgba(249, 115, 22, 0.16)',
     icon: 'laser',
@@ -400,7 +400,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Radiant Beam',
-        desc: 'Focused thermal laser beam sweeps across enemies in your aim direction.',
+        desc: 'Focused thermal laser beam sweeps across enemies toward your cursor.',
       },
       2: {
         title: 'Pillar Refraction',
@@ -425,8 +425,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'hammer',
     name: 'Thunder Hammer',
     role: 'aoe',
-    aimType: 'manual',
-    tagline: 'Directional ground slam aimed forward to crush and stun packs.',
+    aimType: 'movement',
+    tagline: 'Directional ground slam unleashed forward in the direction you move.',
     color: '#eab308',
     accentBg: 'rgba(234, 179, 8, 0.16)',
     icon: 'hammer',
@@ -434,7 +434,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Earth Tremor',
-        desc: 'Slams the ground in your aim direction creating a heavy shockwave crater.',
+        desc: 'Slams the ground ahead in your movement direction creating a heavy shockwave crater.',
       },
       2: {
         title: 'Seismic Fissures',
@@ -531,8 +531,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'harpoon',
     name: 'Kinetic Harpoon',
     role: 'single',
-    aimType: 'manual',
-    tagline: 'Skill-shot armor-piercing spear along your aim to stun & burst Bosses.',
+    aimType: 'cursor',
+    tagline: 'Skill-shot armor-piercing spear aimed at your cursor to stun & burst Bosses.',
     color: '#f59e0b',
     accentBg: 'rgba(245, 158, 11, 0.16)',
     icon: 'sword',
@@ -540,7 +540,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Steel Shock-Pike',
-        desc: 'Fires a heavy spear along your aim that pierces, stuns & crushes armored foes.',
+        desc: 'Fires a heavy spear toward your cursor that pierces, stuns & crushes armored foes.',
       },
       2: {
         title: 'Gravity Tether Slam',
@@ -565,8 +565,8 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     id: 'chrono',
     name: 'Chrono Needle',
     role: 'single',
-    aimType: 'manual',
-    tagline: 'Manual-aim high-burst lancets that detonate 3-stack Time Dilation on Elites.',
+    aimType: 'cursor',
+    tagline: 'Cursor-aimed high-burst lancets that detonate 3-stack Time Dilation on Elites.',
     color: '#818cf8',
     accentBg: 'rgba(129, 140, 248, 0.16)',
     icon: 'bolt',
@@ -574,7 +574,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Temporal Lancet',
-        desc: 'Fires piercing needles along your aim; 3 hits trigger a Temporal Delay burst!',
+        desc: 'Fires piercing needles toward your cursor; 3 hits trigger a Temporal Delay burst!',
       },
       2: {
         title: 'Twin Stasis Salvo',
@@ -1513,6 +1513,12 @@ export function MonsterBrawlArena({
     }
   }, [isActiveTab]);
 
+  useEffect(() => {
+    if (overlay !== 'PLAYING') {
+      keysRef.current.clear();
+    }
+  }, [overlay]);
+
   const [spectating, setSpectating] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const OFFENSIVE_STARTERS: AbilityId[] = useMemo(
@@ -1717,6 +1723,7 @@ export function MonsterBrawlArena({
       level: 1,
       kills: 0,
       aimAngle: 0,
+      moveAngle: 0,
       dashTimer: 0,
       dashCooldown: 0,
       dashVx: 0,
@@ -2448,6 +2455,7 @@ export function MonsterBrawlArena({
       level: 1,
       kills: 0,
       aimAngle: 0,
+      moveAngle: 0,
       dashTimer: 0,
       dashCooldown: 0,
       dashVx: 0,
@@ -2676,6 +2684,7 @@ export function MonsterBrawlArena({
       dy = Math.sin(sim.hero.aimAngle);
     }
     const len = Math.hypot(dx, dy) || 1;
+    sim.hero.moveAngle = Math.atan2(dy, dx);
     sim.hero.dashVx = (dx / len) * 720;
     sim.hero.dashVy = (dy / len) * 720;
     sim.hero.dashTimer = 0.18;
@@ -2833,13 +2842,13 @@ export function MonsterBrawlArena({
         }
         if (!inInput && !answerFeedback && activeQuestion?.choices?.length) {
           const mapIdx =
-            e.key === '1' || e.key.toLowerCase() === 'a'
+            e.key === '1'
               ? 0
-              : e.key === '2' || e.key.toLowerCase() === 'b'
+              : e.key === '2'
               ? 1
-              : e.key === '3' || e.key.toLowerCase() === 'c'
+              : e.key === '3'
               ? 2
-              : e.key === '4' || e.key.toLowerCase() === 'd'
+              : e.key === '4'
               ? 3
               : -1;
           if (mapIdx >= 0 && activeQuestion.choices[mapIdx]) {
@@ -2862,13 +2871,13 @@ export function MonsterBrawlArena({
         }
         if (!inInput && !answerFeedback && activeQuestion?.choices?.length) {
           const mapIdx =
-            e.key === '1' || e.key.toLowerCase() === 'a'
+            e.key === '1'
               ? 0
-              : e.key === '2' || e.key.toLowerCase() === 'b'
+              : e.key === '2'
               ? 1
-              : e.key === '3' || e.key.toLowerCase() === 'c'
+              : e.key === '3'
               ? 2
-              : e.key === '4' || e.key.toLowerCase() === 'd'
+              : e.key === '4'
               ? 3
               : -1;
           if (mapIdx >= 0 && activeQuestion.choices[mapIdx]) {
@@ -3808,9 +3817,11 @@ export function MonsterBrawlArena({
               if (Math.abs(hero.vx) > 8) {
                 hero.facing = hero.vx >= 0 ? 1 : -1;
               }
+              const moveAng = Math.atan2(my, mx);
+              hero.moveAngle = moveAng;
               // When playing with keyboard or touch-drag without a mouse cursor hover, aim along movement direction
               if (!pointerRef.current.active || pointerRef.current.pointerDown || pointerRef.current.lastMovedAt === 0) {
-                hero.aimAngle = Math.atan2(my, mx);
+                hero.aimAngle = moveAng;
               }
             } else {
               hero.vx *= Math.pow(0.001, dt);
@@ -4398,7 +4409,7 @@ export function MonsterBrawlArena({
               sim.cooldowns.slash = Math.max(0.5, 0.9 - (slashLvl - 1) * 0.08);
               const slashRadius = (96 + (slashLvl - 1) * 16) * effAoeMult;
               const slashDmg = 28 + (slashLvl - 1) * 11;
-              const angle = hero.aimAngle;
+              const angle = hero.moveAngle;
               const is360 = slashLvl >= 6;
               const slashObj = {
                 x: hero.x,
@@ -4926,7 +4937,7 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 7: Venom Spore (AUTO AOE/CC Area Denial)
+          // WEAPON 7: Venom Spore (MOVE-AIM Area Denial tossed along movement direction)
           const poisonLvl = effLvl('poison');
           if (poisonLvl > 0) {
             sim.cooldowns.poison -= weaponDt;
@@ -4935,9 +4946,10 @@ export function MonsterBrawlArena({
               audioRef.current?.play('poison', mutedRef.current);
               const spawnCount = poisonLvl >= 3 ? 3 : 2;
               for (let sc = 0; sc < spawnCount; sc++) {
-                const target = sc === 0 && nearest ? nearest : null;
-                const px = target ? target.x + (Math.random() - 0.5) * 60 : hero.x + (Math.random() - 0.5) * 180;
-                const py = target ? target.y + (Math.random() - 0.5) * 60 : hero.y + (Math.random() - 0.5) * 180;
+                const spreadA = hero.moveAngle + (sc - (spawnCount - 1) / 2) * 0.45;
+                const throwDist = 128 + sc * 26;
+                const px = hero.x + Math.cos(spreadA) * throwDist + (Math.random() - 0.5) * 24;
+                const py = hero.y + Math.sin(spreadA) * throwDist + (Math.random() - 0.5) * 24;
                 sim.groundZones.push({
                   id: sim.nextUid++,
                   x: clamp(px, ARENA_MARGIN + 60, WORLD_W - ARENA_MARGIN - 60),
@@ -5050,8 +5062,8 @@ export function MonsterBrawlArena({
               sim.cooldowns.hammer = Math.max(1.35, 2.95 - (hammerLvl - 1) * 0.3);
               audioRef.current?.play('hammer', mutedRef.current);
               const slamDist = 72;
-              const sx = hero.x + Math.cos(hero.aimAngle) * slamDist;
-              const sy = hero.y + Math.sin(hero.aimAngle) * slamDist;
+              const sx = hero.x + Math.cos(hero.moveAngle) * slamDist;
+              const sy = hero.y + Math.sin(hero.moveAngle) * slamDist;
               const slamRad = (112 + hammerLvl * 20) * effAoeMult;
               sim.hammers.push({ x: sx, y: sy, radius: slamRad, life: 0.45, maxLife: 0.45 });
               sim.shakeTimer = 0.2;
@@ -5060,8 +5072,8 @@ export function MonsterBrawlArena({
               // Lv.2 Seismic Fissures
               if (hammerLvl >= 2) {
                 for (let fa = -0.3; fa <= 0.3; fa += 0.3) {
-                  const fx = sx + Math.cos(hero.aimAngle + fa) * 110;
-                  const fy = sy + Math.sin(hero.aimAngle + fa) * 110;
+                  const fx = sx + Math.cos(hero.moveAngle + fa) * 110;
+                  const fy = sy + Math.sin(hero.moveAngle + fa) * 110;
                   sim.groundZones.push({
                     id: sim.nextUid++,
                     x: fx,
@@ -5080,7 +5092,7 @@ export function MonsterBrawlArena({
               // Lv.4 Titan rock shrapnel
               if (hammerLvl >= 4) {
                 for (let r = 0; r < 4; r++) {
-                  const ra = hero.aimAngle + (r * Math.PI) / 2;
+                  const ra = hero.moveAngle + (r * Math.PI) / 2;
                   pushPlayerProj(
                     {
                       id: sim.nextProjId++,
@@ -5130,7 +5142,7 @@ export function MonsterBrawlArena({
                     const stunMult = m.kind === 'golem' ? 0.45 : 1;
                     m.stunTimer = Math.max(m.stunTimer || 0, (m.isBoss ? 0.45 : 0.85) * stunMult);
                   }
-                  const ang = Math.atan2(m.y - sy, m.x - sx) || hero.aimAngle;
+                  const ang = Math.atan2(m.y - sy, m.x - sx) || hero.moveAngle;
                   damageMonster(m, 44 + hammerLvl * 16, Math.cos(ang) * 210, Math.sin(ang) * 210, true, isGuestCoop, 'aoe');
                 }
               }
@@ -8165,8 +8177,9 @@ export function MonsterBrawlArena({
         else if (blinkOut) ctx.globalAlpha = 0.5;
 
         if (!isDefeated) {
+          // Movement direction chevron (shows direction Move-Aim weapons fire)
           ctx.save();
-          ctx.rotate(hero.aimAngle);
+          ctx.rotate(hero.moveAngle);
           ctx.fillStyle = '#fde047';
           ctx.beginPath();
           ctx.moveTo(32, 0);
@@ -8174,14 +8187,19 @@ export function MonsterBrawlArena({
           ctx.lineTo(22, 6);
           ctx.closePath();
           ctx.fill();
-          ctx.strokeStyle = 'rgba(103, 232, 249, 0.72)';
-          ctx.lineWidth = 1.6;
+          ctx.restore();
+
+          // Cursor aim reticle (shows direction Cursor-Aim weapons fire)
+          ctx.save();
+          ctx.rotate(hero.aimAngle);
+          ctx.strokeStyle = 'rgba(103, 232, 249, 0.82)';
+          ctx.lineWidth = 1.8;
           ctx.beginPath();
-          ctx.moveTo(42, 0);
-          ctx.lineTo(54, 0);
+          ctx.moveTo(38, 0);
+          ctx.lineTo(52, 0);
           ctx.stroke();
           ctx.beginPath();
-          ctx.arc(58, 0, 3.2, 0, Math.PI * 2);
+          ctx.arc(57, 0, 3.4, 0, Math.PI * 2);
           ctx.stroke();
           ctx.restore();
         }
@@ -9302,12 +9320,18 @@ export function MonsterBrawlArena({
                               {def.aimType !== 'utility' && (
                                 <span
                                   className={`rounded border px-1.5 py-0.5 text-[9px] font-black uppercase ${
-                                    def.aimType === 'manual'
+                                    def.aimType === 'cursor'
                                       ? 'border-cyan-500/40 bg-cyan-500/20 text-cyan-200'
+                                      : def.aimType === 'movement'
+                                      ? 'border-lime-500/40 bg-lime-500/20 text-lime-200'
                                       : 'border-slate-600/60 bg-slate-800 text-slate-300'
                                   }`}
                                 >
-                                  {def.aimType === 'manual' ? 'CURSOR AIM' : 'AUTO-AIM'}
+                                  {def.aimType === 'cursor'
+                                    ? 'CURSOR AIM'
+                                    : def.aimType === 'movement'
+                                    ? 'MOVE AIM'
+                                    : 'AUTO-AIM'}
                                 </span>
                               )}
                               {isEvolution ? (
@@ -9408,30 +9432,35 @@ export function MonsterBrawlArena({
 
                 {!answerFeedback ? (
                   questionFormat === 'mcq' && activeQuestion.choices?.length ? (
-                    <div className="mt-5 grid gap-3 sm:grid-cols-2 sm:gap-4">
-                      {activeQuestion.choices.map((choice, idx) => {
-                        const letter = String.fromCharCode(65 + idx);
-                        const optionStyles = [
-                          'border-rose-500/40 hover:border-rose-400 hover:bg-rose-500/15',
-                          'border-sky-500/40 hover:border-sky-400 hover:bg-sky-500/15',
-                          'border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15',
-                          'border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-500/15',
-                        ][idx % 4];
-                        return (
-                          <button
-                            key={`${idx}:${choice}`}
-                            type="button"
-                            disabled={submittingAnswer}
-                            onClick={() => void submitAnswerChoice(choice)}
-                            className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
-                          >
-                            <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
-                              {letter}
-                            </span>
-                            <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
-                          </button>
-                        );
-                      })}
+                    <div className="mt-4 space-y-3">
+                      <div className="text-xs font-semibold text-slate-400">
+                        Select an answer (Press keys 1–4):
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
+                        {activeQuestion.choices.map((choice, idx) => {
+                          const optionNum = idx + 1;
+                          const optionStyles = [
+                            'border-rose-500/40 hover:border-rose-400 hover:bg-rose-500/15',
+                            'border-sky-500/40 hover:border-sky-400 hover:bg-sky-500/15',
+                            'border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15',
+                            'border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-500/15',
+                          ][idx % 4];
+                          return (
+                            <button
+                              key={`${idx}:${choice}`}
+                              type="button"
+                              disabled={submittingAnswer}
+                              onClick={() => void submitAnswerChoice(choice)}
+                              className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
+                            >
+                              <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
+                                {optionNum}
+                              </span>
+                              <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : (
                     <form
@@ -9561,30 +9590,35 @@ export function MonsterBrawlArena({
 
                 {!answerFeedback ? (
                   questionFormat === 'mcq' && activeQuestion.choices?.length ? (
-                    <div className="mt-5 grid gap-3 sm:grid-cols-2 sm:gap-4">
-                      {activeQuestion.choices.map((choice, idx) => {
-                        const letter = String.fromCharCode(65 + idx);
-                        const optionStyles = [
-                          'border-rose-500/40 hover:border-rose-400 hover:bg-rose-500/15',
-                          'border-sky-500/40 hover:border-sky-400 hover:bg-sky-500/15',
-                          'border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15',
-                          'border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-500/15',
-                        ][idx % 4];
-                        return (
-                          <button
-                            key={`${idx}:${choice}`}
-                            type="button"
-                            disabled={submittingAnswer}
-                            onClick={() => void submitAnswerChoice(choice)}
-                            className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
-                          >
-                            <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
-                              {letter}
-                            </span>
-                            <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
-                          </button>
-                        );
-                      })}
+                    <div className="mt-4 space-y-3">
+                      <div className="text-xs font-semibold text-slate-400">
+                        Select an answer (Press keys 1–4):
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
+                        {activeQuestion.choices.map((choice, idx) => {
+                          const optionNum = idx + 1;
+                          const optionStyles = [
+                            'border-rose-500/40 hover:border-rose-400 hover:bg-rose-500/15',
+                            'border-sky-500/40 hover:border-sky-400 hover:bg-sky-500/15',
+                            'border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15',
+                            'border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-500/15',
+                          ][idx % 4];
+                          return (
+                            <button
+                              key={`${idx}:${choice}`}
+                              type="button"
+                              disabled={submittingAnswer}
+                              onClick={() => void submitAnswerChoice(choice)}
+                              className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
+                            >
+                              <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
+                                {optionNum}
+                              </span>
+                              <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : (
                     <form
