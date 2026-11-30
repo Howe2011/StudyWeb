@@ -3167,8 +3167,9 @@ export function MonsterBrawlArena({
     ) => {
       const sim = simRef.current;
       const mods = sim.buildMods;
+      const diffWeaponMult = BRAWL_DIFFICULTIES[difficultyRef.current]?.playerDamageMult ?? 1;
       m.flashTimer = 0.12;
-      let finalDmg = dmg * mods.dmgMult;
+      let finalDmg = dmg * mods.dmgMult * diffWeaponMult;
       if (mods.quantumFlux && sim.quantumPhase === 'colossus') {
         finalDmg *= 1.4;
       }
@@ -4898,7 +4899,7 @@ export function MonsterBrawlArena({
           if (shurikenLvl > 0) {
             sim.cooldowns.shuriken -= weaponDt;
             if (sim.cooldowns.shuriken <= 0 && (nearest || sim.monsters.length > 0)) {
-              sim.cooldowns.shuriken = Math.max(0.46, 0.88 - (shurikenLvl - 1) * 0.09);
+              sim.cooldowns.shuriken = Math.max(0.42, 0.82 - (shurikenLvl - 1) * 0.08);
               audioRef.current?.play('shuriken', mutedRef.current);
               const isEclipse = shurikenLvl >= 5;
               const count = (isEclipse ? 8 : shurikenLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
@@ -4915,7 +4916,7 @@ export function MonsterBrawlArena({
                     vx: Math.cos(a) * 560,
                     vy: Math.sin(a) * 560,
                     radius: 8.5,
-                    damage: 26 + shurikenLvl * 8,
+                    damage: 34 + shurikenLvl * 11,
                     life: 1.65,
                     maxLife: 1.65,
                     fromEnemy: false,
@@ -4973,7 +4974,7 @@ export function MonsterBrawlArena({
           if (laserLvl > 0) {
             sim.cooldowns.laser -= weaponDt;
             if (sim.cooldowns.laser <= 0) {
-              sim.cooldowns.laser = Math.max(1.05, 2.35 - (laserLvl - 1) * 0.26);
+              sim.cooldowns.laser = Math.max(0.92, 2.15 - (laserLvl - 1) * 0.25);
               sim.laserSpinAngle += 0.35;
               audioRef.current?.play('laser', mutedRef.current);
               const beamWidth = laserLvl >= 2 ? 24 : 14;
@@ -4992,7 +4993,7 @@ export function MonsterBrawlArena({
                 : [hero.aimAngle];
 
               const laserSegments: Array<{ x1: number; y1: number; x2: number; y2: number; a: number; width: number; dmg: number }> = [];
-              const laserDmg = 34 + laserLvl * 10;
+              const laserDmg = 46 + laserLvl * 14;
               for (const a of angles) {
                 const x2 = hero.x + Math.cos(a) * beamLen;
                 const y2 = hero.y + Math.sin(a) * beamLen;
@@ -5277,7 +5278,7 @@ export function MonsterBrawlArena({
           if (harpoonLvl > 0) {
             sim.cooldowns.harpoon -= weaponDt;
             if (sim.cooldowns.harpoon <= 0 && sim.monsters.length > 0) {
-              sim.cooldowns.harpoon = Math.max(0.65, 1.55 - harpoonLvl * 0.19);
+              sim.cooldowns.harpoon = Math.max(0.58, 1.42 - harpoonLvl * 0.18);
               audioRef.current?.play('harpoon', mutedRef.current);
               const harpoonCount = (harpoonLvl >= 5 ? 4 : harpoonLvl >= 3 ? 2 : 1) + Math.min(2, sim.buildMods.bonusProjectiles);
               for (let ti = 0; ti < harpoonCount; ti++) {
@@ -5291,14 +5292,14 @@ export function MonsterBrawlArena({
                     vx: Math.cos(a) * 960,
                     vy: Math.sin(a) * 960,
                     radius: 13,
-                    damage: 56 + harpoonLvl * 20,
+                    damage: 72 + harpoonLvl * 25,
                     life: 0.95,
                     fromEnemy: false,
                     color: '#f59e0b',
                     homing: false,
                     kind: 'harpoon_spear',
                     hitSource: 'single',
-                    pierce: harpoonLvl >= 3 ? 3 : 2,
+                    pierce: harpoonLvl >= 3 ? 4 : 3,
                     hitUids: [],
                   },
                   ti === 0
@@ -5307,12 +5308,12 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 12: Chrono Needle (MANUAL AIM Temporal Lancets -> 3-stack Time Dilation burst)
+          // WEAPON 12: Chrono Needle (CURSOR AIM Temporal Lancets -> 3-stack Time Dilation burst)
           const chronoLvl = effLvl('chrono');
           if (chronoLvl > 0) {
             sim.cooldowns.chrono -= weaponDt * (synTachyonLattice ? 1.3 : 1);
             if (chronoLvl > 0 && sim.cooldowns.chrono <= 0) {
-              sim.cooldowns.chrono = Math.max(0.72, 1.2 - chronoLvl * 0.1);
+              sim.cooldowns.chrono = Math.max(0.62, 1.08 - chronoLvl * 0.1);
               audioRef.current?.play('chrono', mutedRef.current);
               const count =
                 (chronoLvl >= 5 ? 3 : chronoLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
@@ -5328,7 +5329,7 @@ export function MonsterBrawlArena({
                     vx: Math.cos(a) * speed,
                     vy: Math.sin(a) * speed,
                     radius: chronoLvl >= 5 ? 8 : 7,
-                    damage: Math.round(18 + chronoLvl * 6.5),
+                    damage: Math.round(25 + chronoLvl * 8.5),
                     life: 1.25,
                     fromEnemy: false,
                     color: chronoLvl >= 5 ? '#a5b4fc' : '#818cf8',
@@ -6206,7 +6207,7 @@ export function MonsterBrawlArena({
                     m.chronoNeedles = (m.chronoNeedles || 0) + 1;
                     if (m.chronoNeedles >= 3) {
                       m.chronoNeedles = 0;
-                      const baseDet = 30 + cLvl * 9;
+                      const baseDet = 42 + cLvl * 12;
                       const detDmg = cLvl >= 4 ? Math.round(baseDet * 1.45) : baseDet;
                       damageMonster(m, detDmg, 0, 0, true, isGuestCoop, 'single');
                       if (cLvl >= 3 && m.kind !== 'juggernaut') {
