@@ -16,6 +16,7 @@ export interface StoredQuizCard {
 export interface StoredQuizDeckSummary {
   id: string;
   title: string;
+  subject: string;
   cardCount: number;
   sections: Array<{ name: string; count: number }>;
   createdAt: string;
@@ -48,6 +49,7 @@ export function getQuizDb(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS quiz_decks (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
+      subject TEXT NOT NULL DEFAULT 'General',
       created_at TEXT NOT NULL
     );
 
@@ -65,6 +67,12 @@ export function getQuizDb(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_quiz_cards_deck_pos
       ON quiz_cards (deck_id, position);
   `);
+
+  // Migrate existing SQLite DBs created before subject existed on quiz_decks
+  const deckCols = db.prepare('PRAGMA table_info(quiz_decks)').all() as Array<{ name: string }>;
+  if (!deckCols.some((c) => c.name === 'subject')) {
+    db.exec("ALTER TABLE quiz_decks ADD COLUMN subject TEXT NOT NULL DEFAULT 'General'");
+  }
 
   // Migrate existing SQLite DBs created before options_json existed
   const cols = db.prepare('PRAGMA table_info(quiz_cards)').all() as Array<{ name: string }>;
@@ -88,11 +96,16 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function normalizeSubjectName(subject?: string): string {
+  const clean = String(subject || '').trim().slice(0, 80);
+  return clean || 'General';
+}
+
 export function listDecks(): StoredQuizDeckSummary[] {
   const db = getQuizDb();
   const deckRows = db
-    .prepare('SELECT id, title, created_at FROM quiz_decks ORDER BY created_at DESC')
-    .all() as Array<{ id: string; title: string; created_at: string }>;
+    .prepare('SELECT id, title, subject, created_at FROM quiz_decks ORDER BY created_at DESC')
+    .all() as Array<{ id: string; title: string; subject?: string; created_at: string }>;
 
   const secStmt = db.prepare(`
     SELECT section, COUNT(*) AS cnt
@@ -112,6 +125,7 @@ export function listDecks(): StoredQuizDeckSummary[] {
     return {
       id: d.id,
       title: d.title,
+      subject: normalizeSubjectName(d.subject),
       cardCount,
       sections,
       createdAt: d.created_at,
@@ -122,8 +136,8 @@ export function listDecks(): StoredQuizDeckSummary[] {
 export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
   const db = getQuizDb();
   const deck = db
-    .prepare('SELECT id, title, created_at FROM quiz_decks WHERE id = ?')
-    .get(deckId) as { id: string; title: string; created_at: string } | undefined;
+    .prepare('SELECT id, title, subject, created_at FROM quiz_decks WHERE id = ?')
+    .get(deckId) as { id: string; title: string; subject?: string; created_at: string } | undefined;
 
   if (!deck) return null;
 
@@ -173,6 +187,7 @@ export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
   return {
     id: deck.id,
     title: deck.title,
+    subject: normalizeSubjectName(deck.subject),
     cardCount: mappedCards.length,
     sections: Array.from(secMap.entries()).map(([name, count]) => ({ name, count })),
     createdAt: deck.created_at,
@@ -180,7 +195,11 @@ export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
   };
 }
 
-export function createDeck(title: string, cards: ParsedCsvCard[]): StoredQuizDeckDetail {
+export function createDeck(
+  title: string,
+  cards: ParsedCsvCard[],
+  subject = 'General'
+): StoredQuizDeckDetail {
   const cleanTitle = String(title || '').trim();
   if (!cleanTitle) {
     throw new Error('Deck title is required.');
@@ -189,12 +208,13 @@ export function createDeck(title: string, cards: ParsedCsvCard[]): StoredQuizDec
     throw new Error('At least one valid question/answer row is required.');
   }
 
+  const cleanSubject = normalizeSubjectName(subject);
   const db = getQuizDb();
   const deckId = makeId('deck');
   const createdAt = new Date().toISOString();
 
   const insertDeck = db.prepare(
-    'INSERT INTO quiz_decks (id, title, created_at) VALUES (?, ?, ?)'
+    'INSERT INTO quiz_decks (id, title, subject, created_at) VALUES (?, ?, ?, ?)'
   );
   const insertCard = db.prepare(
     'INSERT INTO quiz_cards (id, deck_id, question, answer, section, position, options_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -202,7 +222,7 @@ export function createDeck(title: string, cards: ParsedCsvCard[]): StoredQuizDec
 
   db.exec('BEGIN');
   try {
-    insertDeck.run(deckId, cleanTitle, createdAt);
+    insertDeck.run(deckId, cleanTitle, cleanSubject, createdAt);
     cards.forEach((c, idx) => {
       const q = String(c.question || '').trim();
       const a = String(c.answer || '').trim();
@@ -226,6 +246,32 @@ export function createDeck(title: string, cards: ParsedCsvCard[]): StoredQuizDec
     throw new Error('Failed to load created deck.');
   }
   return created;
+}
+
+export function updateDeckMeta(
+  deckId: string,
+  updates: { title?: string; subject?: string }
+): StoredQuizDeckDetail | null {
+  const db = getQuizDb();
+  const existing = getDeckById(deckId);
+  if (!existing) return null;
+
+  const nextTitle =
+    typeof updates.title === 'string' && updates.title.trim()
+      ? updates.title.trim()
+      : existing.title;
+  const nextSubject =
+    typeof updates.subject === 'string'
+      ? normalizeSubjectName(updates.subject)
+      : existing.subject;
+
+  db.prepare('UPDATE quiz_decks SET title = ?, subject = ? WHERE id = ?').run(
+    nextTitle,
+    nextSubject,
+    deckId
+  );
+
+  return getDeckById(deckId);
 }
 
 export function deleteDeck(deckId: string): boolean {

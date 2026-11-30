@@ -216,7 +216,12 @@ function buildSectionsFromCards(cards: CloudQuizCard[]): Array<{ name: string; c
 export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
   const byId = new Map<string, CloudQuizDeck>();
   for (const d of readLocalDecks()) {
-    if (d && d.id) byId.set(d.id, d);
+    if (d && d.id) {
+      byId.set(d.id, {
+        ...d,
+        subject: String(d.subject || 'General').trim() || 'General',
+      });
+    }
   }
 
   const uid = auth.currentUser?.uid;
@@ -239,6 +244,7 @@ export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
           byId.set(docSnap.id, {
             id: docSnap.id,
             title: String(d.title || 'Untitled Deck'),
+            subject: String(d.subject || 'General').trim() || 'General',
             cardCount: Number(d.cardCount || cards.length),
             sections: Array.isArray(sections) ? sections : buildSectionsFromCards(cards),
             cards: Array.isArray(cards) ? cards : [],
@@ -262,9 +268,11 @@ export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
 
 export async function saveCloudDeck(
   title: string,
-  rawCards: Array<{ question: string; answer: string; section: string; options?: string[] }>
+  rawCards: Array<{ question: string; answer: string; section: string; options?: string[] }>,
+  subject = 'General'
 ): Promise<CloudQuizDeck> {
   const cleanTitle = title.trim().slice(0, 140);
+  const cleanSubject = String(subject || '').trim().slice(0, 80) || 'General';
   const deckId = makeId('deck');
   const cards: CloudQuizCard[] = rawCards
     .map((c, idx) => {
@@ -286,6 +294,7 @@ export async function saveCloudDeck(
   const deck: CloudQuizDeck = {
     id: deckId,
     title: cleanTitle,
+    subject: cleanSubject,
     cardCount: cards.length,
     sections,
     cards,
@@ -301,6 +310,7 @@ export async function saveCloudDeck(
         id: deckId,
         ownerId: auth.currentUser.uid,
         title: cleanTitle,
+        subject: cleanSubject,
         cardCount: cards.length,
         sectionsJson: JSON.stringify(sections),
         cardsJson: JSON.stringify(cards),
@@ -313,6 +323,48 @@ export async function saveCloudDeck(
   }
 
   return deck;
+}
+
+export async function updateCloudDeckMeta(
+  deckId: string,
+  updates: { title?: string; subject?: string }
+): Promise<CloudQuizDeck | null> {
+  const existing = readLocalDecks();
+  let updatedDeck: CloudQuizDeck | null = null;
+  const nextList = existing.map((d) => {
+    if (d.id !== deckId) return d;
+    const nextTitle =
+      typeof updates.title === 'string' && updates.title.trim()
+        ? updates.title.trim().slice(0, 140)
+        : d.title;
+    const nextSubject =
+      typeof updates.subject === 'string'
+        ? updates.subject.trim().slice(0, 80) || 'General'
+        : d.subject || 'General';
+    updatedDeck = { ...d, title: nextTitle, subject: nextSubject };
+    return updatedDeck;
+  });
+
+  if (updatedDeck) {
+    writeLocalDecks(nextList);
+  }
+
+  if (auth.currentUser) {
+    try {
+      const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      if (typeof updates.title === 'string' && updates.title.trim()) {
+        payload.title = updates.title.trim().slice(0, 140);
+      }
+      if (typeof updates.subject === 'string') {
+        payload.subject = updates.subject.trim().slice(0, 80) || 'General';
+      }
+      await updateDoc(doc(db, 'quizDecks', deckId), payload);
+    } catch {
+      // ignore if offline or doc not yet synced
+    }
+  }
+
+  return updatedDeck;
 }
 
 export async function deleteCloudDeck(deckId: string): Promise<void> {

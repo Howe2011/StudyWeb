@@ -565,6 +565,7 @@ export interface QuizSectionInfo {
 export interface QuizDeckSummary {
   id: string;
   title: string;
+  subject?: string;
   cardCount: number;
   sections: QuizSectionInfo[];
   createdAt: string;

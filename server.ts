@@ -11,6 +11,7 @@ import {
   getQuizDb,
   listDecks,
   parseCsvCards,
+  updateDeckMeta,
   type ParsedCsvCard,
 } from './server/quizDb.ts';
 import {
@@ -99,6 +100,7 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
   try {
     const body = req.body as {
       title?: string;
+      subject?: string;
       csvText?: string;
       rawText?: string;
       cards?: Array<{ question?: string; answer?: string; section?: string; options?: unknown }>;
@@ -138,11 +140,30 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
       return;
     }
 
-    const deck = createDeck(title, cards);
+    const deck = createDeck(title, cards, body.subject);
     res.status(201).json({ deck });
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to create deck.',
+    });
+  }
+});
+
+app.patch('/api/quiz/decks/:id', (req: Request, res: Response) => {
+  try {
+    const body = req.body as { title?: string; subject?: string };
+    const updated = updateDeckMeta(String(req.params.id || ''), {
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(typeof body.subject === 'string' ? { subject: body.subject } : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Deck not found.' });
+      return;
+    }
+    res.json({ deck: updated });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to update deck.',
     });
   }
 });
