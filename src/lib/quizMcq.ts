@@ -2,6 +2,7 @@ import { fastLocalQuizCheck, normalizeForFastCheck } from './quizGrader';
 
 export type QuizGameMode = 'classic' | 'monster-brawl';
 export type QuizQuestionFormat = 'typed' | 'mcq';
+export type BrawlPlayMode = 'collab' | 'compete';
 
 export interface ParsedQuizCardInput {
   question: string;

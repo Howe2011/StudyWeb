@@ -63,6 +63,8 @@ import { applyFlashcardReview } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
 import {
+  type BrawlPlayMode,
+  isMcqSelectionCorrect,
   parseQuizInputText,
   QuizGameMode,
   QuizQuestionFormat,
@@ -208,6 +210,7 @@ export function LiveQuizView({
   const [gameMode, setGameMode] = useState<QuizGameMode>('classic');
   const [questionFormat, setQuestionFormat] = useState<QuizQuestionFormat>('mcq');
   const [brawlDifficulty, setBrawlDifficulty] = useState<BrawlDifficulty>('easy');
+  const [brawlMode, setBrawlMode] = useState<BrawlPlayMode>('collab');
   const [selectedDeckId, setSelectedDeckId] = useState<string>('');
   const [selectedSections, setSelectedSections] = useState<string[]>([]);
   const [selectedCurrentSecIds, setSelectedCurrentSecIds] = useState<string[]>([]);
@@ -492,7 +495,10 @@ export function LiveQuizView({
                         question: card.question,
                         officialAnswer: card.answer,
                         studentAnswer: p.pendingAnswer || '',
-                        isMcq: nextRoom.questionFormat === 'mcq',
+                        isMcq:
+                          nextRoom.questionFormat === 'mcq' ||
+                          (card.choices?.length ?? 0) >= 2 ||
+                          (card.options?.length ?? 0) >= 2,
                       });
                       if (cloudRoundIdRef.current !== roundId) {
                         return;
@@ -2109,6 +2115,7 @@ export function LiveQuizView({
                   gameMode,
                   questionFormat: effectiveFormat,
                   brawlDifficulty,
+                  brawlMode,
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
                 }
@@ -2120,6 +2127,7 @@ export function LiveQuizView({
                   gameMode,
                   questionFormat: effectiveFormat,
                   brawlDifficulty,
+                  brawlMode,
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
                 }
@@ -2165,6 +2173,7 @@ export function LiveQuizView({
         gameMode,
         questionFormat: effectiveFormat,
         brawlDifficulty,
+        brawlMode,
         nickname: hostNickname.trim(),
         cards: cardsForCloud,
       });
@@ -2239,6 +2248,9 @@ export function LiveQuizView({
           roundId: room.roundId || `r_${room.currentIndex}`,
           questionStartedAt: room.questionStartedAt,
           answer: answerText,
+          isMcq:
+            room.questionFormat === 'mcq' ||
+            (room.currentQuestion?.choices?.length ?? 0) >= 2,
         });
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to submit answer.');
@@ -2280,6 +2292,47 @@ export function LiveQuizView({
 
   const handleSubmitBrawlAnswer = useCallback(
     async (question: QuizBrawlQuestion, answerText: string): Promise<BrawlAnswerFeedback> => {
+      const official =
+        question.answer ||
+        cloudQuestionsRef.current.find((c) => c.id === question.id)?.answer ||
+        '';
+      const isMcq =
+        room?.questionFormat === 'mcq' || (question.choices?.length ?? 0) >= 2;
+
+      // Instant 0ms local grading for Multiple Choice (4 options — never wait on AI or WS RTT)
+      if (isMcq && official) {
+        const correct = isMcqSelectionCorrect(answerText, official);
+        const track = brawlStatsTrackRef.current;
+        let pointsAwarded = 0;
+        if (correct) {
+          track.correctCount += 1;
+          track.streak += 1;
+          track.bestStreak = Math.max(track.bestStreak, track.streak);
+          pointsAwarded = 150 + Math.min(200, (track.streak - 1) * 50);
+          track.bonusPoints += pointsAwarded;
+          handleRecordCorrectAnswerCard(question.cardId, question.question);
+        } else {
+          track.streak = 0;
+        }
+
+        if (backendMode === 'server' && room) {
+          const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          void sendWs({
+            type: 'quiz:brawl-answer',
+            requestId,
+            questionId: question.id,
+            answer: answerText,
+          });
+        }
+
+        return {
+          correct,
+          officialAnswer: official,
+          pointsAwarded,
+          streak: track.streak,
+        };
+      }
+
       if (backendMode === 'server' && room) {
         const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const byok = getByokConfig();
@@ -2309,15 +2362,11 @@ export function LiveQuizView({
         });
       }
 
-      const official =
-        question.answer ||
-        cloudQuestionsRef.current.find((c) => c.id === question.id)?.answer ||
-        '';
       const outcome = await gradeBrawlAnswerLocalOrCloud({
         question: question.question,
         officialAnswer: official,
         studentAnswer: answerText,
-        isMcq: room?.questionFormat === 'mcq',
+        isMcq,
       });
 
       const track = brawlStatsTrackRef.current;
@@ -2674,21 +2723,39 @@ export function LiveQuizView({
                   </div>
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
                     <div className="text-[var(--mute)]">
-                      {room.gameMode === 'monster-brawl' ? 'Difficulty' : 'Round Timer'}
+                      {room.gameMode === 'monster-brawl' ? 'Difficulty & Mode' : 'Round Timer'}
                     </div>
-                    <div className="font-mono-num mt-0.5 text-lg font-bold text-[var(--ink)]">
+                    <div className="font-mono-num mt-0.5 text-base font-bold text-[var(--ink)]">
                       {room.gameMode === 'monster-brawl'
-                        ? BRAWL_DIFFICULTIES[room.brawlDifficulty || 'easy'].label
+                        ? `${BRAWL_DIFFICULTIES[room.brawlDifficulty || 'easy'].label} · ${
+                            room.brawlMode === 'compete' ? 'Compete (Vs.)' : 'Collab (Co-op)'
+                          }`
                         : `${room.timerSeconds}s`}
                     </div>
                   </div>
                 </div>
 
                 {room.gameMode === 'monster-brawl' && (
-                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-[var(--ink)]">
-                    <strong>Co-op Arena Scaling:</strong> All {connectedCount} connected player
-                    {connectedCount === 1 ? '' : 's'} fight together on the expanded arena map.
-                    Monster HP &amp; spawn intensity scale automatically with team size.
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs text-[var(--ink)] ${
+                      room.brawlMode === 'compete'
+                        ? 'border-rose-500/35 bg-rose-500/10'
+                        : 'border-emerald-500/30 bg-emerald-500/10'
+                    }`}
+                  >
+                    {room.brawlMode === 'compete' ? (
+                      <>
+                        <strong>Head-to-Head Compete ({connectedCount}P):</strong> Fight on the same
+                        arena map with independent XP bars &amp; upgrades. Steal XP orbs &amp; hearts,
+                        stay shielded during quizzes, and claim 1st place by outscoring &amp; outlasting your rival!
+                      </>
+                    ) : (
+                      <>
+                        <strong>Collab Squad ({connectedCount}P):</strong> Fight together on the
+                        expanded arena map with a collective Team XP bar, synchronized Team Quizzes,
+                        shared Heart heals, and Mega Boss victory!
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -3082,13 +3149,21 @@ export function LiveQuizView({
               <div className="sd-card p-6 text-center">
                 <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--e2)]">
                   <Award className="h-4 w-4" aria-hidden="true" />
-                  <span>Final Podium</span>
+                  <span>
+                    {room.gameMode === 'monster-brawl'
+                      ? room.brawlMode === 'compete'
+                        ? 'Monster Brawl · Head-to-Head Compete Results'
+                        : 'Monster Brawl · Collab Squad Results'
+                      : 'Final Podium'}
+                  </span>
                 </div>
                 <h1 className="font-display mt-1 text-2xl font-extrabold text-[var(--ink)]">
-                  {room.deckTitle} — Match Complete
+                  {room.deckTitle} — {room.gameMode === 'monster-brawl' && room.brawlMode === 'compete' && room.players[0]
+                    ? `${room.players[0].nickname} Wins!`
+                    : 'Match Complete'}
                 </h1>
                 <p className="mt-1 text-sm text-[var(--mute)]">
-                  {room.totalQuestions} questions played · {room.players.length} participant
+                  {room.totalQuestions} questions in set · {room.players.length} participant
                   {room.players.length === 1 ? '' : 's'}
                 </p>
 
@@ -3354,61 +3429,135 @@ export function LiveQuizView({
       )}
 
       {gameMode === 'monster-brawl' && (
-        <div className="space-y-2 border-t border-[var(--line)] pt-3 lg:col-span-12">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-              Monster Brawl Difficulty (Co-op Scaled by Players)
-            </span>
-            <span className="text-[11px] text-[var(--mute)]">
-              More players = stronger monsters &amp; larger waves
-            </span>
+        <div className="space-y-4 border-t border-[var(--line)] pt-3 lg:col-span-12">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+                2-Player Mode (Collab vs. Compete)
+              </span>
+              <span className="text-[11px] text-[var(--mute)]">
+                Choose shared teamwork or head-to-head rivalry
+              </span>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                aria-pressed={brawlMode === 'collab'}
+                onClick={() => setBrawlMode('collab')}
+                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+                  brawlMode === 'collab'
+                    ? 'border-emerald-500 bg-emerald-500/10 shadow-xs'
+                    : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
+                }`}
+              >
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-500">
+                  <Users className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-sm font-extrabold text-[var(--ink)]">
+                      Collab (2P Co-op Squad)
+                    </span>
+                    {brawlMode === 'collab' && (
+                      <span className="font-mono-num rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-500">
+                        Selected
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
+                    Collective Team XP bar, synchronized group quizzes, shared Heart heals, squad revive &amp; joint Mega Boss victory.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={brawlMode === 'compete'}
+                onClick={() => setBrawlMode('compete')}
+                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+                  brawlMode === 'compete'
+                    ? 'border-rose-500 bg-rose-500/10 shadow-xs'
+                    : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
+                }`}
+              >
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/20 text-rose-500">
+                  <Swords className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-sm font-extrabold text-[var(--ink)]">
+                      Compete (2P Head-to-Head)
+                    </span>
+                    {brawlMode === 'compete' && (
+                      <span className="font-mono-num rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-rose-500">
+                        Selected
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
+                    Independent XP bars &amp; upgrades with no team pause. Steal XP orbs &amp; hearts, build faster, and outscore your rival!
+                  </p>
+                </div>
+              </button>
+            </div>
           </div>
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            {BRAWL_DIFFICULTY_ORDER.map((diffId) => {
-              const prof = BRAWL_DIFFICULTIES[diffId];
-              const active = brawlDifficulty === diffId;
-              return (
-                <button
-                  key={diffId}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setBrawlDifficulty(diffId)}
-                  className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-all ${
-                    active
-                      ? 'border-[var(--ink)] bg-[var(--card)] shadow-sm'
-                      : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
-                  }`}
-                  style={
-                    active
-                      ? {
-                          borderColor: prof.badgeColor,
-                          boxShadow: `0 0 0 1px ${prof.badgeColor}40`,
-                        }
-                      : undefined
-                  }
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="font-display text-sm font-extrabold"
-                        style={{ color: prof.badgeColor }}
-                      >
-                        {prof.label}
-                      </span>
-                      <span className="font-mono-num text-[10px] font-bold uppercase text-[var(--mute)]">
-                        {prof.shortTag}
-                      </span>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+                Monster Brawl Difficulty ({brawlMode === 'compete' ? 'Compete' : 'Co-op'} Scaled by Players)
+              </span>
+              <span className="text-[11px] text-[var(--mute)]">
+                More players = stronger monsters &amp; larger waves
+              </span>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {BRAWL_DIFFICULTY_ORDER.map((diffId) => {
+                const prof = BRAWL_DIFFICULTIES[diffId];
+                const active = brawlDifficulty === diffId;
+                return (
+                  <button
+                    key={diffId}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setBrawlDifficulty(diffId)}
+                    className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-all ${
+                      active
+                        ? 'border-[var(--ink)] bg-[var(--card)] shadow-sm'
+                        : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
+                    }`}
+                    style={
+                      active
+                        ? {
+                            borderColor: prof.badgeColor,
+                            boxShadow: `0 0 0 1px ${prof.badgeColor}40`,
+                          }
+                        : undefined
+                    }
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="font-display text-sm font-extrabold"
+                          style={{ color: prof.badgeColor }}
+                        >
+                          {prof.label}
+                        </span>
+                        <span className="font-mono-num text-[10px] font-bold uppercase text-[var(--mute)]">
+                          {prof.shortTag}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
+                        {prof.description}
+                      </p>
                     </div>
-                    <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
-                      {prof.description}
-                    </p>
-                  </div>
-                  <div className="font-mono-num mt-2 text-[10px] font-semibold text-[var(--ink)]">
-                    {prof.hpMult}x HP · {prof.damageMult}x DMG · Boss q{prof.bossWaveInterval}W
-                  </div>
-                </button>
-              );
-            })}
+                    <div className="font-mono-num mt-2 text-[10px] font-semibold text-[var(--ink)]">
+                      {prof.hpMult}x HP · {prof.damageMult}x DMG · Boss q{prof.bossWaveInterval}W
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

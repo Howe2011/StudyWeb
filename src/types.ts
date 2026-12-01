@@ -600,6 +600,7 @@ export interface QuizDeckDetail extends QuizDeckSummary {
 export type QuizGameMode = 'classic' | 'monster-brawl';
 export type QuizQuestionFormat = 'typed' | 'mcq';
 export type BrawlDifficulty = 'easy' | 'medium' | 'hard' | 'impossible';
+export type BrawlPlayMode = 'collab' | 'compete';
 export type BrawlMonsterKind =
   | 'slime'
   | 'imp'
@@ -641,6 +642,10 @@ export interface BrawlNetMonster {
   spawnTimer: number;
   isBoss: boolean;
   isFinalBoss?: boolean;
+  isMegaBoss?: boolean;
+  isOmegaBoss?: boolean;
+  isElite?: boolean;
+  eliteTrait?: 'berserk' | 'shield' | 'volatile' | 'vortex';
   flashTimer: number;
 }
 
@@ -672,9 +677,21 @@ export interface BrawlWorldSnapshot {
   enemyProjectiles: BrawlNetProjectile[];
   xpGrants: Record<string, number>;
   healGrants: Record<string, number>;
+  killGrants?: Record<string, number>;
+  brawlMode?: BrawlPlayMode;
   coopPlayerCount: number;
   overdrive?: boolean;
+  megaBossPhase?: boolean;
+  overdriveUpgradesTaken?: number;
   finalBossVictory?: boolean;
+  teamXp?: number;
+  teamXpInLevel?: number;
+  teamXpNextLevel?: number;
+  teamLevel?: number;
+  teamQuizActive?: boolean;
+  teamQuizEpoch?: number;
+  teamResumeEpoch?: number;
+  teamStarterHold?: boolean;
   serverTs: number;
 }
 
@@ -694,6 +711,8 @@ export interface BrawlHeroPacket {
   aimAngle: number;
   shielded: boolean;
   dashing: boolean;
+  starterReady?: boolean;
+  teamReadyEpoch?: number;
   abilities: Record<string, number>;
 }
 
@@ -709,12 +728,14 @@ export interface BrawlCoopActionPacket {
   playerId: string;
   hits?: BrawlDamageEvent[];
   pickedCrystalIds?: number[];
+  starterReady?: boolean;
+  teamReadyEpoch?: number;
   slash?: { x: number; y: number; angle: number; radius: number; color: string };
   bolt?: { points: Array<{ x: number; y: number }> };
   nova?: { x: number; y: number; maxRadius: number; color: string };
-  laser?: { x1: number; y1: number; x2: number; y2: number; color: string };
+  laser?: { x1: number; y1: number; x2: number; y2: number; width?: number; color: string };
   hammer?: { x: number; y: number; radius: number };
-  harpoon?: { x1: number; y1: number; x2: number; y2: number };
+  harpoon?: { x1: number; y1: number; x2: number; y2: number; color?: string };
   prism?: { x: number; y: number; angle: number };
 }
 
@@ -760,6 +781,7 @@ export interface QuizRoomState {
   gameMode?: QuizGameMode;
   questionFormat?: QuizQuestionFormat;
   brawlDifficulty?: BrawlDifficulty;
+  brawlMode?: BrawlPlayMode;
   status: 'lobby' | 'question' | 'reveal' | 'finished';
   totalQuestions: number;
   currentIndex: number;

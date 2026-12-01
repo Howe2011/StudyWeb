@@ -6,6 +6,7 @@ import { normalizeBrawlDifficulty } from '../src/lib/brawlDifficulty.ts';
 import {
   buildMcqChoices,
   isMcqSelectionCorrect,
+  type BrawlPlayMode,
   type QuizGameMode,
   type QuizQuestionFormat,
 } from '../src/lib/quizMcq.ts';
@@ -573,6 +574,7 @@ interface QuizRoom {
   gameMode: QuizGameMode;
   questionFormat: QuizQuestionFormat;
   brawlDifficulty: BrawlDifficulty;
+  brawlMode: BrawlPlayMode;
   status: RoomStatus;
   questions: StoredQuizCard[];
   questionChoices: Map<string, string[]>;
@@ -729,6 +731,7 @@ function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
     gameMode: room.gameMode,
     questionFormat: room.questionFormat,
     brawlDifficulty: room.brawlDifficulty,
+    brawlMode: room.brawlMode,
     status: room.status,
     totalQuestions: room.questions.length,
     currentIndex: room.currentIndex,
@@ -750,18 +753,28 @@ function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
       : null,
     brawlDeck:
       room.gameMode === 'monster-brawl'
-        ? room.questions.map((q, idx) => ({
-            id: q.id,
-            question: q.question,
-            section: q.section,
-            ...(room.questionFormat === 'mcq'
-              ? {
-                  choices:
-                    room.questionChoices.get(q.id) ||
-                    buildMcqChoices(room.questions, idx, `${room.code}:${q.id}`),
-                }
-              : {}),
-          }))
+        ? room.questions.map((q, idx) => {
+            const isMcqCard =
+              room.questionFormat === 'mcq' ||
+              (Array.isArray(q.options) && q.options.length >= 2);
+            return {
+              id: q.id,
+              question: q.question,
+              section: q.section,
+              ...(isMcqCard ? { answer: q.answer } : {}),
+              ...(room.questionFormat === 'mcq'
+                ? {
+                    choices:
+                      room.questionChoices.get(q.id) ||
+                      buildMcqChoices(room.questions, idx, `${room.code}:${q.id}`),
+                  }
+                : Array.isArray(q.options) && q.options.length >= 2
+                ? {
+                    choices: buildMcqChoices(room.questions, idx, `${room.code}:${q.id}`),
+                  }
+                : {}),
+            };
+          })
         : undefined,
     players: playersList,
   };
@@ -905,6 +918,9 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
     const rawUrl = request.url || '';
     const pathname = rawUrl.split('?')[0];
     if (pathname !== '/ws/quiz') return;
+    if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });
@@ -957,6 +973,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         const questionFormat: QuizQuestionFormat =
           msg.questionFormat === 'mcq' ? 'mcq' : 'typed';
         const brawlDifficulty: BrawlDifficulty = normalizeBrawlDifficulty(msg.brawlDifficulty);
+        const brawlMode: BrawlPlayMode = msg.brawlMode === 'compete' ? 'compete' : 'collab';
         const selectedSections = Array.isArray(msg.selectedSections)
           ? msg.selectedSections.map((s) => String(s || '').trim()).filter(Boolean)
           : [];
@@ -1055,6 +1072,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           gameMode,
           questionFormat,
           brawlDifficulty,
+          brawlMode,
           status: 'lobby',
           questions: shuffleCards(cards),
           questionChoices: new Map(),
@@ -1350,10 +1368,13 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         const card = room.questions.find((q) => q.id === questionId) || room.questions[0];
         if (!card) return;
 
+        const isMcqCard =
+          room.questionFormat === 'mcq' ||
+          (Array.isArray(card.options) && card.options.length >= 2);
         let outcome: GradeOutcome;
         if (!answerText) {
           outcome = { correct: false, source: 'local', latencyMs: 0 };
-        } else if (room.questionFormat === 'mcq') {
+        } else if (isMcqCard) {
           outcome = {
             correct: isMcqSelectionCorrect(answerText, card.answer),
             source: 'local',
@@ -1472,10 +1493,12 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           return;
         }
 
-        // Fast 0ms grading for Multiple Choice or exact/local match
-        const isMcqCorrect =
-          room.questionFormat === 'mcq' ? isMcqSelectionCorrect(answerText, card.answer) : false;
-        if (room.questionFormat === 'mcq' || fastLocalQuizCheck(answerText, card.answer)) {
+        // Fast 0ms grading for Multiple Choice or exact/local match (never calls AI for 4-option MCQ)
+        const isMcqCard =
+          room.questionFormat === 'mcq' ||
+          (Array.isArray(card.options) && card.options.length >= 2);
+        const isMcqCorrect = isMcqCard ? isMcqSelectionCorrect(answerText, card.answer) : false;
+        if (isMcqCard || fastLocalQuizCheck(answerText, card.answer)) {
           const rec: PlayerAnswerRecord = {
             questionIndex: qIdx,
             roundId: lockedRoundId,
@@ -1489,7 +1512,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
             streakBonus: 0,
           };
           applyGradedOutcome(room, player, rec, {
-            correct: room.questionFormat === 'mcq' ? isMcqCorrect : true,
+            correct: isMcqCard ? isMcqCorrect : true,
             source: 'local',
             latencyMs: 0,
           });

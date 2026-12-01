@@ -1,5 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
+  Clock,
   Crown,
   Eye,
   Flame,
@@ -35,6 +37,7 @@ import {
   BrawlDamageEvent,
   BrawlDifficulty,
   BrawlHeroPacket,
+  BrawlPlayMode,
   BrawlWorldSnapshot,
   QuizBrawlQuestion,
   QuizBrawlStats,
@@ -83,6 +86,7 @@ type BrawlOverlayState =
   | 'PLAYING'
   | 'LEVEL_UP_QUIZ'
   | 'LEVEL_UP'
+  | 'TEAM_WAIT'
   | 'REVIVE_QUIZ'
   | 'VICTORY'
   | 'GAME_OVER';
@@ -1054,6 +1058,7 @@ interface MonsterEntity {
   vy: number;
   targetX?: number;
   targetY?: number;
+  lastSyncAt?: number;
   hp: number;
   maxHp: number;
   speed: number;
@@ -1099,6 +1104,7 @@ interface MonsterEntity {
   goblinDropTimer?: number;
   satHitCooldown?: number;
   isOmegaBoss?: boolean;
+  lastHitByPlayerId?: string;
 }
 
 interface ProjectileEntity {
@@ -1338,7 +1344,9 @@ interface AfterImage {
 interface RemoteHeroState extends BrawlHeroPacket {
   targetX: number;
   targetY: number;
+  targetAimAngle?: number;
   lastSeenAt: number;
+  lastPacketAt: number;
   walkPhase: number;
 }
 
@@ -1346,9 +1354,22 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function lerpAngle(from: number, to: number, t: number): number {
+  let diff = to - from;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return from + diff * t;
+}
+
 function xpRequiredForLevel(level: number): number {
   const n = Math.max(0, level - 1);
   return Math.round(75 + n * 62 + Math.pow(n, 2.05) * 26);
+}
+
+function teamXpRequiredForLevel(level: number, playerCount: number): number {
+  const base = xpRequiredForLevel(level);
+  if (playerCount <= 1) return base;
+  return Math.round(base * (1 + (playerCount - 1) * 0.42));
 }
 
 function colorIndexForId(id: string): number {
@@ -1559,6 +1580,10 @@ export function MonsterBrawlArena({
   const difficultyRef = useRef(difficulty);
   difficultyRef.current = difficulty;
 
+  const brawlMode: BrawlPlayMode = room.brawlMode === 'compete' ? 'compete' : 'collab';
+  const brawlModeRef = useRef<BrawlPlayMode>(brawlMode);
+  brawlModeRef.current = brawlMode;
+
   const connectedPlayersList = useMemo(
     () => room.players.filter((p) => p.connected),
     [room.players]
@@ -1586,6 +1611,9 @@ export function MonsterBrawlArena({
   const [overlay, setOverlay] = useState<BrawlOverlayState>('STARTER_PICK');
   const overlayRef = useRef<BrawlOverlayState>('STARTER_PICK');
   overlayRef.current = overlay;
+  const [teamWaitKind, setTeamWaitKind] = useState<'starter' | 'quiz'>('quiz');
+  const teamWaitKindRef = useRef<'starter' | 'quiz'>('quiz');
+  teamWaitKindRef.current = teamWaitKind;
 
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
@@ -1762,6 +1790,9 @@ export function MonsterBrawlArena({
           question: room.currentQuestion.question,
           section: room.currentQuestion.section,
           choices: room.currentQuestion.choices,
+          ...(room.currentQuestion.officialAnswer
+            ? { answer: room.currentQuestion.officialAnswer }
+            : {}),
         },
       ];
     }
@@ -1782,12 +1813,18 @@ export function MonsterBrawlArena({
   const pendingSlashRef = useRef<BrawlCoopActionPacket['slash'] | undefined>(undefined);
   const pendingBoltRef = useRef<BrawlCoopActionPacket['bolt'] | undefined>(undefined);
   const pendingNovaRef = useRef<BrawlCoopActionPacket['nova'] | undefined>(undefined);
+  const pendingLaserRef = useRef<BrawlCoopActionPacket['laser'] | undefined>(undefined);
+  const pendingHammerRef = useRef<BrawlCoopActionPacket['hammer'] | undefined>(undefined);
+  const pendingHarpoonRef = useRef<BrawlCoopActionPacket['harpoon'] | undefined>(undefined);
+  const pendingTeamReadyEpochRef = useRef<number | undefined>(undefined);
+  const pendingStarterReadyRef = useRef<boolean | undefined>(undefined);
   const incomingGuestActionsRef = useRef<BrawlCoopActionPacket[]>([]);
   const latestWorldSnapshotRef = useRef<BrawlWorldSnapshot | null>(null);
 
-  // Monotonic XP / heal assist ledgers managed by Host & applied by Guests
+  // Monotonic XP / heal / kill ledgers managed by Host & applied by Guests
   const hostXpGrantsRef = useRef<Record<string, number>>({});
   const hostHealGrantsRef = useRef<Record<string, number>>({});
+  const hostKillGrantsRef = useRef<Record<string, number>>({});
   const appliedXpGrantRef = useRef(0);
   const appliedHealGrantRef = useRef(0);
 
@@ -1986,6 +2023,15 @@ export function MonsterBrawlArena({
       speed: 12 + (idx % 5) * 4,
     })),
     pendingUpgrades: 0,
+    teamQuizActive: false,
+    teamQuizEpoch: 0,
+    teamResumeEpoch: 0,
+    localTeamQuizEpoch: 0,
+    teamStarterHold: connectedCount > 1 && brawlMode !== 'compete',
+    teamReadyPlayers: {} as Record<string, number>,
+    teamStarterReadyPlayers: {} as Record<string, boolean>,
+    forceWorldSync: false,
+    forceHeroSync: false,
     lastReportedAt: 0,
     lastWorldSyncAt: 0,
     lastHeroSyncAt: 0,
@@ -1998,16 +2044,30 @@ export function MonsterBrawlArena({
     return coopChannel.subscribe({
       onHero: (pkt) => {
         if (!pkt || !pkt.playerId || pkt.playerId === playerIdRef.current) return;
+        const nowPerf = performance.now();
         const prev = remoteHeroesRef.current.get(pkt.playerId);
         remoteHeroesRef.current.set(pkt.playerId, {
           ...pkt,
           x: prev ? prev.x : pkt.x,
           y: prev ? prev.y : pkt.y,
+          aimAngle: prev ? prev.aimAngle : pkt.aimAngle,
           targetX: pkt.x,
           targetY: pkt.y,
-          lastSeenAt: performance.now(),
+          targetAimAngle: pkt.aimAngle,
+          lastSeenAt: nowPerf,
+          lastPacketAt: nowPerf,
           walkPhase: prev ? prev.walkPhase : 0,
         });
+        const sim = simRef.current;
+        if (pkt.starterReady) {
+          sim.teamStarterReadyPlayers[pkt.playerId] = true;
+        }
+        if (typeof pkt.teamReadyEpoch === 'number' && pkt.teamReadyEpoch > 0) {
+          sim.teamReadyPlayers[pkt.playerId] = Math.max(
+            sim.teamReadyPlayers[pkt.playerId] || 0,
+            pkt.teamReadyEpoch
+          );
+        }
       },
       onWorld: (world) => {
         if (isHostRef.current) return;
@@ -2015,6 +2075,16 @@ export function MonsterBrawlArena({
       },
       onAction: (action) => {
         if (!action || action.playerId === playerIdRef.current) return;
+        const sim = simRef.current;
+        if (action.starterReady) {
+          sim.teamStarterReadyPlayers[action.playerId] = true;
+        }
+        if (typeof action.teamReadyEpoch === 'number' && action.teamReadyEpoch > 0) {
+          sim.teamReadyPlayers[action.playerId] = Math.max(
+            sim.teamReadyPlayers[action.playerId] || 0,
+            action.teamReadyEpoch
+          );
+        }
         incomingGuestActionsRef.current.push(action);
       },
     });
@@ -2051,6 +2121,7 @@ export function MonsterBrawlArena({
           dashing: false,
           abilities: {},
           lastSeenAt: now,
+          lastPacketAt: now,
           walkPhase: prev ? prev.walkPhase : 0,
         });
       }
@@ -2463,7 +2534,14 @@ export function MonsterBrawlArena({
         }
       }
 
-      if (!wasStarter && sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+      const myId = playerIdRef.current || 'hero';
+      const isRealtimeTeam = Boolean(
+        coopChannelRef.current?.isRealtimeServer &&
+          connectedCountRef.current > 1 &&
+          brawlModeRef.current === 'collab'
+      );
+
+      if (!wasStarter && sim.overdrive && !sim.megaBossPhase && !sim.endlessMode && !isRealtimeTeam) {
         sim.overdriveUpgradesTaken += 1;
       }
 
@@ -2491,6 +2569,77 @@ export function MonsterBrawlArena({
           maxLife: 2.2,
           big: true,
         });
+      }
+
+      if (isRealtimeTeam) {
+        if (wasStarter) {
+          sim.teamStarterReadyPlayers[myId] = true;
+          pendingStarterReadyRef.current = true;
+          sim.forceHeroSync = true;
+          const connectedPeers = roomPlayersRef.current.filter((p) => p.connected && p.id !== myId);
+          const allStartersDone = connectedPeers.every((p) => sim.teamStarterReadyPlayers[p.id]);
+          if (isHostRef.current) {
+            if (allStartersDone) {
+              sim.teamStarterHold = false;
+              sim.forceWorldSync = true;
+              sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.4);
+              setOverlay('PLAYING');
+              return;
+            }
+            sim.teamStarterHold = true;
+            sim.forceWorldSync = true;
+            setTeamWaitKind('starter');
+            setOverlay('TEAM_WAIT');
+            return;
+          }
+          if (sim.teamStarterHold && !allStartersDone) {
+            setTeamWaitKind('starter');
+            setOverlay('TEAM_WAIT');
+            return;
+          }
+          sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.4);
+          setOverlay('PLAYING');
+          return;
+        }
+
+        const epoch = Math.max(sim.localTeamQuizEpoch, sim.teamQuizEpoch);
+        sim.teamReadyPlayers[myId] = Math.max(sim.teamReadyPlayers[myId] || 0, epoch);
+        pendingTeamReadyEpochRef.current = epoch;
+        sim.forceHeroSync = true;
+
+        if (isHostRef.current) {
+          const alivePeers = roomPlayersRef.current.filter((p) => {
+            if (!p.connected || p.id === myId) return false;
+            const rh = remoteHeroesRef.current.get(p.id);
+            return !rh || rh.hp > 0;
+          });
+          const allReady = alivePeers.every((p) => (sim.teamReadyPlayers[p.id] || 0) >= sim.teamQuizEpoch);
+          if (allReady) {
+            sim.teamQuizActive = false;
+            sim.teamResumeEpoch = sim.teamQuizEpoch;
+            if (sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+              sim.overdriveUpgradesTaken += 1;
+            }
+            sim.forceWorldSync = true;
+            sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.6);
+            spawnResumeShockwave(190, 24);
+            setOverlay('PLAYING');
+            return;
+          }
+          setTeamWaitKind('quiz');
+          setOverlay('TEAM_WAIT');
+          return;
+        }
+
+        if (sim.teamQuizActive && sim.teamResumeEpoch < epoch) {
+          setTeamWaitKind('quiz');
+          setOverlay('TEAM_WAIT');
+          return;
+        }
+        sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.6);
+        spawnResumeShockwave(190, 24);
+        setOverlay('PLAYING');
+        return;
       }
 
       sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.2);
@@ -2530,30 +2679,43 @@ export function MonsterBrawlArena({
     [OFFENSIVE_STARTERS, brawlDeck, pickThreeUpgradeOptions, spawnResumeShockwave]
   );
 
-  const presentNextDeckQuestion = useCallback(() => {
-    if (!brawlDeck.length) return null;
-    const idx = questionCursorRef.current % brawlDeck.length;
-    questionCursorRef.current += 1;
-    const rawQ = brawlDeck[idx];
-    const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
-    const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
-    if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
-    return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
-  }, [brawlDeck]);
+  const presentNextDeckQuestion = useCallback(
+    (syncedEpoch?: number) => {
+      if (!brawlDeck.length) return null;
+      const idx =
+        typeof syncedEpoch === 'number' && syncedEpoch > 0
+          ? (syncedEpoch - 1) % brawlDeck.length
+          : questionCursorRef.current % brawlDeck.length;
+      if (!(typeof syncedEpoch === 'number' && syncedEpoch > 0)) {
+        questionCursorRef.current += 1;
+      } else {
+        questionCursorRef.current = Math.max(questionCursorRef.current, syncedEpoch);
+      }
+      const rawQ = brawlDeck[idx];
+      const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
+      const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
+      if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
+      return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
+    },
+    [brawlDeck]
+  );
 
-  const openQuizModal = useCallback(() => {
-    const nextQ = presentNextDeckQuestion();
-    if (!nextQ) {
-      triggerUpgradeChoice();
-      return;
-    }
-    setActiveQuestion(nextQ);
-    setTypedAnswer('');
-    setAnswerFeedback(null);
-    setSubmittingAnswer(false);
-    audioRef.current?.play('levelup', mutedRef.current);
-    setOverlay('LEVEL_UP_QUIZ');
-  }, [presentNextDeckQuestion, triggerUpgradeChoice]);
+  const openQuizModal = useCallback(
+    (syncedEpoch?: number) => {
+      const nextQ = presentNextDeckQuestion(syncedEpoch);
+      if (!nextQ) {
+        triggerUpgradeChoice();
+        return;
+      }
+      setActiveQuestion(nextQ);
+      setTypedAnswer('');
+      setAnswerFeedback(null);
+      setSubmittingAnswer(false);
+      audioRef.current?.play('levelup', mutedRef.current);
+      setOverlay('LEVEL_UP_QUIZ');
+    },
+    [presentNextDeckQuestion, triggerUpgradeChoice]
+  );
 
   const handleRestartSoloRun = useCallback(() => {
     const sim = simRef.current;
@@ -2724,6 +2886,15 @@ export function MonsterBrawlArena({
     sim.particles = [];
     sim.afterImages = [];
     sim.pendingUpgrades = 0;
+    sim.teamQuizActive = false;
+    sim.teamQuizEpoch = 0;
+    sim.teamResumeEpoch = 0;
+    sim.localTeamQuizEpoch = 0;
+    sim.teamStarterHold = connectedCountRef.current > 1 && brawlModeRef.current !== 'compete';
+    sim.teamReadyPlayers = {};
+    sim.teamStarterReadyPlayers = {};
+    sim.forceWorldSync = false;
+    sim.forceHeroSync = false;
     sim.dashStrikeBuffTimer = 0;
     questionCursorRef.current = 0;
     questionsAnsweredRef.current = 0;
@@ -2836,8 +3007,27 @@ export function MonsterBrawlArena({
 
     sim.dashHitUids = [];
     sim.dashTrailTimer = 0;
+    sim.forceHeroSync = true;
     audioRef.current?.play('dash', mutedRef.current);
   }, []);
+
+  const handleHostForceResumeTeam = useCallback(() => {
+    if (!isHostRef.current) return;
+    const sim = simRef.current;
+    if (teamWaitKindRef.current === 'starter') {
+      sim.teamStarterHold = false;
+    } else {
+      sim.teamQuizActive = false;
+      sim.teamResumeEpoch = sim.teamQuizEpoch;
+      if (sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+        sim.overdriveUpgradesTaken += 1;
+      }
+    }
+    sim.forceWorldSync = true;
+    sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.6);
+    spawnResumeShockwave(190, 24);
+    setOverlay('PLAYING');
+  }, [spawnResumeShockwave]);
 
   const submitAnswerChoice = useCallback(
     async (chosenText: string) => {
@@ -2893,14 +3083,58 @@ export function MonsterBrawlArena({
       triggerUpgradeChoice();
       return;
     }
-    simRef.current.hero.invulnTimer = Math.max(simRef.current.hero.invulnTimer, 1.2);
-    simRef.current.quizCooldownTimer = 7.5;
+
+    const sim = simRef.current;
+    const myId = playerIdRef.current || 'hero';
+    const isRealtimeTeam = Boolean(
+      coopChannelRef.current?.isRealtimeServer &&
+        connectedCountRef.current > 1 &&
+        brawlModeRef.current === 'collab'
+    );
+    if (isRealtimeTeam) {
+      const epoch = Math.max(sim.localTeamQuizEpoch, sim.teamQuizEpoch);
+      sim.teamReadyPlayers[myId] = Math.max(sim.teamReadyPlayers[myId] || 0, epoch);
+      pendingTeamReadyEpochRef.current = epoch;
+      sim.forceHeroSync = true;
+      if (isHostRef.current) {
+        const alivePeers = roomPlayersRef.current.filter((p) => {
+          if (!p.connected || p.id === myId) return false;
+          const rh = remoteHeroesRef.current.get(p.id);
+          return !rh || rh.hp > 0;
+        });
+        const allReady = alivePeers.every((p) => (sim.teamReadyPlayers[p.id] || 0) >= sim.teamQuizEpoch);
+        if (allReady) {
+          sim.teamQuizActive = false;
+          sim.teamResumeEpoch = sim.teamQuizEpoch;
+          if (sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+            sim.overdriveUpgradesTaken += 1;
+          }
+          sim.forceWorldSync = true;
+          sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.5);
+          spawnResumeShockwave(160, 15);
+          setOverlay('PLAYING');
+          return;
+        }
+        setTeamWaitKind('quiz');
+        setOverlay('TEAM_WAIT');
+        return;
+      }
+      if (sim.teamQuizActive && sim.teamResumeEpoch < epoch) {
+        setTeamWaitKind('quiz');
+        setOverlay('TEAM_WAIT');
+        return;
+      }
+    }
+
+    sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.2);
+    sim.quizCooldownTimer = 7.5;
     spawnResumeShockwave(160, 15);
     setOverlay('PLAYING');
   }, [answerFeedback, spawnResumeShockwave, triggerUpgradeChoice]);
 
   const startReviveTrial = useCallback(() => {
-    const target = connectedCountRef.current > 1 ? 3 : 5;
+    const isCollabTeam = connectedCountRef.current > 1 && brawlModeRef.current === 'collab';
+    const target = isCollabTeam ? 3 : 5;
     const nextQ = presentNextDeckQuestion();
     if (!nextQ) return;
     setReviveTargetCount(target);
@@ -3084,6 +3318,10 @@ export function MonsterBrawlArena({
     const grantHeroXp = (amount: number) => {
       if (amount <= 0) return;
       const sim = simRef.current;
+      const cCountNow = connectedCountRef.current;
+      const useTeamCurve = cCountNow > 1 && brawlModeRef.current === 'collab';
+      const xpReqFor = (lvl: number) =>
+        useTeamCurve ? teamXpRequiredForLevel(lvl, cCountNow) : xpRequiredForLevel(lvl);
       const comboMult =
         sim.comboCount >= 50
           ? 1.35
@@ -3097,8 +3335,8 @@ export function MonsterBrawlArena({
       const scaledAmount = Math.max(1, Math.round(amount * comboMult * impXpBonus));
       sim.hero.xp += scaledAmount;
       sim.hero.xpInLevel += scaledAmount;
-      while (sim.hero.xpInLevel >= xpRequiredForLevel(sim.hero.level)) {
-        sim.hero.xpInLevel -= xpRequiredForLevel(sim.hero.level);
+      while (sim.hero.xpInLevel >= xpReqFor(sim.hero.level)) {
+        sim.hero.xpInLevel -= xpReqFor(sim.hero.level);
         sim.hero.level += 1;
         if (!sim.upgradesCompleted) {
           sim.pendingUpgrades += 1;
@@ -3409,6 +3647,7 @@ export function MonsterBrawlArena({
           crit: effectiveCrit,
         });
       } else {
+        m.lastHitByPlayerId = playerIdRef.current || 'hero';
         let remaining = finalDmg;
         if (m.eliteShield && m.eliteShield > 0) {
           const absorbed = Math.min(m.eliteShield, remaining);
@@ -3561,26 +3800,386 @@ export function MonsterBrawlArena({
       const sim = simRef.current;
       const channel = coopChannelRef.current;
       const cCount = connectedCountRef.current;
-      const isRealtimeCoop = Boolean(channel?.isRealtimeServer && cCount > 1);
-      const isGuestCoop = isRealtimeCoop && !isHostRef.current;
+      const isCollab = brawlModeRef.current === 'collab';
+      const isRealtimeNet = Boolean(channel?.isRealtimeServer && cCount > 1);
+      const isRealtimeCoop = isRealtimeNet && isCollab;
+      const isGuestCoop = isRealtimeNet && !isHostRef.current;
       const worldAuthority = !isGuestCoop;
       const scale = computeBrawlScale(difficultyRef.current, cCount);
+      const preDefeated = overlayRef.current === 'GAME_OVER' || sim.hero.hp <= 0;
+
+      // ------------------------------------------------------------------
+      // 0A. GUEST WORLD SNAPSHOT & INCOMING TEAM ACTION RECONCILIATION
+      // (Runs unconditionally every frame even while paused for Team Quiz!)
+      // ------------------------------------------------------------------
+      if (isGuestCoop && latestWorldSnapshotRef.current) {
+        const snap = latestWorldSnapshotRef.current;
+        latestWorldSnapshotRef.current = null;
+
+        sim.wave = snap.wave;
+        sim.waveTimer = snap.waveTimer;
+        if (snap.overdrive !== undefined) {
+          sim.overdrive = snap.overdrive;
+        }
+        if (snap.megaBossPhase !== undefined) {
+          sim.megaBossPhase = snap.megaBossPhase;
+        }
+        if (snap.overdriveUpgradesTaken !== undefined) {
+          sim.overdriveUpgradesTaken = snap.overdriveUpgradesTaken;
+        }
+        if (isCollab) {
+          if (snap.teamStarterHold !== undefined) {
+            sim.teamStarterHold = snap.teamStarterHold;
+          }
+          if (snap.teamQuizActive !== undefined) {
+            sim.teamQuizActive = snap.teamQuizActive;
+          }
+          if (snap.teamQuizEpoch !== undefined) {
+            sim.teamQuizEpoch = snap.teamQuizEpoch;
+          }
+          if (snap.teamResumeEpoch !== undefined) {
+            sim.teamResumeEpoch = snap.teamResumeEpoch;
+          }
+          if (snap.teamXp !== undefined) {
+            sim.hero.xp = snap.teamXp;
+          }
+          if (snap.teamXpInLevel !== undefined) {
+            sim.hero.xpInLevel = snap.teamXpInLevel;
+          }
+          if (snap.teamLevel !== undefined) {
+            sim.hero.level = snap.teamLevel;
+          }
+        }
+        if (snap.finalBossVictory && !sim.victoryAchieved && overlayRef.current !== 'VICTORY') {
+          sim.victoryAchieved = true;
+          audioRef.current?.play('victory', mutedRef.current);
+          setOverlay('VICTORY');
+        }
+
+        // Synchronized Team Quiz transition for Guests when Collective XP bar fills (Collab only)
+        if (
+          isCollab &&
+          snap.teamQuizActive &&
+          (snap.teamQuizEpoch || 0) > sim.localTeamQuizEpoch &&
+          !preDefeated &&
+          sim.hero.hp > 0 &&
+          overlayRef.current !== 'STARTER_PICK' &&
+          overlayRef.current !== 'GAME_OVER' &&
+          overlayRef.current !== 'VICTORY' &&
+          overlayRef.current !== 'REVIVE_QUIZ'
+        ) {
+          sim.localTeamQuizEpoch = snap.teamQuizEpoch || 0;
+          openQuizModalRef.current(sim.localTeamQuizEpoch);
+        }
+
+        // Exit TEAM_WAIT cleanly once Host finishes Starter Wait or Team Quiz Round
+        if (isCollab && overlayRef.current === 'TEAM_WAIT') {
+          if (teamWaitKindRef.current === 'starter' && !snap.teamStarterHold) {
+            sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.4);
+            setOverlay('PLAYING');
+          } else if (
+            teamWaitKindRef.current === 'quiz' &&
+            !snap.teamQuizActive &&
+            (snap.teamResumeEpoch || 0) >= sim.localTeamQuizEpoch
+          ) {
+            sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.6);
+            spawnResumeShockwave(190, 24);
+            setOverlay('PLAYING');
+          }
+        }
+
+        // Apply authoritative Kill Credits + Collab Heart/XP Assist Grants from Host
+        const myId = playerIdRef.current;
+        if (myId) {
+          if (snap.killGrants?.[myId] !== undefined) {
+            sim.hero.kills = Math.max(sim.hero.kills, snap.killGrants[myId]);
+          }
+          if (isCollab) {
+            if (snap.teamXp === undefined) {
+              const totalGrantedXp = snap.xpGrants?.[myId] || 0;
+              if (totalGrantedXp > appliedXpGrantRef.current) {
+                const delta = totalGrantedXp - appliedXpGrantRef.current;
+                appliedXpGrantRef.current = totalGrantedXp;
+                grantHeroXp(delta);
+              }
+            }
+            const totalGrantedHeal = snap.healGrants?.[myId] || 0;
+            if (totalGrantedHeal > appliedHealGrantRef.current) {
+              const deltaH = totalGrantedHeal - appliedHealGrantRef.current;
+              appliedHealGrantRef.current = totalGrantedHeal;
+              sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + deltaH);
+              sim.dmgTexts.push({
+                x: sim.hero.x,
+                y: sim.hero.y - 32,
+                vy: -36,
+                text: `+${deltaH} HP`,
+                color: '#4ade80',
+                life: 0.85,
+                maxLife: 0.85,
+              });
+            }
+          }
+        }
+
+        // Reconcile Monsters by UID for smooth 60fps movement
+        const existingMap = new Map<number, MonsterEntity>();
+        for (const m of sim.monsters) existingMap.set(m.uid, m);
+
+        const nextMonsters: MonsterEntity[] = [];
+        for (const nm of snap.monsters) {
+          const prev = existingMap.get(nm.uid);
+          if (prev) {
+            prev.targetX = nm.x;
+            prev.targetY = nm.y;
+            prev.lastSyncAt = now;
+            prev.vx = nm.vx;
+            prev.vy = nm.vy;
+            prev.hp = nm.hp;
+            prev.maxHp = nm.maxHp;
+            prev.speed = nm.speed;
+            prev.damage = nm.damage;
+            prev.facing = nm.facing;
+            prev.spawnTimer = nm.spawnTimer;
+            prev.isBoss = nm.isBoss;
+            prev.isFinalBoss = nm.isFinalBoss;
+            prev.isMegaBoss = nm.isMegaBoss;
+            prev.isOmegaBoss = nm.isOmegaBoss;
+            prev.isElite = nm.isElite;
+            prev.eliteTrait = nm.eliteTrait;
+            prev.flashTimer = Math.max(prev.flashTimer, nm.flashTimer);
+            nextMonsters.push(prev);
+          } else {
+            nextMonsters.push({
+              uid: nm.uid,
+              kind: nm.kind,
+              x: nm.x,
+              y: nm.y,
+              targetX: nm.x,
+              targetY: nm.y,
+              lastSyncAt: now,
+              vx: nm.vx,
+              vy: nm.vy,
+              hp: nm.hp,
+              maxHp: nm.maxHp,
+              speed: nm.speed,
+              radius: nm.radius,
+              damage: nm.damage,
+              xpValue: nm.xpValue,
+              flashTimer: nm.flashTimer,
+              spawnTimer: nm.spawnTimer,
+              facing: nm.facing,
+              phaseOffset: (nm.uid * 1.37) % (Math.PI * 2),
+              shootCooldown: 999,
+              isBoss: nm.isBoss,
+              isFinalBoss: nm.isFinalBoss,
+              isMegaBoss: nm.isMegaBoss,
+              isOmegaBoss: nm.isOmegaBoss,
+              isElite: nm.isElite,
+              eliteTrait: nm.eliteTrait,
+            });
+          }
+        }
+        sim.monsters = nextMonsters;
+
+        // Reconcile Crystals (skipping ones just picked up locally)
+        const existingCrystals = new Map<number, XpCrystalEntity>();
+        for (const c of sim.crystals) existingCrystals.set(c.id, c);
+        const nextCrystals: XpCrystalEntity[] = [];
+        for (const nc of snap.crystals) {
+          if (locallyPickedCrystalIdsRef.current.has(nc.id)) continue;
+          const prevC = existingCrystals.get(nc.id);
+          nextCrystals.push({
+            id: nc.id,
+            x: prevC ? prevC.x + (nc.x - prevC.x) * 0.5 : nc.x,
+            y: prevC ? prevC.y + (nc.y - prevC.y) * 0.5 : nc.y,
+            vx: prevC ? prevC.vx : 0,
+            vy: prevC ? prevC.vy : 0,
+            value: nc.value,
+            kind: nc.kind,
+            life: 24,
+          });
+        }
+        sim.crystals = nextCrystals;
+
+        // Reconcile Enemy Projectiles smoothly by ID while preserving local friendly bolts
+        const friendlyProjectiles = sim.projectiles.filter((p) => !p.fromEnemy);
+        const prevEnemyProjMap = new Map<number, ProjectileEntity>();
+        for (const p of sim.projectiles) {
+          if (p.fromEnemy) prevEnemyProjMap.set(p.id, p);
+        }
+        const enemyProjectiles: ProjectileEntity[] = snap.enemyProjectiles.map((ep) => {
+          const prevP = prevEnemyProjMap.get(ep.id);
+          if (prevP) {
+            prevP.x += (ep.x - prevP.x) * 0.45;
+            prevP.y += (ep.y - prevP.y) * 0.45;
+            prevP.vx = ep.vx;
+            prevP.vy = ep.vy;
+            prevP.life = 2.3;
+            return prevP;
+          }
+          return {
+            id: ep.id,
+            x: ep.x,
+            y: ep.y,
+            vx: ep.vx,
+            vy: ep.vy,
+            radius: ep.radius,
+            damage: ep.damage,
+            life: 2.3,
+            fromEnemy: true,
+            color: ep.color,
+            homing: false,
+          };
+        });
+        sim.projectiles = [...friendlyProjectiles, ...enemyProjectiles];
+      }
+
+      // Consume incoming teammate action VFX & Guest damage/crystal events
+      while (incomingGuestActionsRef.current.length > 0) {
+        const act = incomingGuestActionsRef.current.shift()!;
+        if (act.slash) {
+          sim.slashes.push({
+            ...act.slash,
+            life: 0.2,
+            maxLife: 0.2,
+          });
+        }
+        if (act.bolt) {
+          sim.bolts.push({
+            points: act.bolt.points,
+            life: 0.24,
+            maxLife: 0.24,
+          });
+        }
+        if (act.nova) {
+          sim.novas.push({
+            ...act.nova,
+            life: 0.42,
+            maxLife: 0.42,
+          });
+        }
+        if (act.laser) {
+          sim.lasers.push({
+            x1: act.laser.x1,
+            y1: act.laser.y1,
+            x2: act.laser.x2,
+            y2: act.laser.y2,
+            width: act.laser.width || 14,
+            color: act.laser.color,
+            life: 0.28,
+            maxLife: 0.28,
+          });
+        }
+        if (act.hammer) {
+          sim.hammers.push({
+            x: act.hammer.x,
+            y: act.hammer.y,
+            radius: act.hammer.radius,
+            life: 0.42,
+            maxLife: 0.42,
+          });
+        }
+        if (act.harpoon) {
+          sim.harpoons.push({
+            id: sim.nextUid++,
+            heroX: act.harpoon.x1,
+            heroY: act.harpoon.y1,
+            targetUid: -1,
+            targetX: act.harpoon.x2,
+            targetY: act.harpoon.y2,
+            life: 0.36,
+            maxLife: 0.36,
+            color: act.harpoon.color || '#f59e0b',
+          });
+        }
+
+        if (worldAuthority) {
+          if (act.hits?.length) {
+            for (const h of act.hits) {
+              const target = sim.monsters.find((m) => m.uid === h.uid);
+              if (target) {
+                damageMonster(target, h.dmg, h.kbX, h.kbY, h.crit, false);
+                target.lastHitByPlayerId = act.playerId;
+              }
+            }
+          }
+          if (act.pickedCrystalIds?.length) {
+            const pickerId = act.playerId;
+            for (const cid of act.pickedCrystalIds) {
+              const idx = sim.crystals.findIndex((c) => c.id === cid);
+              if (idx === -1) continue;
+              const cr = sim.crystals[idx];
+              sim.crystals.splice(idx, 1);
+
+              // In Collab mode, Host manages the collective Team XP pool + Heart Assist heals.
+              // In Compete mode, each player claims orbs for themselves independently!
+              if (isCollab) {
+                if (cr.kind === 'heart') {
+                  hostHealGrantsRef.current[pickerId] =
+                    (hostHealGrantsRef.current[pickerId] || 0) + cr.value;
+                  // Co-op Heart Assist heal for Host + other teammates
+                  const assistHeal = Math.max(8, Math.round(cr.value * 0.4));
+                  sim.hero.hp = Math.min(sim.hero.maxHp, sim.hero.hp + assistHeal);
+                  for (const rhId of remoteHeroesRef.current.keys()) {
+                    if (rhId !== pickerId) {
+                      hostHealGrantsRef.current[rhId] =
+                        (hostHealGrantsRef.current[rhId] || 0) + assistHeal;
+                    }
+                  }
+                } else {
+                  // Feed Collective Team XP Pool directly when Guest collects XP!
+                  grantHeroXp(cr.kind === 'blood' ? 4 : cr.value);
+                  if (cr.kind === 'blood') {
+                    hostHealGrantsRef.current[pickerId] =
+                      (hostHealGrantsRef.current[pickerId] || 0) + cr.value;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       const isDefeated = overlayRef.current === 'GAME_OVER' || sim.hero.hp <= 0;
       const localShielded = !isDefeated && overlayRef.current !== 'PLAYING';
+      const teamPaused =
+        isRealtimeCoop &&
+        (sim.teamQuizActive || sim.teamStarterHold || overlayRef.current === 'TEAM_WAIT');
 
-      // Prune stale remote heroes & interpolate remote positions at 60fps
+      // Prune stale remote heroes & interpolate remote positions at 60fps with velocity dead-reckoning
       const connectedIdSet = new Set(
         roomPlayersRef.current.filter((p) => p.connected).map((p) => p.id)
       );
+      const rhLerpAlpha = 1 - Math.exp(-22 * dt);
       for (const [rhId, rh] of remoteHeroesRef.current.entries()) {
         if (!connectedIdSet.has(rhId) || now - rh.lastSeenAt > 5000) {
           remoteHeroesRef.current.delete(rhId);
           continue;
         }
+        const packetAge = now - (rh.lastPacketAt || rh.lastSeenAt);
+        if (!teamPaused && !rh.shielded && rh.hp > 0 && packetAge < 180) {
+          rh.targetX = clamp(
+            rh.targetX + rh.vx * dt * 0.88,
+            ARENA_MARGIN + 22,
+            WORLD_W - ARENA_MARGIN - 22
+          );
+          rh.targetY = clamp(
+            rh.targetY + rh.vy * dt * 0.88,
+            ARENA_MARGIN + 22,
+            WORLD_H - ARENA_MARGIN - 22
+          );
+        }
         const prevX = rh.x;
         const prevY = rh.y;
-        rh.x += (rh.targetX - rh.x) * Math.min(1, dt * 16);
-        rh.y += (rh.targetY - rh.y) * Math.min(1, dt * 16);
+        const jumpDist = Math.hypot(rh.targetX - rh.x, rh.targetY - rh.y);
+        if (jumpDist > 260) {
+          rh.x = rh.targetX;
+          rh.y = rh.targetY;
+        } else {
+          rh.x += (rh.targetX - rh.x) * rhLerpAlpha;
+          rh.y += (rh.targetY - rh.y) * rhLerpAlpha;
+        }
+        rh.aimAngle = lerpAngle(rh.aimAngle, rh.targetAimAngle ?? rh.aimAngle, rhLerpAlpha);
         const moved = Math.hypot(rh.x - prevX, rh.y - prevY);
         if (moved > 0.35 && rh.hp > 0) {
           rh.walkPhase += dt * 11;
@@ -3588,6 +4187,49 @@ export function MonsterBrawlArena({
         if (rh.dashing && rh.hp > 0 && Math.random() < 0.65) {
           const palette = TEAMMATE_PALETTE[colorIndexForId(rhId)];
           sim.afterImages.push({ x: rh.x, y: rh.y, life: 0.2, color: palette.top });
+        }
+      }
+
+      // Host checks whether everyone has finished Starter Pick or Team Quiz
+      if (isRealtimeCoop && worldAuthority) {
+        const myId = playerIdRef.current || 'hero';
+        if (sim.teamStarterHold) {
+          const connectedPeers = roomPlayersRef.current.filter((p) => p.connected && p.id !== myId);
+          const allStarterReady =
+            Boolean(sim.teamStarterReadyPlayers[myId]) &&
+            connectedPeers.every((p) => Boolean(sim.teamStarterReadyPlayers[p.id]));
+          if (allStarterReady) {
+            sim.teamStarterHold = false;
+            sim.forceWorldSync = true;
+            if (overlayRef.current === 'TEAM_WAIT' && teamWaitKindRef.current === 'starter') {
+              sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.4);
+              setOverlay('PLAYING');
+            }
+          }
+        }
+        if (sim.teamQuizActive) {
+          const alivePeers = roomPlayersRef.current.filter((p) => {
+            if (!p.connected || p.id === myId) return false;
+            const rh = remoteHeroesRef.current.get(p.id);
+            return !rh || rh.hp > 0;
+          });
+          const hostReady = isDefeated || (sim.teamReadyPlayers[myId] || 0) >= sim.teamQuizEpoch;
+          const allReady =
+            hostReady &&
+            alivePeers.every((p) => (sim.teamReadyPlayers[p.id] || 0) >= sim.teamQuizEpoch);
+          if (allReady) {
+            sim.teamQuizActive = false;
+            sim.teamResumeEpoch = sim.teamQuizEpoch;
+            if (sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+              sim.overdriveUpgradesTaken += 1;
+            }
+            sim.forceWorldSync = true;
+            if (overlayRef.current === 'TEAM_WAIT' && teamWaitKindRef.current === 'quiz') {
+              sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 1.6);
+              spawnResumeShockwave(190, 24);
+              setOverlay('PLAYING');
+            }
+          }
         }
       }
 
@@ -3600,14 +4242,15 @@ export function MonsterBrawlArena({
         }
       }
 
-      // In Solo, any modal or inactive tab freezes simulation; in Co-op, world runs live while teammates fight
+      // In Solo, any modal freezes simulation; in Team Mode, world freezes when everyone answers Team Quiz together
       const simRunning =
         cCount > 1
-          ? !pausedRef.current
+          ? !pausedRef.current && !teamPaused
           : isActiveTabRef.current && overlayRef.current === 'PLAYING' && !pausedRef.current;
       const heroCanAct =
         isActiveTabRef.current &&
         !isDefeated &&
+        !teamPaused &&
         overlayRef.current === 'PLAYING' &&
         !pausedRef.current;
 
@@ -4034,210 +4677,6 @@ export function MonsterBrawlArena({
         } else {
           hero.vx = 0;
           hero.vy = 0;
-        }
-
-        // ------------------------------------------------------------------
-        // 2. GUEST WORLD SNAPSHOT RECONCILIATION (When !isHost in Real-Time Co-op)
-        // ------------------------------------------------------------------
-        if (isGuestCoop && latestWorldSnapshotRef.current) {
-          const snap = latestWorldSnapshotRef.current;
-          latestWorldSnapshotRef.current = null;
-
-          sim.wave = snap.wave;
-          sim.waveTimer = snap.waveTimer;
-          if (snap.overdrive !== undefined) {
-            sim.overdrive = snap.overdrive;
-          }
-          if (snap.finalBossVictory && !sim.victoryAchieved && overlayRef.current === 'PLAYING') {
-            sim.victoryAchieved = true;
-            audioRef.current?.play('victory', mutedRef.current);
-            setOverlay('VICTORY');
-          }
-
-          // Apply authoritative XP & Heart Assist Grants from Host
-          const myId = playerIdRef.current;
-          if (myId) {
-            const totalGrantedXp = snap.xpGrants?.[myId] || 0;
-            if (totalGrantedXp > appliedXpGrantRef.current) {
-              const delta = totalGrantedXp - appliedXpGrantRef.current;
-              appliedXpGrantRef.current = totalGrantedXp;
-              grantHeroXp(delta);
-            }
-            const totalGrantedHeal = snap.healGrants?.[myId] || 0;
-            if (totalGrantedHeal > appliedHealGrantRef.current) {
-              const deltaH = totalGrantedHeal - appliedHealGrantRef.current;
-              appliedHealGrantRef.current = totalGrantedHeal;
-              hero.hp = Math.min(hero.maxHp, hero.hp + deltaH);
-              sim.dmgTexts.push({
-                x: hero.x,
-                y: hero.y - 32,
-                vy: -36,
-                text: `+${deltaH} HP`,
-                color: '#4ade80',
-                life: 0.85,
-                maxLife: 0.85,
-              });
-            }
-          }
-
-          // Reconcile Monsters by UID for smooth 60fps movement
-          const existingMap = new Map<number, MonsterEntity>();
-          for (const m of sim.monsters) existingMap.set(m.uid, m);
-
-          const nextMonsters: MonsterEntity[] = [];
-          for (const nm of snap.monsters) {
-            const prev = existingMap.get(nm.uid);
-            if (prev) {
-              prev.targetX = nm.x;
-              prev.targetY = nm.y;
-              prev.vx = nm.vx;
-              prev.vy = nm.vy;
-              prev.hp = nm.hp;
-              prev.maxHp = nm.maxHp;
-              prev.speed = nm.speed;
-              prev.damage = nm.damage;
-              prev.facing = nm.facing;
-              prev.spawnTimer = nm.spawnTimer;
-              prev.isBoss = nm.isBoss;
-              prev.isFinalBoss = nm.isFinalBoss;
-              prev.flashTimer = Math.max(prev.flashTimer, nm.flashTimer);
-              nextMonsters.push(prev);
-            } else {
-              nextMonsters.push({
-                uid: nm.uid,
-                kind: nm.kind,
-                x: nm.x,
-                y: nm.y,
-                targetX: nm.x,
-                targetY: nm.y,
-                vx: nm.vx,
-                vy: nm.vy,
-                hp: nm.hp,
-                maxHp: nm.maxHp,
-                speed: nm.speed,
-                radius: nm.radius,
-                damage: nm.damage,
-                xpValue: nm.xpValue,
-                flashTimer: nm.flashTimer,
-                spawnTimer: nm.spawnTimer,
-                facing: nm.facing,
-                phaseOffset: (nm.uid * 1.37) % (Math.PI * 2),
-                shootCooldown: 999,
-                isBoss: nm.isBoss,
-                isFinalBoss: nm.isFinalBoss,
-              });
-            }
-          }
-          sim.monsters = nextMonsters;
-
-          // Reconcile Crystals (skipping ones just picked up locally)
-          const existingCrystals = new Map<number, XpCrystalEntity>();
-          for (const c of sim.crystals) existingCrystals.set(c.id, c);
-          const nextCrystals: XpCrystalEntity[] = [];
-          for (const nc of snap.crystals) {
-            if (locallyPickedCrystalIdsRef.current.has(nc.id)) continue;
-            const prevC = existingCrystals.get(nc.id);
-            nextCrystals.push({
-              id: nc.id,
-              x: prevC ? prevC.x + (nc.x - prevC.x) * 0.45 : nc.x,
-              y: prevC ? prevC.y + (nc.y - prevC.y) * 0.45 : nc.y,
-              vx: prevC ? prevC.vx : 0,
-              vy: prevC ? prevC.vy : 0,
-              value: nc.value,
-              kind: nc.kind,
-              life: 24,
-            });
-          }
-          sim.crystals = nextCrystals;
-
-          // Reconcile Enemy Projectiles while preserving local friendly homing bolts
-          const friendlyProjectiles = sim.projectiles.filter((p) => !p.fromEnemy);
-          const enemyProjectiles: ProjectileEntity[] = snap.enemyProjectiles.map((ep) => ({
-            id: ep.id,
-            x: ep.x,
-            y: ep.y,
-            vx: ep.vx,
-            vy: ep.vy,
-            radius: ep.radius,
-            damage: ep.damage,
-            life: 2.3,
-            fromEnemy: true,
-            color: ep.color,
-            homing: false,
-          }));
-          sim.projectiles = [...friendlyProjectiles, ...enemyProjectiles];
-        }
-
-        // Consume incoming teammate action VFX & Guest damage/crystal events
-        while (incomingGuestActionsRef.current.length > 0) {
-          const act = incomingGuestActionsRef.current.shift()!;
-          if (act.slash) {
-            sim.slashes.push({
-              ...act.slash,
-              life: 0.2,
-              maxLife: 0.2,
-            });
-          }
-          if (act.bolt) {
-            sim.bolts.push({
-              points: act.bolt.points,
-              life: 0.24,
-              maxLife: 0.24,
-            });
-          }
-          if (act.nova) {
-            sim.novas.push({
-              ...act.nova,
-              life: 0.42,
-              maxLife: 0.42,
-            });
-          }
-
-          if (worldAuthority) {
-            if (act.hits?.length) {
-              for (const h of act.hits) {
-                const target = sim.monsters.find((m) => m.uid === h.uid);
-                if (target) {
-                  damageMonster(target, h.dmg, h.kbX, h.kbY, h.crit, false);
-                }
-              }
-            }
-            if (act.pickedCrystalIds?.length) {
-              const pickerId = act.playerId;
-              for (const cid of act.pickedCrystalIds) {
-                const idx = sim.crystals.findIndex((c) => c.id === cid);
-                if (idx === -1) continue;
-                const cr = sim.crystals[idx];
-                sim.crystals.splice(idx, 1);
-
-                if (cr.kind === 'heart') {
-                  hostHealGrantsRef.current[pickerId] =
-                    (hostHealGrantsRef.current[pickerId] || 0) + cr.value;
-                  // Co-op Heart Assist heal for Host + other teammates
-                  const assistHeal = Math.max(8, Math.round(cr.value * 0.4));
-                  hero.hp = Math.min(hero.maxHp, hero.hp + assistHeal);
-                  for (const rhId of remoteHeroesRef.current.keys()) {
-                    if (rhId !== pickerId) {
-                      hostHealGrantsRef.current[rhId] =
-                        (hostHealGrantsRef.current[rhId] || 0) + assistHeal;
-                    }
-                  }
-                } else {
-                  hostXpGrantsRef.current[pickerId] =
-                    (hostXpGrantsRef.current[pickerId] || 0) + cr.value;
-                  // Co-op XP Assist: 50% shared XP to teammates so fighting together rewards everyone
-                  const assistXp = Math.max(2, Math.round(cr.value * 0.5));
-                  grantHeroXp(assistXp);
-                  for (const rhId of remoteHeroesRef.current.keys()) {
-                    if (rhId !== pickerId) {
-                      hostXpGrantsRef.current[rhId] =
-                        (hostXpGrantsRef.current[rhId] || 0) + assistXp;
-                    }
-                  }
-                }
-              }
-            }
-          }
         }
 
         // Find nearest active monster for hero auto-aim & weapons
@@ -5213,16 +5652,18 @@ export function MonsterBrawlArena({
                 const length = 220 + pyrojetLvl * 45;
                 const x2 = hero.x + Math.cos(a) * length;
                 const y2 = hero.y + Math.sin(a) * length;
-                sim.lasers.push({
+                const laserVfx = {
                   x1: hero.x,
                   y1: hero.y,
                   x2,
                   y2,
-                  life: 0.3,
-                  maxLife: 0.3,
                   width: pyrojetLvl >= 2 ? 22 : 14,
                   color: '#f97316',
-                });
+                };
+                sim.lasers.push({ ...laserVfx, life: 0.3, maxLife: 0.3 });
+                if (isRealtimeCoop && c === 0) {
+                  pendingLaserRef.current = laserVfx;
+                }
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
                   const distToLine = distToSegment(m.x, m.y, hero.x, hero.y, x2, y2);
@@ -5296,6 +5737,7 @@ export function MonsterBrawlArena({
                 }
               }
 
+              let sentLaserVfx = false;
               for (const seg of laserSegments) {
                 sim.lasers.push({
                   x1: seg.x1,
@@ -5307,6 +5749,17 @@ export function MonsterBrawlArena({
                   width: seg.width,
                   color: '#f97316',
                 });
+                if (isRealtimeCoop && !sentLaserVfx) {
+                  sentLaserVfx = true;
+                  pendingLaserRef.current = {
+                    x1: seg.x1,
+                    y1: seg.y1,
+                    x2: seg.x2,
+                    y2: seg.y2,
+                    width: seg.width,
+                    color: '#f97316',
+                  };
+                }
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
                   const distToLine = distToSegment(m.x, m.y, seg.x1, seg.y1, seg.x2, seg.y2);
@@ -5342,6 +5795,9 @@ export function MonsterBrawlArena({
               const sy = hero.y + Math.sin(hero.moveAngle) * slamDist;
               const slamRad = (112 + hammerLvl * 20) * effAoeMult;
               sim.hammers.push({ x: sx, y: sy, radius: slamRad, life: 0.45, maxLife: 0.45 });
+              if (isRealtimeCoop) {
+                pendingHammerRef.current = { x: sx, y: sy, radius: slamRad };
+              }
               sim.shakeTimer = 0.2;
               sim.shakePower = 7;
 
@@ -5482,6 +5938,9 @@ export function MonsterBrawlArena({
                   const lx2 = dx + Math.cos(ba) * 380;
                   const ly2 = dy + Math.sin(ba) * 380;
                   sim.lasers.push({ x1: dx, y1: dy, x2: lx2, y2: ly2, life: 0.22, maxLife: 0.22, width: 10, color: '#fb923c' });
+                  if (isRealtimeCoop && !pendingLaserRef.current) {
+                    pendingLaserRef.current = { x1: dx, y1: dy, x2: lx2, y2: ly2, width: 10, color: '#fb923c' };
+                  }
                   for (const lm of sim.monsters) {
                     if (lm.spawnTimer <= 0 && distToSegment(lm.x, lm.y, dx, dy, lx2, ly2) <= lm.radius + 8) {
                       lm.burnTimer = Math.max(lm.burnTimer || 0, 2.4);
@@ -5706,6 +6165,7 @@ export function MonsterBrawlArena({
 
               const hitByPrism = new Set<number>();
               const baseDmg = Math.round((15 + prismLvl * 5.5) * (prismLvl >= 4 ? 1.35 : 1));
+              let sentPrismLaser = false;
               for (const seg of beamSegments) {
                 sim.lasers.push({
                   x1: seg.x1,
@@ -5717,6 +6177,17 @@ export function MonsterBrawlArena({
                   width: seg.width,
                   color: seg.color,
                 });
+                if (isRealtimeCoop && !sentPrismLaser) {
+                  sentPrismLaser = true;
+                  pendingLaserRef.current = {
+                    x1: seg.x1,
+                    y1: seg.y1,
+                    x2: seg.x2,
+                    y2: seg.y2,
+                    width: seg.width,
+                    color: seg.color,
+                  };
+                }
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0 || hitByPrism.has(m.uid)) continue;
                   if (distToSegment(m.x, m.y, seg.x1, seg.y1, seg.x2, seg.y2) <= m.radius + seg.width * 0.7) {
@@ -6404,6 +6875,7 @@ export function MonsterBrawlArena({
                       m.vx += Math.cos(pullAng) * safePull;
                       m.vy += Math.sin(pullAng) * safePull;
                     }
+                    const harpoonColor = hLvl >= 5 ? '#fbbf24' : '#f59e0b';
                     sim.harpoons.push({
                       id: sim.nextUid++,
                       heroX: hero.x,
@@ -6413,8 +6885,17 @@ export function MonsterBrawlArena({
                       targetY: m.y,
                       life: 0.42,
                       maxLife: 0.42,
-                      color: hLvl >= 5 ? '#fbbf24' : '#f59e0b',
+                      color: harpoonColor,
                     });
+                    if (isRealtimeCoop) {
+                      pendingHarpoonRef.current = {
+                        x1: hero.x,
+                        y1: hero.y,
+                        x2: m.x,
+                        y2: m.y,
+                        color: harpoonColor,
+                      };
+                    }
                     // Lv.2 Gravity Tether Slam: pull nearby monsters INTO the impaled target & damage them
                     if (hLvl >= 2) {
                       for (const om of sim.monsters) {
@@ -6684,7 +7165,14 @@ export function MonsterBrawlArena({
           if (m.satHitCooldown && m.satHitCooldown > 0) m.satHitCooldown = Math.max(0, m.satHitCooldown - dt);
 
           if (worldAuthority && m.hp <= 0) {
-            hero.kills += 1;
+            const localId = playerIdRef.current || 'hero';
+            const killerId = m.lastHitByPlayerId || localId;
+            if (killerId === localId || !isRealtimeNet) {
+              hero.kills += 1;
+            } else {
+              hostKillGrantsRef.current[killerId] =
+                (hostKillGrantsRef.current[killerId] || 0) + 1;
+            }
 
             // Wild Card: Prismatic Chain Reaction
             if (sim.buildMods.prismaticChain) {
@@ -7026,12 +7514,30 @@ export function MonsterBrawlArena({
           }
 
           if (isGuestCoop) {
-            // Smooth visual interpolation + gentle velocity extrapolation between Host snapshots
+            // Smooth framerate-independent dead-reckoning interpolation between 30Hz Host snapshots
             if (m.targetX !== undefined && m.targetY !== undefined) {
-              m.targetX += m.vx * dt * 0.55;
-              m.targetY += m.vy * dt * 0.55;
-              m.x += (m.targetX - m.x) * Math.min(1, dt * 15);
-              m.y += (m.targetY - m.y) * Math.min(1, dt * 15);
+              const syncAge = now - (m.lastSyncAt || now);
+              if (syncAge < 180) {
+                m.targetX = clamp(
+                  m.targetX + m.vx * dt * 0.9,
+                  ARENA_MARGIN + m.radius,
+                  WORLD_W - ARENA_MARGIN - m.radius
+                );
+                m.targetY = clamp(
+                  m.targetY + m.vy * dt * 0.9,
+                  ARENA_MARGIN + m.radius,
+                  WORLD_H - ARENA_MARGIN - m.radius
+                );
+              }
+              const mJumpDist = Math.hypot(m.targetX - m.x, m.targetY - m.y);
+              if (mJumpDist > 220) {
+                m.x = m.targetX;
+                m.y = m.targetY;
+              } else {
+                const mAlpha = 1 - Math.exp(-20 * dt);
+                m.x += (m.targetX - m.x) * mAlpha;
+                m.y += (m.targetY - m.y) * mAlpha;
+              }
             }
           } else {
             // Host / Solo: taunt to active Mirage Decoy within 320px, else chase nearest alive non-shielded player
@@ -7365,12 +7871,12 @@ export function MonsterBrawlArena({
           hero.hp = 0;
           hero.vx = 0;
           hero.vy = 0;
-          const isTeam = cCount > 1;
+          const isCollabTeam = cCount > 1 && isCollab;
           const hasDeck = brawlDeckRef.current.length > 0;
           const unfinishedDeck = hasDeck && questionsAnsweredRef.current < brawlDeckRef.current.length;
-          setReviveTargetCount(isTeam ? 3 : 5);
+          setReviveTargetCount(isCollabTeam ? 3 : 5);
           setReviveCorrectCount(0);
-          setCanReviveRun(isTeam ? hasDeck : unfinishedDeck);
+          setCanReviveRun(isCollabTeam ? hasDeck : unfinishedDeck);
           setSpectating(false);
           setActiveQuestion(null);
           setAnswerFeedback(null);
@@ -7431,10 +7937,57 @@ export function MonsterBrawlArena({
             }
 
             if (isGuestCoop) {
-              // Suppress locally and ask Host to award authoritative 100% + teammate 50% assist XP
+              // Suppress locally and tell Host to remove the crystal so rivals/squadmates can't double-pick
               locallyPickedCrystalIdsRef.current.set(cr.id, now + 900);
               pendingCrystalPickupsRef.current.push(cr.id);
-              if (cr.kind !== 'heart' && cr.kind !== 'blood') {
+              if (!isCollab) {
+                // Compete mode: Guest immediately earns their own XP / Heart / Blood Surge independently!
+                if (cr.kind === 'blood') {
+                  sim.vampiricCritTimer = 1.6;
+                  if (!sim.omegaOverdrive) {
+                    hero.hp = Math.min(hero.maxHp, hero.hp + cr.value);
+                  }
+                  grantHeroXp(4);
+                  sim.dmgTexts.push({
+                    x: hero.x,
+                    y: hero.y - 34,
+                    vy: -34,
+                    text: sim.omegaOverdrive ? 'BLOOD SURGE (+40% CRIT)!' : `BLOOD ORB (+${cr.value} HP · CRIT)!`,
+                    color: '#ef4444',
+                    life: 0.95,
+                    maxLife: 0.95,
+                  });
+                } else if (cr.kind === 'heart') {
+                  const effHeal = sim.omegaOverdrive
+                    ? sim.omegaElapsed > 8
+                      ? 0
+                      : Math.round(cr.value * 0.25)
+                    : cr.value;
+                  if (effHeal > 0) {
+                    hero.hp = Math.min(hero.maxHp, hero.hp + effHeal);
+                    sim.dmgTexts.push({
+                      x: hero.x,
+                      y: hero.y - 32,
+                      vy: -36,
+                      text: `+${effHeal} HP`,
+                      color: '#4ade80',
+                      life: 0.8,
+                      maxLife: 0.8,
+                    });
+                  }
+                } else {
+                  grantHeroXp(cr.value);
+                  sim.dmgTexts.push({
+                    x: hero.x,
+                    y: hero.y - 26,
+                    vy: -34,
+                    text: `+${cr.value} XP`,
+                    color: '#34d399',
+                    life: 0.65,
+                    maxLife: 0.65,
+                  });
+                }
+              } else if (cr.kind !== 'heart' && cr.kind !== 'blood') {
                 sim.dmgTexts.push({
                   x: hero.x,
                   y: hero.y - 26,
@@ -7488,7 +8041,7 @@ export function MonsterBrawlArena({
                 }
               } else {
                 grantHeroXp(cr.value);
-                if (isRealtimeCoop) {
+                if (!isRealtimeNet && isCollab && cCount > 1) {
                   const assistXp = Math.max(2, Math.round(cr.value * 0.5));
                   for (const rhId of remoteHeroesRef.current.keys()) {
                     hostXpGrantsRef.current[rhId] =
@@ -7500,8 +8053,29 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Level reached -> Answer Question first, then pick an Upgrade! (paced by quizCooldownTimer)
-        if (
+        // Level reached -> Answer Question first, then pick an Upgrade!
+        if (isRealtimeCoop) {
+          if (
+            worldAuthority &&
+            sim.pendingUpgrades > 0 &&
+            !sim.teamQuizActive &&
+            !sim.teamStarterHold &&
+            !sim.upgradesCompleted &&
+            !sim.victoryAchieved &&
+            overlayRef.current !== 'STARTER_PICK' &&
+            overlayRef.current !== 'GAME_OVER' &&
+            overlayRef.current !== 'VICTORY'
+          ) {
+            sim.pendingUpgrades -= 1;
+            sim.teamQuizEpoch += 1;
+            sim.teamQuizActive = true;
+            sim.forceWorldSync = true;
+            if (!isDefeated && hero.hp > 0 && overlayRef.current === 'PLAYING') {
+              sim.localTeamQuizEpoch = sim.teamQuizEpoch;
+              openQuizModalRef.current(sim.teamQuizEpoch);
+            }
+          }
+        } else if (
           !isDefeated &&
           hero.hp > 0 &&
           sim.pendingUpgrades > 0 &&
@@ -7563,114 +8137,168 @@ export function MonsterBrawlArena({
         const targetCamY = clamp(focusY, halfH, WORLD_H - halfH);
         sim.cameraX += (targetCamX - sim.cameraX) * Math.min(1, dt * 8.5);
         sim.cameraY += (targetCamY - sim.cameraY) * Math.min(1, dt * 8.5);
+      }
 
-        // ------------------------------------------------------------------
-        // 8. REAL-TIME CO-OP NETWORK BROADCASTS (~15Hz)
-        // ------------------------------------------------------------------
-        if (isRealtimeCoop && channel) {
-          const myId = playerIdRef.current || 'hero';
-          if (now - sim.lastHeroSyncAt >= 60) {
-            sim.lastHeroSyncAt = now;
-            channel.sendHero({
-              playerId: myId,
-              nickname: myNicknameRef.current,
-              x: Math.round(hero.x),
-              y: Math.round(hero.y),
-              vx: Math.round(hero.vx),
-              vy: Math.round(hero.vy),
-              hp: Math.ceil(hero.hp),
-              maxHp: hero.maxHp,
-              level: hero.level,
-              xp: hero.xp,
-              kills: hero.kills,
-              facing: hero.facing,
-              aimAngle: Number(hero.aimAngle.toFixed(2)),
-              shielded: localShielded,
-              dashing: hero.dashTimer > 0,
-              abilities: { ...sim.abilities },
-            });
-          }
+      // ------------------------------------------------------------------
+      // 8. REAL-TIME MULTIPLAYER NETWORK BROADCASTS (~30Hz, runs during Team Quiz too)
+      // ------------------------------------------------------------------
+      if (isRealtimeNet && channel) {
+        const myId = playerIdRef.current || 'hero';
+        if (sim.forceHeroSync || now - sim.lastHeroSyncAt >= 32) {
+          sim.forceHeroSync = false;
+          sim.lastHeroSyncAt = now;
+          channel.sendHero({
+            playerId: myId,
+            nickname: myNicknameRef.current,
+            x: Math.round(sim.hero.x),
+            y: Math.round(sim.hero.y),
+            vx: Math.round(sim.hero.vx),
+            vy: Math.round(sim.hero.vy),
+            hp: Math.ceil(sim.hero.hp),
+            maxHp: sim.hero.maxHp,
+            level: sim.hero.level,
+            xp: sim.hero.xp,
+            kills: sim.hero.kills,
+            facing: sim.hero.facing,
+            aimAngle: Number(sim.hero.aimAngle.toFixed(2)),
+            shielded: localShielded,
+            dashing: sim.hero.dashTimer > 0,
+            abilities: { ...sim.abilities },
+            starterReady: Boolean(sim.teamStarterReadyPlayers[myId]),
+            teamReadyEpoch: sim.teamReadyPlayers[myId] || 0,
+          });
+        }
 
-          if (
-            now - sim.lastActionSyncAt >= 55 &&
+        const hasUrgentTeamReady = Boolean(
+          pendingTeamReadyEpochRef.current || pendingStarterReadyRef.current
+        );
+        if (
+          hasUrgentTeamReady ||
+          (now - sim.lastActionSyncAt >= 22 &&
             (pendingGuestHitsRef.current.length > 0 ||
               pendingCrystalPickupsRef.current.length > 0 ||
               pendingSlashRef.current ||
               pendingBoltRef.current ||
-              pendingNovaRef.current)
-          ) {
-            sim.lastActionSyncAt = now;
-            channel.sendAction({
-              playerId: myId,
-              hits: isGuestCoop && pendingGuestHitsRef.current.length > 0
+              pendingNovaRef.current ||
+              pendingLaserRef.current ||
+              pendingHammerRef.current ||
+              pendingHarpoonRef.current))
+        ) {
+          sim.lastActionSyncAt = now;
+          channel.sendAction({
+            playerId: myId,
+            hits:
+              isGuestCoop && pendingGuestHitsRef.current.length > 0
                 ? pendingGuestHitsRef.current.splice(0, 32)
                 : undefined,
-              pickedCrystalIds:
-                isGuestCoop && pendingCrystalPickupsRef.current.length > 0
-                  ? pendingCrystalPickupsRef.current.splice(0, 20)
-                  : undefined,
-              slash: pendingSlashRef.current,
-              bolt: pendingBoltRef.current,
-              nova: pendingNovaRef.current,
-            });
-            pendingSlashRef.current = undefined;
-            pendingBoltRef.current = undefined;
-            pendingNovaRef.current = undefined;
-          }
+            pickedCrystalIds:
+              isGuestCoop && pendingCrystalPickupsRef.current.length > 0
+                ? pendingCrystalPickupsRef.current.splice(0, 20)
+                : undefined,
+            slash: pendingSlashRef.current,
+            bolt: pendingBoltRef.current,
+            nova: pendingNovaRef.current,
+            laser: pendingLaserRef.current,
+            hammer: pendingHammerRef.current,
+            harpoon: pendingHarpoonRef.current,
+            teamReadyEpoch: pendingTeamReadyEpochRef.current,
+            starterReady: pendingStarterReadyRef.current,
+          });
+          pendingSlashRef.current = undefined;
+          pendingBoltRef.current = undefined;
+          pendingNovaRef.current = undefined;
+          pendingLaserRef.current = undefined;
+          pendingHammerRef.current = undefined;
+          pendingHarpoonRef.current = undefined;
+          pendingTeamReadyEpochRef.current = undefined;
+          pendingStarterReadyRef.current = undefined;
+        }
 
-          if (isHostRef.current && now - sim.lastWorldSyncAt >= 65) {
-            sim.lastWorldSyncAt = now;
-            channel.sendWorld({
-              wave: sim.wave,
-              waveTimer: Number(sim.waveTimer.toFixed(1)),
-              overdrive: sim.overdrive,
-              finalBossVictory: sim.victoryAchieved,
-              monsters: sim.monsters.slice(0, 60).map((m) => ({
-                uid: m.uid,
-                kind: m.kind,
-                x: Math.round(m.x),
-                y: Math.round(m.y),
-                vx: Math.round(m.vx),
-                vy: Math.round(m.vy),
-                hp: Math.round(m.hp),
-                maxHp: m.maxHp,
-                speed: Math.round(m.speed),
-                radius: m.radius,
-                damage: m.damage,
-                xpValue: m.xpValue,
-                facing: m.facing,
-                spawnTimer: Number(m.spawnTimer.toFixed(2)),
-                isBoss: m.isBoss,
-                isFinalBoss: m.isFinalBoss,
-                flashTimer: Number(m.flashTimer.toFixed(2)),
+        if (isHostRef.current && (sim.forceWorldSync || now - sim.lastWorldSyncAt >= 34)) {
+          sim.forceWorldSync = false;
+          sim.lastWorldSyncAt = now;
+          const sortedMonsters = [...sim.monsters]
+            .sort((a, b) => {
+              const aPri = a.isFinalBoss ? 0 : a.isBoss ? 1 : 2;
+              const bPri = b.isFinalBoss ? 0 : b.isBoss ? 1 : 2;
+              if (aPri !== bPri) return aPri - bPri;
+              return (
+                Math.hypot(a.x - sim.hero.x, a.y - sim.hero.y) -
+                Math.hypot(b.x - sim.hero.x, b.y - sim.hero.y)
+              );
+            })
+            .slice(0, 85);
+
+          channel.sendWorld({
+            wave: sim.wave,
+            waveTimer: Number(sim.waveTimer.toFixed(1)),
+            overdrive: sim.overdrive,
+            finalBossVictory: sim.victoryAchieved,
+            megaBossPhase: sim.megaBossPhase,
+            overdriveUpgradesTaken: sim.overdriveUpgradesTaken,
+            brawlMode: brawlModeRef.current,
+            ...(isCollab
+              ? {
+                  teamXp: sim.hero.xp,
+                  teamXpInLevel: sim.hero.xpInLevel,
+                  teamXpNextLevel: teamXpRequiredForLevel(sim.hero.level, cCount),
+                  teamLevel: sim.hero.level,
+                  teamQuizActive: sim.teamQuizActive,
+                  teamQuizEpoch: sim.teamQuizEpoch,
+                  teamResumeEpoch: sim.teamResumeEpoch,
+                  teamStarterHold: sim.teamStarterHold,
+                }
+              : {}),
+            monsters: sortedMonsters.map((m) => ({
+              uid: m.uid,
+              kind: m.kind,
+              x: Math.round(m.x),
+              y: Math.round(m.y),
+              vx: Math.round(m.vx),
+              vy: Math.round(m.vy),
+              hp: Math.round(m.hp),
+              maxHp: m.maxHp,
+              speed: Math.round(m.speed),
+              radius: m.radius,
+              damage: m.damage,
+              xpValue: m.xpValue,
+              facing: m.facing,
+              spawnTimer: Number(m.spawnTimer.toFixed(2)),
+              isBoss: m.isBoss,
+              isFinalBoss: m.isFinalBoss,
+              isMegaBoss: m.isMegaBoss,
+              isOmegaBoss: m.isOmegaBoss,
+              isElite: m.isElite,
+              eliteTrait: m.eliteTrait,
+              flashTimer: Number(m.flashTimer.toFixed(2)),
+            })),
+            crystals: sim.crystals.slice(0, 80).map((c) => ({
+              id: c.id,
+              x: Math.round(c.x),
+              y: Math.round(c.y),
+              value: c.value,
+              kind: c.kind,
+            })),
+            enemyProjectiles: sim.projectiles
+              .filter((p) => p.fromEnemy)
+              .slice(0, 48)
+              .map((p) => ({
+                id: p.id,
+                x: Math.round(p.x),
+                y: Math.round(p.y),
+                vx: Math.round(p.vx),
+                vy: Math.round(p.vy),
+                radius: p.radius,
+                damage: p.damage,
+                fromEnemy: true,
+                color: p.color,
               })),
-              crystals: sim.crystals.slice(0, 80).map((c) => ({
-                id: c.id,
-                x: Math.round(c.x),
-                y: Math.round(c.y),
-                value: c.value,
-                kind: c.kind,
-              })),
-              enemyProjectiles: sim.projectiles
-                .filter((p) => p.fromEnemy)
-                .slice(0, 48)
-                .map((p) => ({
-                  id: p.id,
-                  x: Math.round(p.x),
-                  y: Math.round(p.y),
-                  vx: Math.round(p.vx),
-                  vy: Math.round(p.vy),
-                  radius: p.radius,
-                  damage: p.damage,
-                  fromEnemy: true,
-                  color: p.color,
-                })),
-              xpGrants: { ...hostXpGrantsRef.current },
-              healGrants: { ...hostHealGrantsRef.current },
-              coopPlayerCount: cCount,
-              serverTs: Date.now(),
-            });
-          }
+            xpGrants: { ...hostXpGrantsRef.current },
+            healGrants: { ...hostHealGrantsRef.current },
+            killGrants: { ...hostKillGrantsRef.current },
+            coopPlayerCount: cCount,
+            serverTs: Date.now(),
+          });
         }
       }
 
@@ -7695,7 +8323,10 @@ export function MonsterBrawlArena({
           maxHp: sim.hero.maxHp,
           xp: sim.hero.xp,
           xpInLevel: sim.hero.xpInLevel,
-          xpNextLevel: xpRequiredForLevel(sim.hero.level),
+          xpNextLevel:
+            isCollab && cCount > 1
+              ? teamXpRequiredForLevel(sim.hero.level, cCount)
+              : xpRequiredForLevel(sim.hero.level),
           level: sim.hero.level,
           kills: sim.hero.kills,
           wave: sim.wave,
@@ -8338,9 +8969,12 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
-      // 6A. Remote Co-op Teammate Heroes
+      // 6A. Remote Multiplayer Heroes (Co-op Allies or Compete Rivals)
+      const isCompeteRender = cCount > 1 && !isCollab;
       for (const rh of remoteHeroesRef.current.values()) {
-        const pal = TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
+        const pal = isCompeteRender
+          ? { shell: '#881337', top: '#fb7185', bottom: '#e11d48', border: '#fecdd3' }
+          : TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
         const rhDefeated = rh.hp <= 0;
         const bob = rhDefeated ? 0 : Math.sin(rh.walkPhase) * 2.2;
 
@@ -8436,8 +9070,11 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Teammate Nickname + Compact HP Bar
-        const label = rhDefeated ? `${rh.nickname} (KO)` : `${rh.nickname} Lv.${rh.level}`;
+        // Remote Player Nickname + Compact HP Bar
+        const rolePrefix = isCompeteRender ? 'RIVAL · ' : '';
+        const label = rhDefeated
+          ? `${rolePrefix}${rh.nickname} (KO)`
+          : `${rolePrefix}${rh.nickname} Lv.${rh.level}`;
         ctx.save();
         ctx.font = '700 11px system-ui, sans-serif';
         ctx.textAlign = 'center';
@@ -9020,14 +9657,20 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Remote Teammates
+        // Remote Heroes (Allies in Collab, Crimson Rivals in Compete)
         for (const rh of remoteHeroesRef.current.values()) {
-          const pal = TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
+          const pal = isCompeteRender
+            ? { top: '#fb7185' }
+            : TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
           ctx.fillStyle = rh.hp <= 0 ? '#64748b' : pal.top;
           ctx.beginPath();
-          ctx.arc(mmX + rh.x * sx, mmY + rh.y * sy, 3.2, 0, Math.PI * 2);
+          ctx.arc(mmX + rh.x * sx, mmY + rh.y * sy, 3.4, 0, Math.PI * 2);
           ctx.fill();
-          if (rh.hp > 0 && rh.shielded) {
+          if (isCompeteRender && rh.hp > 0) {
+            ctx.strokeStyle = '#fecdd3';
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+          } else if (rh.hp > 0 && rh.shielded) {
             ctx.strokeStyle = '#38bdf8';
             ctx.lineWidth = 1;
             ctx.stroke();
@@ -9119,6 +9762,14 @@ export function MonsterBrawlArena({
   );
   const diffProfile = BRAWL_DIFFICULTIES[difficulty];
 
+  const isCompeteMode = coopScale.playerCount > 1 && brawlMode === 'compete';
+  const isCollabMultiplayer = coopScale.playerCount > 1 && brawlMode === 'collab';
+  const mePlayer = room.players.find((p) => p.id === playerId) || null;
+  const topRival =
+    sortedPlayers.find((p) => p.id !== playerId && p.connected) ||
+    sortedPlayers.find((p) => p.id !== playerId) ||
+    null;
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-slate-950 text-slate-100 select-none">
       {/* Top Game HUD Bar */}
@@ -9145,8 +9796,15 @@ export function MonsterBrawlArena({
                   {diffProfile.label}
                 </span>
                 {coopScale.playerCount > 1 && (
-                  <span className="font-mono-num rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-bold text-cyan-300">
-                    {coopScale.playerCount}P Co-op · {coopScale.coopHpMult.toFixed(2)}x HP
+                  <span
+                    className={`font-mono-num rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                      isCompeteMode
+                        ? 'border-rose-500/45 bg-rose-500/15 text-rose-300'
+                        : 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                    }`}
+                  >
+                    {coopScale.playerCount}P {isCompeteMode ? 'Compete (Vs.)' : 'Collab (Co-op)'} ·{' '}
+                    {coopScale.coopHpMult.toFixed(2)}x HP
                   </span>
                 )}
                 {hud.omegaOverdrive ? (
@@ -9223,9 +9881,12 @@ export function MonsterBrawlArena({
           {/* Level & XP Progress to Next Question + Upgrade */}
           <div className="min-w-[195px]">
             <div className="font-mono-num flex items-center justify-between text-[11px] font-bold">
-              <span className="text-amber-300">LVL {hud.level}</span>
+              <span className="text-amber-300">
+                {isCollabMultiplayer ? `TEAM LVL ${hud.level}` : `LVL ${hud.level}`}
+              </span>
               <span className="text-cyan-300">
-                {hud.xpInLevel}/{hud.xpNextLevel} XP → Upgrade
+                {hud.xpInLevel}/{hud.xpNextLevel}{' '}
+                {isCollabMultiplayer ? 'TEAM XP → Group Quiz' : 'XP → Upgrade'}
               </span>
             </div>
             <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-800">
@@ -9235,6 +9896,37 @@ export function MonsterBrawlArena({
               />
             </div>
           </div>
+
+          {/* Live 2P Head-to-Head VS Scoreboard Pill in Compete Mode */}
+          {isCompeteMode && topRival && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-slate-950/90 px-3 py-1.5 text-[11px]">
+              <div className="font-mono-num flex items-center gap-1.5 font-bold text-emerald-300">
+                <span>YOU</span>
+                <span>{(mePlayer?.score ?? 0).toLocaleString()}</span>
+              </div>
+              <span className="font-mono-num text-[10px] font-black text-rose-400">VS</span>
+              <div className="font-mono-num flex items-center gap-1.5 font-bold text-rose-300">
+                <span className="max-w-[78px] truncate">{topRival.nickname}</span>
+                <span>{topRival.score.toLocaleString()}</span>
+              </div>
+              {(() => {
+                const diffScore = (mePlayer?.score ?? 0) - topRival.score;
+                return (
+                  <span
+                    className={`font-mono-num rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                      diffScore > 0
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : diffScore < 0
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {diffScore > 0 ? 'LEAD' : diffScore < 0 ? 'BEHIND' : 'TIED'}
+                  </span>
+                );
+              })()}
+            </div>
+          )}
         </div>
 
         {/* Action Controls */}
@@ -9389,7 +10081,11 @@ export function MonsterBrawlArena({
               <span className="font-bold text-sky-300">Aim:</span> Cursor ·{' '}
               <span className="font-bold text-cyan-300">Dash:</span> Space ·{' '}
               <span className="font-bold text-amber-300">Loop:</span> Slay → XP Crystals → Answer Q → Upgrade
-              {coopScale.playerCount > 1 && ' · 50% Team XP Share'}
+              {isCollabMultiplayer
+                ? ' · Collective Team XP Bar'
+                : isCompeteMode
+                ? ' · Head-to-Head Compete (Steal Orbs & Outscore)'
+                : ''}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {(Object.keys(abilitiesState) as AbilityId[])
@@ -9526,7 +10222,13 @@ export function MonsterBrawlArena({
                   {coopScale.playerCount > 1 && (
                     <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-300">
                       <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Sanctuary Shield active while teammates keep fighting!</span>
+                      <span>
+                        {isCollabMultiplayer && coopChannel?.isRealtimeServer
+                          ? 'Arena paused — battle resumes once every teammate is ready!'
+                          : isCompeteMode
+                          ? 'Sanctuary Shield active — your rival is still fighting!'
+                          : 'Sanctuary Shield active while teammates keep fighting!'}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -9770,7 +10472,9 @@ export function MonsterBrawlArena({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
                   <span className="flex items-center gap-2 uppercase tracking-wider text-amber-300">
                     <Zap className="h-4 w-4" aria-hidden="true" />
-                    {`Level ${hud.level} Reached! Answer to Unlock Upgrade`}
+                    {isCollabMultiplayer
+                      ? `Team Level ${hud.level} Reached! Everybody Answers Together`
+                      : `Level ${hud.level} Reached! Answer to Unlock Upgrade`}
                   </span>
                   <span className="text-slate-400">{activeQuestion.section}</span>
                 </div>
@@ -9778,7 +10482,13 @@ export function MonsterBrawlArena({
                 {coopScale.playerCount > 1 && (
                   <div className="mt-2.5 flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
                     <Shield className="h-4 w-4" aria-hidden="true" />
-                    <span>Sanctuary Shield active — your hero is protected while you answer.</span>
+                    <span>
+                      {isCollabMultiplayer && coopChannel?.isRealtimeServer
+                        ? 'Collective XP filled — monsters are paused while the team answers together.'
+                        : isCompeteMode
+                        ? 'Sanctuary Shield active — you are protected, but your rival keeps collecting XP!'
+                        : 'Sanctuary Shield active — your hero is protected while you answer.'}
+                    </span>
                   </div>
                 )}
 
@@ -9910,6 +10620,113 @@ export function MonsterBrawlArena({
             </div>
           )}
 
+          {/* TEAM SYNCHRONIZATION WAIT MODAL */}
+          {overlay === 'TEAM_WAIT' && (() => {
+            const simSnap = simRef.current;
+            const currentEpoch = Math.max(simSnap.teamQuizEpoch, simSnap.localTeamQuizEpoch);
+            const connectedPeers = room.players.filter((p) => p.connected);
+            const readyCount = connectedPeers.filter((p) => {
+              if (teamWaitKind === 'starter') {
+                return Boolean(simSnap.teamStarterReadyPlayers[p.id]);
+              }
+              if (p.id === playerId) return true;
+              const rh = remoteHeroesRef.current.get(p.id);
+              if (rh && rh.hp <= 0) return true;
+              return (simSnap.teamReadyPlayers[p.id] || 0) >= currentEpoch;
+            }).length;
+
+            return (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+                <div className="w-full max-w-lg rounded-3xl border border-cyan-400/45 bg-slate-900 p-6 shadow-2xl">
+                  <div className="flex items-center justify-between gap-2 text-xs font-extrabold uppercase tracking-wider text-cyan-300">
+                    <span className="flex items-center gap-1.5">
+                      <Users className="h-4 w-4" aria-hidden="true" />
+                      {teamWaitKind === 'starter' ? 'Choose Starting Weapons' : 'Collective Team Quiz'}
+                    </span>
+                    <span className="font-mono-num rounded bg-cyan-500/15 px-2 py-0.5 text-cyan-200">
+                      {readyCount}/{connectedPeers.length} Ready
+                    </span>
+                  </div>
+
+                  <h2 className="font-display mt-2 text-2xl font-extrabold text-white">
+                    Waiting for Teammates…
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                    {teamWaitKind === 'starter'
+                      ? 'The arena is paused until everyone picks their starting weapon so your squad starts together.'
+                      : 'Combat is paused while teammates finish answering the group question and picking their upgrade.'}
+                  </p>
+
+                  <div className="mt-4 space-y-2">
+                    {connectedPeers.map((p) => {
+                      const rh = p.id === playerId ? null : remoteHeroesRef.current.get(p.id);
+                      const isKo = p.id !== playerId && Boolean(rh && rh.hp <= 0);
+                      const isDone =
+                        teamWaitKind === 'starter'
+                          ? Boolean(simSnap.teamStarterReadyPlayers[p.id])
+                          : p.id === playerId ||
+                            isKo ||
+                            (simSnap.teamReadyPlayers[p.id] || 0) >= currentEpoch;
+
+                      return (
+                        <div
+                          key={p.id}
+                          className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm ${
+                            isDone
+                              ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
+                              : 'border-amber-500/40 bg-slate-950/90 text-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            {isDone ? (
+                              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <Clock className="h-4 w-4 shrink-0 animate-pulse text-amber-400" aria-hidden="true" />
+                            )}
+                            <span className="font-bold">
+                              {p.nickname}
+                              {p.id === playerId ? ' (You)' : ''}
+                            </span>
+                          </div>
+                          <span
+                            className={`font-mono-num text-xs font-extrabold ${
+                              isKo
+                                ? 'text-rose-300'
+                                : isDone
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {isKo
+                              ? 'KO (Spectating)'
+                              : isDone
+                              ? 'Ready'
+                              : teamWaitKind === 'starter'
+                              ? 'Picking Weapon…'
+                              : 'Answering Quiz…'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {isHost && (
+                    <div className="mt-5 flex justify-end border-t border-slate-800 pt-4">
+                      <button
+                        type="button"
+                        onClick={handleHostForceResumeTeam}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+                      >
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Resume Battle Now</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* REVIVE QUESTION TRIAL */}
           {overlay === 'REVIVE_QUIZ' && activeQuestion && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm sm:p-6">
@@ -9917,7 +10734,7 @@ export function MonsterBrawlArena({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
                   <span className="flex items-center gap-2 uppercase tracking-wider text-emerald-300">
                     <Heart className="h-4 w-4" aria-hidden="true" />
-                    {coopScale.playerCount > 1 ? 'Team Revive Trial' : 'Second Wind Revive'}
+                    {isCollabMultiplayer ? 'Team Revive Trial' : 'Second Wind Revive'}
                   </span>
                   <span className="font-mono-num rounded-lg bg-emerald-500/20 px-2.5 py-1 text-emerald-300">
                     {reviveCorrectCount} / {reviveTargetCount} Correct
@@ -10088,6 +10905,15 @@ export function MonsterBrawlArena({
           {overlay === 'VICTORY' && (() => {
             const hasUnfinishedQuestions =
               brawlDeck.length > 0 && hud.questionsAnswered < brawlDeck.length;
+            const myScore = mePlayer?.score ?? 0;
+            const rivalScore = topRival?.score ?? 0;
+            const competeOutcome = isCompeteMode && topRival
+              ? myScore > rivalScore
+                ? '1ST PLACE CHAMPION!'
+                : myScore < rivalScore
+                ? '2ND PLACE — RIVAL OUTSCORED YOU'
+                : 'TIED FINISH!'
+              : null;
             return (
               <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
                 <div className="w-full max-w-lg rounded-2xl border border-amber-400/60 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/40 p-6 text-center shadow-[0_0_45px_rgba(250,204,21,0.2)]">
@@ -10095,16 +10921,43 @@ export function MonsterBrawlArena({
                     <Crown className="h-9 w-9" aria-hidden="true" />
                   </div>
                   <div className="mt-3 text-xs font-extrabold uppercase tracking-widest text-emerald-400">
-                    Mega Boss Defeated
+                    {isCompeteMode ? 'Head-to-Head Arena Finale' : 'Mega Boss Defeated'}
                   </div>
                   <h2 className="font-display mt-1 text-3xl font-black tracking-tight text-white">
-                    VICTORY!
+                    {competeOutcome || 'VICTORY!'}
                   </h2>
                   <p className="mt-1.5 text-xs text-slate-300">
                     {hasUnfinishedQuestions
                       ? `You conquered Overdrive in ${diffProfile.label} mode! Keep answering questions in Endless Overdrive or celebrate on the podium.`
                       : `You conquered Overdrive in ${diffProfile.label} mode and completed the deck!`}
                   </p>
+
+                  {isCompeteMode && topRival && (
+                    <div className="mt-4 grid grid-cols-2 gap-2.5 text-left">
+                      <div className="rounded-xl border border-emerald-500/45 bg-emerald-500/10 p-3">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-emerald-300">
+                          You ({mePlayer?.nickname || myNickname})
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-lg font-black text-white">
+                          {myScore.toLocaleString()} pts
+                        </div>
+                        <div className="font-mono-num text-[11px] text-slate-300">
+                          {hud.kills} kills · Lv.{hud.level}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 p-3">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-rose-300">
+                          Rival ({topRival.nickname})
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-lg font-black text-white">
+                          {rivalScore.toLocaleString()} pts
+                        </div>
+                        <div className="font-mono-num text-[11px] text-slate-300">
+                          {topRival.brawlStats?.kills ?? 0} kills · Lv.{topRival.brawlStats?.level ?? 1}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="mt-5 grid grid-cols-2 gap-2.5 text-left sm:grid-cols-4">
                     <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
@@ -10235,7 +11088,11 @@ export function MonsterBrawlArena({
                   <Skull className="h-8 w-8" aria-hidden="true" />
                 </div>
                 <div className="mt-3 text-xs font-extrabold uppercase tracking-widest text-rose-400">
-                  {coopScale.playerCount > 1 && hud.aliveTeammateCount === 0
+                  {isCompeteMode
+                    ? hud.aliveTeammateCount > 0
+                      ? 'Eliminated — Rival Still Standing'
+                      : 'Match Halted — Both Rivals KO'
+                    : coopScale.playerCount > 1 && hud.aliveTeammateCount === 0
                     ? 'Squad Wiped'
                     : 'Health Depleted'}
                 </div>
@@ -10243,7 +11100,11 @@ export function MonsterBrawlArena({
                   GAME OVER
                 </h2>
                 <p className="mt-1.5 text-xs text-slate-400">
-                  {coopScale.playerCount > 1 && hud.aliveTeammateCount > 0
+                  {isCompeteMode && topRival
+                    ? hud.aliveTeammateCount > 0
+                      ? `${topRival.nickname} is still fighting (${topRival.score.toLocaleString()} pts vs your ${(mePlayer?.score ?? 0).toLocaleString()} pts).`
+                      : `You vs ${topRival.nickname} ended on Wave ${hud.wave} (${diffProfile.label} mode).`
+                    : coopScale.playerCount > 1 && hud.aliveTeammateCount > 0
                     ? `${hud.aliveTeammateCount} teammate${hud.aliveTeammateCount > 1 ? 's' : ''} still fighting in the arena.`
                     : `You fell on Wave ${hud.wave} (${diffProfile.label} mode).`}
                 </p>
@@ -10297,7 +11158,7 @@ export function MonsterBrawlArena({
                     >
                       <Heart className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
-                        {coopScale.playerCount > 1
+                        {isCollabMultiplayer
                           ? 'Revive Now (Answer 3 Correct)'
                           : 'Revive Trial (Answer 5 Correct)'}
                       </span>
@@ -10326,7 +11187,7 @@ export function MonsterBrawlArena({
                       className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-cyan-400"
                     >
                       <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Spectate Squad</span>
+                      <span>{isCompeteMode ? 'Spectate Rival' : 'Spectate Squad'}</span>
                     </button>
                   )}
 
@@ -10363,7 +11224,9 @@ export function MonsterBrawlArena({
           {overlay === 'GAME_OVER' && spectating && (
             <div className="absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-500/50 bg-slate-950/90 px-4 py-2 text-xs shadow-lg backdrop-blur-sm">
               <Skull className="h-4 w-4 text-rose-400" aria-hidden="true" />
-              <span className="font-bold text-rose-300">GAME OVER · Spectating Squad</span>
+              <span className="font-bold text-rose-300">
+                GAME OVER · {isCompeteMode ? 'Spectating Rival' : 'Spectating Squad'}
+              </span>
               {canReviveRun && (
                 <button
                   type="button"
@@ -10390,7 +11253,7 @@ export function MonsterBrawlArena({
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <span className="font-display flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-200">
                 <Trophy className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                Co-op Squad
+                {isCompeteMode ? 'Compete Standings' : 'Co-op Squad'}
               </span>
               <span className="font-mono-num text-[11px] text-slate-400">
                 {connectedCount} online
@@ -10398,9 +11261,16 @@ export function MonsterBrawlArena({
             </div>
 
             {coopScale.playerCount > 1 && (
-              <div className="mt-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] text-cyan-200">
-                Scaled for {coopScale.playerCount} players: {coopScale.coopHpMult.toFixed(2)}x HP ·{' '}
-                {coopScale.coopSpawnMult.toFixed(2)}x Spawns
+              <div
+                className={`mt-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                  isCompeteMode
+                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                    : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-200'
+                }`}
+              >
+                {isCompeteMode
+                  ? `Compete Vs. (${coopScale.playerCount}P): ${coopScale.coopHpMult.toFixed(2)}x HP · Steal orbs & outscore`
+                  : `Scaled for ${coopScale.playerCount} players: ${coopScale.coopHpMult.toFixed(2)}x HP · ${coopScale.coopSpawnMult.toFixed(2)}x Spawns`}
               </div>
             )}
 

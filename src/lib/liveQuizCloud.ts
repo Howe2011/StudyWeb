@@ -22,6 +22,7 @@ import {
   buildMcqChoices,
   isMcqSelectionCorrect,
   shuffleMcqChoices,
+  type BrawlPlayMode,
   type QuizGameMode,
   type QuizQuestionFormat,
 } from './quizMcq';
@@ -388,6 +389,7 @@ export async function createCloudRoom(params: {
   gameMode?: QuizGameMode;
   questionFormat?: QuizQuestionFormat;
   brawlDifficulty?: BrawlDifficulty;
+  brawlMode?: BrawlPlayMode;
   nickname: string;
   cards: Array<{ question: string; answer: string; section: string; options?: string[]; cardId?: string }>;
 }): Promise<{
@@ -416,6 +418,7 @@ export async function createCloudRoom(params: {
   const gameMode: QuizGameMode = params.gameMode === 'monster-brawl' ? 'monster-brawl' : 'classic';
   const questionFormat: QuizQuestionFormat = params.questionFormat === 'mcq' ? 'mcq' : 'typed';
   const brawlDifficulty: BrawlDifficulty = normalizeBrawlDifficulty(params.brawlDifficulty);
+  const brawlMode: BrawlPlayMode = params.brawlMode === 'compete' ? 'compete' : 'collab';
 
   const baseShuffled = shuffleCards(
     params.cards.map((c, idx) => ({
@@ -457,6 +460,7 @@ export async function createCloudRoom(params: {
       gameMode,
       questionFormat,
       brawlDifficulty,
+      brawlMode,
       status: 'lobby',
       totalQuestions: questions.length,
       currentIndex: 0,
@@ -726,6 +730,7 @@ export function subscribeCloudRoom(
         questionFormat:
           latestRoomData.questionFormat === 'mcq' ? 'mcq' : 'typed',
         brawlDifficulty: normalizeBrawlDifficulty(latestRoomData.brawlDifficulty),
+        brawlMode: latestRoomData.brawlMode === 'compete' ? 'compete' : 'collab',
         status,
         totalQuestions: Number(latestRoomData.totalQuestions || 0),
         currentIndex,
@@ -786,6 +791,7 @@ export async function submitCloudAnswer(params: {
   roundId: string;
   questionStartedAt: number | null;
   answer: string;
+  isMcq?: boolean;
 }): Promise<void> {
   const submittedAt = Date.now();
   const elapsedMs = Math.max(0, submittedAt - (params.questionStartedAt || submittedAt));
@@ -801,7 +807,7 @@ export async function submitCloudAnswer(params: {
     lastSubmissionJson: JSON.stringify({
       answer: cleanAnswer,
       correct: false,
-      gradingSource: cleanAnswer ? 'ai' : 'local',
+      gradingSource: params.isMcq || !cleanAnswer ? 'local' : 'ai',
       pointsAwarded: 0,
       streakBonus: 0,
       elapsedMs,
