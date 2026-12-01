@@ -1067,6 +1067,7 @@ interface MonsterEntity {
   shootCooldown: number;
   isBoss: boolean;
   isFinalBoss?: boolean;
+  isMegaBoss?: boolean;
   finalBossPowers?: FinalBossPower[];
   bossPowerCooldown?: number;
   bossDashTimer?: number;
@@ -1138,6 +1139,7 @@ interface ProjectileEntity {
   bleedOnHit?: boolean;
   spinAngle?: number;
   fromClone?: boolean;
+  destroyEnemyBullets?: boolean;
 }
 
 interface GroundZoneEntity {
@@ -1243,9 +1245,9 @@ interface TreasureChestEntity {
 
 export function getQuizHealAmount(diff: string): number {
   if (diff === 'impossible') return 0;
-  if (diff === 'hard') return 1;
-  if (diff === 'medium') return 3;
-  return 5; // easy
+  if (diff === 'hard') return 2;
+  if (diff === 'medium') return 4;
+  return 6; // easy
 }
 
 export function getUpgradeHealAmount(_diff: string): number {
@@ -1705,6 +1707,9 @@ export function MonsterBrawlArena({
     comboXpPct: 0,
     frenzyTimeLeft: 0,
     runTimeSec: 0,
+    healthLost: 0,
+    overdriveUpgradesTaken: 0,
+    megaBossPhase: false,
     questionsAnswered: 0,
     deckLength: 0,
     chaosWeaponName: '' as string,
@@ -1879,6 +1884,8 @@ export function MonsterBrawlArena({
     comboTimer: 0,
     maxCombo: 0,
     runTimeSec: 0,
+    totalHealthLost: 0,
+    heroCurrentMoveSpeed: 242,
     buildMods: {
       dmgMult: 1,
       moveSpeedMult: 1,
@@ -1925,6 +1932,9 @@ export function MonsterBrawlArena({
     endlessMode: false,
     upgradesCompleted: false,
     overdriveElapsed: 0,
+    overdriveUpgradesTaken: 0,
+    megaBossPhase: false,
+    megaBossSpawned: false,
     omegaOverdrive: false,
     omegaElapsed: 0,
     omegaBossTimer: 0,
@@ -2453,6 +2463,10 @@ export function MonsterBrawlArena({
         }
       }
 
+      if (!wasStarter && sim.overdrive && !sim.megaBossPhase && !sim.endlessMode) {
+        sim.overdriveUpgradesTaken += 1;
+      }
+
       const remainingAb = (Object.keys(ABILITY_CATALOG) as AbilityId[]).some(
         (id) => sim.abilities[id] < ABILITY_CATALOG[id].maxLevel
       );
@@ -2469,7 +2483,9 @@ export function MonsterBrawlArena({
           x: sim.hero.x,
           y: sim.hero.y - 54,
           vy: -26,
-          text: 'ALL UPGRADES MAXED — OMEGA OVERDRIVE INCOMING!',
+          text: sim.endlessMode
+            ? 'ALL UPGRADES MAXED — OMEGA OVERDRIVE INCOMING!'
+            : 'ALL UPGRADES MAXED — MEGA BOSS APPROACHING!',
           color: '#f43f5e',
           life: 2.2,
           maxLife: 2.2,
@@ -2615,6 +2631,8 @@ export function MonsterBrawlArena({
     sim.comboTimer = 0;
     sim.maxCombo = 0;
     sim.runTimeSec = 0;
+    sim.totalHealthLost = 0;
+    sim.heroCurrentMoveSpeed = 242;
     sim.buildMods = {
       dmgMult: 1,
       moveSpeedMult: 1,
@@ -2661,6 +2679,9 @@ export function MonsterBrawlArena({
     sim.endlessMode = false;
     sim.upgradesCompleted = false;
     sim.overdriveElapsed = 0;
+    sim.overdriveUpgradesTaken = 0;
+    sim.megaBossPhase = false;
+    sim.megaBossSpawned = false;
     sim.omegaOverdrive = false;
     sim.omegaElapsed = 0;
     sim.omegaBossTimer = 0;
@@ -2747,6 +2768,8 @@ export function MonsterBrawlArena({
   const handleContinueEndless = useCallback(() => {
     const sim = simRef.current;
     sim.endlessMode = true;
+    sim.megaBossPhase = false;
+    sim.overdriveElapsed = 0;
     sim.hero.invulnTimer = Math.max(sim.hero.invulnTimer, 2.0);
     spawnResumeShockwave(250, 40);
     setOverlay('PLAYING');
@@ -2877,7 +2900,7 @@ export function MonsterBrawlArena({
   }, [answerFeedback, spawnResumeShockwave, triggerUpgradeChoice]);
 
   const startReviveTrial = useCallback(() => {
-    const target = connectedCountRef.current > 1 ? 5 : 7;
+    const target = connectedCountRef.current > 1 ? 3 : 5;
     const nextQ = presentNextDeckQuestion();
     if (!nextQ) return;
     setReviveTargetCount(target);
@@ -3087,10 +3110,13 @@ export function MonsterBrawlArena({
       wave: number,
       forceBoss = false,
       isFinalBoss = false,
-      isOmegaBoss = false
+      isOmegaBoss = false,
+      megaIndex = 0,
+      megaTotal = 1
     ) => {
       const sim = simRef.current;
-      const scale = computeBrawlScale(difficultyRef.current, connectedCountRef.current);
+      const diff = difficultyRef.current;
+      const scale = computeBrawlScale(diff, connectedCountRef.current);
       const prof = scale.profile;
 
       let kind: MonsterArchetypeId = 'slime';
@@ -3128,12 +3154,15 @@ export function MonsterBrawlArena({
           ? anchors[Math.floor(Math.random() * anchors.length)]
           : { x: sim.hero.x, y: sim.hero.y };
 
-      const baseAngle = Math.random() * Math.PI * 2;
+      const baseAngle =
+        isFinalBoss && !isOmegaBoss
+          ? (megaIndex * Math.PI * 2) / Math.max(1, megaTotal) + 0.35
+          : Math.random() * Math.PI * 2;
       const packSize = !forceBoss && !isFinalBoss && kind === 'swarmer' ? 3 : 1;
 
       for (let packIdx = 0; packIdx < packSize; packIdx++) {
         const angle = baseAngle + (packIdx - (packSize - 1) / 2) * 0.16;
-        const spawnDist = forceBoss || isFinalBoss ? 320 : 420 + Math.random() * 190;
+        const spawnDist = isFinalBoss && !isOmegaBoss ? 360 : forceBoss || isFinalBoss ? 320 : 420 + Math.random() * 190;
         const sx = clamp(
           anchor.x + Math.cos(angle) * spawnDist,
           ARENA_MARGIN + arch.radius,
@@ -3163,7 +3192,7 @@ export function MonsterBrawlArena({
 
         const waveHpScale =
           (1 + (wave - 1) * 0.28) *
-          (sim.overdrive ? 1 + Math.max(0, sim.overdriveElapsed / 25) * 0.65 : 1);
+          (sim.overdrive ? 1 + Math.max(0, sim.overdriveElapsed / 25) * 0.45 : 1);
         const omegaHpMult = sim.omegaOverdrive
           ? 12 * Math.pow(1.65, sim.omegaElapsed / 6)
           : 1;
@@ -3182,7 +3211,7 @@ export function MonsterBrawlArena({
           arch.baseSpeed *
           (1 + Math.min(0.55, (wave - 1) * 0.05)) *
           scale.speedMult *
-          (sim.overdrive ? 1.24 : 1) *
+          (sim.overdrive ? 1.2 : 1) *
           omegaSpdMult;
         let damage = Math.max(
           5,
@@ -3204,8 +3233,32 @@ export function MonsterBrawlArena({
           )
         );
 
+        const isMegaBoss = Boolean(isFinalBoss && !isOmegaBoss);
         let finalBossPowers: FinalBossPower[] | undefined;
-        if (isFinalBoss || isOmegaBoss) {
+        let megaPowerCooldown = isOmegaBoss ? 1.8 : 2.6;
+        if (isMegaBoss) {
+          finalBossPowers = [
+            'meteor_barrage',
+            'void_vortex',
+            'bullet_nova',
+            'blink_dash',
+            'minion_summon',
+          ];
+          const megaHpDiffMult =
+            diff === 'easy' ? 4.4 : diff === 'medium' ? 5.8 : diff === 'hard' ? 7.2 : 9.2;
+          const megaLvlScale = 1 + Math.max(0, sim.hero.level - 25) * 0.08;
+          const megaSpdDiffMult =
+            diff === 'easy' ? 0.88 : diff === 'medium' ? 1.0 : diff === 'hard' ? 1.12 : 1.22;
+          const megaDmgDiffMult =
+            diff === 'easy' ? 0.72 : diff === 'medium' ? 0.95 : diff === 'hard' ? 1.15 : 1.32;
+          megaPowerCooldown =
+            diff === 'easy' ? 3.8 : diff === 'medium' ? 3.1 : diff === 'hard' ? 2.5 : 2.0;
+
+          hp = Math.round(hp * megaHpDiffMult * megaLvlScale);
+          speed *= megaSpdDiffMult;
+          damage = Math.max(8, Math.round(damage * megaDmgDiffMult));
+          xpValue *= 4;
+        } else if (isOmegaBoss) {
           const allPowers: FinalBossPower[] = [
             'meteor_barrage',
             'void_vortex',
@@ -3213,12 +3266,10 @@ export function MonsterBrawlArena({
             'blink_dash',
             'minion_summon',
           ];
-          finalBossPowers = allPowers
-            .sort(() => Math.random() - 0.5)
-            .slice(0, isOmegaBoss ? 4 : 3);
-          hp = Math.round(hp * (isOmegaBoss ? 5.6 : 4.2));
-          speed *= isOmegaBoss ? 1.26 : 1.15;
-          damage = Math.round(damage * (isOmegaBoss ? 1.65 : 1.45));
+          finalBossPowers = allPowers.sort(() => Math.random() - 0.5).slice(0, 4);
+          hp = Math.round(hp * 5.6);
+          speed *= 1.26;
+          damage = Math.round(damage * 1.65);
           xpValue *= 3;
         } else if (forceBoss) {
           sim.dmgTexts.push({
@@ -3247,6 +3298,8 @@ export function MonsterBrawlArena({
           speed,
           radius: isOmegaBoss
             ? Math.round(Math.max(arch.radius, 34) * 1.48)
+            : isMegaBoss
+            ? Math.round(arch.radius * 1.45)
             : isFinalBoss
             ? Math.round(arch.radius * 1.25)
             : isElite
@@ -3257,16 +3310,17 @@ export function MonsterBrawlArena({
           flashTimer: 0,
           spawnTimer: forceBoss || isFinalBoss || isOmegaBoss ? 0.9 : 0.45,
           facing: sx > anchor.x ? -1 : 1,
-          phaseOffset: Math.random() * Math.PI * 2,
-          flankSign: Math.random() < 0.5 ? 1 : -1,
+          phaseOffset: isMegaBoss ? (megaIndex * Math.PI * 2) / Math.max(1, megaTotal) : Math.random() * Math.PI * 2,
+          flankSign: isMegaBoss ? (megaIndex % 2 === 0 ? 1 : -1) : Math.random() < 0.5 ? 1 : -1,
           shootCooldown: arch.rangedFire
             ? (1.7 + Math.random() * 1.0) * prof.rangedCooldownMult
             : 999,
           isBoss: Boolean(arch.isBoss || isFinalBoss || isOmegaBoss),
           isFinalBoss: Boolean(isFinalBoss || isOmegaBoss),
+          isMegaBoss,
           isOmegaBoss,
           finalBossPowers,
-          bossPowerCooldown: isFinalBoss || isOmegaBoss ? (isOmegaBoss ? 1.8 : 2.6) : undefined,
+          bossPowerCooldown: isFinalBoss || isOmegaBoss ? megaPowerCooldown : undefined,
           isElite,
           eliteTrait,
           eliteShield: eliteShield || undefined,
@@ -3857,6 +3911,7 @@ export function MonsterBrawlArena({
             sim.buildMods.moveSpeedMult *
             quantumSpdMult;
           const moveSpeed = 242 * speedMult;
+          sim.heroCurrentMoveSpeed = moveSpeed;
 
           if (hero.dashTimer > 0) {
             hero.vx = hero.dashVx;
@@ -3934,7 +3989,7 @@ export function MonsterBrawlArena({
               hero.vx = (mx / mLen) * moveSpeed;
               hero.vy = (my / mLen) * moveSpeed;
               hero.walkPhase += dt * 11;
-              sim.stillTimer = Math.max(0, sim.stillTimer - dt * 2.5);
+              sim.stillTimer = 0;
               if (Math.abs(hero.vx) > 8) {
                 hero.facing = hero.vx >= 0 ? 1 : -1;
               }
@@ -3947,30 +4002,7 @@ export function MonsterBrawlArena({
             } else {
               hero.vx *= Math.pow(0.001, dt);
               hero.vy *= Math.pow(0.001, dt);
-              // Punish standing still too long in Medium/Hard/Impossible (or any wave 2+) with an Ambush Strike!
-              const campThreshold =
-                difficultyRef.current === 'impossible'
-                  ? 1.55
-                  : difficultyRef.current === 'hard'
-                  ? 1.85
-                  : difficultyRef.current === 'medium'
-                  ? 2.3
-                  : 2.8;
-              if (sim.monsters.length > 0 && sim.wave >= 1) {
-                sim.stillTimer += dt;
-                if (sim.stillTimer >= campThreshold) {
-                  sim.stillTimer = 0.5;
-                  sim.hazards.push({
-                    id: sim.nextUid++,
-                    x: clamp(hero.x + (Math.random() - 0.5) * 28, ARENA_MARGIN + 50, WORLD_W - ARENA_MARGIN - 50),
-                    y: clamp(hero.y + (Math.random() - 0.5) * 28, ARENA_MARGIN + 50, WORLD_H - ARENA_MARGIN - 50),
-                    radius: 56,
-                    timer: difficultyRef.current === 'impossible' ? 0.8 : 0.95,
-                    maxTimer: difficultyRef.current === 'impossible' ? 0.8 : 0.95,
-                    impacted: false,
-                  });
-                }
-              }
+              sim.stillTimer = 0;
             }
           }
           if (hero.dashTimer > 0) {
@@ -4246,67 +4278,69 @@ export function MonsterBrawlArena({
             }
           }
 
-          const waveSpeedMult = sim.omegaOverdrive ? 2.4 : sim.overdrive ? 1.85 : 1;
-          sim.waveTimer -= dt * waveSpeedMult;
-          if (sim.waveTimer <= 0) {
-            sim.wave += 1;
-            sim.waveTimer = sim.omegaOverdrive ? 12 : sim.overdrive ? 18 : 26;
-            if (
-              sim.wave % scale.profile.bossWaveInterval === 0 &&
-              sim.bossSpawnedForWave !== sim.wave
-            ) {
-              sim.bossSpawnedForWave = sim.wave;
-              const bossCount = sim.omegaOverdrive
-                ? 4
-                : sim.wave >= scale.profile.dualBossFromWave
-                ? 2
-                : 1;
-              for (let b = 0; b < bossCount; b++) {
-                spawnMonster(sim.wave, true, false, sim.omegaOverdrive);
+          if (!sim.megaBossPhase || sim.endlessMode) {
+            const waveSpeedMult = sim.omegaOverdrive ? 2.4 : sim.overdrive ? 1.85 : 1;
+            sim.waveTimer -= dt * waveSpeedMult;
+            if (sim.waveTimer <= 0) {
+              sim.wave += 1;
+              sim.waveTimer = sim.omegaOverdrive ? 12 : sim.overdrive ? 18 : 26;
+              if (
+                sim.wave % scale.profile.bossWaveInterval === 0 &&
+                sim.bossSpawnedForWave !== sim.wave
+              ) {
+                sim.bossSpawnedForWave = sim.wave;
+                const bossCount = sim.omegaOverdrive
+                  ? 4
+                  : sim.wave >= scale.profile.dualBossFromWave
+                  ? 2
+                  : 1;
+                for (let b = 0; b < bossCount; b++) {
+                  spawnMonster(sim.wave, true, false, sim.omegaOverdrive);
+                }
+                audioRef.current?.play('boss', mutedRef.current);
+                if (!reducedMotionRef.current) {
+                  sim.shakeTimer = 0.28;
+                  sim.shakePower = 7;
+                }
               }
-              audioRef.current?.play('boss', mutedRef.current);
-              if (!reducedMotionRef.current) {
-                sim.shakeTimer = 0.28;
-                sim.shakePower = 7;
+              // In Endless Overdrive, respawn a fresh Final Boss every 2 waves if none is alive
+              if (
+                sim.endlessMode &&
+                sim.overdrive &&
+                !sim.omegaOverdrive &&
+                sim.wave % 2 === 0 &&
+                !sim.monsters.some((m) => m.isFinalBoss)
+              ) {
+                spawnMonster(sim.wave, true, true, false);
+                audioRef.current?.play('boss', mutedRef.current);
               }
             }
-            // In Overdrive (pre-victory or endless), respawn a fresh Final Boss every 2 waves if none is alive
-            if (
-              sim.overdrive &&
-              !sim.omegaOverdrive &&
-              (!sim.victoryAchieved || sim.endlessMode) &&
-              sim.wave % 2 === 0 &&
-              !sim.monsters.some((m) => m.isFinalBoss)
-            ) {
-              spawnMonster(sim.wave, true, true, false);
-              audioRef.current?.play('boss', mutedRef.current);
-            }
-          }
 
-          const preBossRush =
-            !sim.overdrive &&
-            (sim.wave + 1) % scale.profile.bossWaveInterval === 0 &&
-            sim.waveTimer <= 10;
-          const maxMonsters = sim.omegaOverdrive
-            ? 110
-            : Math.min(
-                sim.overdrive ? 85 : 70,
-                (scale.maxMonstersBase + sim.wave * scale.maxMonstersPerWave) *
-                  (sim.overdrive ? 1.35 : preBossRush ? 1.2 : 1)
-              );
-          const spawnInterval = sim.omegaOverdrive
-            ? 0.075
-            : Math.max(
-                sim.overdrive ? 0.12 : 0.18,
-                ((1.58 - sim.wave * 0.15) / scale.spawnRateMult) *
-                  (sim.overdrive ? 0.55 : preBossRush ? 0.72 : 1)
-              );
-          sim.spawnAccum += dt;
-          if (sim.spawnAccum >= spawnInterval && sim.monsters.length < maxMonsters) {
-            sim.spawnAccum = 0;
-            spawnMonster(sim.wave, false, false, false);
-            if (preBossRush && sim.monsters.length < maxMonsters) {
+            const preBossRush =
+              !sim.overdrive &&
+              (sim.wave + 1) % scale.profile.bossWaveInterval === 0 &&
+              sim.waveTimer <= 10;
+            const maxMonsters = sim.omegaOverdrive
+              ? 110
+              : Math.min(
+                  sim.overdrive ? 85 : 70,
+                  (scale.maxMonstersBase + sim.wave * scale.maxMonstersPerWave) *
+                    (sim.overdrive ? 1.35 : preBossRush ? 1.2 : 1)
+                );
+            const spawnInterval = sim.omegaOverdrive
+              ? 0.075
+              : Math.max(
+                  sim.overdrive ? 0.12 : 0.18,
+                  ((1.58 - sim.wave * 0.15) / scale.spawnRateMult) *
+                    (sim.overdrive ? 0.55 : preBossRush ? 0.72 : 1)
+                );
+            sim.spawnAccum += dt;
+            if (sim.spawnAccum >= spawnInterval && sim.monsters.length < maxMonsters) {
+              sim.spawnAccum = 0;
               spawnMonster(sim.wave, false, false, false);
+              if (preBossRush && sim.monsters.length < maxMonsters) {
+                spawnMonster(sim.wave, false, false, false);
+              }
             }
           }
 
@@ -4367,39 +4401,75 @@ export function MonsterBrawlArena({
             });
           }
 
-          // Trigger Overdrive once hero reaches Level 20+ (with finished deck or Lv.25) OR once all upgrades are completed
-          const finishedDeck =
-            brawlDeckRef.current.length > 0 &&
-            questionsAnsweredRef.current >= brawlDeckRef.current.length;
+          // Enter Overdrive after Level 25 (Lv.26+) OR once all upgrades are completed
           if (
             !sim.overdrive &&
             overlayRef.current === 'PLAYING' &&
-            (sim.upgradesCompleted ||
-              (sim.hero.level >= 20 &&
-                (finishedDeck || brawlDeckRef.current.length === 0 || sim.hero.level >= 25)))
+            (sim.hero.level > 25 || sim.upgradesCompleted)
           ) {
             sim.overdrive = true;
-            sim.finalBossSpawned = true;
+            sim.overdriveElapsed = 0;
+            sim.overdriveUpgradesTaken = 0;
+            sim.megaBossPhase = false;
+            sim.megaBossSpawned = false;
             sim.overdriveBannerTimer = 5.0;
-            sim.waveTimer = Math.min(sim.waveTimer, 12);
-            sim.shakeTimer = 0.7;
-            sim.shakePower = 14;
+            sim.waveTimer = Math.min(sim.waveTimer, 14);
+            sim.shakeTimer = 0.55;
+            sim.shakePower = 11;
             audioRef.current?.play('boss', mutedRef.current);
-            spawnMonster(sim.wave, true, true, false);
             sim.dmgTexts.push({
               x: hero.x,
               y: hero.y - 52,
               vy: -24,
-              text: 'FINAL BOSS APPROACHES!',
+              text: 'OVERDRIVE! COMPLETE 5 LEVEL UPGRADES!',
               color: '#f43f5e',
-              life: 1.8,
-              maxLife: 1.8,
+              life: 2.0,
+              maxLife: 2.0,
               big: true,
             });
           }
 
-          // Trigger OMEGA OVERDRIVE: spawns massive bosses all at once & scales monster HP exponentially so infinite survival is impossible once upgrades are finished or deep into Overdrive
+          // After 5 Overdrive level upgrades (or all upgrades maxed), clear regular spawns & unleash Mega Boss Finale
           if (
+            sim.overdrive &&
+            !sim.megaBossPhase &&
+            !sim.megaBossSpawned &&
+            overlayRef.current === 'PLAYING' &&
+            (sim.overdriveUpgradesTaken >= 5 || sim.upgradesCompleted)
+          ) {
+            sim.megaBossPhase = true;
+            sim.megaBossSpawned = true;
+            sim.finalBossSpawned = true;
+            sim.overdriveBannerTimer = 5.0;
+            sim.monsters = [];
+            sim.projectiles = sim.projectiles.filter((p) => !p.fromEnemy);
+            sim.hazards = [];
+            const diff = difficultyRef.current;
+            const megaCount = diff === 'impossible' ? 3 : diff === 'hard' ? 2 : 1;
+            for (let mb = 0; mb < megaCount; mb++) {
+              spawnMonster(sim.wave, true, true, false, mb, megaCount);
+            }
+            sim.shakeTimer = 0.9;
+            sim.shakePower = 15;
+            audioRef.current?.play('boss', mutedRef.current);
+            sim.dmgTexts.push({
+              x: hero.x,
+              y: hero.y - 56,
+              vy: -24,
+              text:
+                megaCount > 1
+                  ? `⚠ ${megaCount} MEGA BOSSES AWAKEN!`
+                  : '⚠ MEGA BOSS AWAKENS!',
+              color: '#f43f5e',
+              life: 2.4,
+              maxLife: 2.4,
+              big: true,
+            });
+          }
+
+          // Trigger OMEGA OVERDRIVE only inside Endless Overdrive after Victory
+          if (
+            sim.endlessMode &&
             sim.overdrive &&
             !sim.omegaOverdrive &&
             overlayRef.current === 'PLAYING' &&
@@ -5089,6 +5159,91 @@ export function MonsterBrawlArena({
             }
           }
 
+          // WEAPON 16: Drift Ripper (MOVE-AIM Spinning Buzzsaw Blades)
+          const sawbladeLvl = effLvl('sawblade');
+          if (sawbladeLvl > 0) {
+            sim.cooldowns.sawblade -= weaponDt;
+            if (sim.cooldowns.sawblade <= 0 && (nearest || sim.monsters.length > 0)) {
+              sim.cooldowns.sawblade = Math.max(0.48, 1.25 - (sawbladeLvl - 1) * 0.16);
+              audioRef.current?.play('sawblade', mutedRef.current);
+              const isApex = sawbladeLvl >= 5;
+              const count = (isApex ? 5 : sawbladeLvl >= 4 ? 3 : sawbladeLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
+              const moveAng = Math.abs(hero.vx) > 0.1 || Math.abs(hero.vy) > 0.1 ? hero.moveAngle : hero.aimAngle;
+              for (let s = 0; s < count; s++) {
+                const a = moveAng + (s - (count - 1) / 2) * (0.3 + sim.buildMods.spreadRad * 0.15);
+                pushPlayerProj(
+                  {
+                    id: sim.nextProjId++,
+                    x: hero.x + Math.cos(a) * 16,
+                    y: hero.y + Math.sin(a) * 16,
+                    vx: Math.cos(a) * 520,
+                    vy: Math.sin(a) * 520,
+                    radius: 12,
+                    damage: 42 + sawbladeLvl * 14,
+                    life: 1.8,
+                    maxLife: 1.8,
+                    fromEnemy: false,
+                    color: '#06b6d4',
+                    homing: false,
+                    kind: 'sawblade',
+                    hitSource: 'aoe',
+                    pierce: 6 + sawbladeLvl * 2,
+                    spinAngle: 0,
+                    bleedOnHit: sawbladeLvl >= 3,
+                    destroyEnemyBullets: sawbladeLvl >= 3,
+                    hitUids: [],
+                  },
+                  s === 0
+                );
+              }
+            }
+          }
+
+          // WEAPON 17: Blaze Surge (MOVE-AIM Thermal Dragonfire Lance)
+          const pyrojetLvl = effLvl('pyrojet');
+          if (pyrojetLvl > 0) {
+            sim.cooldowns.pyrojet -= weaponDt;
+            if (sim.cooldowns.pyrojet <= 0) {
+              sim.cooldowns.pyrojet = Math.max(0.42, 1.05 - (pyrojetLvl - 1) * 0.14);
+              audioRef.current?.play('laser', mutedRef.current);
+              const count = pyrojetLvl >= 3 ? 2 : 1;
+              const moveAng = Math.abs(hero.vx) > 0.1 || Math.abs(hero.vy) > 0.1 ? hero.moveAngle : hero.aimAngle;
+              for (let c = 0; c < count; c++) {
+                const a = moveAng + (c - (count - 1) / 2) * 0.22;
+                const length = 220 + pyrojetLvl * 45;
+                const x2 = hero.x + Math.cos(a) * length;
+                const y2 = hero.y + Math.sin(a) * length;
+                sim.lasers.push({
+                  x1: hero.x,
+                  y1: hero.y,
+                  x2,
+                  y2,
+                  life: 0.3,
+                  maxLife: 0.3,
+                  width: pyrojetLvl >= 2 ? 22 : 14,
+                  color: '#f97316',
+                });
+                for (const m of sim.monsters) {
+                  if (m.spawnTimer > 0) continue;
+                  const distToLine = distToSegment(m.x, m.y, hero.x, hero.y, x2, y2);
+                  if (distToLine <= m.radius + 18) {
+                    m.burnTimer = 3.0;
+                    m.burnDmg = 18 + pyrojetLvl * 5;
+                    damageMonster(
+                      m,
+                      Math.round(55 + pyrojetLvl * 18),
+                      Math.cos(a) * 180,
+                      Math.sin(a) * 180,
+                      true,
+                      isGuestCoop,
+                      'aoe'
+                    );
+                  }
+                }
+              }
+            }
+          }
+
           // WEAPON 8: Solar Beam Laser (SINGLE-TARGET Boss/Elite Slicer + Lv.2 Pillar Refraction + Solar Armada)
           const laserLvl = effLvl('laser');
           if (laserLvl > 0) {
@@ -5715,7 +5870,9 @@ export function MonsterBrawlArena({
                 hero.invulnTimer = sim.omegaOverdrive ? 0.45 : 1.4;
               } else {
                 const taken = Math.round(22 * sim.buildMods.damageTakenMult);
+                const prevHp = hero.hp;
                 hero.hp = Math.max(0, hero.hp - taken);
+                sim.totalHealthLost += Math.max(0, Math.round(prevHp - hero.hp));
                 hero.invulnTimer = sim.omegaOverdrive
                   ? Math.min(0.45, scale.profile.invulnDuration)
                   : scale.profile.invulnDuration;
@@ -6171,7 +6328,9 @@ export function MonsterBrawlArena({
                 });
               } else {
                 const taken = Math.round(pr.damage * sim.buildMods.damageTakenMult);
+                const prevHp = hero.hp;
                 hero.hp = Math.max(0, hero.hp - taken);
+                sim.totalHealthLost += Math.max(0, Math.round(prevHp - hero.hp));
                 hero.invulnTimer = sim.omegaOverdrive
                   ? Math.min(0.45, scale.profile.invulnDuration)
                   : scale.profile.invulnDuration;
@@ -6785,8 +6944,11 @@ export function MonsterBrawlArena({
               }
             }
 
-            // Defeating the Final Boss triggers VICTORY!
-            if (m.isFinalBoss && !sim.victoryAchieved) {
+            // Defeating ALL Final/Mega Bosses triggers VICTORY!
+            const otherFinalBossAlive = sim.monsters.some(
+              (other, otherIdx) => otherIdx !== i && other.isFinalBoss && other.hp > 0
+            );
+            if (m.isFinalBoss && !otherFinalBossAlive && !sim.victoryAchieved) {
               sim.victoryAchieved = true;
               sim.projectiles = sim.projectiles.filter((p) => !p.fromEnemy);
               grantHeroXp(250);
@@ -6841,6 +7003,10 @@ export function MonsterBrawlArena({
                 comboCount: sim.comboCount,
                 maxCombo: sim.maxCombo,
                 runTimeSec: Math.floor(sim.runTimeSec),
+                healthLost: Math.round(sim.totalHealthLost),
+                overdriveUpgradesTaken: sim.overdriveUpgradesTaken,
+                megaBossPhase: sim.megaBossPhase,
+                megaBossCount: 0,
                 questionsAnswered: questionsAnsweredRef.current,
                 deckLength: brawlDeckRef.current.length,
                 chaosWeaponName: sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '',
@@ -6920,7 +7086,7 @@ export function MonsterBrawlArena({
               m.facing = tdx >= 0 ? 1 : -1;
             }
 
-            // Apply Berserk / Slow / Swarmer anti-camping surge
+            // Apply Berserk / Slow & cap Bat speeds below player speed in Impossible mode
             let effSpeed = m.speed;
             if (m.eliteTrait === 'berserk' && m.hp < m.maxHp * 0.55) {
               effSpeed *= 1.65;
@@ -6928,21 +7094,25 @@ export function MonsterBrawlArena({
             if (m.slowTimer && m.slowTimer > 0) {
               effSpeed *= m.slowFactor ?? 0.5;
             }
-            const heroMoveSpd = Math.hypot(hero.vx, hero.vy);
-            if (m.kind === 'swarmer' && (heroMoveSpd < 95 || sim.stillTimer > 0.3)) {
-              effSpeed *= 1.42;
+            const isBatKind = m.kind === 'imp' || m.kind === 'swarmer' || m.kind === 'stalker';
+            if (difficultyRef.current === 'impossible' && isBatKind && !m.isBoss) {
+              effSpeed = Math.min(effSpeed, sim.heroCurrentMoveSpeed * 0.88);
             }
 
             // Distinct Tactical Movement Profiles:
             // - Tanks (golem, juggernaut): cut off forward escape routes ahead of hero velocity
             // - Flankers (imp, stalker): angled corner-cutting + sudden Rift/Shadow lunges
-            // - Swarmers (swarmer): serpentine weave & speed surge if player camps still
+            // - Swarmers (swarmer): serpentine weave
             // - Artillery (drake): backpedal standoff kiting when player closes in
+            // - Mega Bosses: sweeping orbital strafe around target so multi-bosses surround dynamically
             let moveAngle = Math.atan2(tdy, tdx);
             let steerSpeed = effSpeed;
 
             if (!isStunned && !targetedDecoy) {
-              if ((m.kind === 'golem' || m.kind === 'juggernaut') && targetDist > 110) {
+              if (m.isMegaBoss && targetDist < 280) {
+                const strafeAngle = (m.flankSign || 1) * (targetDist < 150 ? 0.95 : 0.52);
+                moveAngle += strafeAngle;
+              } else if ((m.kind === 'golem' || m.kind === 'juggernaut') && targetDist > 110) {
                 const blockX = clamp(targetX + hero.vx * 0.45, ARENA_MARGIN + 60, WORLD_W - ARENA_MARGIN - 60);
                 const blockY = clamp(targetY + hero.vy * 0.45, ARENA_MARGIN + 60, WORLD_H - ARENA_MARGIN - 60);
                 moveAngle = Math.atan2(blockY - m.y, blockX - m.x);
@@ -6973,8 +7143,13 @@ export function MonsterBrawlArena({
               if (m.impDashCooldown <= 0 && targetDist > 115 && targetDist < maxDashDist) {
                 m.bossDashTimer = m.kind === 'stalker' ? 0.28 : 0.34;
                 const dashMult = m.kind === 'stalker' ? 2.7 : 2.35;
-                m.bossDashVx = (tdx / tdist) * effSpeed * dashMult;
-                m.bossDashVy = (tdy / tdist) * effSpeed * dashMult;
+                const rawDashSpeed = effSpeed * dashMult;
+                const dashSpeed =
+                  difficultyRef.current === 'impossible'
+                    ? Math.min(rawDashSpeed, sim.heroCurrentMoveSpeed * 0.94)
+                    : rawDashSpeed;
+                m.bossDashVx = (tdx / tdist) * dashSpeed;
+                m.bossDashVy = (tdy / tdist) * dashSpeed;
                 m.impDashCooldown = (m.kind === 'stalker' ? 2.3 : 3.0) + Math.random() * 1.3;
               }
             }
@@ -7034,22 +7209,32 @@ export function MonsterBrawlArena({
               }
             }
 
-            // Final Boss unique attack patterns & random powers
+            // Mega / Final Boss unique attack patterns, minion summoning & difficulty-scaled powers
             if (!isStunned && m.isFinalBoss && m.finalBossPowers?.length) {
+              const diff = difficultyRef.current;
               m.bossPowerCooldown = (m.bossPowerCooldown ?? 2.8) - dt;
               if (m.bossPowerCooldown <= 0) {
-                m.bossPowerCooldown = 3.1;
+                m.bossPowerCooldown = m.isMegaBoss
+                  ? diff === 'easy'
+                    ? 3.8
+                    : diff === 'medium'
+                    ? 3.1
+                    : diff === 'hard'
+                    ? 2.5
+                    : 2.0
+                  : 3.1;
                 const chosenPower =
                   m.finalBossPowers[Math.floor(Math.random() * m.finalBossPowers.length)];
                 if (chosenPower === 'meteor_barrage') {
-                  for (let mh = 0; mh < 4; mh++) {
+                  const meteorCount = diff === 'easy' ? 2 : diff === 'medium' ? 3 : diff === 'hard' ? 4 : 5;
+                  for (let mh = 0; mh < meteorCount; mh++) {
                     sim.hazards.push({
                       id: sim.nextUid++,
                       x: clamp(targetX + (Math.random() - 0.5) * 260, ARENA_MARGIN + 50, WORLD_W - ARENA_MARGIN - 50),
                       y: clamp(targetY + (Math.random() - 0.5) * 220, ARENA_MARGIN + 50, WORLD_H - ARENA_MARGIN - 50),
-                      radius: 64,
-                      timer: 1.15,
-                      maxTimer: 1.15,
+                      radius: diff === 'easy' ? 54 : 64,
+                      timer: diff === 'easy' ? 1.35 : 1.15,
+                      maxTimer: diff === 'easy' ? 1.35 : 1.15,
                       impacted: false,
                     });
                   }
@@ -7057,21 +7242,23 @@ export function MonsterBrawlArena({
                   sim.novas.push({ x: m.x, y: m.y, maxRadius: 240, life: 0.45, maxLife: 0.45, color: '#a855f7' });
                   if (heroCanAct && Math.hypot(hero.x - m.x, hero.y - m.y) < 360) {
                     const va = Math.atan2(m.y - hero.y, m.x - hero.x);
-                    hero.vx += Math.cos(va) * 320;
-                    hero.vy += Math.sin(va) * 320;
+                    const pullStrength = diff === 'easy' ? 210 : diff === 'medium' ? 270 : 330;
+                    hero.vx += Math.cos(va) * pullStrength;
+                    hero.vy += Math.sin(va) * pullStrength;
                   }
                 } else if (chosenPower === 'bullet_nova') {
-                  const orbs = 12;
+                  const orbs = diff === 'easy' ? 8 : diff === 'medium' ? 10 : diff === 'hard' ? 14 : 16;
+                  const orbSpd = diff === 'easy' ? 195 : diff === 'medium' ? 225 : 255;
                   for (let b = 0; b < orbs; b++) {
                     const ba = (b * Math.PI * 2) / orbs + now / 1000;
                     sim.projectiles.push({
                       id: sim.nextProjId++,
                       x: m.x,
                       y: m.y,
-                      vx: Math.cos(ba) * 240,
-                      vy: Math.sin(ba) * 240,
+                      vx: Math.cos(ba) * orbSpd,
+                      vy: Math.sin(ba) * orbSpd,
                       radius: 9,
-                      damage: Math.round(m.damage * 0.75),
+                      damage: Math.max(8, Math.round(m.damage * 0.72)),
                       life: 2.8,
                       fromEnemy: true,
                       color: '#f43f5e',
@@ -7080,12 +7267,14 @@ export function MonsterBrawlArena({
                   }
                 } else if (chosenPower === 'blink_dash') {
                   const da = Math.atan2(tdy, tdx);
-                  m.bossDashTimer = 0.55;
-                  m.bossDashVx = Math.cos(da) * 480;
-                  m.bossDashVy = Math.sin(da) * 480;
-                  sim.novas.push({ x: m.x, y: m.y, maxRadius: 75, life: 0.25, maxLife: 0.25, color: '#fb923c' });
+                  const dashSpd = diff === 'easy' ? 360 : diff === 'medium' ? 430 : 500;
+                  m.bossDashTimer = 0.52;
+                  m.bossDashVx = Math.cos(da) * dashSpd;
+                  m.bossDashVy = Math.sin(da) * dashSpd;
+                  sim.novas.push({ x: m.x, y: m.y, maxRadius: 82, life: 0.25, maxLife: 0.25, color: '#fb923c' });
                 } else if (chosenPower === 'minion_summon' && sim.monsters.length < 72) {
-                  for (let sm = 0; sm < 3; sm++) {
+                  const summonCount = diff === 'easy' ? 2 : diff === 'medium' ? 3 : diff === 'hard' ? 4 : 5;
+                  for (let sm = 0; sm < summonCount; sm++) {
                     spawnMonster(sim.wave, false, false);
                   }
                 }
@@ -7150,7 +7339,9 @@ export function MonsterBrawlArena({
                 big: true,
               });
             } else {
+              const prevHp = hero.hp;
               hero.hp = Math.max(0, hero.hp - m.damage);
+              sim.totalHealthLost += Math.max(0, Math.round(prevHp - hero.hp));
               hero.invulnTimer = sim.omegaOverdrive
                 ? Math.min(0.45, scale.profile.invulnDuration)
                 : scale.profile.invulnDuration;
@@ -7177,7 +7368,7 @@ export function MonsterBrawlArena({
           const isTeam = cCount > 1;
           const hasDeck = brawlDeckRef.current.length > 0;
           const unfinishedDeck = hasDeck && questionsAnsweredRef.current < brawlDeckRef.current.length;
-          setReviveTargetCount(isTeam ? 5 : 7);
+          setReviveTargetCount(isTeam ? 3 : 5);
           setReviveCorrectCount(0);
           setCanReviveRun(isTeam ? hasDeck : unfinishedDeck);
           setSpectating(false);
@@ -7495,7 +7686,8 @@ export function MonsterBrawlArena({
         for (const rh of remoteHeroesRef.current.values()) {
           if (rh.hp > 0) aliveTeammates += 1;
         }
-        const finalBoss = bosses.find((b) => b.isFinalBoss);
+        const megaBosses = bosses.filter((b) => b.isFinalBoss);
+        const finalBoss = megaBosses[0];
         const comboXpPct =
           sim.comboCount >= 50 ? 35 : sim.comboCount >= 25 ? 20 : sim.comboCount >= 10 ? 10 : 0;
         setHud({
@@ -7510,7 +7702,9 @@ export function MonsterBrawlArena({
           waveTimeLeft: Math.ceil(sim.waveTimer),
           dashCooldownRatio: Math.min(1, sim.hero.dashCooldown / DASH_COOLDOWN_SEC),
           bossName: finalBoss
-            ? 'OVERLORD TITAN'
+            ? megaBosses.length > 1
+              ? `MEGA BOSSES (×${megaBosses.length})`
+              : 'MEGA OVERLORD'
             : bosses.length > 0
             ? MONSTER_ARCHETYPES[bosses[0].kind].name
             : '',
@@ -7531,6 +7725,9 @@ export function MonsterBrawlArena({
           comboXpPct,
           frenzyTimeLeft: sim.frenzyTimer > 0 ? Number(sim.frenzyTimer.toFixed(1)) : 0,
           runTimeSec: Math.floor(sim.runTimeSec),
+          healthLost: Math.round(sim.totalHealthLost),
+          overdriveUpgradesTaken: sim.overdriveUpgradesTaken,
+          megaBossPhase: sim.megaBossPhase,
           questionsAnswered: questionsAnsweredRef.current,
           deckLength: brawlDeckRef.current.length,
           chaosWeaponName: sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '',
@@ -8067,11 +8264,24 @@ export function MonsterBrawlArena({
           ctx.stroke();
           ctx.restore();
         } else if (m.isFinalBoss) {
+          ctx.save();
           ctx.strokeStyle = '#f43f5e';
-          ctx.lineWidth = 4;
+          ctx.lineWidth = 4.5;
           ctx.beginPath();
           ctx.arc(m.x, m.y - hop, m.radius + 10 + Math.sin(tSec * 6) * 3, 0, Math.PI * 2);
           ctx.stroke();
+          if (m.isMegaBoss) {
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(m.x, m.y - hop, m.radius + 17 + Math.cos(tSec * 5) * 2.5, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.font = 'bold 10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#fde047';
+            ctx.fillText('MEGA BOSS', m.x, m.y - m.radius - 26 - hop);
+          }
+          ctx.restore();
         } else if (m.isElite) {
           ctx.strokeStyle =
             m.eliteTrait === 'shield'
@@ -8610,6 +8820,26 @@ export function MonsterBrawlArena({
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1.2;
           ctx.stroke();
+        } else if (pr.kind === 'sawblade') {
+          ctx.translate(pr.x, pr.y);
+          ctx.rotate(pr.spinAngle || 0);
+          ctx.fillStyle = pr.color;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(0, 0, pr.radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          for (let st = 0; st < 6; st++) {
+            const sta = (st * Math.PI) / 3;
+            ctx.fillStyle = '#67e8f9';
+            ctx.beginPath();
+            ctx.moveTo(Math.cos(sta) * pr.radius, Math.sin(sta) * pr.radius);
+            ctx.lineTo(Math.cos(sta + 0.3) * (pr.radius + 5), Math.sin(sta + 0.3) * (pr.radius + 5));
+            ctx.lineTo(Math.cos(sta + 0.6) * pr.radius, Math.sin(sta + 0.6) * pr.radius);
+            ctx.closePath();
+            ctx.fill();
+          }
         } else if (pr.kind === 'wind_blade') {
           ctx.translate(pr.x, pr.y);
           ctx.rotate(Math.atan2(pr.vy, pr.vx));
@@ -8923,13 +9153,17 @@ export function MonsterBrawlArena({
                   <span className="font-mono-num animate-pulse rounded border border-red-400/80 bg-red-600/30 px-1.5 py-0.5 text-[10px] font-black uppercase text-red-200">
                     OMEGA OVERDRIVE
                   </span>
+                ) : hud.megaBossPhase ? (
+                  <span className="font-mono-num animate-pulse rounded border border-amber-400/80 bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-black uppercase text-amber-200">
+                    MEGA BOSS FINALE
+                  </span>
                 ) : hud.overdrive ? (
                   <span className="font-mono-num animate-pulse rounded border border-rose-500/60 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-rose-300">
-                    OVERDRIVE
+                    OVERDRIVE · {Math.min(5, hud.overdriveUpgradesTaken)}/5 UPGRADES
                   </span>
                 ) : (
                   <span className="font-mono-num rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                    Boss Unlock Lv.{Math.min(20, hud.level)}/20
+                    Overdrive Lv.{Math.min(25, hud.level)}/25
                   </span>
                 )}
                 {hud.frenzyTimeLeft > 0 && (
@@ -9111,7 +9345,9 @@ export function MonsterBrawlArena({
           ) : hud.overdriveBanner ? (
             <div className="pointer-events-none absolute top-16 left-1/2 z-20 -translate-x-1/2 animate-bounce rounded-xl border border-rose-500/70 bg-rose-950/90 px-5 py-2 text-center shadow-2xl">
               <div className="font-display text-sm font-black tracking-wider text-rose-300">
-                ENTER OVERDRIVE — ENDLESS HYPER-SPEED WAVES &amp; FINAL BOSS!
+                {hud.megaBossPhase
+                  ? 'MEGA BOSS FINALE — ALL NORMAL SPAWNS CLEARED, DEFEAT THE MEGA BOSS!'
+                  : 'ENTER OVERDRIVE — COMPLETE 5 LEVEL UPGRADES TO SUMMON THE MEGA BOSS!'}
               </div>
             </div>
           ) : null}
@@ -9848,126 +10084,148 @@ export function MonsterBrawlArena({
             </div>
           )}
 
-          {/* VICTORY SCREEN AFTER FINAL BOSS DEFEAT */}
-          {overlay === 'VICTORY' && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-lg rounded-2xl border border-amber-400/60 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/40 p-6 text-center shadow-[0_0_45px_rgba(250,204,21,0.2)]">
-                <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-400/50 bg-amber-400/20 text-amber-300 shadow-lg">
-                  <Crown className="h-9 w-9" aria-hidden="true" />
-                </div>
-                <div className="mt-3 text-xs font-extrabold uppercase tracking-widest text-emerald-400">
-                  Overlord Titan Defeated
-                </div>
-                <h2 className="font-display mt-1 text-3xl font-black tracking-tight text-white">
-                  VICTORY!
-                </h2>
-                <p className="mt-1.5 text-xs text-slate-300">
-                  You conquered Overdrive in {diffProfile.label} mode! Keep pushing in Endless Overdrive or celebrate on the podium.
-                </p>
+          {/* VICTORY SCREEN AFTER MEGA BOSS DEFEAT */}
+          {overlay === 'VICTORY' && (() => {
+            const hasUnfinishedQuestions =
+              brawlDeck.length > 0 && hud.questionsAnswered < brawlDeck.length;
+            return (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+                <div className="w-full max-w-lg rounded-2xl border border-amber-400/60 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/40 p-6 text-center shadow-[0_0_45px_rgba(250,204,21,0.2)]">
+                  <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-400/50 bg-amber-400/20 text-amber-300 shadow-lg">
+                    <Crown className="h-9 w-9" aria-hidden="true" />
+                  </div>
+                  <div className="mt-3 text-xs font-extrabold uppercase tracking-widest text-emerald-400">
+                    Mega Boss Defeated
+                  </div>
+                  <h2 className="font-display mt-1 text-3xl font-black tracking-tight text-white">
+                    VICTORY!
+                  </h2>
+                  <p className="mt-1.5 text-xs text-slate-300">
+                    {hasUnfinishedQuestions
+                      ? `You conquered Overdrive in ${diffProfile.label} mode! Keep answering questions in Endless Overdrive or celebrate on the podium.`
+                      : `You conquered Overdrive in ${diffProfile.label} mode and completed the deck!`}
+                  </p>
 
-                <div className="mt-5 grid grid-cols-3 gap-2.5 text-left">
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Time</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-white">
-                      {String(Math.floor(hud.runTimeSec / 60)).padStart(2, '0')}:
-                      {String(hud.runTimeSec % 60).padStart(2, '0')}
+                  <div className="mt-5 grid grid-cols-2 gap-2.5 text-left sm:grid-cols-4">
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Time Spent</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-white">
+                        {String(Math.floor(hud.runTimeSec / 60)).padStart(2, '0')}:
+                        {String(hud.runTimeSec % 60).padStart(2, '0')}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Health Lost</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-rose-400">
+                        {hud.healthLost} HP
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Defeated</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-amber-300">
+                        {hud.kills}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Level</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-emerald-300">
+                        Lv.{hud.level}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Wave</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-amber-200">
+                        Wave {hud.wave}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Questions</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-indigo-300">
+                        {hud.deckLength > 0
+                          ? `${Math.min(hud.questionsAnswered, hud.deckLength)}/${hud.deckLength}`
+                          : hud.questionsAnswered}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Max Combo</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-sky-300">
+                        x{hud.maxCombo}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                      <div className="text-[11px] font-semibold text-slate-400">Total XP</div>
+                      <div className="font-mono-num mt-0.5 text-base font-extrabold text-cyan-300">
+                        {hud.xp.toLocaleString()}
+                      </div>
                     </div>
                   </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Wave</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-amber-300">
-                      Wave {hud.wave}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Defeated</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-rose-300">
-                      {hud.kills}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Level</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-emerald-300">
-                      Lv.{hud.level}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Max Combo</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-sky-300">
-                      x{hud.maxCombo}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Total XP</div>
-                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-cyan-300">
-                      {hud.xp.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
 
-                {getActiveSynergies(abilitiesState).length > 0 && (
-                  <div className="mt-3 flex flex-wrap justify-center gap-1.5">
-                    {getActiveSynergies(abilitiesState).map((syn) => (
-                      <span
-                        key={syn.id}
-                        className="font-mono-num inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold"
-                        style={{
-                          color: syn.color,
-                          borderColor: `${syn.color}77`,
-                          backgroundColor: `${syn.color}1a`,
-                        }}
+                  {getActiveSynergies(abilitiesState).length > 0 && (
+                    <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                      {getActiveSynergies(abilitiesState).map((syn) => (
+                        <span
+                          key={syn.id}
+                          className="font-mono-num inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold"
+                          style={{
+                            color: syn.color,
+                            borderColor: `${syn.color}77`,
+                            backgroundColor: `${syn.color}1a`,
+                          }}
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          {syn.name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+                    {hasUnfinishedQuestions && (
+                      <button
+                        type="button"
+                        onClick={handleContinueEndless}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-5 py-2.5 text-xs font-extrabold text-slate-950 shadow-lg hover:bg-amber-300"
                       >
-                        <Sparkles className="h-3 w-3" aria-hidden="true" />
-                        {syn.name}
-                      </span>
-                    ))}
+                        <Flame className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Continue Endless Overdrive</span>
+                      </button>
+                    )}
+
+                    {coopScale.playerCount === 1 && (
+                      <button
+                        type="button"
+                        onClick={handleRestartSoloRun}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Play Again</span>
+                      </button>
+                    )}
+
+                    {isHost && (
+                      <button
+                        type="button"
+                        onClick={onFinishMatch}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-4 py-2.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30"
+                      >
+                        <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>End &amp; Podium</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={onLeaveRoom}
+                      className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs font-bold text-rose-300 hover:bg-rose-500/25"
+                    >
+                      <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Leave Room</span>
+                    </button>
                   </div>
-                )}
-
-                <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleContinueEndless}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-400 px-5 py-2.5 text-xs font-extrabold text-slate-950 shadow-lg hover:bg-amber-300"
-                  >
-                    <Flame className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Continue Endless Overdrive</span>
-                  </button>
-
-                  {coopScale.playerCount === 1 && (
-                    <button
-                      type="button"
-                      onClick={handleRestartSoloRun}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Play Again</span>
-                    </button>
-                  )}
-
-                  {isHost && (
-                    <button
-                      type="button"
-                      onClick={onFinishMatch}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-4 py-2.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30"
-                    >
-                      <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>End &amp; Podium</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={onLeaveRoom}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs font-bold text-rose-300 hover:bg-rose-500/25"
-                  >
-                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Leave Room</span>
-                  </button>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* GAME OVER SCREEN (or Spectating Banner in Co-op) */}
           {overlay === 'GAME_OVER' && !spectating && (
@@ -9990,28 +10248,41 @@ export function MonsterBrawlArena({
                     : `You fell on Wave ${hud.wave} (${diffProfile.label} mode).`}
                 </p>
 
-                <div className="mt-5 grid grid-cols-2 gap-2.5 text-left">
+                <div className="mt-5 grid grid-cols-2 gap-2.5 text-left sm:grid-cols-3">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                    <div className="text-[11px] font-semibold text-slate-400">Time Spent</div>
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-white">
+                      {String(Math.floor(hud.runTimeSec / 60)).padStart(2, '0')}:
+                      {String(hud.runTimeSec % 60).padStart(2, '0')}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
+                    <div className="text-[11px] font-semibold text-slate-400">Health Lost</div>
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-rose-400">
+                      {hud.healthLost} HP
+                    </div>
+                  </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
                     <div className="text-[11px] font-semibold text-slate-400">Wave Reached</div>
-                    <div className="font-mono-num mt-0.5 text-lg font-extrabold text-amber-300">
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-amber-300">
                       Wave {hud.wave}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Monsters Defeated</div>
-                    <div className="font-mono-num mt-0.5 text-lg font-extrabold text-rose-300">
+                    <div className="text-[11px] font-semibold text-slate-400">Defeated</div>
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-rose-300">
                       {hud.kills}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
                     <div className="text-[11px] font-semibold text-slate-400">Level Reached</div>
-                    <div className="font-mono-num mt-0.5 text-lg font-extrabold text-emerald-300">
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-emerald-300">
                       Lv.{hud.level}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
                     <div className="text-[11px] font-semibold text-slate-400">Total XP</div>
-                    <div className="font-mono-num mt-0.5 text-lg font-extrabold text-cyan-300">
+                    <div className="font-mono-num mt-0.5 text-base font-extrabold text-cyan-300">
                       {hud.xp.toLocaleString()}
                     </div>
                   </div>
@@ -10027,8 +10298,8 @@ export function MonsterBrawlArena({
                       <Heart className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
                         {coopScale.playerCount > 1
-                          ? 'Revive Now (Answer 5 Correct)'
-                          : 'Revive Trial (Answer 7 Correct)'}
+                          ? 'Revive Now (Answer 3 Correct)'
+                          : 'Revive Trial (Answer 5 Correct)'}
                       </span>
                     </button>
                   )}

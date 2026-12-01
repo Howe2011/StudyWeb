@@ -1815,7 +1815,7 @@ export function FlashcardsView({
         nextFlashcards = [...prev.flashcards, ...clones];
       }
 
-      const nextDeckGroups = (prev.deckGroups || []).map((g) => {
+      let nextDeckGroups = (prev.deckGroups || []).map((g) => {
         if (!mergeRemoveSources) return g;
         const removedNames = new Set(
           chosenBuckets
@@ -1824,11 +1824,25 @@ export function FlashcardsView({
         );
         if (removedNames.size === 0) return g;
         const updatedNames = g.sectionNames.filter((s) => !removedNames.has(s));
-        if (g.subjectId === mergeTargetSubjectId && g.sectionNames.some((s) => removedNames.has(s))) {
-          if (!updatedNames.includes(targetSec)) updatedNames.push(targetSec);
-        }
         return { ...g, sectionNames: updatedNames };
       });
+
+      if (mergeRemoveSources) {
+        const targetGroup = nextDeckGroups.find((g) => g.subjectId === mergeTargetSubjectId);
+        if (targetGroup) {
+          if (!targetGroup.sectionNames.includes(targetSec)) {
+            targetGroup.sectionNames.push(targetSec);
+          }
+        } else {
+          nextDeckGroups.push({
+            id: makeId('grp'),
+            name: targetSec,
+            subjectId: mergeTargetSubjectId,
+            sectionNames: [targetSec],
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
 
       return {
         ...prev,

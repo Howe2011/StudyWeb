@@ -224,6 +224,7 @@ export interface StudyTopic {
   name: string;
   specCode?: string;
   tags?: string[];
+  taskOnly?: boolean;
   completed?: boolean;
   confidence?: 0 | 1 | 2 | 3; // 0=Not started, 1=Weak/Red, 2=Alright/Amber, 3=Mastered/Green
   notes: StructuredNoteData;

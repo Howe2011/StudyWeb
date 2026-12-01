@@ -322,7 +322,7 @@ export function LiveQuizView({
   const [answerInput, setAnswerInput] = useState('');
   const [timeLeftMs, setTimeLeftMs] = useState(0);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(true);
 
   const [backendMode, setBackendMode] = useState<'server' | 'cloud'>('server');
   const [hostActionBusy, setHostActionBusy] = useState(false);
@@ -1351,16 +1351,29 @@ export function LiveQuizView({
               }
             : fc
         ),
-        deckGroups: (prev.deckGroups || []).map((g) => {
-          const oldSet = oldNamesBySubj.get(g.subjectId);
-          if (!oldSet) return g;
-          const hadAnchor = g.subjectId === targetAnchor.subjId && g.sectionNames.includes(targetAnchor.secName);
-          const filtered = g.sectionNames.filter((n) => !oldSet.has(n));
-          if (hadAnchor && !filtered.includes(targetName)) {
-            filtered.push(targetName);
+        deckGroups: (() => {
+          let nextGroups = (prev.deckGroups || []).map((g) => {
+            const oldSet = oldNamesBySubj.get(g.subjectId);
+            if (!oldSet) return g;
+            const filtered = g.sectionNames.filter((n) => !oldSet.has(n));
+            return { ...g, sectionNames: filtered };
+          });
+          const targetGroup = nextGroups.find((g) => g.subjectId === targetAnchor.subjId);
+          if (targetGroup) {
+            if (!targetGroup.sectionNames.includes(targetName)) {
+              targetGroup.sectionNames.push(targetName);
+            }
+          } else {
+            nextGroups.push({
+              id: 'grp_' + Math.random().toString(36).slice(2, 9),
+              name: targetName,
+              subjectId: targetAnchor.subjId,
+              sectionNames: [targetName],
+              createdAt: new Date().toISOString(),
+            });
           }
-          return { ...g, sectionNames: filtered };
-        }),
+          return nextGroups;
+        })(),
       }));
 
       const mergedSecId = `${targetAnchor.subjId}__${targetAnchor.topicId || 'deck'}__${targetName}`;

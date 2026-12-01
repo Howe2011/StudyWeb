@@ -208,6 +208,7 @@ export function SubjectsView({
           subjectId: subjId,
           name: ct.name,
           specCode: ct.specCode,
+          taskOnly: true,
           completed: false,
           notes: note,
           createdAt: new Date().toISOString(),
@@ -256,6 +257,7 @@ export function SubjectsView({
           subjectId: subjId,
           name: ct.name,
           specCode: ct.specCode,
+          taskOnly: true,
           completed: false,
           notes: note,
           createdAt: new Date().toISOString(),
@@ -292,10 +294,11 @@ export function SubjectsView({
         hasTimeline: isHistoryName(cleanName),
         createdAt: new Date().toISOString(),
       };
-      const topics: StudyTopic[] = (topicNames.length ? topicNames : ['Core Notes']).map((tName) => ({
+      const topics: StudyTopic[] = (topicNames.length ? topicNames : ['Core Task']).map((tName) => ({
         id: makeId('top'),
         subjectId: subjId,
         name: tName,
+        taskOnly: true,
         completed: false,
         notes: createEmptyStructuredNote(),
         createdAt: new Date().toISOString(),
@@ -390,6 +393,7 @@ export function SubjectsView({
       ...(validParent ? { parentTopicId: validParent } : {}),
       name: clean,
       specCode: newSubtopicSpec.trim() || undefined,
+      taskOnly: true,
       completed: false,
       confidence: 0,
       notes: createEmptyStructuredNote(),
@@ -426,6 +430,7 @@ export function SubjectsView({
           id: makeId('top'),
           subjectId: subjId,
           name: cleanName,
+          taskOnly: true,
           completed: false,
           confidence: 0,
           notes: createEmptyStructuredNote(summary),
@@ -937,6 +942,25 @@ export function SubjectsView({
                               Save
                             </button>
                           </div>
+                        ) : tp.taskOnly ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetTopicConfidence(tp.id, conf === 3 ? 0 : 3)
+                            }
+                            className={`min-w-0 flex-1 cursor-pointer truncate text-left font-semibold transition-colors ${
+                              conf === 3
+                                ? 'text-[var(--mute)] line-through'
+                                : 'text-[var(--ink)] hover:text-[var(--ok)]'
+                            }`}
+                            title={
+                              conf === 3
+                                ? `Mark "${tp.name}" incomplete`
+                                : `Mark "${tp.name}" done`
+                            }
+                          >
+                            {tp.name}
+                          </button>
                         ) : (
                           <button
                             type="button"
@@ -946,6 +970,18 @@ export function SubjectsView({
                           >
                             {tp.name}
                           </button>
+                        )}
+
+                        {!tp.taskOnly && (
+                          <span className="shrink-0 rounded border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] px-1.5 py-0.5 text-[10px] font-bold text-[var(--e3)]">
+                            Notes
+                            {(() => {
+                              const secCount = tp.notes.sections.filter(
+                                (s) => s.heading.trim() || s.points.length > 0
+                              ).length;
+                              return secCount > 0 ? ` · ${secCount}s` : '';
+                            })()}
+                          </span>
                         )}
 
                         {isParent && (
@@ -1088,14 +1124,16 @@ export function SubjectsView({
                             <span>+ Sub-topic</span>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
-                            className="sd-btn px-2.5 py-1 text-xs text-[var(--e3)] whitespace-nowrap"
-                          >
-                            <BookOpen className="h-3 w-3" aria-hidden="true" />
-                            <span>Open Notes →</span>
-                          </button>
+                          {!tp.taskOnly && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
+                              className="sd-btn px-2.5 py-1 text-xs text-[var(--e3)] whitespace-nowrap"
+                            >
+                              <BookOpen className="h-3 w-3" aria-hidden="true" />
+                              <span>Open Notes →</span>
+                            </button>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5">

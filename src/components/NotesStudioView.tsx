@@ -264,7 +264,7 @@ export function NotesStudioView({
   const subjectTopics = useMemo(
     () =>
       activeSubject
-        ? workspace.topics.filter((t) => t.subjectId === activeSubject.id)
+        ? workspace.topics.filter((t) => t.subjectId === activeSubject.id && !t.taskOnly)
         : [],
     [workspace.topics, activeSubject]
   );
@@ -532,12 +532,55 @@ export function NotesStudioView({
         ? legacyHtmlToStructuredNote(activeDocHtml)
         : activeTopic.notes;
 
+    type SectionBlocks = ReturnType<typeof groupSectionPoints>;
     type SlideItem =
       | { kind: 'cover'; title: string; subject: string; specCode?: string; summary: string }
-      | { kind: 'section'; heading: string; accent?: string; blocks: ReturnType<typeof groupSectionPoints> }
+      | { kind: 'section'; heading: string; subheading?: string; accent?: string; blocks: SectionBlocks }
       | { kind: 'exam'; workedExample: string; examTip: string }
       | { kind: 'terms'; terms: Array<{ id: string; term: string; definition: string }> }
       | { kind: 'doc'; html: string };
+
+    const estimateBlocksHeightPx = (blocks: SectionBlocks): number => {
+      const fontMult = presentScale === 'xlarge' ? 1.18 : presentScale === 'large' ? 1.07 : 1.0;
+      let px = 84; // Section heading + divider
+      for (const blk of blocks) {
+        if (blk.kind === 'subheading') {
+          px += 48 * fontMult;
+        } else if (blk.kind === 'paragraph') {
+          px += (Math.max(1, Math.ceil(blk.text.length / 70)) * 28 + 18) * fontMult;
+        } else if (blk.kind === 'bullet') {
+          px += (Math.max(1, Math.ceil(blk.text.length / 66)) * 28 + 12) * fontMult;
+        } else if (blk.kind === 'ordered') {
+          for (const it of blk.items) {
+            px += (Math.max(1, Math.ceil(it.text.length / 66)) * 28 + 10) * fontMult;
+          }
+          px += 12;
+        } else if (blk.kind === 'checklist') {
+          for (const it of blk.items) {
+            px += (Math.max(1, Math.ceil(it.text.length / 66)) * 28 + 10) * fontMult;
+          }
+          px += 12;
+        } else if (blk.kind === 'math') {
+          px += 78;
+        } else if (blk.kind === 'code') {
+          px += Math.max(70, blk.code.split('\n').length * 22 + 44);
+        } else if (blk.kind === 'callout' || blk.kind === 'factbox') {
+          px += (Math.max(1, Math.ceil(blk.text.length / 64)) * 26 + 56) * fontMult;
+        } else if (blk.kind === 'table') {
+          px += 58 + blk.rows.length * 42 * fontMult;
+        } else if (blk.kind === 'image') {
+          px += 330;
+        } else if (blk.kind === 'flow') {
+          px += 120;
+        } else if (blk.kind === 'divider') {
+          px += 24;
+        }
+      }
+      return px;
+    };
+
+    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 820;
+    const maxSlideHeightPx = Math.max(380, viewportH - 250);
 
     const slides: SlideItem[] = [
       {
@@ -551,16 +594,96 @@ export function NotesStudioView({
 
     const populated = baseNote.sections.filter((s) => s.points.length > 0 || s.heading.trim());
     for (const sec of populated) {
-      slides.push({
-        kind: 'section',
-        heading: cleanSectionTitle(sec.heading).title,
-        accent: sec.accentColor,
-        blocks: groupSectionPoints(sec.points),
-      });
+      const heading = cleanSectionTitle(sec.heading).title;
+      const blocks = groupSectionPoints(sec.points);
+      const hasSubheadings = blocks.some((b) => b.kind === 'subheading');
+      const tooLong = estimateBlocksHeightPx(blocks) > maxSlideHeightPx;
+
+      if (tooLong && hasSubheadings) {
+        const introBlocks: SectionBlocks = [];
+        const groups: Array<{ subheading: string; blocks: SectionBlocks }> = [];
+        let currentGroup: { subheading: string; blocks: SectionBlocks } | null = null;
+
+        for (const blk of blocks) {
+          if (blk.kind === 'subheading') {
+            currentGroup = { subheading: blk.text, blocks: [] };
+            groups.push(currentGroup);
+          } else if (currentGroup) {
+            currentGroup.blocks.push(blk);
+          } else {
+            introBlocks.push(blk);
+          }
+        }
+
+        if (introBlocks.length > 0) {
+          slides.push({
+            kind: 'section',
+            heading,
+            accent: sec.accentColor,
+            blocks: introBlocks,
+          });
+        }
+        for (const grp of groups) {
+          slides.push({
+            kind: 'section',
+            heading,
+            subheading: grp.subheading,
+            accent: sec.accentColor,
+            blocks: grp.blocks,
+          });
+        }
+      } else {
+        slides.push({
+          kind: 'section',
+          heading,
+          accent: sec.accentColor,
+          blocks,
+        });
+      }
     }
 
     if (populated.length === 0 && activeDocHtml) {
-      slides.push({ kind: 'doc', html: renderDocumentHtmlWithLatex(activeDocHtml) });
+      const renderedDocHtml = renderDocumentHtmlWithLatex(activeDocHtml);
+      let pushedSplitDoc = false;
+      if (typeof DOMParser !== 'undefined') {
+        try {
+          const parsedDoc = new DOMParser().parseFromString(
+            `<div id="sd-doc-root">${renderedDocHtml}</div>`,
+            'text/html'
+          );
+          const rootEl = parsedDoc.getElementById('sd-doc-root');
+          if (rootEl) {
+            const plainLen = (rootEl.textContent || '').trim().length;
+            const children = Array.from(rootEl.children);
+            const hasSubHeads = children.some((el) => /^H[23]$/i.test(el.tagName));
+            const tooLongDoc = plainLen > 1250 || children.length > 12;
+            if (tooLongDoc && hasSubHeads) {
+              const chunks: string[] = [];
+              let buf: string[] = [];
+              for (const el of children) {
+                if (/^H[23]$/i.test(el.tagName) && buf.length > 0) {
+                  chunks.push(buf.join('\n'));
+                  buf = [el.outerHTML];
+                } else {
+                  buf.push(el.outerHTML);
+                }
+              }
+              if (buf.length > 0) chunks.push(buf.join('\n'));
+              if (chunks.length > 1) {
+                for (const ch of chunks) {
+                  slides.push({ kind: 'doc', html: ch });
+                }
+                pushedSplitDoc = true;
+              }
+            }
+          }
+        } catch {
+          // fallback to single doc slide
+        }
+      }
+      if (!pushedSplitDoc) {
+        slides.push({ kind: 'doc', html: renderedDocHtml });
+      }
     }
 
     if (baseNote.workedExample.trim() || baseNote.examTip.trim()) {
@@ -581,7 +704,7 @@ export function NotesStudioView({
     }
 
     return slides;
-  }, [activeTopic, activeSubject, activeDocHtml]);
+  }, [activeTopic, activeSubject, activeDocHtml, presentScale]);
 
   useEffect(() => {
     if (!presentMode) return;
@@ -5456,6 +5579,11 @@ export function NotesStudioView({
                       <h2 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-3xl">
                         {renderRichInline(slide.heading)}
                       </h2>
+                      {slide.subheading && (
+                        <h3 className="font-display mt-1.5 text-lg font-bold text-[var(--note-accent)] sm:text-xl">
+                          {renderRichInline(slide.subheading)}
+                        </h3>
+                      )}
                     </div>
 
                     <div className="space-y-4">
