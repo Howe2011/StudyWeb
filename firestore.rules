@@ -198,7 +198,7 @@ service cloud.firestore {
           'code', 'hostUid', 'deckId', 'deckTitle', 'selectedSectionsJson',
           'timerSeconds', 'status', 'totalQuestions', 'currentIndex', 'roundId',
           'questionStartedAt', 'questionEndsAt', 'currentQuestionJson',
-          'gameMode', 'questionFormat', 'brawlDifficulty', 'brawlDeckJson',
+          'gameMode', 'questionFormat', 'brawlDifficulty', 'brawlMode', 'brawlDeckJson',
           'createdAt', 'updatedAt'
         ])
         && isRoomCode(data.code)
@@ -217,6 +217,7 @@ service cloud.firestore {
         && (!('gameMode' in data) || data.gameMode in ['classic', 'monster-brawl'])
         && (!('questionFormat' in data) || data.questionFormat in ['typed', 'mcq'])
         && (!('brawlDifficulty' in data) || data.brawlDifficulty in ['easy', 'medium', 'hard', 'impossible'])
+        && (!('brawlMode' in data) || data.brawlMode in ['collab', 'compete'])
         && (!('brawlDeckJson' in data) || (data.brawlDeckJson is string && data.brawlDeckJson.size() <= 400000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
