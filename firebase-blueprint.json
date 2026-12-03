@@ -407,6 +407,7 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
         "cardCount": { "type": "number" },
         "sectionsJson": { "type": "string", "minLength": 2, "maxLength": 50000 },
         "cardsJson": { "type": "string", "minLength": 2, "maxLength": 650000 },

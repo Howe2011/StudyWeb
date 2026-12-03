@@ -92,6 +92,7 @@ import {
   createEmptyStructuredNote,
   estimateNoteReadingMinutes,
   groupSectionPoints,
+  isNoteEmpty,
   legacyHtmlToStructuredNote,
 } from '../lib/noteFormat';
 import { parseBulkTimelineNodes } from '../lib/smartImporter';
@@ -261,12 +262,24 @@ export function NotesStudioView({
     [workspace.subjects, selectedSubjectId]
   );
 
+  const [sessionDraftTopicIds, setSessionDraftTopicIds] = useState<Set<string>>(() => new Set());
+
+  const hasTopicNotes = useCallback(
+    (t: StudyTopic) => !isNoteEmpty(t.notes) || (t.timelineEvents?.length ?? 0) > 0,
+    []
+  );
+
   const subjectTopics = useMemo(
     () =>
       activeSubject
-        ? workspace.topics.filter((t) => t.subjectId === activeSubject.id && !t.taskOnly)
+        ? workspace.topics.filter(
+            (t) =>
+              t.subjectId === activeSubject.id &&
+              !t.taskOnly &&
+              (hasTopicNotes(t) || sessionDraftTopicIds.has(t.id))
+          )
         : [],
-    [workspace.topics, activeSubject]
+    [workspace.topics, activeSubject, hasTopicNotes, sessionDraftTopicIds]
   );
 
   const topicTreeNodes = useMemo(
@@ -287,6 +300,18 @@ export function NotesStudioView({
   });
 
   const [selectedTopicId, setSelectedTopicId] = useState<string>(initialTopicId || '');
+
+  useEffect(() => {
+    setSessionDraftTopicIds(new Set());
+  }, [activeSubject?.id]);
+
+  const selectTopic = useCallback((topicId: string) => {
+    setSelectedTopicId(topicId);
+    setSessionDraftTopicIds((prev) => {
+      if (prev.size === 0) return prev;
+      return prev.has(topicId) ? new Set([topicId]) : new Set();
+    });
+  }, []);
   const [viewMode, setViewMode] = useState<'read' | 'edit' | 'timeline'>('read');
   const [docZoom, setDocZoom] = useState<number>(100);
   const [editingDocHtml, setEditingDocHtml] = useState(false);
@@ -1310,6 +1335,7 @@ export function NotesStudioView({
         return next;
       });
     }
+    setSessionDraftTopicIds(new Set([created.id]));
     setSelectedTopicId(created.id);
     setNewTopicName('');
     setAddingParentTopicId(null);
@@ -1331,6 +1357,12 @@ export function NotesStudioView({
       ),
       updatedAt: new Date().toISOString(),
     }));
+    setSessionDraftTopicIds((prev) => {
+      if (!prev.has(topicId)) return prev;
+      const next = new Set(prev);
+      next.delete(topicId);
+      return next;
+    });
     setConfirmDeleteTopicId(null);
     if (selectedTopicId === topicId) {
       setSelectedTopicId(nextFallback);
@@ -1854,7 +1886,7 @@ export function NotesStudioView({
                     <button
                       key={tp.id}
                       type="button"
-                      onClick={() => setSelectedTopicId(tp.id)}
+                      onClick={() => selectTopic(tp.id)}
                       title={fullLabel}
                       aria-label={fullLabel}
                       className={`font-mono-num flex shrink-0 cursor-pointer items-center justify-center rounded-lg border font-bold transition-colors ${
@@ -2122,7 +2154,7 @@ export function NotesStudioView({
 
                       <button
                         type="button"
-                        onClick={() => setSelectedTopicId(tp.id)}
+                        onClick={() => selectTopic(tp.id)}
                         className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 py-2 pr-1 text-left text-xs ${
                           selected
                             ? 'font-bold text-[var(--ink)]'
@@ -2194,7 +2226,7 @@ export function NotesStudioView({
               )}
               {subjectTopics.length === 0 && (
                 <div className="rounded-xl border border-dashed border-[var(--line)] p-3 text-xs text-[var(--mute)]">
-                  No topics in {activeSubject?.name}. Click &ldquo;+ Topic&rdquo; above.
+                  No topics with notes in {activeSubject?.name}. Click &ldquo;+ Topic&rdquo; above.
                 </div>
               )}
             </div>

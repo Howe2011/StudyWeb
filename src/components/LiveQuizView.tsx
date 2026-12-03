@@ -50,15 +50,20 @@ import {
   hostStartCloudQuestion,
   joinCloudRoom,
   leaveCloudRoom,
-  loadCloudDecks,
   prepareFreshCloudQuestions,
-  saveCloudDeck,
   shuffleCards,
   submitCloudAnswer,
   submitCloudBrawlProgress,
   subscribeCloudRoom,
 } from '../lib/liveQuizCloud';
-import { deleteMcqDeckApi, updateMcqDeckMetaApi } from '../lib/mcqDeckApi';
+import {
+  deleteMcqDeckApi,
+  fetchMcqDecksApi,
+  loadMcqDeckCardsApi,
+  McqBackendMode,
+  persistMcqDeckApi,
+  updateMcqDeckMetaApi,
+} from '../lib/mcqDeckApi';
 import { applyFlashcardReview } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
@@ -392,46 +397,23 @@ export function LiveQuizView({
     [selectedDeckId, deckSnapshot.cards.length]
   );
 
-  const fetchDecks = useCallback(async () => {
-    setLoadingDecks(true);
-    try {
-      if (backendMode === 'cloud') {
-        const cloudList = await loadCloudDecks();
-        applyFetchedDecks(cloudList);
-        return;
+  const fetchDecks = useCallback(
+    async (modeOverride?: McqBackendMode) => {
+      const targetMode = modeOverride ?? backendMode;
+      setLoadingDecks(true);
+      try {
+        const { decks: loadedDecks, mode } = await fetchMcqDecksApi(targetMode);
+        setBackendMode(mode);
+        applyFetchedDecks(loadedDecks);
+        setErrorMsg(null);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch saved decks.');
+      } finally {
+        setLoadingDecks(false);
       }
-
-      const res = await fetch('/api/quiz/decks');
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        // Static deployment (e.g. Vercel without Express/SQLite server) -> switch to Cloud Mode silently
-        setBackendMode('cloud');
-        const cloudList = await loadCloudDecks();
-        applyFetchedDecks(cloudList);
-        return;
-      }
-
-      const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not load decks.');
-      const list = Array.isArray(data.decks) ? data.decks : [];
-      applyFetchedDecks(list);
-    } catch (err) {
-      if (backendMode === 'server') {
-        try {
-          setBackendMode('cloud');
-          const cloudList = await loadCloudDecks();
-          applyFetchedDecks(cloudList);
-          setErrorMsg(null);
-          return;
-        } catch {
-          // fall through to show error if both failed
-        }
-      }
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch saved decks.');
-    } finally {
-      setLoadingDecks(false);
-    }
-  }, [backendMode, applyFetchedDecks]);
+    },
+    [backendMode, applyFetchedDecks]
+  );
 
   useEffect(() => {
     void fetchDecks();
@@ -1583,64 +1565,44 @@ export function LiveQuizView({
       csvText?: string;
       rawText?: string;
       cards?: Array<{ question: string; answer: string; section: string; options?: string[] }>;
+    },
+    modeOverride?: McqBackendMode
+  ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> => {
+    const res = await persistMcqDeckApi(modeOverride ?? backendMode, title, payload);
+    if (res.mode !== backendMode) {
+      setBackendMode(res.mode);
     }
-  ): Promise<QuizDeckSummary> => {
-    const cleanSubject = String(payload.subject || '').trim() || 'General';
-    if (backendMode === 'server') {
-      const res = await fetch('/api/quiz/decks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
-      });
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
-        if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save deck.');
-        return data.deck;
-      }
-      setBackendMode('cloud');
-    }
-
-    const rawSource = payload.rawText ?? payload.csvText;
-    const cards = rawSource ? parseQuizInputText(rawSource).cards : payload.cards || [];
-    return await saveCloudDeck(title, cards, cleanSubject);
+    return res;
   };
 
   const updateQuizDeckMeta = async (
     deckId: string,
-    updates: { title?: string; subject?: string }
-  ): Promise<void> => {
-    const usedMode = await updateMcqDeckMetaApi(backendMode, deckId, updates);
+    updates: { title?: string; subject?: string },
+    modeOverride?: McqBackendMode
+  ): Promise<McqBackendMode> => {
+    const usedMode = await updateMcqDeckMetaApi(modeOverride ?? backendMode, deckId, updates);
     if (usedMode !== backendMode) {
       setBackendMode(usedMode);
     }
+    return usedMode;
   };
 
-  const loadDeckCards = async (deckId: string): Promise<CloudQuizCard[]> => {
-    if (backendMode === 'server') {
-      try {
-        const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`);
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const data = (await res.json()) as { deck?: { cards?: CloudQuizCard[] } };
-          if (data.deck && Array.isArray(data.deck.cards)) {
-            return data.deck.cards;
-          }
-        }
-      } catch {
-        // fallback to cloud
-      }
-    }
-    const cloudList = await loadCloudDecks();
-    const found = cloudList.find((d) => d.id === deckId);
-    return found?.cards || [];
+  const loadDeckCards = async (
+    deckId: string,
+    modeOverride?: McqBackendMode
+  ): Promise<CloudQuizCard[]> => {
+    return await loadMcqDeckCardsApi(modeOverride ?? backendMode, deckId);
   };
 
-  const deleteDeckSilently = async (id: string) => {
-    const usedMode = await deleteMcqDeckApi(backendMode, id);
+  const deleteDeckSilently = async (
+    id: string,
+    modeOverride?: McqBackendMode
+  ): Promise<McqBackendMode> => {
+    const usedMode = await deleteMcqDeckApi(modeOverride ?? backendMode, id);
     if (usedMode !== backendMode) {
       setBackendMode(usedMode);
     }
+    return usedMode;
   };
 
   const handleSaveDeck = async (e: FormEvent) => {
@@ -1662,12 +1624,12 @@ export function LiveQuizView({
     const chosenSubject = importSubject.trim() || 'General';
     setSavingDeck(true);
     try {
-      const deck = await persistQuizDeck(title, {
+      const { deck, mode: savedMode } = await persistQuizDeck(title, {
         subject: chosenSubject,
         rawText: csvText,
         cards: csvPreviewCards,
       });
-      await fetchDecks();
+      await fetchDecks(savedMode);
       setSelectedDeckId(deck.id);
       setSelectedSections(deck.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
@@ -1741,7 +1703,7 @@ export function LiveQuizView({
     const chosenSubject = builderSubject.trim() || 'General';
     setSavingDeck(true);
     try {
-      const deck = await persistQuizDeck(title, {
+      const { deck, mode: savedMode } = await persistQuizDeck(title, {
         subject: chosenSubject,
         cards: cardsToSave.map((c) => ({
           question: c.question,
@@ -1750,7 +1712,7 @@ export function LiveQuizView({
           options: c.options,
         })),
       });
-      await fetchDecks();
+      await fetchDecks(savedMode);
       setSelectedDeckId(deck.id);
       setSelectedSections(deck.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
@@ -1772,11 +1734,11 @@ export function LiveQuizView({
 
   const handleDeleteDeck = async (id: string) => {
     try {
-      await deleteDeckSilently(id);
+      const usedMode = await deleteDeckSilently(id);
       setConfirmDeleteDeckId(null);
       if (editingMcqDeckId === id) setEditingMcqDeckId(null);
       setSelectedMcqDeckIds((prev) => prev.filter((x) => x !== id));
-      await fetchDecks();
+      await fetchDecks(usedMode);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not delete set.');
     }
@@ -1790,8 +1752,8 @@ export function LiveQuizView({
     }
     setErrorMsg(null);
     try {
-      await updateQuizDeckMeta(deck.id, { title: newTitle });
-      await fetchDecks();
+      const usedMode = await updateQuizDeckMeta(deck.id, { title: newTitle });
+      await fetchDecks(usedMode);
       setRenamingMcqDeckId(null);
       setInfoMsg(`Renamed "${deck.title}" to "${newTitle}".`);
     } catch (err) {
@@ -1806,8 +1768,9 @@ export function LiveQuizView({
     setErrorMsg(null);
     ensureMcqSubjectRegistered(targetSubject);
     try {
+      let latestMode = backendMode;
       for (const id of deckIds) {
-        await updateQuizDeckMeta(id, { subject: targetSubject });
+        latestMode = await updateQuizDeckMeta(id, { subject: targetSubject }, latestMode);
       }
       const idSet = new Set(deckIds);
       setDecks((prev) =>
@@ -1825,7 +1788,7 @@ export function LiveQuizView({
           }),
         }));
       }
-      await fetchDecks();
+      await fetchDecks(latestMode);
       setActiveMcqSubjectFilter(targetSubject);
       setMovingMcqDeckId(null);
       setMoveMcqSubjectDraft('');
@@ -1852,8 +1815,9 @@ export function LiveQuizView({
     setMovingMcqBusy(true);
     setErrorMsg(null);
     try {
+      let latestMode = backendMode;
       for (const d of groupDecks) {
-        await updateQuizDeckMeta(d.id, { subject: newSubject });
+        latestMode = await updateQuizDeckMeta(d.id, { subject: newSubject }, latestMode);
       }
       if (onUpdateWorkspace) {
         onUpdateWorkspace((prev) => ({
@@ -1866,7 +1830,7 @@ export function LiveQuizView({
           ),
         }));
       }
-      await fetchDecks();
+      await fetchDecks(latestMode);
       if (activeMcqSubjectFilter === oldSubject) {
         setActiveMcqSubjectFilter(newSubject);
       }
@@ -1972,12 +1936,12 @@ export function LiveQuizView({
     setErrorMsg(null);
     try {
       const oldId = editingMcqDeckId;
-      const created = await persistQuizDeck(title, {
+      const { deck: created, mode: savedMode } = await persistQuizDeck(title, {
         subject: targetSubject,
         cards: validCards,
       });
-      await deleteDeckSilently(oldId);
-      await fetchDecks();
+      const delMode = await deleteDeckSilently(oldId, savedMode);
+      await fetchDecks(delMode);
       setSelectedDeckId(created.id);
       setSelectedSections(created.sections.map((s) => s.name));
       setSelectedMcqDeckIds((prev) => prev.map((x) => (x === oldId ? created.id : x)));
@@ -2023,16 +1987,17 @@ export function LiveQuizView({
         setErrorMsg('Selected sets have no questions to merge.');
         return;
       }
-      const created = await persistQuizDeck(targetTitle, {
+      const { deck: created, mode: savedMode } = await persistQuizDeck(targetTitle, {
         subject: targetSubject,
         cards: combined,
       });
+      let latestMode = savedMode;
       if (mergeMcqDeleteOriginals) {
         for (const id of selectedMcqDeckIds) {
-          await deleteDeckSilently(id);
+          latestMode = await deleteDeckSilently(id, latestMode);
         }
       }
-      await fetchDecks();
+      await fetchDecks(latestMode);
       setSelectedDeckId(created.id);
       setSelectedSections(created.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
@@ -2050,8 +2015,9 @@ export function LiveQuizView({
     if (!selectedMcqDeckIds.length) return;
     setErrorMsg(null);
     try {
+      let latestMode = backendMode;
       for (const id of selectedMcqDeckIds) {
-        await deleteDeckSilently(id);
+        latestMode = await deleteDeckSilently(id, latestMode);
       }
       const count = selectedMcqDeckIds.length;
       setSelectedMcqDeckIds([]);
@@ -2059,7 +2025,7 @@ export function LiveQuizView({
       if (editingMcqDeckId && selectedMcqDeckIds.includes(editingMcqDeckId)) {
         setEditingMcqDeckId(null);
       }
-      await fetchDecks();
+      await fetchDecks(latestMode);
       setInfoMsg(`Deleted ${count} Multiple Choice set${count === 1 ? '' : 's'}.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not delete selected sets.');

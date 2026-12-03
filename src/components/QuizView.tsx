@@ -162,19 +162,23 @@ export function QuizView({
   }, [infoMsg]);
 
   // Load decks
-  const refreshDecks = useCallback(async () => {
-    setLoading(true);
-    try {
-      const { decks: loadedDecks, mode } = await fetchMcqDecksApi(backendMode);
-      setDecks(loadedDecks);
-      setBackendMode(mode);
-      setErrorMsg(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load MCQ sets.');
-    } finally {
-      setLoading(false);
-    }
-  }, [backendMode]);
+  const refreshDecks = useCallback(
+    async (modeOverride?: McqBackendMode) => {
+      const targetMode = modeOverride ?? backendMode;
+      setLoading(true);
+      try {
+        const { decks: loadedDecks, mode } = await fetchMcqDecksApi(targetMode);
+        setDecks(loadedDecks);
+        setBackendMode(mode);
+        setErrorMsg(null);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load MCQ sets.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [backendMode]
+  );
 
   useEffect(() => {
     void refreshDecks();
@@ -379,9 +383,11 @@ export function QuizView({
       (d) => ((d.subject || 'General').trim() || 'General') === oldName
     );
     try {
+      let latestMode = backendMode;
       for (const d of matchingDecks) {
-        await updateMcqDeckMetaApi(backendMode, d.id, { subject: newName });
+        latestMode = await updateMcqDeckMetaApi(latestMode, d.id, { subject: newName });
       }
+      if (latestMode !== backendMode) setBackendMode(latestMode);
       onUpdateWorkspace((prev) => ({
         ...prev,
         mcqSubjects: (prev.mcqSubjects || []).map((s) => (s === oldName ? newName : s)),
@@ -389,7 +395,7 @@ export function QuizView({
           f.subject === oldName ? { ...f, subject: newName } : f
         ),
       }));
-      await refreshDecks();
+      await refreshDecks(latestMode);
       if (activeSubjectFilter === oldName) setActiveSubjectFilter(newName);
       setRenamingSubject(null);
       setInfoMsg(`Renamed subject "${oldName}" to "${newName}".`);
@@ -497,7 +503,7 @@ export function QuizView({
         prev.map((d) => (d.id === deckId ? { ...d, subject: cleanSubject } : d))
       );
       setSelectedDeckIds((prev) => prev.filter((id) => id !== deckId));
-      await refreshDecks();
+      await refreshDecks(nextMode);
       setMovingDeckId(null);
       setQuickMoveFolderId('');
       setInfoMsg(`Moved set to ${cleanSubject}.`);
@@ -521,11 +527,13 @@ export function QuizView({
     }
     try {
       const movedIds = new Set(selectedDeckIds);
+      let latestMode = backendMode;
       if (resolvedSubject) {
         ensureSubjectRegistered(resolvedSubject);
         for (const id of selectedDeckIds) {
-          await updateMcqDeckMetaApi(backendMode, id, { subject: resolvedSubject });
+          latestMode = await updateMcqDeckMetaApi(latestMode, id, { subject: resolvedSubject });
         }
+        if (latestMode !== backendMode) setBackendMode(latestMode);
         setDecks((prev) =>
           prev.map((d) => (movedIds.has(d.id) ? { ...d, subject: resolvedSubject } : d))
         );
@@ -547,7 +555,7 @@ export function QuizView({
           return f;
         }),
       }));
-      await refreshDecks();
+      await refreshDecks(latestMode);
       setSelectedDeckIds([]);
       setBulkTargetSubject('');
       setBulkTargetFolderId('');
@@ -565,9 +573,11 @@ export function QuizView({
   const handleBulkDelete = async () => {
     if (!selectedDeckIds.length) return;
     try {
+      let latestMode = backendMode;
       for (const id of selectedDeckIds) {
-        await deleteMcqDeckApi(backendMode, id);
+        latestMode = await deleteMcqDeckApi(latestMode, id);
       }
+      if (latestMode !== backendMode) setBackendMode(latestMode);
       // Remove from any folders
       onUpdateWorkspace((prev) => ({
         ...prev,
@@ -576,7 +586,7 @@ export function QuizView({
           deckIds: (f.deckIds || []).filter((id) => !selectedDeckIds.includes(id)),
         })),
       }));
-      await refreshDecks();
+      await refreshDecks(latestMode);
       setSelectedDeckIds([]);
       setConfirmBulkDelete(false);
       setInfoMsg('Deleted selected sets.');
@@ -588,7 +598,8 @@ export function QuizView({
   // Action: Single Delete
   const handleDeleteDeck = async (id: string) => {
     try {
-      await deleteMcqDeckApi(backendMode, id);
+      const nextMode = await deleteMcqDeckApi(backendMode, id);
+      if (nextMode !== backendMode) setBackendMode(nextMode);
       onUpdateWorkspace((prev) => ({
         ...prev,
         mcqFolders: (prev.mcqFolders || []).map((f) => ({
@@ -598,7 +609,7 @@ export function QuizView({
       }));
       setConfirmDeleteDeckId(null);
       setSelectedDeckIds((prev) => prev.filter((x) => x !== id));
-      await refreshDecks();
+      await refreshDecks(nextMode);
       setInfoMsg('Deleted set.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to delete set.');
@@ -634,18 +645,21 @@ export function QuizView({
         return;
       }
       const targetSub = mergeSubject.trim() || 'General';
-      const { deck: newDeck } = await persistMcqDeckApi(backendMode, title, {
+      let latestMode = backendMode;
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(latestMode, title, {
         subject: targetSub,
         cards: allCards,
       });
+      latestMode = savedMode;
 
       if (mergeDeleteOriginals) {
         for (const id of selectedDeckIds) {
-          await deleteMcqDeckApi(backendMode, id);
+          latestMode = await deleteMcqDeckApi(latestMode, id);
         }
       }
+      if (latestMode !== backendMode) setBackendMode(latestMode);
 
-      await refreshDecks();
+      await refreshDecks(latestMode);
       setSelectedDeckIds([newDeck.id]);
       setShowMergeModal(false);
       setMergeTitle('');
@@ -711,7 +725,7 @@ export function QuizView({
     setErrorMsg(null);
     try {
       const sub = builderSubject.trim() || 'General';
-      const { deck: newDeck } = await persistMcqDeckApi(backendMode, title, {
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
         subject: sub,
         cards: cards.map((c) => ({
           question: c.question,
@@ -720,7 +734,8 @@ export function QuizView({
           options: c.options,
         })),
       });
-      await refreshDecks();
+      if (savedMode !== backendMode) setBackendMode(savedMode);
+      await refreshDecks(savedMode);
       setShowCreator(false);
       setBuilderTitle('');
       setBuilderCards([]);
@@ -750,12 +765,13 @@ export function QuizView({
     setErrorMsg(null);
     try {
       const sub = importSubject.trim() || 'General';
-      const { deck: newDeck } = await persistMcqDeckApi(backendMode, title, {
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
         subject: sub,
         rawText: csvText,
         cards: csvParsed.cards,
       });
-      await refreshDecks();
+      if (savedMode !== backendMode) setBackendMode(savedMode);
+      await refreshDecks(savedMode);
       setShowCreator(false);
       setImportTitle('');
       setCsvText('');
@@ -845,11 +861,12 @@ export function QuizView({
     try {
       const oldId = editingDeckId;
       const targetSub = editingDeckSubject.trim() || 'General';
-      const { deck: newDeck } = await persistMcqDeckApi(backendMode, title, {
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
         subject: targetSub,
         cards: validCards,
       });
-      await deleteMcqDeckApi(backendMode, oldId);
+      const delMode = await deleteMcqDeckApi(savedMode, oldId);
+      if (delMode !== backendMode) setBackendMode(delMode);
 
       // Preserve folder assignment if applicable
       onUpdateWorkspace((prev) => ({
@@ -860,7 +877,7 @@ export function QuizView({
         })),
       }));
 
-      await refreshDecks();
+      await refreshDecks(delMode);
       setEditingDeckId(null);
       setInfoMsg(`Saved updates to "${newDeck.title}" (${newDeck.cardCount} questions).`);
     } catch (err) {

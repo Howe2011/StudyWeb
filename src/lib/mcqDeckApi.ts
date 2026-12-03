@@ -18,15 +18,28 @@ export async function fetchMcqDecksApi(
     return { decks: cloudList, mode: 'cloud' };
   }
   try {
-    const res = await fetch('/api/quiz/decks');
+    const [res, cloudList] = await Promise.all([
+      fetch('/api/quiz/decks'),
+      loadCloudDecks().catch(() => [] as QuizDeckSummary[]),
+    ]);
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      const cloudList = await loadCloudDecks();
       return { decks: cloudList, mode: 'cloud' };
     }
     const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
     if (!res.ok) throw new Error(data.error || 'Could not load decks.');
-    return { decks: Array.isArray(data.decks) ? data.decks : [], mode: 'server' };
+    const serverDecks = Array.isArray(data.decks) ? data.decks : [];
+    const byId = new Map<string, QuizDeckSummary>();
+    for (const d of cloudList) {
+      if (d && d.id) byId.set(d.id, d);
+    }
+    for (const d of serverDecks) {
+      if (d && d.id) byId.set(d.id, d);
+    }
+    const merged = Array.from(byId.values()).sort((a, b) =>
+      a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
+    );
+    return { decks: merged, mode: 'server' };
   } catch {
     const cloudList = await loadCloudDecks();
     return { decks: cloudList, mode: 'cloud' };
@@ -45,16 +58,20 @@ export async function persistMcqDeckApi(
 ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> {
   const cleanSubject = String(payload.subject || '').trim() || 'General';
   if (mode === 'server') {
-    const res = await fetch('/api/quiz/decks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
-      if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save set.');
-      return { deck: data.deck, mode: 'server' };
+    try {
+      const res = await fetch('/api/quiz/decks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
+        if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save set.');
+        return { deck: data.deck, mode: 'server' };
+      }
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
     }
   }
   const rawSource = payload.rawText ?? payload.csvText;
@@ -77,18 +94,21 @@ export async function updateMcqDeckMetaApi(
       });
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('application/json')) {
-        if (res.ok) return 'server';
+        if (res.ok) {
+          await updateCloudDeckMeta(deckId, updates).catch(() => null);
+          return 'server';
+        }
         if (res.status === 404) {
-          const cloudUpdated = await updateCloudDeckMeta(deckId, updates);
-          if (cloudUpdated) return 'cloud';
+          await updateCloudDeckMeta(deckId, updates);
+          return 'server';
         }
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'Failed to update set.');
       }
     } catch (err) {
       if (err instanceof TypeError) {
-        const cloudUpdated = await updateCloudDeckMeta(deckId, updates);
-        if (cloudUpdated) return 'cloud';
+        await updateCloudDeckMeta(deckId, updates);
+        return 'cloud';
       }
       throw err;
     }
@@ -125,15 +145,18 @@ export async function deleteMcqDeckApi(
   deckId: string
 ): Promise<McqBackendMode> {
   if (mode === 'server') {
-    const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, { method: 'DELETE' });
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      if (res.ok) return 'server';
-      if (res.status === 404) {
-        await deleteCloudDeck(deckId);
-        return 'cloud';
+    try {
+      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, { method: 'DELETE' });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (res.ok || res.status === 404) {
+          await deleteCloudDeck(deckId);
+          return 'server';
+        }
+        throw new Error('Delete failed.');
       }
-      throw new Error('Delete failed.');
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
     }
   }
   await deleteCloudDeck(deckId);

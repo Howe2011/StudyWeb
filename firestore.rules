@@ -177,10 +177,11 @@ service cloud.firestore {
 
     function isValidQuizDeckDoc(data) {
       return data.keys().hasAll(['id', 'ownerId', 'title', 'cardCount', 'sectionsJson', 'cardsJson', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'title', 'cardCount', 'sectionsJson', 'cardsJson', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'subject', 'cardCount', 'sectionsJson', 'cardsJson', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.ownerId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && (!('subject' in data) || (data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100))
         && data.cardCount is number && data.cardCount >= 0 && data.cardCount <= 5000
         && data.sectionsJson is string && data.sectionsJson.size() >= 2 && data.sectionsJson.size() <= 50000
         && data.cardsJson is string && data.cardsJson.size() >= 2 && data.cardsJson.size() <= 650000
@@ -465,7 +466,10 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'subject', 'cardCount', 'sectionsJson', 'cardsJson', 'updatedAt'
+        ]);
 
       allow delete: if isValidId(deckId) && isSignedIn() && existing().ownerId == request.auth.uid;
     }
