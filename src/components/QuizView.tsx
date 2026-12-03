@@ -74,10 +74,14 @@ export function QuizView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
-  // Subject filtering & search
-  const [activeSubjectFilter, setActiveSubjectFilter] = useState<string>('ALL');
+  // Subject filtering & search (dedicated page per subject — no 'ALL' dump)
+  const [activeSubjectFilter, setActiveSubjectFilter] = useState<string>(
+    () =>
+      workspace.subjects[0]?.name?.trim() ||
+      workspace.mcqSubjects?.[0]?.trim() ||
+      'General'
+  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [collapsedSubjects, setCollapsedSubjects] = useState<Set<string>>(new Set());
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
 
   // Subject creation & renaming
@@ -148,6 +152,7 @@ export function QuizView({
   const [confirmDeleteDeckId, setConfirmDeleteDeckId] = useState<string | null>(null);
   const [movingDeckId, setMovingDeckId] = useState<string | null>(null);
   const [quickMoveSubject, setQuickMoveSubject] = useState('');
+  const [quickMoveFolderId, setQuickMoveFolderId] = useState('');
 
   // Auto-dismiss info message
   useEffect(() => {
@@ -228,14 +233,23 @@ export function QuizView({
     return { cards: res.cards, sections };
   }, [csvText]);
 
-  // Filtered decks by subject and search
-  const filteredDecks = useMemo(() => {
-    let list = decks;
-    if (activeSubjectFilter !== 'ALL') {
-      list = list.filter(
-        (d) => ((d.subject || 'General').trim() || 'General') === activeSubjectFilter
-      );
+  // Resolve valid dedicated subject (never 'ALL')
+  const effectiveSubjectFilter = useMemo(() => {
+    if (allSubjects.includes(activeSubjectFilter)) return activeSubjectFilter;
+    return allSubjects.find((s) => s !== 'General') || allSubjects[0] || 'General';
+  }, [allSubjects, activeSubjectFilter]);
+
+  useEffect(() => {
+    if (activeSubjectFilter !== effectiveSubjectFilter) {
+      setActiveSubjectFilter(effectiveSubjectFilter);
     }
+  }, [activeSubjectFilter, effectiveSubjectFilter]);
+
+  // Filtered decks by active subject and search
+  const filteredDecks = useMemo(() => {
+    let list = decks.filter(
+      (d) => ((d.subject || 'General').trim() || 'General') === effectiveSubjectFilter
+    );
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       list = list.filter(
@@ -246,63 +260,47 @@ export function QuizView({
       );
     }
     return list;
-  }, [decks, activeSubjectFilter, searchQuery]);
+  }, [decks, effectiveSubjectFilter, searchQuery]);
 
-  // Subject groups with their folders and unfoldered decks
+  // Dedicated group for the active subject with its folders and unfoldered decks
   const subjectGroups = useMemo(() => {
-    const displaySubjects = activeSubjectFilter === 'ALL' ? allSubjects : [activeSubjectFilter];
-    return displaySubjects.map((subject) => {
-      const subjectDecks = filteredDecks.filter(
-        (d) => ((d.subject || 'General').trim() || 'General') === subject
-      );
-      const subjectFolders = (workspace.mcqFolders || []).filter(
-        (f) => ((f.subject || 'General').trim() || 'General') === subject
-      );
+    const subject = effectiveSubjectFilter;
+    const subjectDecks = filteredDecks;
+    const subjectFolders = (workspace.mcqFolders || []).filter(
+      (f) => ((f.subject || 'General').trim() || 'General') === subject
+    );
 
-      // Folders with matched decks
-      const folderGroups = subjectFolders.map((folder) => {
-        const folderDecks = subjectDecks.filter((d) => (folder.deckIds || []).includes(d.id));
-        const totalCards = folderDecks.reduce((sum, d) => sum + d.cardCount, 0);
-        return {
-          folder,
-          decks: folderDecks,
-          totalCards,
-        };
-      });
-
-      // Decks not in any folder in this subject
-      const folderedDeckIdSet = new Set(
-        subjectFolders.flatMap((f) => f.deckIds || [])
-      );
-      const unfolderedDecks = subjectDecks.filter((d) => !folderedDeckIdSet.has(d.id));
-      const totalSubjectCards = subjectDecks.reduce((sum, d) => sum + d.cardCount, 0);
-
+    const folderGroups = subjectFolders.map((folder) => {
+      const folderDecks = subjectDecks.filter((d) => (folder.deckIds || []).includes(d.id));
+      const totalCards = folderDecks.reduce((sum, d) => sum + d.cardCount, 0);
       return {
+        folder,
+        decks: folderDecks,
+        totalCards,
+      };
+    });
+
+    const folderedDeckIdSet = new Set(subjectFolders.flatMap((f) => f.deckIds || []));
+    const unfolderedDecks = subjectDecks.filter((d) => !folderedDeckIdSet.has(d.id));
+    const totalSubjectCards = subjectDecks.reduce((sum, d) => sum + d.cardCount, 0);
+
+    return [
+      {
         subject,
         folderGroups,
         unfolderedDecks,
         totalDecks: subjectDecks.length,
         totalCards: totalSubjectCards,
         isEmpty: subjectDecks.length === 0 && subjectFolders.length === 0,
-      };
-    });
-  }, [allSubjects, activeSubjectFilter, filteredDecks, workspace.mcqFolders]);
+      },
+    ];
+  }, [effectiveSubjectFilter, filteredDecks, workspace.mcqFolders]);
 
   // Total selected card count
   const selectedCardsCount = useMemo(() => {
     const set = new Set(selectedDeckIds);
     return decks.filter((d) => set.has(d.id)).reduce((sum, d) => sum + d.cardCount, 0);
   }, [selectedDeckIds, decks]);
-
-  // Helper: Toggle subject collapse
-  const toggleSubjectCollapse = (subj: string) => {
-    setCollapsedSubjects((prev) => {
-      const next = new Set(prev);
-      if (next.has(subj)) next.delete(subj);
-      else next.add(subj);
-      return next;
-    });
-  };
 
   // Helper: Toggle folder collapse
   const toggleFolderCollapse = (folderId: string) => {
@@ -406,7 +404,10 @@ export function QuizView({
       ...prev,
       mcqSubjects: (prev.mcqSubjects || []).filter((s) => s !== subjectName),
     }));
-    if (activeSubjectFilter === subjectName) setActiveSubjectFilter('ALL');
+    if (effectiveSubjectFilter === subjectName) {
+      const nextSubj = allSubjects.find((s) => s !== subjectName) || 'General';
+      setActiveSubjectFilter(nextSubj);
+    }
     setInfoMsg(`Removed empty subject "${subjectName}".`);
   };
 
@@ -475,21 +476,30 @@ export function QuizView({
   const handleMoveDeck = async (deckId: string, newSubject: string, newFolderId?: string) => {
     const cleanSubject = newSubject.trim() || 'General';
     try {
-      await updateMcqDeckMetaApi(backendMode, deckId, { subject: cleanSubject });
-      if (newFolderId !== undefined) {
-        onUpdateWorkspace((prev) => ({
-          ...prev,
-          mcqFolders: (prev.mcqFolders || []).map((f) => {
-            if (f.id === newFolderId) {
-              const ids = f.deckIds || [];
-              return ids.includes(deckId) ? f : { ...f, deckIds: [...ids, deckId] };
-            }
+      const nextMode = await updateMcqDeckMetaApi(backendMode, deckId, { subject: cleanSubject });
+      if (nextMode !== backendMode) setBackendMode(nextMode);
+      ensureSubjectRegistered(cleanSubject);
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          const folderSubj = (f.subject || 'General').trim() || 'General';
+          if (newFolderId && f.id === newFolderId && folderSubj === cleanSubject) {
+            const ids = f.deckIds || [];
+            return ids.includes(deckId) ? f : { ...f, deckIds: [...ids, deckId] };
+          }
+          if (newFolderId !== undefined || folderSubj !== cleanSubject) {
             return { ...f, deckIds: (f.deckIds || []).filter((id) => id !== deckId) };
-          }),
-        }));
-      }
+          }
+          return f;
+        }),
+      }));
+      setDecks((prev) =>
+        prev.map((d) => (d.id === deckId ? { ...d, subject: cleanSubject } : d))
+      );
+      setSelectedDeckIds((prev) => prev.filter((id) => id !== deckId));
       await refreshDecks();
       setMovingDeckId(null);
+      setQuickMoveFolderId('');
       setInfoMsg(`Moved set to ${cleanSubject}.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not move set.');
@@ -500,42 +510,52 @@ export function QuizView({
   const handleBulkMove = async () => {
     if (!selectedDeckIds.length) return;
     const cleanSubject = bulkTargetSubject.trim();
-    if (!cleanSubject && !bulkTargetFolderId) {
+    const targetFolder = bulkTargetFolderId
+      ? (workspace.mcqFolders || []).find((f) => f.id === bulkTargetFolderId)
+      : undefined;
+    const resolvedSubject =
+      cleanSubject || (targetFolder ? (targetFolder.subject || 'General').trim() || 'General' : '');
+    if (!resolvedSubject && !bulkTargetFolderId) {
       setErrorMsg('Choose a destination Subject or Folder.');
       return;
     }
     try {
-      if (cleanSubject) {
+      const movedIds = new Set(selectedDeckIds);
+      if (resolvedSubject) {
+        ensureSubjectRegistered(resolvedSubject);
         for (const id of selectedDeckIds) {
-          await updateMcqDeckMetaApi(backendMode, id, { subject: cleanSubject });
+          await updateMcqDeckMetaApi(backendMode, id, { subject: resolvedSubject });
         }
+        setDecks((prev) =>
+          prev.map((d) => (movedIds.has(d.id) ? { ...d, subject: resolvedSubject } : d))
+        );
       }
-      if (bulkTargetFolderId) {
-        const targetFolder = (workspace.mcqFolders || []).find((f) => f.id === bulkTargetFolderId);
-        if (targetFolder && !cleanSubject) {
-          for (const id of selectedDeckIds) {
-            await updateMcqDeckMetaApi(backendMode, id, { subject: targetFolder.subject });
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          const folderSubj = (f.subject || 'General').trim() || 'General';
+          if (bulkTargetFolderId && f.id === bulkTargetFolderId) {
+            const combined = Array.from(new Set([...(f.deckIds || []), ...selectedDeckIds]));
+            return { ...f, deckIds: combined };
           }
-        }
-        onUpdateWorkspace((prev) => ({
-          ...prev,
-          mcqFolders: (prev.mcqFolders || []).map((f) => {
-            if (f.id === bulkTargetFolderId) {
-              const combined = Array.from(new Set([...(f.deckIds || []), ...selectedDeckIds]));
-              return { ...f, deckIds: combined };
-            }
+          if (bulkTargetFolderId || (resolvedSubject && folderSubj !== resolvedSubject)) {
             return {
               ...f,
-              deckIds: (f.deckIds || []).filter((id) => !selectedDeckIds.includes(id)),
+              deckIds: (f.deckIds || []).filter((id) => !movedIds.has(id)),
             };
-          }),
-        }));
-      }
+          }
+          return f;
+        }),
+      }));
       await refreshDecks();
       setSelectedDeckIds([]);
       setBulkTargetSubject('');
       setBulkTargetFolderId('');
-      setInfoMsg(`Updated ${selectedDeckIds.length} sets.`);
+      setInfoMsg(
+        resolvedSubject
+          ? `Moved ${movedIds.size} set${movedIds.size === 1 ? '' : 's'} to ${resolvedSubject}.`
+          : `Updated ${movedIds.size} sets.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Bulk move failed.');
     }
@@ -882,8 +902,13 @@ export function QuizView({
             type="button"
             onClick={() => {
               setFolderFormName('');
-              setFolderFormSubject(activeSubjectFilter !== 'ALL' ? activeSubjectFilter : 'General');
-              setFolderFormDeckIds(selectedDeckIds);
+              setFolderFormSubject(effectiveSubjectFilter);
+              setFolderFormDeckIds(
+                selectedDeckIds.filter((id) => {
+                  const d = decks.find((x) => x.id === id);
+                  return ((d?.subject || 'General').trim() || 'General') === effectiveSubjectFilter;
+                })
+              );
               setEditingFolderId(null);
               setShowFolderModal(true);
             }}
@@ -905,7 +930,11 @@ export function QuizView({
           </button>
           <button
             type="button"
-            onClick={() => setShowCreator((v) => !v)}
+            onClick={() => {
+              setBuilderSubject(effectiveSubjectFilter);
+              setImportSubject(effectiveSubjectFilter);
+              setShowCreator((v) => !v);
+            }}
             className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
@@ -1266,19 +1295,6 @@ D) Vacuole`}
             </div>
 
             <nav className="space-y-0.5" aria-label="MCQ Subject directory">
-              <button
-                type="button"
-                onClick={() => setActiveSubjectFilter('ALL')}
-                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold transition-colors ${
-                  activeSubjectFilter === 'ALL'
-                    ? 'bg-[var(--ink)] text-[var(--bg)]'
-                    : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-                }`}
-              >
-                <span className="truncate">All Subjects</span>
-                <span className="font-mono-num text-[11px] opacity-80">{decks.length}</span>
-              </button>
-
               {allSubjects.map((subjName) => {
                 const count = decks.filter(
                   (d) => ((d.subject || 'General').trim() || 'General') === subjName
@@ -1286,7 +1302,7 @@ D) Vacuole`}
                 const folderCount = (workspace.mcqFolders || []).filter(
                   (f) => ((f.subject || 'General').trim() || 'General') === subjName
                 ).length;
-                const isActive = activeSubjectFilter === subjName;
+                const isActive = effectiveSubjectFilter === subjName;
                 const isRenaming = renamingSubject === subjName;
                 const isEmpty = count === 0 && folderCount === 0;
 
@@ -1395,13 +1411,13 @@ D) Vacuole`}
             </nav>
           </aside>
 
-          {/* Right Workspace Panel */}
+          {/* Dedicated Page for Selected Subject */}
           <div className="min-w-0 space-y-5">
-            {/* Workspace Toolbar */}
+            {/* Subject Header Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
               <div className="flex flex-wrap items-baseline gap-2.5">
                 <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  {activeSubjectFilter === 'ALL' ? 'All Subjects' : activeSubjectFilter}
+                  {effectiveSubjectFilter}
                 </h2>
                 <span className="font-mono-num text-xs text-[var(--mute)]">
                   {filteredDecks.length} set{filteredDecks.length === 1 ? '' : 's'} ·{' '}
@@ -1410,9 +1426,9 @@ D) Vacuole`}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activeSubjectFilter !== 'ALL' && (() => {
+                {(() => {
                   const subIds = decks
-                    .filter((d) => ((d.subject || 'General').trim() || 'General') === activeSubjectFilter)
+                    .filter((d) => ((d.subject || 'General').trim() || 'General') === effectiveSubjectFilter)
                     .map((d) => d.id);
                   if (!subIds.length) return null;
                   const allSubSelected = subIds.every((id) => selectedDeckIds.includes(id));
@@ -1420,14 +1436,14 @@ D) Vacuole`}
                     <>
                       <button
                         type="button"
-                        onClick={() => handleToggleSelectSubject(activeSubjectFilter)}
+                        onClick={() => handleToggleSelectSubject(effectiveSubjectFilter)}
                         className="cursor-pointer px-1.5 text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
                       >
                         {allSubSelected ? 'Deselect All' : 'Select All'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleLaunchDecks(subIds, 'classic', activeSubjectFilter)}
+                        onClick={() => handleLaunchDecks(subIds, 'classic', effectiveSubjectFilter)}
                         className="sd-btn px-2.5 py-1.5 text-xs text-[var(--e3)] whitespace-nowrap shrink-0"
                       >
                         <Play className="h-3 w-3" aria-hidden="true" />
@@ -1435,7 +1451,7 @@ D) Vacuole`}
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleLaunchDecks(subIds, 'monster-brawl', activeSubjectFilter)}
+                        onClick={() => handleLaunchDecks(subIds, 'monster-brawl', effectiveSubjectFilter)}
                         className="sd-btn px-2.5 py-1.5 text-xs text-[var(--bad)] whitespace-nowrap shrink-0"
                       >
                         <Swords className="h-3 w-3" aria-hidden="true" />
@@ -1454,7 +1470,7 @@ D) Vacuole`}
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search sets or topics…"
+                    placeholder={`Search sets in ${effectiveSubjectFilter}…`}
                     className="sd-input w-full py-1.5 pl-8 pr-7 text-xs"
                   />
                   {searchQuery && (
@@ -1631,106 +1647,9 @@ D) Vacuole`}
             ) : (
               <div className="space-y-6">
                 {subjectGroups.map((group) => {
-                  const isCollapsed = collapsedSubjects.has(group.subject);
-                  const subjectDeckIds = decks
-                    .filter((d) => ((d.subject || 'General').trim() || 'General') === group.subject)
-                    .map((d) => d.id);
-                  const allSubjectSelected =
-                    subjectDeckIds.length > 0 &&
-                    subjectDeckIds.every((id) => selectedDeckIds.includes(id));
-
-                  const showSubjectHeader = activeSubjectFilter === 'ALL';
-
                   return (
                     <section key={group.subject} className="space-y-4">
-                      {showSubjectHeader && (
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-2.5">
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => toggleSubjectCollapse(group.subject)}
-                              className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
-                              title={isCollapsed ? 'Expand subject' : 'Collapse subject'}
-                            >
-                              {isCollapsed ? (
-                                <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                              ) : (
-                                <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                              )}
-                            </button>
-                            <h3 className="font-display text-base font-bold text-[var(--ink)]">
-                              {group.subject}
-                            </h3>
-                            <span className="font-mono-num text-xs text-[var(--mute)]">
-                              {group.totalDecks} set{group.totalDecks === 1 ? '' : 's'} ·{' '}
-                              {group.totalCards} Qs
-                            </span>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            {group.totalDecks > 0 && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleSelectSubject(group.subject)}
-                                  className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
-                                >
-                                  {allSubjectSelected ? 'Deselect All' : 'Select All'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleLaunchDecks(subjectDeckIds, 'classic', group.subject)
-                                  }
-                                  className="sd-btn px-2.5 py-1 text-xs text-[var(--e3)] whitespace-nowrap shrink-0"
-                                >
-                                  <Play className="h-3 w-3" aria-hidden="true" />
-                                  <span>Play</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleLaunchDecks(subjectDeckIds, 'monster-brawl', group.subject)
-                                  }
-                                  className="sd-btn px-2.5 py-1 text-xs text-[var(--bad)] whitespace-nowrap shrink-0"
-                                >
-                                  <Swords className="h-3 w-3" aria-hidden="true" />
-                                  <span>Brawl</span>
-                                </button>
-                              </>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFolderFormName('');
-                                setFolderFormSubject(group.subject);
-                                setFolderFormDeckIds([]);
-                                setEditingFolderId(null);
-                                setShowFolderModal(true);
-                              }}
-                              className="sd-btn px-2 py-1 text-xs whitespace-nowrap shrink-0"
-                            >
-                              <FolderPlus className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                              <span>+ Folder</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setBuilderSubject(group.subject);
-                                setImportSubject(group.subject);
-                                setShowCreator(true);
-                              }}
-                              className="sd-btn px-2 py-1 text-xs whitespace-nowrap shrink-0"
-                            >
-                              <Plus className="h-3 w-3" aria-hidden="true" />
-                              <span>+ Set</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {(!showSubjectHeader || !isCollapsed) && (
-                        <div className="space-y-5">
+                      <div className="space-y-5">
                           {/* Flat Hairline Folder Sections (single card elevation overall) */}
                           {group.folderGroups.map(({ folder, decks: folderDecks, totalCards }) => {
                             const isFolderCollapsed = collapsedFolders.has(folder.id);
@@ -1879,8 +1798,12 @@ D) Vacuole`}
                                           }
                                           onDelete={() => void handleDeleteDeck(deck.id)}
                                           onOpenMove={() => {
+                                            const existingFolder = (workspace.mcqFolders || []).find((f) =>
+                                              (f.deckIds || []).includes(deck.id)
+                                            );
                                             setMovingDeckId(deck.id);
                                             setQuickMoveSubject(deck.subject || 'General');
+                                            setQuickMoveFolderId(existingFolder?.id || '');
                                           }}
                                         />
                                       ))}
@@ -1924,8 +1847,12 @@ D) Vacuole`}
                                     }
                                     onDelete={() => void handleDeleteDeck(deck.id)}
                                     onOpenMove={() => {
+                                      const existingFolder = (workspace.mcqFolders || []).find((f) =>
+                                        (f.deckIds || []).includes(deck.id)
+                                      );
                                       setMovingDeckId(deck.id);
                                       setQuickMoveSubject(deck.subject || 'General');
+                                      setQuickMoveFolderId(existingFolder?.id || '');
                                     }}
                                   />
                                 ))}
@@ -1949,8 +1876,7 @@ D) Vacuole`}
                               </button>
                             </div>
                           )}
-                        </div>
-                      )}
+                      </div>
                     </section>
                   );
                 })}
@@ -2115,78 +2041,93 @@ D) Vacuole`}
       )}
 
       {/* Quick Move Deck Modal */}
-      {movingDeckId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="sd-card w-full max-w-sm space-y-4 p-5">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-bold text-[var(--ink)]">
-                Move Set
-              </h3>
-              <button
-                type="button"
-                onClick={() => setMovingDeckId(null)}
-                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div className="text-xs font-semibold text-[var(--mute)]">
-                <span>Target Subject</span>
-                <div className="mt-1">
-                  <SubjectSelectField
-                    value={quickMoveSubject || 'General'}
-                    onChange={setQuickMoveSubject}
-                    subjects={allSubjects}
-                    onCreateSubject={ensureSubjectRegistered}
-                  />
-                </div>
-              </div>
-
-              {(workspace.mcqFolders || []).length > 0 && (
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Assign to Folder (Optional)
-                  <select
-                    id="quick-move-folder-select"
-                    className="sd-input mt-1 text-xs"
-                    defaultValue=""
-                  >
-                    <option value="">(No folder / unfoldered)</option>
-                    {(workspace.mcqFolders || []).map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name} ({f.subject})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setMovingDeckId(null)}
-                  className="sd-btn px-3 py-1.5 text-xs"
-                >
-                  Cancel
-                </button>
+      {movingDeckId && (() => {
+        const targetSubjClean = quickMoveSubject.trim() || 'General';
+        const matchingFolders = (workspace.mcqFolders || []).filter(
+          (f) => ((f.subject || 'General').trim() || 'General') === targetSubjClean
+        );
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+            <div className="sd-card w-full max-w-sm space-y-4 p-5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-display text-sm font-bold text-[var(--ink)]">
+                  Move Set
+                </h3>
                 <button
                   type="button"
                   onClick={() => {
-                    const sel = document.getElementById(
-                      'quick-move-folder-select'
-                    ) as HTMLSelectElement | null;
-                    const folderId = sel ? sel.value : undefined;
-                    void handleMoveDeck(movingDeckId, quickMoveSubject, folderId);
+                    setMovingDeckId(null);
+                    setQuickMoveFolderId('');
                   }}
-                  className="sd-btn-pri px-4 py-1.5 text-xs"
+                  className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
                 >
-                  Save Location
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
+              </div>
+              <div className="space-y-3">
+                <div className="text-xs font-semibold text-[var(--mute)]">
+                  <span>Target Subject</span>
+                  <div className="mt-1">
+                    <SubjectSelectField
+                      value={quickMoveSubject || 'General'}
+                      onChange={(nextSubj) => {
+                        setQuickMoveSubject(nextSubj);
+                        const nextClean = nextSubj.trim() || 'General';
+                        setQuickMoveFolderId((prevId) => {
+                          if (!prevId) return '';
+                          const folder = (workspace.mcqFolders || []).find((f) => f.id === prevId);
+                          const fSubj = ((folder?.subject || 'General').trim() || 'General');
+                          return fSubj === nextClean ? prevId : '';
+                        });
+                      }}
+                      subjects={allSubjects}
+                      onCreateSubject={ensureSubjectRegistered}
+                    />
+                  </div>
+                </div>
+
+                {matchingFolders.length > 0 && (
+                  <label className="block text-xs font-semibold text-[var(--mute)]">
+                    Assign to Folder (Optional)
+                    <select
+                      value={quickMoveFolderId}
+                      onChange={(e) => setQuickMoveFolderId(e.target.value)}
+                      className="sd-input mt-1 text-xs"
+                    >
+                      <option value="">(No folder / unfoldered)</option>
+                      {matchingFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMovingDeckId(null);
+                      setQuickMoveFolderId('');
+                    }}
+                    className="sd-btn px-3 py-1.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleMoveDeck(movingDeckId, targetSubjClean, quickMoveFolderId)}
+                    className="sd-btn-pri px-4 py-1.5 text-xs"
+                  >
+                    Save Location
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Merge Modal */}
       {showMergeModal && (
@@ -2473,6 +2414,7 @@ function SubjectSelectField({
 }: SubjectSelectFieldProps) {
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState('');
+  const prevValueRef = useRef(value);
 
   const optionsList = useMemo(() => {
     const cleanVal = value.trim();
@@ -2489,7 +2431,14 @@ function SubjectSelectField({
           type="text"
           autoFocus
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            const clean = raw.trim();
+            if (clean) {
+              onChange(clean);
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
@@ -2501,6 +2450,7 @@ function SubjectSelectField({
               setDraft('');
               setCreating(false);
             } else if (e.key === 'Escape') {
+              onChange(prevValueRef.current);
               setDraft('');
               setCreating(false);
             }
@@ -2527,6 +2477,7 @@ function SubjectSelectField({
         <button
           type="button"
           onClick={() => {
+            onChange(prevValueRef.current);
             setDraft('');
             setCreating(false);
           }}
@@ -2544,6 +2495,7 @@ function SubjectSelectField({
       value={value}
       onChange={(e) => {
         if (e.target.value === '__NEW__') {
+          prevValueRef.current = value;
           setDraft('');
           setCreating(true);
         } else {

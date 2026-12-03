@@ -5,6 +5,7 @@ import { fastLocalQuizCheck, smartSemanticFallbackCheck } from '../src/lib/quizG
 import { normalizeBrawlDifficulty } from '../src/lib/brawlDifficulty.ts';
 import {
   buildMcqChoices,
+  cryptoShuffle,
   isMcqSelectionCorrect,
   type BrawlPlayMode,
   type QuizGameMode,
@@ -614,13 +615,8 @@ function createDefaultBrawlStats(): RoomBrawlStats {
 function rebuildQuestionChoices(room: QuizRoom): void {
   room.questionChoices.clear();
   if (room.questionFormat !== 'mcq') return;
-  const matchSalt = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   room.questions.forEach((card, idx) => {
-    const choices = buildMcqChoices(
-      room.questions,
-      idx,
-      `${room.code}:${room.deckId}:${card.id}:${matchSalt}`
-    );
+    const choices = buildMcqChoices(room.questions, idx);
     room.questionChoices.set(card.id, choices);
   });
 }
@@ -645,12 +641,7 @@ function makePlayerId(): string {
 }
 
 function shuffleCards<T>(arr: T[]): T[] {
-  const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
+  return cryptoShuffle(arr);
 }
 
 function calculatePoints(elapsedMs: number, timerSeconds: number, newStreak: number): {
@@ -1264,6 +1255,8 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           return;
         }
         if (room.status !== 'lobby') return;
+        room.questions = shuffleCards(room.questions);
+        rebuildQuestionChoices(room);
         if (room.gameMode === 'monster-brawl') {
           clearRoomTimers(room);
           room.pendingGrades.clear();

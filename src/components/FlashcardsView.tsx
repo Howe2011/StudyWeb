@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -18,6 +19,7 @@ import {
   GitMerge,
   Layers,
   MoreHorizontal,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -35,6 +37,7 @@ import {
 import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
+import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -44,6 +47,8 @@ import {
   WorkspaceTab,
 } from '../types';
 import { renderRichInline } from '../lib/inlineRichText';
+
+const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
 
 interface FlashcardsViewProps {
   workspace: WorkspaceData;
@@ -170,12 +175,7 @@ function buildClozeParts(answer: string): ClozePart[] | null {
 }
 
 function shuffleIds(ids: string[]): string[] {
-  const copy = [...ids];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
+  return cryptoShuffle(ids);
 }
 
 function nextIntervalLabel(box: number, rating: 1 | 2 | 3 | 4, mode: StudyAlgo): string {
@@ -290,10 +290,15 @@ export function FlashcardsView({
   const [folderSelectedTopicsDraft, setFolderSelectedTopicsDraft] = useState<Set<string>>(new Set());
   const [manageFolderFilter, setManageFolderFilter] = useState<string>('ALL');
   const [expandedSetupFolders, setExpandedSetupFolders] = useState<Set<string>>(() => new Set());
-  const [collapsedSetupSubjects, setCollapsedSetupSubjects] = useState<Set<string>>(() => new Set());
   const [collapsedManageFolders, setCollapsedManageFolders] = useState<Set<string>>(() => new Set());
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renameFolderDraft, setRenameFolderDraft] = useState<string>('');
+
+  // Flashcards Subject directory create / rename state
+  const [showNewSubjectModal, setShowNewSubjectModal] = useState(false);
+  const [newSubjectNameDraft, setNewSubjectNameDraft] = useState('');
+  const [renamingSubjectId, setRenamingSubjectId] = useState<string | null>(null);
+  const [renameSubjectDraft, setRenameSubjectDraft] = useState('');
 
   // Minimal Edit Rollout + Merge Decks + Copy From Deck + Right-click Drag Select
   const [manageEditOpen, setManageEditOpen] = useState<boolean>(false);
@@ -441,30 +446,117 @@ export function FlashcardsView({
     [workspace.topics]
   );
 
+  const sortedSubjects = useMemo(
+    () => [...workspace.subjects].sort((a, b) => a.name.localeCompare(b.name)),
+    [workspace.subjects]
+  );
+
+  // Resolve a single dedicated subject (never 'ALL' so only one subject is visible at once)
+  const effectiveSubjectId = useMemo(() => {
+    if (selectedSubjectId && selectedSubjectId !== 'ALL' && subjById.has(selectedSubjectId)) {
+      return selectedSubjectId;
+    }
+    const withCards = sortedSubjects.find((s) =>
+      workspace.flashcards.some((c) => c.subjectId === s.id)
+    );
+    return withCards?.id || sortedSubjects[0]?.id || '';
+  }, [selectedSubjectId, subjById, sortedSubjects, workspace.flashcards]);
+
+  const activeSubjectObj = effectiveSubjectId ? subjById.get(effectiveSubjectId) : undefined;
+
+  useEffect(() => {
+    if (effectiveSubjectId && selectedSubjectId !== effectiveSubjectId) {
+      onSelectSubjectId(effectiveSubjectId);
+    }
+  }, [effectiveSubjectId, selectedSubjectId, onSelectSubjectId]);
+
+  const handleCreateFlashcardSubject = (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    const clean = newSubjectNameDraft.trim();
+    if (!clean) return;
+    const existing = workspace.subjects.find((s) => s.name.toLowerCase() === clean.toLowerCase());
+    if (existing) {
+      onSelectSubjectId(existing.id);
+      setNewSubjectNameDraft('');
+      setShowNewSubjectModal(false);
+      return;
+    }
+    const newId = makeId('subj');
+    const color = SUBJECT_PALETTE[workspace.subjects.length % SUBJECT_PALETTE.length];
+    const nowIso = new Date().toISOString();
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      subjects: [
+        ...prev.subjects,
+        {
+          id: newId,
+          name: clean,
+          examBoard: 'Revision',
+          color,
+          examDate: '',
+          weight: 2,
+          createdAt: nowIso,
+        },
+      ],
+      updatedAt: nowIso,
+    }));
+    onSelectSubjectId(newId);
+    setNewSubjectNameDraft('');
+    setShowNewSubjectModal(false);
+    setMoveFeedback(`Created subject "${clean}".`);
+  };
+
+  const handleRenameFlashcardSubject = (subjectId: string, nextNameRaw: string) => {
+    const clean = nextNameRaw.trim();
+    if (!clean) {
+      setRenamingSubjectId(null);
+      return;
+    }
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      subjects: prev.subjects.map((s) => (s.id === subjectId ? { ...s, name: clean } : s)),
+      updatedAt: new Date().toISOString(),
+    }));
+    setRenamingSubjectId(null);
+    setRenameSubjectDraft('');
+    setMoveFeedback(`Renamed subject to "${clean}".`);
+  };
+
+  const handleDeleteEmptyFlashcardSubject = (subjectId: string, subjectName: string) => {
+    const hasCards = workspace.flashcards.some((c) => c.subjectId === subjectId);
+    const hasFolders = (workspace.deckGroups || []).some((g) => g.subjectId === subjectId);
+    const hasTopics = workspace.topics.some((t) => t.subjectId === subjectId);
+    if (hasCards || hasFolders || hasTopics) return;
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      subjects: prev.subjects.filter((s) => s.id !== subjectId),
+      updatedAt: new Date().toISOString(),
+    }));
+    if (effectiveSubjectId === subjectId) {
+      const next = sortedSubjects.find((s) => s.id !== subjectId);
+      if (next) onSelectSubjectId(next.id);
+    }
+    setMoveFeedback(`Removed empty subject "${subjectName}".`);
+  };
+
   const subjectCards = useMemo(() => {
-    if (!selectedSubjectId || selectedSubjectId === 'ALL') return workspace.flashcards;
-    return workspace.flashcards.filter((c) => c.subjectId === selectedSubjectId);
-  }, [workspace.flashcards, selectedSubjectId]);
+    if (!effectiveSubjectId) return [];
+    return workspace.flashcards.filter((c) => c.subjectId === effectiveSubjectId);
+  }, [workspace.flashcards, effectiveSubjectId]);
 
   const subjectTopicsList = useMemo(() => {
-    if (!selectedSubjectId || selectedSubjectId === 'ALL') return workspace.topics;
-    return workspace.topics.filter((t) => t.subjectId === selectedSubjectId);
-  }, [workspace.topics, selectedSubjectId]);
+    if (!effectiveSubjectId) return [];
+    return workspace.topics.filter((t) => t.subjectId === effectiveSubjectId);
+  }, [workspace.topics, effectiveSubjectId]);
 
   const addSubjectTopicsList = useMemo(() => {
-    const activeAddSubj =
-      selectedSubjectId && selectedSubjectId !== 'ALL'
-        ? selectedSubjectId
-        : addSubjectId || workspace.subjects[0]?.id || '';
+    const activeAddSubj = effectiveSubjectId || addSubjectId || workspace.subjects[0]?.id || '';
     if (!activeAddSubj) return [];
     return workspace.topics.filter((t) => t.subjectId === activeAddSubj);
-  }, [workspace.topics, workspace.subjects, selectedSubjectId, addSubjectId]);
+  }, [workspace.topics, workspace.subjects, effectiveSubjectId, addSubjectId]);
 
   const subjectDeckSuggestions = useMemo(() => {
-    const activeSubj =
-      selectedSubjectId && selectedSubjectId !== 'ALL'
-        ? selectedSubjectId
-        : addSubjectId || '';
+    const activeSubj = effectiveSubjectId || addSubjectId || '';
     const set = new Set<string>();
     workspace.flashcards.forEach((c) => {
       if (activeSubj && c.subjectId !== activeSubj) return;
@@ -472,13 +564,13 @@ export function FlashcardsView({
       if (sec) set.add(sec);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [workspace.flashcards, selectedSubjectId, addSubjectId]);
+  }, [workspace.flashcards, effectiveSubjectId, addSubjectId]);
 
   const activeSubjectDeckGroups = useMemo(() => {
     const all = workspace.deckGroups || [];
-    if (!selectedSubjectId || selectedSubjectId === 'ALL') return all;
-    return all.filter((g) => g.subjectId === selectedSubjectId);
-  }, [workspace.deckGroups, selectedSubjectId]);
+    if (!effectiveSubjectId) return [];
+    return all.filter((g) => g.subjectId === effectiveSubjectId);
+  }, [workspace.deckGroups, effectiveSubjectId]);
 
   const folderAvailableDecks = useMemo(() => {
     if (!folderSubjectIdDraft) return [];
@@ -682,10 +774,10 @@ export function FlashcardsView({
     );
   };
 
-  // Reset filters only when subject actually changes
+  // Reset filters only when dedicated subject changes
   useEffect(() => {
-    const subjectChanged = prevResetSubjectRef.current !== selectedSubjectId;
-    prevResetSubjectRef.current = selectedSubjectId;
+    const subjectChanged = prevResetSubjectRef.current !== effectiveSubjectId;
+    prevResetSubjectRef.current = effectiveSubjectId;
     if (subjectChanged) {
       if (!launchTopicFilter?.topicId) {
         setSelectedTopicFilter('ALL');
@@ -700,12 +792,12 @@ export function FlashcardsView({
       setMoveTargetTopicId('__keep__');
       setMoveTargetSubjectId('__keep__');
     }
-    if (selectedSubjectId && selectedSubjectId !== 'ALL') {
-      setAddSubjectId(selectedSubjectId);
+    if (effectiveSubjectId) {
+      setAddSubjectId(effectiveSubjectId);
     } else if (!addSubjectId || !workspace.subjects.some((s) => s.id === addSubjectId)) {
       setAddSubjectId(workspace.subjects[0]?.id || '');
     }
-  }, [selectedSubjectId, workspace.subjects, addSubjectId, launchTopicFilter]);
+  }, [effectiveSubjectId, workspace.subjects, addSubjectId, launchTopicFilter]);
 
   // Ensure optional newTopicId stays valid for chosen subject, defaulting to '' (unlinked)
   useEffect(() => {
@@ -822,47 +914,18 @@ export function FlashcardsView({
     );
   }, [topicFilteredCards, subjById, topicById]);
 
-  const subjectGroupedBuckets = useMemo(() => {
-    const groups = new Map<
-      string,
-      {
-        subjectId: string;
-        subjectName: string;
-        color: string;
-        buckets: typeof sectionBuckets;
-        totalCards: number;
-      }
-    >();
-    for (const b of sectionBuckets) {
-      const g = groups.get(b.subjectId);
-      if (g) {
-        g.buckets.push(b);
-        g.totalCards += b.cards.length;
-      } else {
-        groups.set(b.subjectId, {
-          subjectId: b.subjectId,
-          subjectName: b.subjectName,
-          color: b.color,
-          buckets: [b],
-          totalCards: b.cards.length,
-        });
-      }
-    }
-    return Array.from(groups.values());
-  }, [sectionBuckets]);
-
-  // Auto-select sections cleanly when subject or optional note filter changes
+  // Auto-select sections cleanly when dedicated subject or optional note filter changes
   useEffect(() => {
     const validKeys = new Set(sectionBuckets.map((b) => b.key));
-    const subjectChanged = prevSubjectIdRef.current !== selectedSubjectId;
-    prevSubjectIdRef.current = selectedSubjectId;
+    const subjectChanged = prevSubjectIdRef.current !== effectiveSubjectId;
+    prevSubjectIdRef.current = effectiveSubjectId;
     setSelectedSections((prev) => {
       if (subjectChanged) return sectionBuckets.map((b) => b.key);
       const kept = prev.filter((k) => validKeys.has(k));
       if (kept.length > 0) return kept;
       return sectionBuckets.map((b) => b.key);
     });
-  }, [sectionBuckets, selectedSubjectId]);
+  }, [sectionBuckets, effectiveSubjectId]);
 
   // Base pool of cards matching selected decks + filters
   const basePool = useMemo(() => {
@@ -970,9 +1033,14 @@ export function FlashcardsView({
   useEffect(() => {
     if (!launchTopicFilter?.topicId) return;
     const tid = launchTopicFilter.topicId;
+    const linkedTopicObj = topicById.get(tid);
+    const topicSubjId = linkedTopicObj?.subjectId || effectiveSubjectId;
+    if (topicSubjId && topicSubjId !== effectiveSubjectId) {
+      onSelectSubjectId(topicSubjId);
+    }
     setSelectedTopicFilter(tid);
     const matching = workspace.flashcards.filter((c) => {
-      if (selectedSubjectId && selectedSubjectId !== 'ALL' && c.subjectId !== selectedSubjectId) {
+      if (topicSubjId && c.subjectId !== topicSubjId) {
         return false;
       }
       return cardEffectiveTopicIds(c).includes(tid);
@@ -1004,7 +1072,9 @@ export function FlashcardsView({
   }, [
     launchTopicFilter,
     workspace.flashcards,
-    selectedSubjectId,
+    topicById,
+    effectiveSubjectId,
+    onSelectSubjectId,
     cardEffectiveTopicIds,
     launchSession,
     onConsumeLaunchTopic,
@@ -1150,7 +1220,7 @@ export function FlashcardsView({
     setQueue((prev) => {
       const shuffled = shuffleIds(prev);
       if (shuffled.length >= 2 && shuffled[0] === prev[0]) {
-        const swapIdx = 1 + Math.floor(Math.random() * (shuffled.length - 1));
+        const swapIdx = 1 + cryptoRandomInt(shuffled.length - 1);
         [shuffled[0], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[0]];
       }
       return shuffled;
@@ -1516,7 +1586,7 @@ export function FlashcardsView({
     const subjectIds = new Set<string>(manageGroupedTree.map((sg) => sg.subjectId));
     if (showEmptyFolders) {
       allGroups.forEach((g) => {
-        if (selectedSubjectId && selectedSubjectId !== 'ALL' && g.subjectId !== selectedSubjectId) {
+        if (effectiveSubjectId && g.subjectId !== effectiveSubjectId) {
           return;
         }
         if (manageFolderFilter !== 'ALL' && g.id !== manageFolderFilter) return;
@@ -2025,36 +2095,181 @@ export function FlashcardsView({
     [againIds, cardById]
   );
 
+  const isWideWorkspace = screen === 'setup' || screen === 'manage';
+
+  const renderSubjectSidebar = () => (
+    <aside className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 lg:sticky lg:top-4">
+      <div className="mb-2 flex items-center justify-between px-1.5">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
+          Subjects
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            setNewSubjectNameDraft('');
+            setShowNewSubjectModal(true);
+          }}
+          title="Create new subject"
+          className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
+      <nav className="space-y-0.5" aria-label="Flashcard Subject directory">
+        {sortedSubjects.map((subj) => {
+          const cardCount = workspace.flashcards.filter((c) => c.subjectId === subj.id).length;
+          const folderCount = (workspace.deckGroups || []).filter(
+            (f) => f.subjectId === subj.id
+          ).length;
+          const topicCount = workspace.topics.filter((t) => t.subjectId === subj.id).length;
+          const isActive = effectiveSubjectId === subj.id;
+          const isRenaming = renamingSubjectId === subj.id;
+          const isEmpty = cardCount === 0 && folderCount === 0 && topicCount === 0;
+
+          if (isRenaming) {
+            return (
+              <div key={subj.id} className="flex items-center gap-1 px-1 py-1">
+                <input
+                  type="text"
+                  autoFocus
+                  value={renameSubjectDraft}
+                  onChange={(e) => setRenameSubjectDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleRenameFlashcardSubject(subj.id, renameSubjectDraft);
+                    } else if (e.key === 'Escape') {
+                      setRenamingSubjectId(null);
+                    }
+                  }}
+                  className="sd-input min-w-0 flex-1 py-1 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleRenameFlashcardSubject(subj.id, renameSubjectDraft)}
+                  className="sd-btn-pri p-1"
+                  title="Save"
+                >
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRenamingSubjectId(null)}
+                  className="sd-btn p-1"
+                  title="Cancel"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              key={subj.id}
+              className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                isActive
+                  ? 'bg-[var(--ink)] text-[var(--bg)] font-semibold'
+                  : 'text-[var(--ink)] hover:bg-[var(--bg)]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectSubjectId(subj.id);
+                  setSelectedTopicFilter('ALL');
+                }}
+                className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-0.5 text-left"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: subj.color || '#2F5F8A' }}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{subj.name}</span>
+                </span>
+                <span
+                  className={`font-mono-num shrink-0 text-[11px] ${
+                    isActive ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
+                  }`}
+                >
+                  {cardCount}
+                </span>
+              </button>
+
+              <div
+                className={`flex shrink-0 items-center gap-0.5 ${
+                  isActive
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingSubjectId(subj.id);
+                    setRenameSubjectDraft(subj.name);
+                  }}
+                  title="Rename Subject"
+                  className={`rounded p-1 ${
+                    isActive
+                      ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
+                      : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                </button>
+                {isEmpty && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteEmptyFlashcardSubject(subj.id, subj.name)}
+                    title="Delete Empty Subject"
+                    className={`rounded p-1 ${
+                      isActive
+                        ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
+                        : 'text-[var(--bad)] hover:opacity-80'
+                    }`}
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </nav>
+    </aside>
+  );
+
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
-      <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
-        {/* SETUP SCREEN (Original Deck Bar + Smart/Cram + Section Chips + Study Options) */}
+      <div
+        className={`mx-auto space-y-5 px-4 py-6 sm:px-6 ${
+          isWideWorkspace ? 'max-w-7xl' : 'max-w-4xl'
+        }`}
+      >
+        {/* SETUP SCREEN (2-Pane Subject Directory + Dedicated Subject Decks & Options) */}
         {screen === 'setup' && (
           <>
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--line)] pb-4">
               <div>
-                <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-3xl">
-                  Flashcards
-                </h1>
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-3xl">
+                    Flashcards
+                  </h1>
+                  <span className="font-mono-num text-xs font-medium text-[var(--mute)]">
+                    {workspace.flashcards.length} cards · {sortedSubjects.length} subject
+                    {sortedSubjects.length === 1 ? '' : 's'}
+                  </span>
+                </div>
                 <p className="mt-1 text-sm text-[var(--mute)]">
-                  Pick a subject or deck sections, choose Smart review or Cram, and flip with 3D active recall.
+                  Select a subject on the left to open its dedicated decks, Smart review or Cram session, and 3D active recall.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="Filter by subject"
-                  value={selectedSubjectId || 'ALL'}
-                  onChange={(e) => onSelectSubjectId(e.target.value)}
-                  className="sd-input w-auto py-1.5 text-xs font-semibold"
-                >
-                  <option value="ALL">All Subjects ({workspace.flashcards.length})</option>
-                  {workspace.subjects.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
-                    </option>
-                  ))}
-                </select>
                 {linkedTopicsSummary.items.length > 0 && (
                   <select
                     aria-label="Filter by optional linked note topic"
@@ -2080,8 +2295,27 @@ export function FlashcardsView({
                 )}
                 <button
                   type="button"
+                  onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                  <span>+ Folder</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewSubjectNameDraft('');
+                    setShowNewSubjectModal(true);
+                  }}
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                  <span>+ Subject</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setScreen('manage')}
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                 >
                   <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Browse &amp; Manage</span>
@@ -2089,23 +2323,13 @@ export function FlashcardsView({
                 <button
                   type="button"
                   onClick={onOpenImport}
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                 >
                   <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Import</span>
                 </button>
                 {subjectCards.length > 0 && (() => {
-                  const activeTopicObj =
-                    selectedTopicFilter !== 'ALL' && selectedTopicFilter !== '__unlinked__'
-                      ? topicById.get(selectedTopicFilter)
-                      : undefined;
-                  const shareSubjId =
-                    selectedSubjectId && selectedSubjectId !== 'ALL'
-                      ? selectedSubjectId
-                      : activeTopicObj?.subjectId ||
-                        subjectCards[0]?.subjectId ||
-                        workspace.subjects[0]?.id ||
-                        '';
+                  const shareSubjId = effectiveSubjectId;
                   const scopeTopicId =
                     selectedTopicFilter !== 'ALL' && selectedTopicFilter !== '__unlinked__'
                       ? selectedTopicFilter
@@ -2141,7 +2365,7 @@ export function FlashcardsView({
                             );
                           }}
                           title={`Update Community Share #${existingShare.shareCode} with your newest flashcards`}
-                          className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                          className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                         >
                           <RefreshCw
                             className={`h-3.5 w-3.5 ${topBusy ? 'animate-spin' : ''}`}
@@ -2153,7 +2377,7 @@ export function FlashcardsView({
                       <button
                         type="button"
                         onClick={() => onShareDeck(shareSubjId, 'ALL', scopeTopicId)}
-                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                       >
                         <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
@@ -2191,566 +2415,465 @@ export function FlashcardsView({
               </div>
             )}
 
-            {subjectCards.length === 0 ? (
-              <div className="sd-card p-8 text-center">
-                <Layers className="mx-auto h-9 w-9 text-[var(--e3)]" aria-hidden="true" />
-                <h2 className="font-display mt-3 text-xl font-bold text-[var(--ink)]">
-                  No flashcards yet
-                </h2>
-                <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--mute)]">
-                  Add cards manually, paste Quizlet TSV/CSV sets in Import, or copy decks from Community Share.
-                </p>
-                <div className="mt-5 flex flex-wrap justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setScreen('manage')}
-                    className="sd-btn-pri px-4 py-2 text-xs"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Add Cards</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenImport}
-                    className="sd-btn px-4 py-2 text-xs"
-                  >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Paste Quizlet / CSV</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('quiz')}
-                    className="sd-btn px-4 py-2 text-xs"
-                  >
-                    <Gamepad2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                    <span>Live Quiz</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                {/* Sticky Deck Launcher Bar */}
-                <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-5">
-                  <div>
-                    <div className="font-display text-lg font-extrabold text-[var(--ink)]">
-                      {basePool.length} card{basePool.length === 1 ? '' : 's'} in your deck
-                    </div>
-                    <div className="mt-0.5 text-xs text-[var(--mute)]">
-                      {selectedSections.length} section{selectedSections.length === 1 ? '' : 's'} ·{' '}
-                      {basePool.filter((c) => c.box === 1 && !c.lastReviewedAt).length} new ·{' '}
-                      {basePool.filter((c) => c.box >= 4).length} mastered ·{' '}
-                      {studyAlgo === 'smart'
-                        ? duePool.length > 0
-                          ? `${duePool.length} due now`
-                          : 'nothing due — try Cram'
-                        : 'cram: every card once'}
-                    </div>
+            <div className="grid items-start gap-6 lg:grid-cols-[248px_1fr]">
+              {renderSubjectSidebar()}
+
+              {/* Dedicated Page for Selected Subject Only */}
+              <div className="min-w-0 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {activeSubjectObj && (
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: activeSubjectObj.color || '#2F5F8A' }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                      {activeSubjectObj?.name || 'Subject'}
+                    </h2>
+                    <span className="font-mono-num text-xs text-[var(--mute)]">
+                      {sectionBuckets.length} deck{sectionBuckets.length === 1 ? '' : 's'} ·{' '}
+                      {subjectCards.length} card{subjectCards.length === 1 ? '' : 's'}
+                    </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {hasPausedSession && queue.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAnimPhase('in');
-                          setScreen('play');
-                        }}
-                        className="sd-btn px-4 py-2.5 text-xs font-bold whitespace-nowrap"
-                      >
-                        Resume · {queue.length} left
-                      </button>
-                    )}
                     <button
                       type="button"
-                      disabled={sessionStartCount === 0}
-                      onClick={() => launchSession(effectiveReadyPool)}
-                      className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                      onClick={() => {
+                        setManageSubTab('add');
+                        setScreen('manage');
+                      }}
+                      className="sd-btn px-3 py-1 text-xs whitespace-nowrap shrink-0"
                     >
-                      {sessionStartCount > 0
-                        ? `${studyAlgo === 'smart' ? 'Review' : 'Cram'} · ${sessionStartCount}`
-                        : 'Nothing due'}
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Add Cards to {activeSubjectObj?.name || 'Subject'}</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Smart Review vs Cram Mode Cards */}
-                <div className="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Study mode">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={studyAlgo === 'smart'}
-                    onClick={() => setStudyAlgo('smart')}
-                    className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
-                      studyAlgo === 'smart'
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-display text-base font-bold text-[var(--ink)]">
-                        ↻ Smart review {studyAlgo === 'smart' && '✓'}
-                      </span>
-                      <span className="font-mono-num text-xs font-bold text-[var(--e3)]">
-                        {duePool.length} due now
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
-                      Only cards that are due. Rate Again, Hard, Good, or Easy and each card returns at wider intervals.
+                {subjectCards.length === 0 ? (
+                  <div className="sd-card p-8 text-center">
+                    <Layers className="mx-auto h-9 w-9 text-[var(--e3)]" aria-hidden="true" />
+                    <h2 className="font-display mt-3 text-xl font-bold text-[var(--ink)]">
+                      No flashcards in {activeSubjectObj?.name || 'this subject'} yet
+                    </h2>
+                    <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--mute)]">
+                      Add cards manually to {activeSubjectObj?.name || 'this subject'}, paste Quizlet TSV/CSV sets in Import, or copy decks from Community Share.
                     </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={studyAlgo === 'cram'}
-                    onClick={() => setStudyAlgo('cram')}
-                    className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
-                      studyAlgo === 'cram'
-                        ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_10%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-display text-base font-bold text-[var(--ink)]">
-                        ⚡ Cram {studyAlgo === 'cram' && '✓'}
-                      </span>
-                      <span className="font-mono-num text-xs font-bold text-[var(--e2)]">
-                        {basePool.length} cards
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
-                      Study every selected card once, due or not. Ideal right before a test or live quiz.
-                    </p>
-                  </button>
-                </div>
-
-                {/* Decks & Folders (Folder Dropdowns = Bundles of Decks; no individual cards shown here) */}
-                <div className="sd-card space-y-4 p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h2 className="font-display text-base font-bold text-[var(--ink)]">
-                        Decks &amp; Folders
-                      </h2>
-                      <p className="text-xs text-[var(--mute)]">
-                        Each folder dropdown bundles decks together. Open a folder to pick individual decks, or open{' '}
-                        <button
-                          type="button"
-                          onClick={() => setScreen('manage')}
-                          className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
-                        >
-                          Browse &amp; Manage
-                        </button>{' '}
-                        to view &amp; edit individual cards.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {selectedSections.length >= 2 && (
-                        <button
-                          type="button"
-                          onClick={() => openMergeDecksModal(selectedSections)}
-                          className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap"
-                        >
-                          <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Merge Selected ({selectedSections.length})</span>
-                        </button>
-                      )}
-                      {allWorkspaceDeckBuckets.length >= 2 && selectedSections.length < 2 && (
-                        <button
-                          type="button"
-                          onClick={() => openMergeDecksModal()}
-                          className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                          title="Select 2 or more decks to merge"
-                        >
-                          <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Merge Decks</span>
-                        </button>
-                      )}
-                      {allWorkspaceDeckBuckets.length >= 1 && (
-                        <button
-                          type="button"
-                          onClick={() => openCopyFromDeckModal()}
-                          className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                        >
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Copy from Deck</span>
-                        </button>
-                      )}
-                      {activeSubjectDeckGroups.length > 0 && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const allFIds = new Set(activeSubjectDeckGroups.map((g) => g.id));
-                              sectionBuckets.forEach((b) => allFIds.add(`unfoldered:${b.subjectId}`));
-                              setExpandedSetupFolders(allFIds);
-                              setCollapsedSetupSubjects(new Set());
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs"
-                          >
-                            Expand all
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setExpandedSetupFolders(new Set())}
-                            className="sd-btn px-2.5 py-1 text-xs"
-                          >
-                            Collapse all
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSections(sectionBuckets.map((b) => b.key))}
-                        className="sd-btn px-3 py-1 text-xs"
-                      >
-                        Select all
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSections([])}
-                        className="sd-btn px-3 py-1 text-xs"
-                      >
-                        Clear
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Optional Note-Link Filter Strip (only shown if any cards are linked to notes) */}
-                  {linkedTopicsSummary.items.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--line)] pb-3">
-                      <span className="mr-1 text-[11px] font-semibold text-[var(--mute)]">
-                        Note link:
-                      </span>
+                    <div className="mt-5 flex flex-wrap justify-center gap-2.5">
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedTopicFilter('ALL');
-                          setSelectedSections([]);
+                          setManageSubTab('add');
+                          setScreen('manage');
                         }}
-                        className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                          selectedTopicFilter === 'ALL'
-                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                            : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                        }`}
+                        className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
                       >
-                        All ({subjectCards.length})
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Add Cards</span>
                       </button>
-                      {linkedTopicsSummary.unlinkedCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedTopicFilter('__unlinked__');
-                            setSelectedSections([]);
-                          }}
-                          className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                            selectedTopicFilter === '__unlinked__'
-                              ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                              : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                          }`}
-                        >
-                          Standalone ({linkedTopicsSummary.unlinkedCount})
-                        </button>
-                      )}
-                      {linkedTopicsSummary.items.map((tp) => {
-                        const active = selectedTopicFilter === tp.topicId;
-                        return (
+                      <button
+                        type="button"
+                        onClick={onOpenImport}
+                        className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
+                      >
+                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Paste Quizlet / CSV</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('quiz')}
+                        className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
+                      >
+                        <Gamepad2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Live Quiz</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* Sticky Deck Launcher Bar */}
+                    <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-5">
+                      <div>
+                        <div className="font-display text-lg font-extrabold text-[var(--ink)]">
+                          {basePool.length} card{basePool.length === 1 ? '' : 's'} ready in{' '}
+                          {activeSubjectObj?.name || 'deck'}
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
+                          {selectedSections.length} deck{selectedSections.length === 1 ? '' : 's'} ·{' '}
+                          {basePool.filter((c) => c.box === 1 && !c.lastReviewedAt).length} new ·{' '}
+                          {basePool.filter((c) => c.box >= 4).length} mastered ·{' '}
+                          {studyAlgo === 'smart'
+                            ? duePool.length > 0
+                              ? `${duePool.length} due now`
+                              : 'nothing due — try Cram'
+                            : 'cram: every card once'}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hasPausedSession && queue.length > 0 && (
                           <button
-                            key={tp.topicId}
                             type="button"
                             onClick={() => {
-                              setSelectedTopicFilter(tp.topicId);
+                              setAnimPhase('in');
+                              setScreen('play');
+                            }}
+                            className="sd-btn px-4 py-2.5 text-xs font-bold whitespace-nowrap"
+                          >
+                            Resume · {queue.length} left
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={sessionStartCount === 0}
+                          onClick={() => launchSession(effectiveReadyPool)}
+                          className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                        >
+                          {sessionStartCount > 0
+                            ? `${studyAlgo === 'smart' ? 'Review' : 'Cram'} · ${sessionStartCount}`
+                            : 'Nothing due'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Smart Review vs Cram Mode Cards */}
+                    <div className="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Study mode">
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={studyAlgo === 'smart'}
+                        onClick={() => setStudyAlgo('smart')}
+                        className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
+                          studyAlgo === 'smart'
+                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
+                            : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-display text-base font-bold text-[var(--ink)]">
+                            ↻ Smart review {studyAlgo === 'smart' && '✓'}
+                          </span>
+                          <span className="font-mono-num text-xs font-bold text-[var(--e3)]">
+                            {duePool.length} due now
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
+                          Only cards that are due. Rate Again, Hard, Good, or Easy and each card returns at wider intervals.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={studyAlgo === 'cram'}
+                        onClick={() => setStudyAlgo('cram')}
+                        className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
+                          studyAlgo === 'cram'
+                            ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_10%,var(--card))]'
+                            : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-display text-base font-bold text-[var(--ink)]">
+                            ⚡ Cram {studyAlgo === 'cram' && '✓'}
+                          </span>
+                          <span className="font-mono-num text-xs font-bold text-[var(--e2)]">
+                            {basePool.length} cards
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
+                          Study every selected card once, due or not. Ideal right before a test or live quiz.
+                        </p>
+                      </button>
+                    </div>
+
+                    {/* Decks & Folders for Dedicated Subject */}
+                    <div className="sd-card space-y-4 p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="font-display text-base font-bold text-[var(--ink)]">
+                            {activeSubjectObj?.name || 'Subject'} Decks &amp; Folders
+                          </h2>
+                          <p className="text-xs text-[var(--mute)]">
+                            Open folders or pick individual decks in this subject, or switch to{' '}
+                            <button
+                              type="button"
+                              onClick={() => setScreen('manage')}
+                              className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                            >
+                              Browse &amp; Manage
+                            </button>{' '}
+                            to view &amp; edit cards.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {selectedSections.length >= 2 && (
+                            <button
+                              type="button"
+                              onClick={() => openMergeDecksModal(selectedSections)}
+                              className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap"
+                            >
+                              <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Merge Selected ({selectedSections.length})</span>
+                            </button>
+                          )}
+                          {allWorkspaceDeckBuckets.length >= 2 && selectedSections.length < 2 && (
+                            <button
+                              type="button"
+                              onClick={() => openMergeDecksModal()}
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                              title="Select 2 or more decks to merge"
+                            >
+                              <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Merge Decks</span>
+                            </button>
+                          )}
+                          {allWorkspaceDeckBuckets.length >= 1 && (
+                            <button
+                              type="button"
+                              onClick={() => openCopyFromDeckModal()}
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                            >
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Copy from Deck</span>
+                            </button>
+                          )}
+                          {activeSubjectDeckGroups.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const allFIds = new Set(activeSubjectDeckGroups.map((g) => g.id));
+                                  sectionBuckets.forEach((b) => allFIds.add(`unfoldered:${b.subjectId}`));
+                                  setExpandedSetupFolders(allFIds);
+                                }}
+                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                              >
+                                Expand all
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setExpandedSetupFolders(new Set())}
+                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                              >
+                                Collapse all
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSections(sectionBuckets.map((b) => b.key))}
+                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
+                          >
+                            Select all
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSections([])}
+                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+
+                      {linkedTopicsSummary.items.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--line)] pb-3">
+                          <span className="mr-1 text-[11px] font-semibold text-[var(--mute)]">
+                            Note link:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedTopicFilter('ALL');
                               setSelectedSections([]);
                             }}
                             className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                              active
+                              selectedTopicFilter === 'ALL'
                                 ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
                                 : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
                             }`}
                           >
-                            Linked: {tp.topicName}{' '}
-                            <span className="font-mono-num opacity-75">({tp.count})</span>
+                            All ({subjectCards.length})
                           </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Subject -> Folder Dropdown Bundles & Decks */}
-                  <div className="space-y-4">
-                    {subjectGroupedBuckets.map((grp) => {
-                      const groupKeys = grp.buckets.map((b) => b.key);
-                      const allGroupSelected = groupKeys.every((k) => selectedSections.includes(k));
-                      const subjCollapsed = collapsedSetupSubjects.has(grp.subjectId);
-
-                      const subjectFolders = (workspace.deckGroups || []).filter(
-                        (f) => f.subjectId === grp.subjectId
-                      );
-                      const assignedDeckNames = new Set<string>();
-                      const folderBundles = subjectFolders
-                        .map((folder) => {
-                          const memberBuckets = grp.buckets.filter((b) =>
-                            folder.sectionNames.includes(b.name)
-                          );
-                          memberBuckets.forEach((b) => assignedDeckNames.add(b.name));
-                          return { folder, buckets: memberBuckets };
-                        })
-                        .filter((fb) => fb.buckets.length > 0);
-
-                      const unfolderedBuckets = grp.buckets.filter(
-                        (b) => !assignedDeckNames.has(b.name)
-                      );
-
-                      const renderSetupDeckCard = (b: (typeof grp.buckets)[number]) => {
-                        const active = selectedSections.includes(b.key);
-                        const mastered = b.cards.filter((c) => c.box >= 4).length;
-                        const pct = Math.round(
-                          (mastered / Math.max(1, b.cards.length)) * 100
-                        );
-                        const isRenamingDeck = renamingSectionKey === b.key;
-
-                        if (isRenamingDeck) {
-                          return (
-                            <form
-                              key={b.key}
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                handleRenameSection(
-                                  b.cards.map((c) => c.id),
-                                  renameSectionDraft,
-                                  b.subjectId,
-                                  b.name
-                                );
+                          {linkedTopicsSummary.unlinkedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedTopicFilter('__unlinked__');
+                                setSelectedSections([]);
                               }}
-                              className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--e3)] bg-[var(--bg)] p-3"
+                              className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                                selectedTopicFilter === '__unlinked__'
+                                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
+                                  : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                              }`}
                             >
-                              <input
-                                type="text"
-                                autoFocus
-                                value={renameSectionDraft}
-                                onChange={(e) => setRenameSectionDraft(e.target.value)}
-                                className="sd-input py-1 text-xs font-bold"
-                                placeholder="Deck name…"
-                              />
-                              <div className="flex items-center justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => setRenamingSectionKey(null)}
-                                  className="sd-btn px-2 py-1 text-[11px]"
-                                >
-                                  Cancel
-                                </button>
-                                <button type="submit" className="sd-btn-pri px-2.5 py-1 text-[11px]">
-                                  Save
-                                </button>
-                              </div>
-                            </form>
-                          );
-                        }
-
-                        return (
-                          <div
-                            key={b.key}
-                            style={{
-                              borderColor: active ? b.color : undefined,
-                              backgroundColor: active
-                                ? `color-mix(in srgb, ${b.color} 11%, var(--card))`
-                                : undefined,
-                            }}
-                            className="group relative overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-colors"
-                          >
-                            <button
-                              type="button"
-                              aria-pressed={active}
-                              onClick={() =>
-                                setSelectedSections((prev) =>
-                                  prev.includes(b.key)
-                                    ? prev.filter((x) => x !== b.key)
-                                    : [...prev, b.key]
-                                )
-                              }
-                              className="block w-full cursor-pointer px-3.5 py-3 pb-4 pr-16 text-left"
-                            >
-                              <div className="text-sm font-bold text-[var(--ink)]">{b.name}</div>
-                              <div className="font-mono-num mt-1 text-xs text-[var(--mute)]">
-                                {b.cards.length} cards · {mastered} mastered
-                              </div>
-                              {b.linkedTopicNames.length > 0 && (
-                                <div className="mt-1 truncate text-[11px] font-medium text-[var(--e3)]">
-                                  Linked: {b.linkedTopicNames.join(', ')}
-                                </div>
-                              )}
+                              Standalone ({linkedTopicsSummary.unlinkedCount})
                             </button>
-                            <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
+                          )}
+                          {linkedTopicsSummary.items.map((tp) => {
+                            const active = selectedTopicFilter === tp.topicId;
+                            return (
                               <button
+                                key={tp.topicId}
                                 type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setRenamingSectionKey(b.key);
-                                  setRenameSectionDraft(b.name);
+                                onClick={() => {
+                                  setSelectedTopicFilter(tp.topicId);
+                                  setSelectedSections([]);
                                 }}
-                                title={`Rename deck ${b.name}`}
-                                aria-label={`Rename deck ${b.name}`}
-                                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:border-[var(--e3)] hover:text-[var(--ink)]"
+                                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                                  active
+                                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
+                                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                                }`}
                               >
-                                <Edit3 className="h-3 w-3" aria-hidden="true" />
+                                Linked: {tp.topicName}{' '}
+                                <span className="font-mono-num opacity-75">({tp.count})</span>
                               </button>
-                              {active && (
-                                <span
-                                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white"
-                                  style={{ backgroundColor: b.color }}
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Dedicated Subject's Folders & Decks */}
+                      <div className="space-y-3">
+                        {(() => {
+                          const assignedDeckNames = new Set<string>();
+                          const folderBundles = activeSubjectDeckGroups
+                            .map((folder) => {
+                              const memberBuckets = sectionBuckets.filter((b) =>
+                                folder.sectionNames.includes(b.name)
+                              );
+                              memberBuckets.forEach((b) => assignedDeckNames.add(b.name));
+                              return { folder, buckets: memberBuckets };
+                            })
+                            .filter((fb) => fb.buckets.length > 0);
+
+                          const unfolderedBuckets = sectionBuckets.filter(
+                            (b) => !assignedDeckNames.has(b.name)
+                          );
+
+                          const renderSetupDeckCard = (b: (typeof sectionBuckets)[number]) => {
+                            const active = selectedSections.includes(b.key);
+                            const mastered = b.cards.filter((c) => c.box >= 4).length;
+                            const pct = Math.round(
+                              (mastered / Math.max(1, b.cards.length)) * 100
+                            );
+                            const isRenamingDeck = renamingSectionKey === b.key;
+
+                            if (isRenamingDeck) {
+                              return (
+                                <form
+                                  key={b.key}
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleRenameSection(
+                                      b.cards.map((c) => c.id),
+                                      renameSectionDraft,
+                                      b.subjectId,
+                                      b.name
+                                    );
+                                  }}
+                                  className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--e3)] bg-[var(--bg)] p-3"
                                 >
-                                  ✓
-                                </span>
-                              )}
-                            </div>
-                            <div className="absolute inset-x-0 bottom-0 h-1 bg-[var(--line)]">
-                              <div
-                                className="h-full bg-[var(--ok)] transition-[width] duration-300"
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      };
-
-                      const unfolderedDropKey = `unfoldered:${grp.subjectId}`;
-                      const isUnfolderedExpanded =
-                        folderBundles.length === 0 || expandedSetupFolders.has(unfolderedDropKey);
-
-                      return (
-                        <div key={grp.subjectId} className="space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCollapsedSetupSubjects((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(grp.subjectId)) next.delete(grp.subjectId);
-                                  else next.add(grp.subjectId);
-                                  return next;
-                                })
-                              }
-                              className="flex cursor-pointer items-center gap-2 text-left"
-                            >
-                              {subjCollapsed ? (
-                                <ChevronRight className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                              ) : (
-                                <ChevronDown className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                              )}
-                              <span
-                                className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: grp.color }}
-                                aria-hidden="true"
-                              />
-                              <span className="font-display text-sm font-bold text-[var(--ink)]">
-                                {grp.subjectName}
-                              </span>
-                              <span className="font-mono-num text-xs text-[var(--mute)]">
-                                ·{' '}
-                                {folderBundles.length > 0
-                                  ? `${folderBundles.length} folder${folderBundles.length === 1 ? '' : 's'} · `
-                                  : ''}
-                                {grp.buckets.length} deck{grp.buckets.length === 1 ? '' : 's'} · {grp.totalCards} cards
-                              </span>
-                            </button>
-
-                            <div className="flex items-center gap-1.5">
-                              {subjectGroupedBuckets.length > 1 && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => setSelectedSections(groupKeys)}
-                                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
-                                  >
-                                    Only this subject
-                                  </button>
-                                  <span className="text-[var(--line)]">·</span>
-                                </>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSelectedSections((prev) =>
-                                    allGroupSelected
-                                      ? prev.filter((k) => !groupKeys.includes(k))
-                                      : Array.from(new Set([...prev, ...groupKeys]))
-                                  )
-                                }
-                                className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
-                              >
-                                {allGroupSelected ? 'Deselect' : 'Select'}
-                              </button>
-                              <span className="text-[var(--line)]">·</span>
-                              {(() => {
-                                const subjShare = getExistingDeckShare
-                                  ? getExistingDeckShare(grp.subjectId, 'ALL', 'ALL')
-                                  : null;
-                                const busyKey = `subj::${grp.subjectId}`;
-                                const isBusy = deckPublishBusyKey === busyKey;
-                                return (
-                                  <>
-                                    {subjShare && onPublishDeckChanges && (
-                                      <>
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => {
-                                            setDeckPublishBusyKey(busyKey);
-                                            setDeckPublishNotice(null);
-                                            void onPublishDeckChanges(
-                                              grp.subjectId,
-                                              'ALL',
-                                              'ALL'
-                                            ).then((res) => {
-                                              setDeckPublishBusyKey(null);
-                                              if (res.ok) {
-                                                setDeckPublishNotice({
-                                                  ok: true,
-                                                  text: `Published ${grp.subjectName} deck updates to #${
-                                                    res.shareCode || subjShare.shareCode
-                                                  }.`,
-                                                });
-                                                window.setTimeout(
-                                                  () => setDeckPublishNotice(null),
-                                                  5000
-                                                );
-                                              } else if (res.error) {
-                                                setDeckPublishNotice({
-                                                  ok: false,
-                                                  text: res.error,
-                                                });
-                                              }
-                                            });
-                                          }}
-                                          className="inline-flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
-                                        >
-                                          <RefreshCw
-                                            className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`}
-                                            aria-hidden="true"
-                                          />
-                                          <span>{isBusy ? 'Publishing…' : 'Publish Changes'}</span>
-                                        </button>
-                                        <span className="text-[var(--line)]">·</span>
-                                      </>
-                                    )}
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={renameSectionDraft}
+                                    onChange={(e) => setRenameSectionDraft(e.target.value)}
+                                    className="sd-input py-1 text-xs font-bold"
+                                    placeholder="Deck name…"
+                                  />
+                                  <div className="flex items-center justify-end gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => onShareDeck(grp.subjectId, 'ALL', 'ALL')}
-                                      className="inline-flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--mute)] hover:text-[var(--e3)] whitespace-nowrap"
+                                      onClick={() => setRenamingSectionKey(null)}
+                                      className="sd-btn px-2 py-1 text-[11px]"
                                     >
-                                      <Share2 className="h-3 w-3" aria-hidden="true" />
-                                      <span>
-                                        {subjShare ? `Share #${subjShare.shareCode}` : 'Share'}
-                                      </span>
+                                      Cancel
                                     </button>
-                                  </>
-                                );
-                              })()}
-                            </div>
-                          </div>
+                                    <button type="submit" className="sd-btn-pri px-2.5 py-1 text-[11px]">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              );
+                            }
 
-                          {!subjCollapsed && (
-                            <div className="space-y-2.5">
-                              {/* Collapsible Folder Dropdowns (each dropdown is a bundle of decks) */}
+                            return (
+                              <div
+                                key={b.key}
+                                style={{
+                                  borderColor: active ? b.color : undefined,
+                                  backgroundColor: active
+                                    ? `color-mix(in srgb, ${b.color} 11%, var(--card))`
+                                    : undefined,
+                                }}
+                                className="group relative overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-colors"
+                              >
+                                <button
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() =>
+                                    setSelectedSections((prev) =>
+                                      prev.includes(b.key)
+                                        ? prev.filter((x) => x !== b.key)
+                                        : [...prev, b.key]
+                                    )
+                                  }
+                                  className="block w-full cursor-pointer px-3.5 py-3 pb-4 pr-16 text-left"
+                                >
+                                  <div className="text-sm font-bold text-[var(--ink)]">{b.name}</div>
+                                  <div className="font-mono-num mt-1 text-xs text-[var(--mute)]">
+                                    {b.cards.length} cards · {mastered} mastered
+                                  </div>
+                                  {b.linkedTopicNames.length > 0 && (
+                                    <div className="mt-1 truncate text-[11px] font-medium text-[var(--e3)]">
+                                      Linked: {b.linkedTopicNames.join(', ')}
+                                    </div>
+                                  )}
+                                </button>
+                                <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenamingSectionKey(b.key);
+                                      setRenameSectionDraft(b.name);
+                                    }}
+                                    title={`Rename deck ${b.name}`}
+                                    aria-label={`Rename deck ${b.name}`}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:border-[var(--e3)] hover:text-[var(--ink)]"
+                                  >
+                                    <Edit3 className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  {active && (
+                                    <span
+                                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white"
+                                      style={{ backgroundColor: b.color }}
+                                    >
+                                      ✓
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="absolute inset-x-0 bottom-0 h-1 bg-[var(--line)]">
+                                  <div
+                                    className="h-full bg-[var(--ok)] transition-[width] duration-300"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          };
+
+                          const unfolderedDropKey = `unfoldered:${effectiveSubjectId}`;
+                          const isUnfolderedExpanded =
+                            folderBundles.length === 0 || expandedSetupFolders.has(unfolderedDropKey);
+
+                          return (
+                            <>
                               {folderBundles.map(({ folder, buckets: memberBuckets }) => {
                                 const isExpanded = expandedSetupFolders.has(folder.id);
                                 const memberKeys = memberBuckets.map((b) => b.key);
@@ -2910,7 +3033,6 @@ export function FlashcardsView({
                                 );
                               })}
 
-                              {/* Unfoldered / Individual Decks */}
                               {unfolderedBuckets.length > 0 && (
                                 folderBundles.length > 0 ? (
                                   <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
@@ -2934,9 +3056,7 @@ export function FlashcardsView({
                                           <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                                         )}
                                         <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                                        <span>
-                                          Other Decks ({unfolderedBuckets.length})
-                                        </span>
+                                        <span>Other Decks ({unfolderedBuckets.length})</span>
                                       </span>
                                       <span className="font-mono-num text-[11px] text-[var(--mute)]">
                                         {unfolderedBuckets.reduce((s, b) => s + b.cards.length, 0)} cards
@@ -2954,118 +3074,118 @@ export function FlashcardsView({
                                   </div>
                                 )
                               )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Study Options Card */}
-                <div className="sd-card overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setOptionsOpen((v) => !v)}
-                    aria-expanded={optionsOpen}
-                    className="flex w-full cursor-pointer items-center justify-between px-5 py-3.5 text-left"
-                  >
-                    <div>
-                      <span className="font-display text-base font-bold text-[var(--ink)]">
-                        Study options
-                      </span>
-                      <span className="ml-2 text-xs text-[var(--mute)]">
-                        size, shuffle, reverse, fill-in-the-blank, type answer
-                      </span>
-                    </div>
-                    <span className="text-xs font-bold text-[var(--mute)]">
-                      {optionsOpen ? 'Hide' : 'Show'}
-                    </span>
-                  </button>
-
-                  {optionsOpen && (
-                    <div className="space-y-3 border-t border-[var(--line)] px-5 py-4 text-sm">
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
-                        <span className="font-semibold text-[var(--ink)]">Session size</span>
-                        <div className="sd-seg">
-                          {[10, 20, 30, 0].map((n) => (
-                            <button
-                              key={n}
-                              type="button"
-                              aria-pressed={sessionLimit === n}
-                              onClick={() => setSessionLimit(n)}
-                              className="sd-seg-btn"
-                            >
-                              {n || 'All'}
-                            </button>
-                          ))}
-                        </div>
+                            </>
+                          );
+                        })()}
                       </div>
+                    </div>
 
-                      <div className="border-b border-[var(--line)] pb-3">
-                        <div className="mb-2 flex items-center gap-2">
-                          <span className="font-semibold text-[var(--ink)]">Question types</span>
-                          <span className="text-xs text-[var(--mute)]">
-                            none selected means all
+                    {/* Study Options Card */}
+                    <div className="sd-card overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setOptionsOpen((v) => !v)}
+                        aria-expanded={optionsOpen}
+                        className="flex w-full cursor-pointer items-center justify-between px-5 py-3.5 text-left"
+                      >
+                        <div>
+                          <span className="font-display text-base font-bold text-[var(--ink)]">
+                            Study options
+                          </span>
+                          <span className="ml-2 text-xs text-[var(--mute)]">
+                            size, shuffle, reverse, fill-in-the-blank, type answer
                           </span>
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {CARD_CATEGORIES.map(([cat, label]) => {
-                            const pressed = selectedCategories.includes(cat);
-                            return (
-                              <button
-                                key={cat}
-                                type="button"
-                                aria-pressed={pressed}
-                                onClick={() =>
-                                  setSelectedCategories((prev) =>
-                                    prev.includes(cat)
-                                      ? prev.filter((x) => x !== cat)
-                                      : [...prev, cat]
-                                  )
-                                }
-                                className={`cursor-pointer rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
-                                  pressed
-                                    ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
-                                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]'
-                                }`}
-                              >
-                                {label}{' '}
-                                <span className="opacity-70">{categoryCounts[cat]}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
+                        <span className="text-xs font-bold text-[var(--mute)]">
+                          {optionsOpen ? 'Hide' : 'Show'}
+                        </span>
+                      </button>
 
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        {[
-                          { label: 'Shuffle cards', checked: optShuffle, set: setOptShuffle },
-                          { label: 'Reverse cards (A → Q)', checked: optReverse, set: setOptReverse },
-                          { label: 'Fill in the blank (cloze)', checked: optCloze, set: setOptCloze },
-                          { label: 'Type answer first', checked: optTypeFirst, set: setOptTypeFirst },
-                          { label: 'Flagged only', checked: optStarredOnly, set: setOptStarredOnly },
-                          { label: 'Weak cards only (Box 1–2)', checked: optWeakOnly, set: setOptWeakOnly },
-                        ].map((row) => (
-                          <label
-                            key={row.label}
-                            className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)]"
-                          >
-                            <span>{row.label}</span>
-                            <input
-                              type="checkbox"
-                              checked={row.checked}
-                              onChange={(e) => row.set(e.target.checked)}
-                            />
-                            <span className="sd-sw-track" aria-hidden="true" />
-                          </label>
-                        ))}
-                      </div>
+                      {optionsOpen && (
+                        <div className="space-y-3 border-t border-[var(--line)] px-5 py-4 text-sm">
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
+                            <span className="font-semibold text-[var(--ink)]">Session size</span>
+                            <div className="sd-seg">
+                              {[10, 20, 30, 0].map((n) => (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  aria-pressed={sessionLimit === n}
+                                  onClick={() => setSessionLimit(n)}
+                                  className="sd-seg-btn"
+                                >
+                                  {n || 'All'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="border-b border-[var(--line)] pb-3">
+                            <div className="mb-2 flex items-center gap-2">
+                              <span className="font-semibold text-[var(--ink)]">Question types</span>
+                              <span className="text-xs text-[var(--mute)]">
+                                none selected means all
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {CARD_CATEGORIES.map(([cat, label]) => {
+                                const pressed = selectedCategories.includes(cat);
+                                return (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    aria-pressed={pressed}
+                                    onClick={() =>
+                                      setSelectedCategories((prev) =>
+                                        prev.includes(cat)
+                                          ? prev.filter((x) => x !== cat)
+                                          : [...prev, cat]
+                                      )
+                                    }
+                                    className={`cursor-pointer rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+                                      pressed
+                                        ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                                        : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]'
+                                    }`}
+                                  >
+                                    {label}{' '}
+                                    <span className="opacity-70">{categoryCounts[cat]}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            {[
+                              { label: 'Shuffle cards', checked: optShuffle, set: setOptShuffle },
+                              { label: 'Reverse cards (A → Q)', checked: optReverse, set: setOptReverse },
+                              { label: 'Fill in the blank (cloze)', checked: optCloze, set: setOptCloze },
+                              { label: 'Type answer first', checked: optTypeFirst, set: setOptTypeFirst },
+                              { label: 'Flagged only', checked: optStarredOnly, set: setOptStarredOnly },
+                              { label: 'Weak cards only (Box 1–2)', checked: optWeakOnly, set: setOptWeakOnly },
+                            ].map((row) => (
+                              <label
+                                key={row.label}
+                                className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)]"
+                              >
+                                <span>{row.label}</span>
+                                <input
+                                  type="checkbox"
+                                  checked={row.checked}
+                                  onChange={(e) => row.set(e.target.checked)}
+                                />
+                                <span className="sd-sw-track" aria-hidden="true" />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              </>
-            )}
+                  </>
+                )}
+              </div>
+            </div>
           </>
         )}
 
@@ -3763,13 +3883,10 @@ export function FlashcardsView({
             );
           };
 
-          const activeAddSubjId =
-            selectedSubjectId && selectedSubjectId !== 'ALL'
-              ? selectedSubjectId
-              : addSubjectId || workspace.subjects[0]?.id || '';
+          const activeAddSubjId = effectiveSubjectId || addSubjectId || workspace.subjects[0]?.id || '';
 
           return (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {/* Top Manage Header */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-4">
                 <div className="flex items-center gap-3">
@@ -3783,10 +3900,10 @@ export function FlashcardsView({
                   </button>
                   <div>
                     <h1 className="font-display text-xl font-extrabold text-[var(--ink)] sm:text-2xl">
-                      Card Browser &amp; Manager
+                      {activeSubjectObj?.name || 'Subject'} — Cards &amp; Folders
                     </h1>
                     <p className="text-xs text-[var(--mute)]">
-                      Organize cards by Subject &amp; Deck Section (independent of Study Notes unless optionally linked).
+                      Browse, edit, and organize cards inside {activeSubjectObj?.name || 'this subject'} (use the sidebar to switch subjects).
                     </p>
                   </div>
                 </div>
@@ -3910,34 +4027,37 @@ export function FlashcardsView({
                 </div>
               )}
 
+              <div className="grid items-start gap-6 lg:grid-cols-[248px_1fr]">
+                {renderSubjectSidebar()}
+
+                <div className="min-w-0 space-y-4">
               {/* ADD CARDS TAB */}
               {manageSubTab === 'add' && (
                 <div className="grid gap-5 lg:grid-cols-2">
                   <form onSubmit={handleAddSingleCard} className="sd-card space-y-3 p-5">
                     <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                      Add Single Card
+                      Add Single Card to {activeSubjectObj?.name || 'Subject'}
                     </h2>
                     <div className="grid gap-2 sm:grid-cols-2">
-                      {(!selectedSubjectId || selectedSubjectId === 'ALL') &&
-                        workspace.subjects.length > 0 && (
-                          <label className="block text-xs font-semibold text-[var(--mute)] sm:col-span-2">
-                            Subject
-                            <select
-                              value={activeAddSubjId}
-                              onChange={(e) => {
-                                setAddSubjectId(e.target.value);
-                                setNewTopicId('');
-                              }}
-                              className="sd-input mt-1 text-xs"
-                            >
-                              {workspace.subjects.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.name}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                        )}
+                      {!effectiveSubjectId && workspace.subjects.length > 0 && (
+                        <label className="block text-xs font-semibold text-[var(--mute)] sm:col-span-2">
+                          Subject
+                          <select
+                            value={activeAddSubjId}
+                            onChange={(e) => {
+                              setAddSubjectId(e.target.value);
+                              setNewTopicId('');
+                            }}
+                            className="sd-input mt-1 text-xs"
+                          >
+                            {workspace.subjects.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
                       <label className="block text-xs font-semibold text-[var(--mute)]">
                         Deck / Section Name *
                         <input
@@ -4028,20 +4148,7 @@ export function FlashcardsView({
                 <div className="space-y-4">
                   {/* Filters, Sort & View Controls */}
                   <div className="sd-card space-y-3 p-4">
-                    <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
-                      <select
-                        aria-label="Filter by subject"
-                        value={selectedSubjectId || 'ALL'}
-                        onChange={(e) => onSelectSubjectId(e.target.value)}
-                        className="sd-input py-1.5 text-xs font-semibold"
-                      >
-                        <option value="ALL">All Subjects ({workspace.flashcards.length})</option>
-                        {workspace.subjects.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
-                          </option>
-                        ))}
-                      </select>
+                    <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
 
                       <select
                         aria-label="Filter by deck section"
@@ -4933,11 +5040,13 @@ export function FlashcardsView({
                   ) : (
                     /* FLAT LIST VIEW */
                     <div className="sd-card divide-y divide-[var(--line)] overflow-hidden">
-                      {manageFilteredCards.map((card) => renderManageCardRow(card, true))}
+                      {manageFilteredCards.map((card) => renderManageCardRow(card, false))}
                     </div>
                   )}
                 </div>
               )}
+                </div>
+              </div>
             </div>
           );
         })()}
@@ -5616,6 +5725,63 @@ export function FlashcardsView({
           </div>
         );
       })()}
+
+      {/* New Subject Modal (Flashcards) */}
+      {showNewSubjectModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create Subject"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowNewSubjectModal(false);
+          }}
+        >
+          <div className="sd-card w-full max-w-sm space-y-4 p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-[var(--ink)]">
+                Create Subject
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowNewSubjectModal(false)}
+                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateFlashcardSubject} className="space-y-3">
+              <label className="block text-xs font-semibold text-[var(--mute)]">
+                Subject Name *
+                <input
+                  type="text"
+                  autoFocus
+                  value={newSubjectNameDraft}
+                  onChange={(e) => setNewSubjectNameDraft(e.target.value)}
+                  placeholder="e.g. Biology, History, Chemistry"
+                  className="sd-input mt-1 text-xs"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewSubjectModal(false)}
+                  className="sd-btn px-3 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!newSubjectNameDraft.trim()}
+                  className="sd-btn-pri px-4 py-1.5 text-xs"
+                >
+                  Create Subject
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

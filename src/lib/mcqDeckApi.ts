@@ -69,18 +69,28 @@ export async function updateMcqDeckMetaApi(
   updates: { title?: string; subject?: string }
 ): Promise<McqBackendMode> {
   if (mode === 'server') {
-    const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      if (!res.ok) {
+    try {
+      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (res.ok) return 'server';
+        if (res.status === 404) {
+          const cloudUpdated = await updateCloudDeckMeta(deckId, updates);
+          if (cloudUpdated) return 'cloud';
+        }
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'Failed to update set.');
       }
-      return 'server';
+    } catch (err) {
+      if (err instanceof TypeError) {
+        const cloudUpdated = await updateCloudDeckMeta(deckId, updates);
+        if (cloudUpdated) return 'cloud';
+      }
+      throw err;
     }
   }
   await updateCloudDeckMeta(deckId, updates);
@@ -118,8 +128,12 @@ export async function deleteMcqDeckApi(
     const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, { method: 'DELETE' });
     const contentType = res.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
-      if (!res.ok) throw new Error('Delete failed.');
-      return 'server';
+      if (res.ok) return 'server';
+      if (res.status === 404) {
+        await deleteCloudDeck(deckId);
+        return 'cloud';
+      }
+      throw new Error('Delete failed.');
     }
   }
   await deleteCloudDeck(deckId);

@@ -538,9 +538,37 @@ function hashSeed(seed: string): number {
   return h >>> 0;
 }
 
-export function deterministicShuffle<T>(arr: T[], seed?: string): T[] {
+export function cryptoRandomInt(maxExclusive: number): number {
+  const max = Math.floor(maxExclusive);
+  if (max <= 1) return 0;
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const limit = Math.floor(0x100000000 / max) * max;
+    const buf = new Uint32Array(1);
+    while (true) {
+      cryptoObj.getRandomValues(buf);
+      const val = buf[0];
+      if (val < limit) return val % max;
+    }
+  }
+  return Math.floor(Math.random() * max);
+}
+
+export function cryptoShuffle<T>(arr: readonly T[]): T[] {
   const copy = [...arr];
-  let s = seed ? hashSeed(seed) : Math.floor(Math.random() * 0xffffffff);
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = cryptoRandomInt(i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function deterministicShuffle<T>(arr: T[], seed?: string): T[] {
+  if (!seed) {
+    return cryptoShuffle(arr);
+  }
+  const copy = [...arr];
+  let s = hashSeed(seed);
   const nextRand = () => {
     s = (Math.imul(1664525, s) + 1013904223) >>> 0;
     return s / 0x100000000;
@@ -636,7 +664,10 @@ export function buildMcqChoices(
     const sameSectionPool = cards
       .filter((c, i) => i !== cardIndex && (c.section || '').trim().toLowerCase() === cardSec)
       .map((c) => c.answer);
-    for (const cand of deterministicShuffle(sameSectionPool, `${seed || card.question}:sec`)) {
+    const orderedSecPool = seed
+      ? deterministicShuffle(sameSectionPool, `${seed}:sec`)
+      : cryptoShuffle(sameSectionPool);
+    for (const cand of orderedSecPool) {
       tryAddDistractor(cand);
       if (distractors.length >= 3) break;
     }
@@ -645,7 +676,10 @@ export function buildMcqChoices(
   // 3. Pull from anywhere else in the deck
   if (distractors.length < 3) {
     const otherPool = cards.filter((_, i) => i !== cardIndex).map((c) => c.answer);
-    for (const cand of deterministicShuffle(otherPool, `${seed || card.question}:deck`)) {
+    const orderedOtherPool = seed
+      ? deterministicShuffle(otherPool, `${seed}:deck`)
+      : cryptoShuffle(otherPool);
+    for (const cand of orderedOtherPool) {
       tryAddDistractor(cand);
       if (distractors.length >= 3) break;
     }
@@ -660,11 +694,11 @@ export function buildMcqChoices(
   }
 
   const finalChoices = [official, ...distractors.slice(0, 3)];
-  return deterministicShuffle(finalChoices, seed);
+  return seed ? deterministicShuffle(finalChoices, seed) : cryptoShuffle(finalChoices);
 }
 
 /**
- * Randomly shuffles MCQ choice order (Fisher-Yates) so the correct answer
+ * Randomly shuffles MCQ choice order (unbiased crypto Fisher-Yates) so the correct answer
  * moves to a fresh slot every time a question or round is presented.
  */
 export function shuffleMcqChoices(choices: string[], previousOrder?: string[]): string[] {
@@ -675,11 +709,7 @@ export function shuffleMcqChoices(choices: string[], previousOrder?: string[]): 
     Boolean(b && b.length === a.length && a.every((item, idx) => item === b[idx]));
 
   for (let attempt = 0; attempt < 6; attempt++) {
-    const copy = [...choices];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
+    const copy = cryptoShuffle(choices);
     if (!sameOrder(copy, previousOrder)) {
       return copy;
     }

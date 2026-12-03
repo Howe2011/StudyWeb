@@ -27,7 +27,7 @@ import {
   computeBrawlScale,
   normalizeBrawlDifficulty,
 } from '../lib/brawlDifficulty';
-import { shuffleMcqChoices } from '../lib/quizMcq';
+import { cryptoShuffle, shuffleMcqChoices } from '../lib/quizMcq';
 import {
   LoadedMonsterAssetPack,
   loadMonsterAssetPack,
@@ -1574,7 +1574,7 @@ export function MonsterBrawlArena({
   mutedRef.current = muted;
   const isActiveTabRef = useRef(isActiveTab);
   isActiveTabRef.current = isActiveTab;
-  const [isTheaterMode, setIsTheaterMode] = useState(true);
+  const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
@@ -1701,8 +1701,7 @@ export function MonsterBrawlArena({
       'sawblade',
       'pyrojet',
     ] as AbilityId[];
-    return list
-      .sort(() => Math.random() - 0.5)
+    return cryptoShuffle(list)
       .slice(0, 3)
       .map((abilityId) => ({ kind: 'ability', abilityId }));
   });
@@ -1823,6 +1822,16 @@ export function MonsterBrawlArena({
   }, [room.brawlDeck, room.currentQuestion]);
   const brawlDeckRef = useRef(brawlDeck);
   brawlDeckRef.current = brawlDeck;
+  const shuffledBrawlDeckRef = useRef<QuizBrawlQuestion[]>([]);
+  const lastBrawlDeckSigRef = useRef<string>('');
+  useEffect(() => {
+    const sig = brawlDeck.map((q) => q.id).join('|');
+    if (sig !== lastBrawlDeckSigRef.current) {
+      lastBrawlDeckSigRef.current = sig;
+      shuffledBrawlDeckRef.current = brawlDeck.length > 0 ? cryptoShuffle(brawlDeck) : [];
+      questionCursorRef.current = 0;
+    }
+  }, [brawlDeck]);
   const onReportProgressRef = useRef(onReportProgress);
   onReportProgressRef.current = onReportProgress;
 
@@ -2228,7 +2237,7 @@ export function MonsterBrawlArena({
       if (!hasDamagingWeapon && (id === 'decoy' || id === 'magnet')) return false;
       return true;
     });
-    const shuffledAbilities = [...abilityPool].sort(() => Math.random() - 0.5);
+    const shuffledAbilities = cryptoShuffle(abilityPool);
 
     const picks: UpgradeDraftOption[] = [];
     const usedAbilities = new Set<AbilityId>();
@@ -2242,12 +2251,16 @@ export function MonsterBrawlArena({
       return false;
     };
 
-    const availTradeoffs = (Object.keys(TRADEOFF_UPGRADES) as TradeoffUpgradeId[])
-      .filter((id) => !mods.takenTradeoffs.includes(id))
-      .sort(() => Math.random() - 0.5);
-    const availWildcards = (Object.keys(WILDCARD_UPGRADES) as WildcardUpgradeId[])
-      .filter((id) => !mods.takenWildcards.includes(id))
-      .sort(() => Math.random() - 0.5);
+    const availTradeoffs = cryptoShuffle(
+      (Object.keys(TRADEOFF_UPGRADES) as TradeoffUpgradeId[]).filter(
+        (id) => !mods.takenTradeoffs.includes(id)
+      )
+    );
+    const availWildcards = cryptoShuffle(
+      (Object.keys(WILDCARD_UPGRADES) as WildcardUpgradeId[]).filter(
+        (id) => !mods.takenWildcards.includes(id)
+      )
+    );
 
     let tradeoffCursor = 0;
     let wildcardCursor = 0;
@@ -2711,9 +2724,17 @@ export function MonsterBrawlArena({
       if (!sim.upgradesCompleted && sim.pendingUpgrades > 0 && sim.quizCooldownTimer <= 0) {
         sim.pendingUpgrades -= 1;
         if (brawlDeck.length > 0) {
-          const idx = questionCursorRef.current % brawlDeck.length;
+          if (shuffledBrawlDeckRef.current.length !== brawlDeck.length) {
+            shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+            questionCursorRef.current = 0;
+          }
+          const deckList = shuffledBrawlDeckRef.current;
+          if (questionCursorRef.current > 0 && questionCursorRef.current % deckList.length === 0) {
+            shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+          }
+          const idx = questionCursorRef.current % shuffledBrawlDeckRef.current.length;
           questionCursorRef.current += 1;
-          const rawQ = brawlDeck[idx];
+          const rawQ = shuffledBrawlDeckRef.current[idx];
           const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
           const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
           if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
@@ -2742,16 +2763,26 @@ export function MonsterBrawlArena({
   const presentNextDeckQuestion = useCallback(
     (syncedEpoch?: number) => {
       if (!brawlDeck.length) return null;
-      const idx =
-        typeof syncedEpoch === 'number' && syncedEpoch > 0
-          ? (syncedEpoch - 1) % brawlDeck.length
-          : questionCursorRef.current % brawlDeck.length;
-      if (!(typeof syncedEpoch === 'number' && syncedEpoch > 0)) {
-        questionCursorRef.current += 1;
-      } else {
+      let rawQ: QuizBrawlQuestion;
+      if (typeof syncedEpoch === 'number' && syncedEpoch > 0) {
+        const idx = (syncedEpoch - 1) % brawlDeck.length;
         questionCursorRef.current = Math.max(questionCursorRef.current, syncedEpoch);
+        rawQ = brawlDeck[idx];
+      } else {
+        if (shuffledBrawlDeckRef.current.length !== brawlDeck.length) {
+          shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+          questionCursorRef.current = 0;
+        }
+        if (
+          questionCursorRef.current > 0 &&
+          questionCursorRef.current % shuffledBrawlDeckRef.current.length === 0
+        ) {
+          shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+        }
+        const idx = questionCursorRef.current % shuffledBrawlDeckRef.current.length;
+        questionCursorRef.current += 1;
+        rawQ = shuffledBrawlDeckRef.current[idx];
       }
-      const rawQ = brawlDeck[idx];
       const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
       const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
       if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
@@ -2958,6 +2989,7 @@ export function MonsterBrawlArena({
     sim.lastSentAbilitySig = '';
     sim.lastAbilitySentAt = 0;
     sim.dashStrikeBuffTimer = 0;
+    shuffledBrawlDeckRef.current = brawlDeckRef.current.length > 0 ? cryptoShuffle(brawlDeckRef.current) : [];
     questionCursorRef.current = 0;
     questionsAnsweredRef.current = 0;
     lastChoiceOrderRef.current.clear();
@@ -2984,8 +3016,7 @@ export function MonsterBrawlArena({
     setActiveTradeoffs([]);
     setActiveWildcards([]);
     setUpgradeOptions(
-      [...OFFENSIVE_STARTERS]
-        .sort(() => Math.random() - 0.5)
+      cryptoShuffle(OFFENSIVE_STARTERS)
         .slice(0, 3)
         .map((abilityId) => ({ kind: 'ability', abilityId }))
     );
@@ -3582,7 +3613,7 @@ export function MonsterBrawlArena({
             'blink_dash',
             'minion_summon',
           ];
-          finalBossPowers = allPowers.sort(() => Math.random() - 0.5).slice(0, 4);
+          finalBossPowers = cryptoShuffle(allPowers).slice(0, 4);
           hp = Math.round(hp * 5.6);
           speed *= 1.26;
           damage = Math.round(damage * 1.65);

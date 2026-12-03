@@ -20,6 +20,7 @@ import { getByokConfig } from './byokStore';
 import { fastLocalQuizCheck, smartSemanticFallbackCheck } from './quizGrader';
 import {
   buildMcqChoices,
+  cryptoShuffle,
   isMcqSelectionCorrect,
   shuffleMcqChoices,
   type BrawlPlayMode,
@@ -90,12 +91,15 @@ function generateCandidateCode(): string {
 }
 
 export function shuffleCards<T>(arr: T[]): T[] {
-  const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
+  return cryptoShuffle(arr);
+}
+
+export function prepareFreshCloudQuestions(questions: CloudQuizCard[]): CloudQuizCard[] {
+  return shuffleCards(questions).map((q) =>
+    q.choices && q.choices.length >= 2
+      ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
+      : q
+  );
 }
 
 export function calculateQuizPoints(
@@ -436,11 +440,7 @@ export async function createCloudRoom(params: {
     ...q,
     ...(questionFormat === 'mcq'
       ? {
-          choices: buildMcqChoices(
-            baseShuffled,
-            idx,
-            `${code}:${q.id}:${Math.random().toString(36).slice(2)}`
-          ),
+          choices: buildMcqChoices(baseShuffled, idx),
         }
       : {}),
   }));
@@ -992,15 +992,44 @@ export async function hostStartCloudQuestion(params: {
   return committed;
 }
 
-export async function hostStartCloudBrawl(code: string): Promise<void> {
+export async function hostStartCloudBrawl(
+  code: string,
+  questions?: CloudQuizCard[]
+): Promise<CloudQuizCard[] | undefined> {
+  const reshuffled = questions && questions.length > 0 ? prepareFreshCloudQuestions(questions) : undefined;
+  const first = reshuffled?.[0];
   await updateDoc(doc(db, 'quizRooms', code), {
     status: 'question',
     currentIndex: 0,
     roundId: makeRoundId(0),
     questionStartedAt: Date.now(),
     questionEndsAt: null,
+    ...(first
+      ? {
+          currentQuestionJson: JSON.stringify({
+            id: first.id,
+            question: first.question,
+            section: first.section,
+            ...(first.choices ? { choices: first.choices } : {}),
+          }),
+        }
+      : {}),
+    ...(reshuffled && reshuffled.length > 0
+      ? {
+          brawlDeckJson: JSON.stringify(
+            reshuffled.map((q) => ({
+              id: q.id,
+              question: q.question,
+              section: q.section,
+              answer: q.answer,
+              ...(q.choices ? { choices: q.choices } : {}),
+            }))
+          ),
+        }
+      : {}),
     updatedAt: serverTimestamp(),
   });
+  return reshuffled;
 }
 
 export async function hostFinishCloudBrawl(code: string): Promise<void> {
