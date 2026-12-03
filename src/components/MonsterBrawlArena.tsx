@@ -7,6 +7,8 @@ import {
   Flame,
   Heart,
   LogOut,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -1348,6 +1350,7 @@ interface RemoteHeroState extends BrawlHeroPacket {
   lastSeenAt: number;
   lastPacketAt: number;
   walkPhase: number;
+  levelUpFxTimer?: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -1562,6 +1565,7 @@ export function MonsterBrawlArena({
   onFinishMatch,
   onLeaveRoom,
 }: MonsterBrawlArenaProps) {
+  const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const assetsRef = useRef<LoadedMonsterAssetPack | null>(null);
@@ -1570,6 +1574,25 @@ export function MonsterBrawlArena({
   mutedRef.current = muted;
   const isActiveTabRef = useRef(isActiveTab);
   isActiveTabRef.current = isActiveTab;
+  const [isTheaterMode, setIsTheaterMode] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    } else {
+      setIsTheaterMode(true);
+      void arenaRootRef.current?.requestFullscreen?.().catch(() => undefined);
+    }
+  }, []);
 
   const isHostRef = useRef(isHost);
   isHostRef.current = isHost;
@@ -2036,6 +2059,9 @@ export function MonsterBrawlArena({
     lastWorldSyncAt: 0,
     lastHeroSyncAt: 0,
     lastActionSyncAt: 0,
+    heroSeq: 0,
+    lastSentAbilitySig: '',
+    lastAbilitySentAt: 0,
   });
 
   // Subscribe to Co-op WebSocket packets
@@ -2046,8 +2072,25 @@ export function MonsterBrawlArena({
         if (!pkt || !pkt.playerId || pkt.playerId === playerIdRef.current) return;
         const nowPerf = performance.now();
         const prev = remoteHeroesRef.current.get(pkt.playerId);
+        if (pkt.seq && prev?.seq && pkt.seq < prev.seq) return;
+        const sim = simRef.current;
+        let levelUpFxTimer = prev?.levelUpFxTimer || 0;
+        if (prev && pkt.level > prev.level && brawlModeRef.current === 'collab') {
+          levelUpFxTimer = 1.6;
+          sim.dmgTexts.push({
+            x: pkt.x,
+            y: pkt.y - 42,
+            vy: -32,
+            text: `${pkt.nickname} LV.${pkt.level}!`,
+            color: '#38bdf8',
+            life: 1.25,
+            maxLife: 1.25,
+            big: true,
+          });
+        }
         remoteHeroesRef.current.set(pkt.playerId, {
           ...pkt,
+          abilities: pkt.abilities ?? prev?.abilities ?? {},
           x: prev ? prev.x : pkt.x,
           y: prev ? prev.y : pkt.y,
           aimAngle: prev ? prev.aimAngle : pkt.aimAngle,
@@ -2057,8 +2100,8 @@ export function MonsterBrawlArena({
           lastSeenAt: nowPerf,
           lastPacketAt: nowPerf,
           walkPhase: prev ? prev.walkPhase : 0,
+          levelUpFxTimer,
         });
-        const sim = simRef.current;
         if (pkt.starterReady) {
           sim.teamStarterReadyPlayers[pkt.playerId] = true;
         }
@@ -2090,7 +2133,7 @@ export function MonsterBrawlArena({
     });
   }, [coopChannel]);
 
-  // Also keep Cloud Fallback teammate markers updated if WebSocket isn't active
+  // Also keep Cloud Fallback teammate markers updated smoothly if WebSocket isn't active
   useEffect(() => {
     if (coopChannel?.isRealtimeServer) return;
     const now = performance.now();
@@ -2101,6 +2144,21 @@ export function MonsterBrawlArena({
       const st = p.brawlStats;
       if (st && typeof st.x === 'number' && typeof st.y === 'number') {
         const prev = remoteHeroesRef.current.get(p.id);
+        const elapsedSec = prev
+          ? Math.max(0.15, Math.min(2.0, (now - prev.lastPacketAt) / 1000))
+          : 1;
+        const estVx =
+          typeof st.vx === 'number'
+            ? st.vx
+            : prev
+            ? (st.x - prev.targetX) / elapsedSec
+            : 0;
+        const estVy =
+          typeof st.vy === 'number'
+            ? st.vy
+            : prev
+            ? (st.y - prev.targetY) / elapsedSec
+            : 0;
         remoteHeroesRef.current.set(p.id, {
           playerId: p.id,
           nickname: p.nickname,
@@ -2108,21 +2166,22 @@ export function MonsterBrawlArena({
           y: prev ? prev.y : st.y,
           targetX: st.x,
           targetY: st.y,
-          vx: 0,
-          vy: 0,
+          vx: estVx,
+          vy: estVy,
           hp: st.hp,
           maxHp: st.maxHp,
           level: st.level,
           xp: st.xp,
           kills: st.kills,
           facing: st.facing || 1,
-          aimAngle: 0,
+          aimAngle: prev ? prev.aimAngle : 0,
           shielded: Boolean(st.shielded),
           dashing: false,
-          abilities: {},
+          abilities: prev?.abilities || {},
           lastSeenAt: now,
           lastPacketAt: now,
           walkPhase: prev ? prev.walkPhase : 0,
+          levelUpFxTimer: prev?.levelUpFxTimer || 0,
         });
       }
     }
@@ -2272,6 +2331,7 @@ export function MonsterBrawlArena({
     });
     const isGuestCoop =
       !isHostRef.current &&
+      brawlModeRef.current === 'collab' &&
       connectedCountRef.current > 1 &&
       Boolean(coopChannelRef.current?.isRealtimeServer);
 
@@ -2895,6 +2955,8 @@ export function MonsterBrawlArena({
     sim.teamStarterReadyPlayers = {};
     sim.forceWorldSync = false;
     sim.forceHeroSync = false;
+    sim.lastSentAbilitySig = '';
+    sim.lastAbilitySentAt = 0;
     sim.dashStrikeBuffTimer = 0;
     questionCursorRef.current = 0;
     questionsAnsweredRef.current = 0;
@@ -3276,6 +3338,9 @@ export function MonsterBrawlArena({
         handleTriggerDash();
       } else if (lower === 'p') {
         setPaused((p) => !p);
+      } else if (lower === 'f') {
+        e.preventDefault();
+        toggleFullscreen();
       }
     };
 
@@ -3302,6 +3367,7 @@ export function MonsterBrawlArena({
     nextReviveQuestion,
     completeRevive,
     handleTriggerDash,
+    toggleFullscreen,
   ]);
 
   const openQuizModalRef = useRef(openQuizModal);
@@ -3354,7 +3420,8 @@ export function MonsterBrawlArena({
     ) => {
       const sim = simRef.current;
       const diff = difficultyRef.current;
-      const scale = computeBrawlScale(diff, connectedCountRef.current);
+      const isCollabMode = brawlModeRef.current === 'collab';
+      const scale = computeBrawlScale(diff, isCollabMode ? connectedCountRef.current : 1);
       const prof = scale.profile;
 
       let kind: MonsterArchetypeId = 'slime';
@@ -3379,13 +3446,15 @@ export function MonsterBrawlArena({
 
       const arch = MONSTER_ARCHETYPES[kind];
 
-      // Pick a random active (alive & non-shielded) player anchor so co-op hordes distribute fairly
+      // Pick a random active (alive & non-shielded) player anchor in shared Collab mode
       const anchors: Array<{ x: number; y: number }> = [];
       if (overlayRef.current === 'PLAYING' && sim.hero.hp > 0) {
         anchors.push({ x: sim.hero.x, y: sim.hero.y });
       }
-      for (const rh of remoteHeroesRef.current.values()) {
-        if (!rh.shielded && rh.hp > 0) anchors.push({ x: rh.x, y: rh.y });
+      if (isCollabMode) {
+        for (const rh of remoteHeroesRef.current.values()) {
+          if (!rh.shielded && rh.hp > 0) anchors.push({ x: rh.x, y: rh.y });
+        }
       }
       const anchor =
         anchors.length > 0
@@ -3451,6 +3520,15 @@ export function MonsterBrawlArena({
           scale.speedMult *
           (sim.overdrive ? 1.2 : 1) *
           omegaSpdMult;
+        if (
+          !isFinalBoss &&
+          !isOmegaBoss &&
+          !sim.overdrive &&
+          diff === 'impossible' &&
+          (kind === 'imp' || kind === 'swarmer' || kind === 'stalker')
+        ) {
+          speed = Math.min(speed, 224);
+        }
         let damage = Math.max(
           5,
           Math.round(
@@ -3761,9 +3839,15 @@ export function MonsterBrawlArena({
       }
     };
 
-    // Initial wave monsters if host or solo
-    if ((isHostRef.current || !coopChannelRef.current?.isRealtimeServer) && simRef.current.monsters.length === 0) {
-      const initScale = computeBrawlScale(difficultyRef.current, connectedCountRef.current);
+    // Initial wave monsters if host, solo, or own-map compete player
+    if (
+      (isHostRef.current ||
+        brawlModeRef.current === 'compete' ||
+        !coopChannelRef.current?.isRealtimeServer) &&
+      simRef.current.monsters.length === 0
+    ) {
+      const initScaleCount = brawlModeRef.current === 'collab' ? connectedCountRef.current : 1;
+      const initScale = computeBrawlScale(difficultyRef.current, initScaleCount);
       const initialCount = Math.min(10, Math.max(4, Math.round(4 * initScale.spawnRateMult)));
       for (let i = 0; i < initialCount; i++) {
         spawnMonster(1, false);
@@ -3803,9 +3887,9 @@ export function MonsterBrawlArena({
       const isCollab = brawlModeRef.current === 'collab';
       const isRealtimeNet = Boolean(channel?.isRealtimeServer && cCount > 1);
       const isRealtimeCoop = isRealtimeNet && isCollab;
-      const isGuestCoop = isRealtimeNet && !isHostRef.current;
+      const isGuestCoop = isRealtimeNet && isCollab && !isHostRef.current;
       const worldAuthority = !isGuestCoop;
-      const scale = computeBrawlScale(difficultyRef.current, cCount);
+      const scale = computeBrawlScale(difficultyRef.current, isCollab ? cCount : 1);
       const preDefeated = overlayRef.current === 'GAME_OVER' || sim.hero.hp <= 0;
 
       // ------------------------------------------------------------------
@@ -3940,11 +4024,11 @@ export function MonsterBrawlArena({
             prev.damage = nm.damage;
             prev.facing = nm.facing;
             prev.spawnTimer = nm.spawnTimer;
-            prev.isBoss = nm.isBoss;
-            prev.isFinalBoss = nm.isFinalBoss;
-            prev.isMegaBoss = nm.isMegaBoss;
-            prev.isOmegaBoss = nm.isOmegaBoss;
-            prev.isElite = nm.isElite;
+            prev.isBoss = Boolean(nm.isBoss);
+            prev.isFinalBoss = Boolean(nm.isFinalBoss);
+            prev.isMegaBoss = Boolean(nm.isMegaBoss);
+            prev.isOmegaBoss = Boolean(nm.isOmegaBoss);
+            prev.isElite = Boolean(nm.isElite);
             prev.eliteTrait = nm.eliteTrait;
             prev.flashTimer = Math.max(prev.flashTimer, nm.flashTimer);
             nextMonsters.push(prev);
@@ -3970,11 +4054,11 @@ export function MonsterBrawlArena({
               facing: nm.facing,
               phaseOffset: (nm.uid * 1.37) % (Math.PI * 2),
               shootCooldown: 999,
-              isBoss: nm.isBoss,
-              isFinalBoss: nm.isFinalBoss,
-              isMegaBoss: nm.isMegaBoss,
-              isOmegaBoss: nm.isOmegaBoss,
-              isElite: nm.isElite,
+              isBoss: Boolean(nm.isBoss),
+              isFinalBoss: Boolean(nm.isFinalBoss),
+              isMegaBoss: Boolean(nm.isMegaBoss),
+              isOmegaBoss: Boolean(nm.isOmegaBoss),
+              isElite: Boolean(nm.isElite),
               eliteTrait: nm.eliteTrait,
             });
           }
@@ -4146,25 +4230,34 @@ export function MonsterBrawlArena({
         isRealtimeCoop &&
         (sim.teamQuizActive || sim.teamStarterHold || overlayRef.current === 'TEAM_WAIT');
 
-      // Prune stale remote heroes & interpolate remote positions at 60fps with velocity dead-reckoning
+      // Prune stale remote heroes & interpolate remote positions smoothly at 60fps with decayed dead-reckoning
       const connectedIdSet = new Set(
         roomPlayersRef.current.filter((p) => p.connected).map((p) => p.id)
       );
-      const rhLerpAlpha = 1 - Math.exp(-22 * dt);
+      const rhLerpAlpha = 1 - Math.exp(-14 * dt);
+      const isCompeteTick = cCount > 1 && !isCollab;
       for (const [rhId, rh] of remoteHeroesRef.current.entries()) {
         if (!connectedIdSet.has(rhId) || now - rh.lastSeenAt > 5000) {
           remoteHeroesRef.current.delete(rhId);
           continue;
         }
+        if (rh.levelUpFxTimer && rh.levelUpFxTimer > 0) {
+          rh.levelUpFxTimer = Math.max(0, rh.levelUpFxTimer - dt);
+        }
         const packetAge = now - (rh.lastPacketAt || rh.lastSeenAt);
-        if (!teamPaused && !rh.shielded && rh.hp > 0 && packetAge < 180) {
+        const maxLeadMs = isRealtimeNet ? 320 : 950;
+        if (!teamPaused && !rh.shielded && rh.hp > 0 && packetAge < maxLeadMs) {
+          const decay =
+            packetAge < 85
+              ? 1
+              : Math.max(0, 1 - (packetAge - 85) / (maxLeadMs - 85));
           rh.targetX = clamp(
-            rh.targetX + rh.vx * dt * 0.88,
+            rh.targetX + rh.vx * dt * decay,
             ARENA_MARGIN + 22,
             WORLD_W - ARENA_MARGIN - 22
           );
           rh.targetY = clamp(
-            rh.targetY + rh.vy * dt * 0.88,
+            rh.targetY + rh.vy * dt * decay,
             ARENA_MARGIN + 22,
             WORLD_H - ARENA_MARGIN - 22
           );
@@ -4172,7 +4265,7 @@ export function MonsterBrawlArena({
         const prevX = rh.x;
         const prevY = rh.y;
         const jumpDist = Math.hypot(rh.targetX - rh.x, rh.targetY - rh.y);
-        if (jumpDist > 260) {
+        if (jumpDist > 450) {
           rh.x = rh.targetX;
           rh.y = rh.targetY;
         } else {
@@ -4181,12 +4274,15 @@ export function MonsterBrawlArena({
         }
         rh.aimAngle = lerpAngle(rh.aimAngle, rh.targetAimAngle ?? rh.aimAngle, rhLerpAlpha);
         const moved = Math.hypot(rh.x - prevX, rh.y - prevY);
-        if (moved > 0.35 && rh.hp > 0) {
+        const speedEstimate = Math.hypot(rh.vx, rh.vy);
+        if ((moved > 0.25 || speedEstimate > 12) && rh.hp > 0) {
           rh.walkPhase += dt * 11;
         }
-        if (rh.dashing && rh.hp > 0 && Math.random() < 0.65) {
-          const palette = TEAMMATE_PALETTE[colorIndexForId(rhId)];
-          sim.afterImages.push({ x: rh.x, y: rh.y, life: 0.2, color: palette.top });
+        if (rh.dashing && rh.hp > 0 && Math.random() < 0.72) {
+          const dashColor = isCompeteTick
+            ? '#fb7185'
+            : TEAMMATE_PALETTE[colorIndexForId(rhId)].top;
+          sim.afterImages.push({ x: rh.x, y: rh.y, life: 0.22, color: dashColor });
         }
       }
 
@@ -4233,18 +4329,18 @@ export function MonsterBrawlArena({
         }
       }
 
-      // Respawn initial monsters if Solo restarted from GAME_OVER
+      // Respawn initial monsters if Solo or own-map Compete restarted from GAME_OVER
       if (worldAuthority && sim.monsters.length === 0 && overlayRef.current === 'STARTER_PICK' && sim.wave === 1) {
-        const initScale = computeBrawlScale(difficultyRef.current, cCount);
+        const initScale = computeBrawlScale(difficultyRef.current, isCollab ? cCount : 1);
         const initialCount = Math.min(10, Math.max(4, Math.round(4 * initScale.spawnRateMult)));
         for (let i = 0; i < initialCount; i++) {
           spawnMonster(1, false);
         }
       }
 
-      // In Solo, any modal freezes simulation; in Team Mode, world freezes when everyone answers Team Quiz together
+      // In Solo & Own-Map Against mode, modals pause local arena; in Collab Squad, world freezes during Team Quiz
       const simRunning =
-        cCount > 1
+        isRealtimeCoop
           ? !pausedRef.current && !teamPaused
           : isActiveTabRef.current && overlayRef.current === 'PLAYING' && !pausedRef.current;
       const heroCanAct =
@@ -7501,6 +7597,23 @@ export function MonsterBrawlArena({
                 quantumPhase: sim.buildMods.quantumFlux ? sim.quantumPhase : null,
               }));
               setOverlay('VICTORY');
+              onReportProgressRef.current({
+                xp: sim.hero.xp,
+                level: sim.hero.level,
+                kills: sim.hero.kills,
+                wave: sim.wave,
+                hp: Math.max(0, Math.ceil(sim.hero.hp)),
+                maxHp: sim.hero.maxHp,
+                weaponCount: Object.values(sim.abilities).filter((lvl) => lvl > 0).length,
+                x: Math.round(sim.hero.x),
+                y: Math.round(sim.hero.y),
+                vx: 0,
+                vy: 0,
+                facing: sim.hero.facing,
+                shielded: isCollab && cCount > 1,
+                survivedSec: Math.floor(sim.runTimeSec),
+                alive: true,
+              });
             }
 
             sim.monsters.splice(i, 1);
@@ -7514,27 +7627,32 @@ export function MonsterBrawlArena({
           }
 
           if (isGuestCoop) {
-            // Smooth framerate-independent dead-reckoning interpolation between 30Hz Host snapshots
+            // Smooth 60fps framerate-independent dead-reckoning interpolation between Host snapshots
             if (m.targetX !== undefined && m.targetY !== undefined) {
               const syncAge = now - (m.lastSyncAt || now);
-              if (syncAge < 180) {
+              const maxLeadMs = 320;
+              if (syncAge < maxLeadMs) {
+                const decay =
+                  syncAge < 90
+                    ? 1
+                    : Math.max(0, 1 - (syncAge - 90) / (maxLeadMs - 90));
                 m.targetX = clamp(
-                  m.targetX + m.vx * dt * 0.9,
+                  m.targetX + m.vx * dt * decay,
                   ARENA_MARGIN + m.radius,
                   WORLD_W - ARENA_MARGIN - m.radius
                 );
                 m.targetY = clamp(
-                  m.targetY + m.vy * dt * 0.9,
+                  m.targetY + m.vy * dt * decay,
                   ARENA_MARGIN + m.radius,
                   WORLD_H - ARENA_MARGIN - m.radius
                 );
               }
               const mJumpDist = Math.hypot(m.targetX - m.x, m.targetY - m.y);
-              if (mJumpDist > 220) {
+              if (mJumpDist > 380) {
                 m.x = m.targetX;
                 m.y = m.targetY;
               } else {
-                const mAlpha = 1 - Math.exp(-20 * dt);
+                const mAlpha = 1 - Math.exp(-15 * dt);
                 m.x += (m.targetX - m.x) * mAlpha;
                 m.y += (m.targetY - m.y) * mAlpha;
               }
@@ -7866,22 +7984,41 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Check local hero defeat -> GAME OVER (or REVIVE_QUIZ option) when health runs out!
+        // Check local hero defeat -> GAME OVER (or REVIVE_QUIZ option in Solo / Collab)
         if (hero.hp <= 0 && overlayRef.current !== 'GAME_OVER' && overlayRef.current !== 'REVIVE_QUIZ') {
           hero.hp = 0;
           hero.vx = 0;
           hero.vy = 0;
           const isCollabTeam = cCount > 1 && isCollab;
+          const isCompeteMatch = cCount > 1 && !isCollab;
           const hasDeck = brawlDeckRef.current.length > 0;
           const unfinishedDeck = hasDeck && questionsAnsweredRef.current < brawlDeckRef.current.length;
           setReviveTargetCount(isCollabTeam ? 3 : 5);
           setReviveCorrectCount(0);
-          setCanReviveRun(isCollabTeam ? hasDeck : unfinishedDeck);
+          setCanReviveRun(isCompeteMatch ? false : isCollabTeam ? hasDeck : unfinishedDeck);
           setSpectating(false);
           setActiveQuestion(null);
           setAnswerFeedback(null);
           audioRef.current?.play('gameover', mutedRef.current);
           setOverlay('GAME_OVER');
+          sim.lastReportedAt = now;
+          onReportProgressRef.current({
+            xp: sim.hero.xp,
+            level: sim.hero.level,
+            kills: sim.hero.kills,
+            wave: sim.wave,
+            hp: 0,
+            maxHp: sim.hero.maxHp,
+            weaponCount: Object.values(sim.abilities).filter((lvl) => lvl > 0).length,
+            x: Math.round(sim.hero.x),
+            y: Math.round(sim.hero.y),
+            vx: 0,
+            vy: 0,
+            facing: sim.hero.facing,
+            shielded: false,
+            survivedSec: Math.floor(sim.runTimeSec),
+            alive: false,
+          });
         }
 
         // ------------------------------------------------------------------
@@ -8119,10 +8256,10 @@ export function MonsterBrawlArena({
           if (sim.afterImages[i].life <= 0) sim.afterImages.splice(i, 1);
         }
 
-        // Smooth camera follow clamped to expanded world bounds (follows alive teammate when spectating)
+        // Smooth camera follow clamped to expanded world bounds (follows alive teammate when spectating in Collab)
         let focusX = hero.x;
         let focusY = hero.y;
-        if (isDefeated && cCount > 1) {
+        if (isDefeated && cCount > 1 && isCollab) {
           for (const rh of remoteHeroesRef.current.values()) {
             if (rh.hp > 0) {
               focusX = rh.x;
@@ -8140,16 +8277,30 @@ export function MonsterBrawlArena({
       }
 
       // ------------------------------------------------------------------
-      // 8. REAL-TIME MULTIPLAYER NETWORK BROADCASTS (~30Hz, runs during Team Quiz too)
+      // 8. REAL-TIME MULTIPLAYER NETWORK BROADCASTS (Shared Collab Map Only)
       // ------------------------------------------------------------------
-      if (isRealtimeNet && channel) {
+      if (isRealtimeCoop && channel) {
         const myId = playerIdRef.current || 'hero';
-        if (sim.forceHeroSync || now - sim.lastHeroSyncAt >= 32) {
+        const heroSpeed = Math.hypot(sim.hero.vx, sim.hero.vy);
+        const heroSyncInterval = heroSpeed > 6 || sim.hero.dashTimer > 0 ? 22 : 95;
+        if (sim.forceHeroSync || now - sim.lastHeroSyncAt >= heroSyncInterval) {
           sim.forceHeroSync = false;
           sim.lastHeroSyncAt = now;
+          sim.heroSeq += 1;
+          const abilitySig = Object.entries(sim.abilities)
+            .filter(([, lvl]) => lvl > 0)
+            .map(([k, v]) => `${k}:${v}`)
+            .join(',');
+          const includeAbilities =
+            abilitySig !== sim.lastSentAbilitySig || now - sim.lastAbilitySentAt >= 1200;
+          if (includeAbilities) {
+            sim.lastSentAbilitySig = abilitySig;
+            sim.lastAbilitySentAt = now;
+          }
           channel.sendHero({
             playerId: myId,
             nickname: myNicknameRef.current,
+            seq: sim.heroSeq,
             x: Math.round(sim.hero.x),
             y: Math.round(sim.hero.y),
             vx: Math.round(sim.hero.vx),
@@ -8163,7 +8314,7 @@ export function MonsterBrawlArena({
             aimAngle: Number(sim.hero.aimAngle.toFixed(2)),
             shielded: localShielded,
             dashing: sim.hero.dashTimer > 0,
-            abilities: { ...sim.abilities },
+            ...(includeAbilities ? { abilities: { ...sim.abilities } } : {}),
             starterReady: Boolean(sim.teamStarterReadyPlayers[myId]),
             teamReadyEpoch: sim.teamReadyPlayers[myId] || 0,
           });
@@ -8214,7 +8365,7 @@ export function MonsterBrawlArena({
           pendingStarterReadyRef.current = undefined;
         }
 
-        if (isHostRef.current && (sim.forceWorldSync || now - sim.lastWorldSyncAt >= 34)) {
+        if (isHostRef.current && (sim.forceWorldSync || now - sim.lastWorldSyncAt >= 45)) {
           sim.forceWorldSync = false;
           sim.lastWorldSyncAt = now;
           const sortedMonsters = [...sim.monsters]
@@ -8227,7 +8378,7 @@ export function MonsterBrawlArena({
                 Math.hypot(b.x - sim.hero.x, b.y - sim.hero.y)
               );
             })
-            .slice(0, 85);
+            .slice(0, 64);
 
           channel.sendWorld({
             wave: sim.wave,
@@ -8264,15 +8415,15 @@ export function MonsterBrawlArena({
               xpValue: m.xpValue,
               facing: m.facing,
               spawnTimer: Number(m.spawnTimer.toFixed(2)),
-              isBoss: m.isBoss,
-              isFinalBoss: m.isFinalBoss,
-              isMegaBoss: m.isMegaBoss,
-              isOmegaBoss: m.isOmegaBoss,
-              isElite: m.isElite,
-              eliteTrait: m.eliteTrait,
+              ...(m.isBoss ? { isBoss: true } : {}),
+              ...(m.isFinalBoss ? { isFinalBoss: true } : {}),
+              ...(m.isMegaBoss ? { isMegaBoss: true } : {}),
+              ...(m.isOmegaBoss ? { isOmegaBoss: true } : {}),
+              ...(m.isElite ? { isElite: true } : {}),
+              ...(m.eliteTrait ? { eliteTrait: m.eliteTrait } : {}),
               flashTimer: Number(m.flashTimer.toFixed(2)),
             })),
-            crystals: sim.crystals.slice(0, 80).map((c) => ({
+            crystals: sim.crystals.slice(0, 55).map((c) => ({
               id: c.id,
               x: Math.round(c.x),
               y: Math.round(c.y),
@@ -8281,7 +8432,7 @@ export function MonsterBrawlArena({
             })),
             enemyProjectiles: sim.projectiles
               .filter((p) => p.fromEnemy)
-              .slice(0, 48)
+              .slice(0, 42)
               .map((p) => ({
                 id: p.id,
                 x: Math.round(p.x),
@@ -8310,14 +8461,25 @@ export function MonsterBrawlArena({
         const totalBossHp = bosses.reduce((acc, b) => acc + Math.max(0, Math.ceil(b.hp)), 0);
         const totalBossMaxHp = bosses.reduce((acc, b) => acc + b.maxHp, 0);
         const weaponCount = Object.values(sim.abilities).filter((lvl) => lvl > 0).length;
+        const myId = playerIdRef.current;
         let aliveTeammates = 0;
-        for (const rh of remoteHeroesRef.current.values()) {
-          if (rh.hp > 0) aliveTeammates += 1;
+        if (isCollab) {
+          for (const rh of remoteHeroesRef.current.values()) {
+            if (rh.hp > 0) aliveTeammates += 1;
+          }
+        } else {
+          for (const p of roomPlayersRef.current) {
+            if (!p.connected || p.id === myId) continue;
+            const st = p.brawlStats;
+            const peerAlive = st ? (st.alive ?? st.hp > 0) : true;
+            if (peerAlive) aliveTeammates += 1;
+          }
         }
         const megaBosses = bosses.filter((b) => b.isFinalBoss);
         const finalBoss = megaBosses[0];
         const comboXpPct =
           sim.comboCount >= 50 ? 35 : sim.comboCount >= 25 ? 20 : sim.comboCount >= 10 ? 10 : 0;
+        const heroAlive = !isDefeated && sim.hero.hp > 0;
         setHud({
           hp: Math.max(0, Math.ceil(sim.hero.hp)),
           maxHp: sim.hero.maxHp,
@@ -8348,7 +8510,7 @@ export function MonsterBrawlArena({
           omegaBanner: sim.omegaBannerTimer > 0,
           upgradesCompleted: sim.upgradesCompleted,
           finalBossPowers: finalBoss?.finalBossPowers || [],
-          shielded: localShielded && cCount > 1,
+          shielded: localShielded && isCollab && cCount > 1,
           teammateCount: Math.max(0, cCount - 1),
           aliveTeammateCount: aliveTeammates,
           comboCount: sim.comboCount,
@@ -8365,7 +8527,8 @@ export function MonsterBrawlArena({
           quantumPhase: sim.buildMods.quantumFlux ? sim.quantumPhase : null,
         });
 
-        if (now - sim.lastReportedAt >= 900 || isDefeated) {
+        const reportInterval = !isCollab && cCount > 1 ? 500 : 900;
+        if (now - sim.lastReportedAt >= reportInterval || isDefeated) {
           if (now - sim.lastReportedAt >= 450) {
             sim.lastReportedAt = now;
             onReportProgressRef.current({
@@ -8378,8 +8541,12 @@ export function MonsterBrawlArena({
               weaponCount,
               x: Math.round(sim.hero.x),
               y: Math.round(sim.hero.y),
+              vx: Math.round(sim.hero.vx),
+              vy: Math.round(sim.hero.vy),
               facing: sim.hero.facing,
-              shielded: localShielded && cCount > 1,
+              shielded: localShielded && isCollab && cCount > 1,
+              survivedSec: Math.floor(sim.runTimeSec),
+              alive: heroAlive,
             });
           }
         }
@@ -8969,8 +9136,9 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
-      // 6A. Remote Multiplayer Heroes (Co-op Allies or Compete Rivals)
+      // 6A. Remote Multiplayer Heroes (Shared Collab Map Only — Against players fight on separate maps)
       const isCompeteRender = cCount > 1 && !isCollab;
+      if (isCollab) {
       for (const rh of remoteHeroesRef.current.values()) {
         const pal = isCompeteRender
           ? { shell: '#881337', top: '#fb7185', bottom: '#e11d48', border: '#fecdd3' }
@@ -9032,6 +9200,19 @@ export function MonsterBrawlArena({
           ctx.arc(-6.3 + eyeShift, -4, 1.1, 0, Math.PI * 2);
           ctx.arc(4.7 + eyeShift, -4, 1.1, 0, Math.PI * 2);
           ctx.fill();
+        }
+
+        // Remote Level-Up Celebration Aura
+        if (!rhDefeated && rh.levelUpFxTimer && rh.levelUpFxTimer > 0) {
+          const prog = 1 - rh.levelUpFxTimer / 1.6;
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - prog);
+          ctx.strokeStyle = isCompeteRender ? '#fbbf24' : '#38bdf8';
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.arc(0, -1, 28 + prog * 34, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
         }
 
         // Sanctuary Shield Bubble when alive teammate is answering Quiz / drafting Upgrade
@@ -9097,6 +9278,7 @@ export function MonsterBrawlArena({
           4
         );
         ctx.restore();
+      }
       }
 
       // 6B. Local Hero Knight Avatar
@@ -9219,8 +9401,8 @@ export function MonsterBrawlArena({
           ctx.fill();
         }
 
-        // Sanctuary Shield visual when shielded in co-op
-        if (!isDefeated && localShielded && cCount > 1) {
+        // Sanctuary Shield visual when shielded in shared Collab co-op
+        if (!isDefeated && localShielded && isCollab && cCount > 1) {
           ctx.strokeStyle = '#38bdf8';
           ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
           ctx.lineWidth = 2.5;
@@ -9595,7 +9777,7 @@ export function MonsterBrawlArena({
 
       // 12. Mini-Map Radar (Top-Right of Arena Canvas)
       if (viewW >= 540 && viewH >= 380) {
-        const mmW = 168;
+        const mmW = viewW < 920 ? 132 : 168;
         const mmH = Math.round((mmW * WORLD_H) / WORLD_W);
         const mmX = viewW - mmW - 14;
         const mmY = 14;
@@ -9657,23 +9839,19 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Remote Heroes (Allies in Collab, Crimson Rivals in Compete)
-        for (const rh of remoteHeroesRef.current.values()) {
-          const pal = isCompeteRender
-            ? { top: '#fb7185' }
-            : TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
-          ctx.fillStyle = rh.hp <= 0 ? '#64748b' : pal.top;
-          ctx.beginPath();
-          ctx.arc(mmX + rh.x * sx, mmY + rh.y * sy, 3.4, 0, Math.PI * 2);
-          ctx.fill();
-          if (isCompeteRender && rh.hp > 0) {
-            ctx.strokeStyle = '#fecdd3';
-            ctx.lineWidth = 1.1;
-            ctx.stroke();
-          } else if (rh.hp > 0 && rh.shielded) {
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1;
-            ctx.stroke();
+        // Remote Heroes (Allies in Shared Collab Map Only)
+        if (isCollab) {
+          for (const rh of remoteHeroesRef.current.values()) {
+            const pal = TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
+            ctx.fillStyle = rh.hp <= 0 ? '#64748b' : pal.top;
+            ctx.beginPath();
+            ctx.arc(mmX + rh.x * sx, mmY + rh.y * sy, 3.4, 0, Math.PI * 2);
+            ctx.fill();
+            if (rh.hp > 0 && rh.shielded) {
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+            }
           }
         }
 
@@ -9740,6 +9918,63 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
+      // 14. Off-Screen Friend Compass Indicators (Shared Collab Map Only)
+      if (isCollab) {
+        for (const rh of remoteHeroesRef.current.values()) {
+          const sx = rh.x + camOffsetX;
+          const sy = rh.y + camOffsetY;
+          const pad = 32;
+          if (sx >= pad && sx <= viewW - pad && sy >= pad && sy <= viewH - pad) continue;
+
+          const cx = viewW / 2;
+          const cy = viewH / 2;
+          const angle = Math.atan2(sy - cy, sx - cx);
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const halfW = cx - pad;
+          const halfH = cy - pad;
+          const tX = Math.abs(cos) > 1e-4 ? halfW / Math.abs(cos) : Infinity;
+          const tY = Math.abs(sin) > 1e-4 ? halfH / Math.abs(sin) : Infinity;
+          const edgeDist = Math.min(tX, tY);
+          const ix = cx + cos * edgeDist;
+          const iy = cy + sin * edgeDist;
+          const distMeters = Math.max(1, Math.round(Math.hypot(rh.x - sim.hero.x, rh.y - sim.hero.y) / 36));
+          const pal = isCompeteRender
+            ? { top: '#fb7185' }
+            : TEAMMATE_PALETTE[colorIndexForId(rh.playerId)];
+          const badgeColor = rh.hp <= 0 ? '#94a3b8' : pal.top;
+
+          ctx.save();
+          ctx.translate(ix, iy);
+          ctx.save();
+          ctx.rotate(angle);
+          ctx.fillStyle = badgeColor;
+          ctx.strokeStyle = rh.shielded ? '#38bdf8' : '#020617';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(12, 0);
+          ctx.lineTo(-8, -7.5);
+          ctx.lineTo(-4.5, 0);
+          ctx.lineTo(-8, 7.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+
+          const shortName = rh.nickname.slice(0, 10);
+          const label = rh.hp <= 0 ? `KO · ${shortName}` : `${shortName} ${distMeters}m`;
+          ctx.font = '800 10px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#020617';
+          ctx.lineWidth = 3;
+          const labelY = iy < viewH * 0.25 ? 19 : -14;
+          ctx.strokeText(label, 0, labelY);
+          ctx.fillStyle = rh.hp <= 0 ? '#cbd5e1' : rh.shielded ? '#bae6fd' : badgeColor;
+          ctx.fillText(label, 0, labelY);
+          ctx.restore();
+        }
+      }
+
       ctx.restore();
     };
 
@@ -9749,11 +9984,28 @@ export function MonsterBrawlArena({
 
   const sortedPlayers = useMemo(() => {
     return [...room.players].sort((a, b) => {
+      if (brawlMode === 'compete') {
+        const aAlive = a.brawlStats ? (a.brawlStats.alive ?? a.brawlStats.hp > 0) : true;
+        const bAlive = b.brawlStats ? (b.brawlStats.alive ?? b.brawlStats.hp > 0) : true;
+        if (aAlive !== bAlive) return aAlive ? -1 : 1;
+        const aTime = a.brawlStats?.survivedSec ?? 0;
+        const bTime = b.brawlStats?.survivedSec ?? 0;
+        if (bTime !== aTime) return bTime - aTime;
+        const aXp = a.brawlStats?.xp ?? 0;
+        const bXp = b.brawlStats?.xp ?? 0;
+        if (bXp !== aXp) return bXp - aXp;
+        return b.score - a.score;
+      }
       const aXp = a.brawlStats?.xp ?? a.score;
       const bXp = b.brawlStats?.xp ?? b.score;
       return b.score - a.score || bXp - aXp;
     });
-  }, [room.players]);
+  }, [room.players, brawlMode]);
+
+  const formatMmSs = (sec: number) => {
+    const clean = Math.max(0, Math.floor(sec));
+    return `${String(Math.floor(clean / 60)).padStart(2, '0')}:${String(clean % 60).padStart(2, '0')}`;
+  };
 
   const hpPct = Math.max(0, Math.min(100, Math.round((hud.hp / Math.max(1, hud.maxHp)) * 100)));
   const xpPct = Math.max(
@@ -9771,19 +10023,26 @@ export function MonsterBrawlArena({
     null;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-slate-950 text-slate-100 select-none">
-      {/* Top Game HUD Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/95 px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400">
+    <div
+      ref={arenaRootRef}
+      className={
+        isTheaterMode && isActiveTab
+          ? 'fixed inset-0 z-40 flex flex-col overflow-hidden bg-slate-950 text-slate-100 select-none'
+          : 'flex h-full flex-col overflow-hidden bg-slate-950 text-slate-100 select-none'
+      }
+    >
+      {/* Top Game HUD Bar — Compact single-wrap bar tuned for 1024px–1920px+ screens */}
+      <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-b border-slate-800 bg-slate-900/95 px-2.5 py-1.5 sm:px-4 sm:py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400">
               <Swords className="h-4 w-4" aria-hidden="true" />
             </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold tracking-wide text-white">
-                <span>MONSTER BRAWL</span>
-                <span className="font-mono-num rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-300">
-                  Room {room.code}
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold tracking-wide text-white">
+                <span className="hidden sm:inline">MONSTER BRAWL</span>
+                <span className="font-mono-num rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300">
+                  {room.code}
                 </span>
                 <span
                   className="font-mono-num rounded border px-1.5 py-0.5 text-[10px] font-extrabold uppercase"
@@ -9803,8 +10062,9 @@ export function MonsterBrawlArena({
                         : 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
                     }`}
                   >
-                    {coopScale.playerCount}P {isCompeteMode ? 'Compete (Vs.)' : 'Collab (Co-op)'} ·{' '}
-                    {coopScale.coopHpMult.toFixed(2)}x HP
+                    {isCompeteMode
+                      ? `${coopScale.playerCount}P Against · Own Map`
+                      : `${coopScale.playerCount}P Collab · ${coopScale.coopHpMult.toFixed(2)}x HP`}
                   </span>
                 )}
                 {hud.omegaOverdrive ? (
@@ -9852,19 +10112,19 @@ export function MonsterBrawlArena({
                   </span>
                 )}
               </div>
-              <div className="font-mono-num text-[11px] text-slate-400">
-                Wave {hud.wave} · Next wave in {hud.waveTimeLeft}s · {hud.kills} defeated
+              <div className="font-mono-num truncate text-[10px] text-slate-400 sm:text-[11px]">
+                Wave {hud.wave} · {hud.waveTimeLeft}s · {hud.kills} defeated
                 {hud.deckLength > 0 ? ` · ${Math.min(hud.questionsAnswered, hud.deckLength)}/${hud.deckLength} Qs` : ''}
               </div>
             </div>
           </div>
 
           {/* Health Meter */}
-          <div className="min-w-[145px]">
-            <div className="font-mono-num flex items-center justify-between text-[11px] font-bold">
+          <div className="w-28 shrink-0 sm:w-36">
+            <div className="font-mono-num flex items-center justify-between text-[10px] font-bold sm:text-[11px]">
               <span className="flex items-center gap-1 text-rose-400">
                 <Heart className="h-3 w-3 fill-current" aria-hidden="true" />
-                HP: {hud.hp}/{hud.maxHp}
+                {hud.hp}/{hud.maxHp}
               </span>
               <span className="text-slate-400">{hpPct}%</span>
             </div>
@@ -9879,14 +10139,13 @@ export function MonsterBrawlArena({
           </div>
 
           {/* Level & XP Progress to Next Question + Upgrade */}
-          <div className="min-w-[195px]">
-            <div className="font-mono-num flex items-center justify-between text-[11px] font-bold">
+          <div className="w-32 shrink-0 sm:w-44">
+            <div className="font-mono-num flex items-center justify-between text-[10px] font-bold sm:text-[11px]">
               <span className="text-amber-300">
-                {isCollabMultiplayer ? `TEAM LVL ${hud.level}` : `LVL ${hud.level}`}
+                {isCollabMultiplayer ? `TEAM LV.${hud.level}` : `LV.${hud.level}`}
               </span>
-              <span className="text-cyan-300">
-                {hud.xpInLevel}/{hud.xpNextLevel}{' '}
-                {isCollabMultiplayer ? 'TEAM XP → Group Quiz' : 'XP → Upgrade'}
+              <span className="truncate pl-1 text-cyan-300">
+                {hud.xpInLevel}/{hud.xpNextLevel} XP
               </span>
             </div>
             <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-800">
@@ -9897,85 +10156,140 @@ export function MonsterBrawlArena({
             </div>
           </div>
 
-          {/* Live 2P Head-to-Head VS Scoreboard Pill in Compete Mode */}
-          {isCompeteMode && topRival && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-slate-950/90 px-3 py-1.5 text-[11px]">
-              <div className="font-mono-num flex items-center gap-1.5 font-bold text-emerald-300">
-                <span>YOU</span>
-                <span>{(mePlayer?.score ?? 0).toLocaleString()}</span>
+          {/* Live 2P Head-to-Head Survival & XP VS Strip in Against Mode */}
+          {isCompeteMode && topRival && (() => {
+            const myAlive = hud.hp > 0 && overlay !== 'GAME_OVER';
+            const myTime = hud.runTimeSec;
+            const myXp = hud.xp;
+            const rivalAlive = topRival.brawlStats ? (topRival.brawlStats.alive ?? topRival.brawlStats.hp > 0) : true;
+            const rivalTime = topRival.brawlStats?.survivedSec ?? 0;
+            const rivalXp = topRival.brawlStats?.xp ?? 0;
+            const myRankAhead =
+              myAlive !== rivalAlive
+                ? myAlive
+                  ? 1
+                  : -1
+                : myTime !== rivalTime
+                ? myTime > rivalTime
+                  ? 1
+                  : -1
+                : myXp > rivalXp
+                ? 1
+                : myXp < rivalXp
+                ? -1
+                : 0;
+            return (
+              <div className="flex shrink-0 items-center gap-2 rounded-xl border border-rose-500/40 bg-slate-950/90 px-2.5 py-1 text-[11px]">
+                <div className="font-mono-num flex items-center gap-1 font-bold text-emerald-300">
+                  <span>YOU</span>
+                  <span>{formatMmSs(myTime)}</span>
+                  <span className="text-cyan-300">{myXp.toLocaleString()} XP</span>
+                </div>
+                <span className="font-mono-num text-[10px] font-black text-rose-400">VS</span>
+                <div className="font-mono-num flex items-center gap-1 font-bold text-rose-300">
+                  <span className="max-w-[72px] truncate">{topRival.nickname}</span>
+                  <span>{rivalAlive ? formatMmSs(rivalTime) : `${formatMmSs(rivalTime)} KO`}</span>
+                  <span className="text-amber-300">{rivalXp.toLocaleString()} XP</span>
+                </div>
+                <span
+                  className={`font-mono-num rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                    myRankAhead > 0
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : myRankAhead < 0
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-amber-500/20 text-amber-300'
+                  }`}
+                >
+                  {myRankAhead > 0 ? 'LEADING' : myRankAhead < 0 ? 'BEHIND' : 'TIED'}
+                </span>
               </div>
-              <span className="font-mono-num text-[10px] font-black text-rose-400">VS</span>
-              <div className="font-mono-num flex items-center gap-1.5 font-bold text-rose-300">
-                <span className="max-w-[78px] truncate">{topRival.nickname}</span>
-                <span>{topRival.score.toLocaleString()}</span>
-              </div>
-              {(() => {
-                const diffScore = (mePlayer?.score ?? 0) - topRival.score;
-                return (
-                  <span
-                    className={`font-mono-num rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
-                      diffScore > 0
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : diffScore < 0
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : 'bg-amber-500/20 text-amber-300'
-                    }`}
-                  >
-                    {diffScore > 0 ? 'LEAD' : diffScore < 0 ? 'BEHIND' : 'TIED'}
-                  </span>
-                );
-              })()}
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Action Controls */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setPaused((p) => !p)}
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            title={paused ? 'Resume [P]' : 'Pause [P]'}
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
             {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-            <span>{paused ? 'Resume' : 'Pause'}</span>
+            <span className="hidden lg:inline">{paused ? 'Resume' : 'Pause'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowLeaderboard((v) => !v)}
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            title="Toggle Players Standings"
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
             <Users className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-            <span>Players ({room.players.length})</span>
+            <span className="hidden xl:inline">Players</span>
+            <span className="font-mono-num">({room.players.length})</span>
           </button>
 
           <button
             type="button"
             onClick={onToggleMute}
             aria-label={muted ? 'Unmute game audio' : 'Mute game audio'}
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+            title={muted ? 'Unmute Audio' : 'Mute Audio'}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
           >
             {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            title={isFullscreen ? 'Exit Fullscreen [F]' : 'Fullscreen [F]'}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold ${
+              isFullscreen
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden xl:inline">{isFullscreen ? 'Exit FS' : 'Full [F]'}</span>
+          </button>
+
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={() => setIsTheaterMode((v) => !v)}
+              title={isTheaterMode ? 'Show App Sidebar' : 'Fill Browser Viewport'}
+              className="hidden cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-700 sm:flex"
+            >
+              <span>{isTheaterMode ? 'Dock' : 'Expand'}</span>
+            </button>
+          )}
 
           {isHost && (
             <button
               type="button"
               onClick={onFinishMatch}
-              className="flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+              title="End Match & Show Podium"
+              className="flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
             >
               <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>End &amp; Podium</span>
+              <span className="hidden sm:inline">End &amp; Podium</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={onLeaveRoom}
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/25"
+            title="Leave Room"
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/25"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Leave</span>
+            <span className="hidden md:inline">Leave</span>
           </button>
         </div>
       </div>
@@ -10029,14 +10343,14 @@ export function MonsterBrawlArena({
 
           {/* Boss Health Bar & Overdrive / Omega Overdrive Banners at Top-Center */}
           {hud.omegaBanner ? (
-            <div className="pointer-events-none absolute top-16 left-1/2 z-20 -translate-x-1/2 animate-bounce rounded-xl border border-red-400/80 bg-red-950/95 px-5 py-2.5 text-center shadow-2xl">
-              <div className="font-display text-sm font-black tracking-wider text-red-200">
+            <div className="pointer-events-none absolute top-14 left-1/2 z-20 w-[min(560px,90%)] -translate-x-1/2 animate-bounce rounded-xl border border-red-400/80 bg-red-950/95 px-4 py-2 text-center shadow-2xl">
+              <div className="font-display text-xs font-black tracking-wider text-red-200 sm:text-sm">
                 OMEGA OVERDRIVE — MASSIVE BOSS PACKS &amp; EXPONENTIAL HEALTH UNLEASHED!
               </div>
             </div>
           ) : hud.overdriveBanner ? (
-            <div className="pointer-events-none absolute top-16 left-1/2 z-20 -translate-x-1/2 animate-bounce rounded-xl border border-rose-500/70 bg-rose-950/90 px-5 py-2 text-center shadow-2xl">
-              <div className="font-display text-sm font-black tracking-wider text-rose-300">
+            <div className="pointer-events-none absolute top-14 left-1/2 z-20 w-[min(560px,90%)] -translate-x-1/2 animate-bounce rounded-xl border border-rose-500/70 bg-rose-950/90 px-4 py-2 text-center shadow-2xl">
+              <div className="font-display text-xs font-black tracking-wider text-rose-300 sm:text-sm">
                 {hud.megaBossPhase
                   ? 'MEGA BOSS FINALE — ALL NORMAL SPAWNS CLEARED, DEFEAT THE MEGA BOSS!'
                   : 'ENTER OVERDRIVE — COMPLETE 5 LEVEL UPGRADES TO SUMMON THE MEGA BOSS!'}
@@ -10045,17 +10359,19 @@ export function MonsterBrawlArena({
           ) : null}
 
           {hud.bossName && hud.bossMaxHp > 0 && (
-            <div className="pointer-events-none absolute top-3 left-1/2 z-10 w-[min(440px,88%)] -translate-x-1/2 rounded-xl border border-amber-400/50 bg-slate-950/90 px-4 py-2 shadow-lg">
-              <div className="font-mono-num flex items-center justify-between text-xs font-extrabold text-amber-300">
-                <span className="flex items-center gap-1.5">
-                  <Flame className="h-3.5 w-3.5 text-orange-400" aria-hidden="true" />
-                  {hud.finalBossPowers.length > 0 ? 'FINAL BOSS' : `BOSS${hud.bossCount > 1 ? ` ×${hud.bossCount}` : ''}`}: {hud.bossName}
+            <div className="pointer-events-none absolute top-3 left-1/2 z-10 w-[min(380px,calc(100%-210px))] -translate-x-1/2 rounded-xl border border-amber-400/50 bg-slate-950/90 px-3 py-1.5 shadow-lg sm:px-4 sm:py-2">
+              <div className="font-mono-num flex items-center justify-between gap-2 text-[11px] font-extrabold text-amber-300 sm:text-xs">
+                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                  <Flame className="h-3.5 w-3.5 shrink-0 text-orange-400" aria-hidden="true" />
+                  <span className="truncate">
+                    {hud.finalBossPowers.length > 0 ? 'FINAL BOSS' : `BOSS${hud.bossCount > 1 ? ` ×${hud.bossCount}` : ''}`}: {hud.bossName}
+                  </span>
                 </span>
-                <span>
+                <span className="shrink-0">
                   {hud.bossHp} / {hud.bossMaxHp}
                 </span>
               </div>
-              <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-800 sm:h-2.5">
                 <div
                   className="h-full bg-gradient-to-r from-amber-500 to-rose-500 transition-[width] duration-100"
                   style={{ width: `${Math.round((hud.bossHp / hud.bossMaxHp) * 100)}%` }}
@@ -10074,17 +10390,17 @@ export function MonsterBrawlArena({
             </div>
           )}
 
-          {/* Bottom-Left Controls Hint & Active Arsenal */}
-          <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex flex-wrap items-end gap-2">
-            <div className="rounded-xl border border-slate-700/80 bg-slate-950/85 px-3 py-2 text-[11px] text-slate-300 backdrop-blur-sm">
-              <span className="font-bold text-emerald-300">Move:</span> WASD / Arrows or Drag ·{' '}
+          {/* Bottom-Left Controls Hint & Active Arsenal (kept clear of bottom-right Dash button) */}
+          <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex max-w-[calc(100%-10.5rem)] flex-col items-start gap-1.5">
+            <div className="hidden rounded-xl border border-slate-700/80 bg-slate-950/85 px-2.5 py-1.5 text-[10px] text-slate-300 backdrop-blur-sm md:block">
+              <span className="font-bold text-emerald-300">Move:</span> WASD/Drag ·{' '}
               <span className="font-bold text-sky-300">Aim:</span> Cursor ·{' '}
               <span className="font-bold text-cyan-300">Dash:</span> Space ·{' '}
-              <span className="font-bold text-amber-300">Loop:</span> Slay → XP Crystals → Answer Q → Upgrade
+              <span className="font-bold text-amber-300">Fullscreen:</span> F
               {isCollabMultiplayer
-                ? ' · Collective Team XP Bar'
+                ? ' · Collective Team XP'
                 : isCompeteMode
-                ? ' · Head-to-Head Compete (Steal Orbs & Outscore)'
+                ? ' · Own-Map Survival + XP'
                 : ''}
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -10105,7 +10421,7 @@ export function MonsterBrawlArena({
                       <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: def.color }} />
                       <span>{def.name.split(' ')[0]} Lv.{lvl}</span>
                       {currentPerk && (
-                        <span className="max-w-[100px] truncate text-[10px] font-normal text-slate-300">
+                        <span className="hidden max-w-[96px] truncate text-[10px] font-normal text-slate-300 lg:inline">
                           · {currentPerk.title}
                         </span>
                       )}
@@ -10165,7 +10481,7 @@ export function MonsterBrawlArena({
             type="button"
             onClick={handleTriggerDash}
             disabled={hud.dashCooldownRatio > 0}
-            className="font-mono-num absolute right-4 bottom-4 z-10 flex h-12 cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/50 bg-slate-900/90 px-4 text-xs font-extrabold text-cyan-300 shadow-lg backdrop-blur hover:bg-slate-800 disabled:opacity-50"
+            className="font-mono-num absolute right-3 bottom-3 z-10 flex h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/50 bg-slate-900/90 px-3 text-xs font-extrabold text-cyan-300 shadow-lg backdrop-blur hover:bg-slate-800 disabled:opacity-50 sm:right-4 sm:bottom-4 sm:h-11 sm:px-4"
           >
             <Shield className="h-4 w-4" aria-hidden="true" />
             <span>
@@ -10177,8 +10493,8 @@ export function MonsterBrawlArena({
 
           {/* PAUSED BANNER */}
           {paused && overlay === 'PLAYING' && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs">
-              <div className="rounded-2xl border border-slate-700 bg-slate-900 p-6 text-center shadow-2xl">
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/70 p-3 backdrop-blur-xs">
+              <div className="rounded-2xl border border-slate-700 bg-slate-900 p-5 text-center shadow-2xl">
                 <div className="font-display text-xl font-extrabold text-white">Arena Paused</div>
                 <p className="mt-1 text-xs text-slate-400">
                   Press P or click Resume to jump back in (Esc opens Study Notes).
@@ -10198,8 +10514,8 @@ export function MonsterBrawlArena({
 
           {/* STARTER PICK OR LEVEL-UP 3-CARD ABILITY / PACT / WILD CARD DRAFT */}
           {(overlay === 'STARTER_PICK' || overlay === 'LEVEL_UP') && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-              <div className="max-h-[94%] w-full max-w-3xl overflow-y-auto rounded-2xl border border-amber-400/40 bg-slate-900 p-6 shadow-2xl">
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-4">
+              <div className="max-h-[92dvh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-amber-400/40 bg-slate-900 p-4 shadow-2xl sm:p-5">
                 <div className="text-center">
                   <div className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-300">
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
@@ -10467,8 +10783,8 @@ export function MonsterBrawlArena({
 
           {/* LEVEL-UP QUESTION GATE */}
           {overlay === 'LEVEL_UP_QUIZ' && activeQuestion && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-6">
-              <div className="max-h-[94%] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/45 bg-slate-900 p-6 shadow-2xl sm:p-8">
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-4">
+              <div className="max-h-[92dvh] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/45 bg-slate-900 p-4 shadow-2xl sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
                   <span className="flex items-center gap-2 uppercase tracking-wider text-amber-300">
                     <Zap className="h-4 w-4" aria-hidden="true" />
@@ -10486,14 +10802,14 @@ export function MonsterBrawlArena({
                       {isCollabMultiplayer && coopChannel?.isRealtimeServer
                         ? 'Collective XP filled — monsters are paused while the team answers together.'
                         : isCompeteMode
-                        ? 'Sanctuary Shield active — you are protected, but your rival keeps collecting XP!'
+                        ? 'Separate Map — your arena and survival timer pause cleanly while you answer.'
                         : 'Sanctuary Shield active — your hero is protected while you answer.'}
                     </span>
                   </div>
                 )}
 
-                <div className="mt-4 rounded-2xl border border-slate-700 bg-slate-950 p-5 sm:p-7">
-                  <h3 className="font-display text-xl font-bold leading-snug text-white sm:text-2xl lg:text-[26px]">
+                <div className="mt-3 rounded-2xl border border-slate-700 bg-slate-950 p-4 sm:p-5">
+                  <h3 className="font-display text-lg font-bold leading-snug text-white sm:text-2xl">
                     {activeQuestion.question}
                   </h3>
                 </div>
@@ -10519,12 +10835,12 @@ export function MonsterBrawlArena({
                               type="button"
                               disabled={submittingAnswer}
                               onClick={() => void submitAnswerChoice(choice)}
-                              className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
+                              className={`flex cursor-pointer items-center gap-3 rounded-2xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-4 sm:text-base ${optionStyles}`}
                             >
-                              <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
+                              <span className="font-mono-num flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                                 {optionNum}
                               </span>
-                              <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
+                              <span className="flex-1 text-sm leading-snug sm:text-base">{choice}</span>
                             </button>
                           );
                         })}
@@ -10636,8 +10952,8 @@ export function MonsterBrawlArena({
             }).length;
 
             return (
-              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-                <div className="w-full max-w-lg rounded-3xl border border-cyan-400/45 bg-slate-900 p-6 shadow-2xl">
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-4">
+                <div className="max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-3xl border border-cyan-400/45 bg-slate-900 p-4 shadow-2xl sm:p-5">
                   <div className="flex items-center justify-between gap-2 text-xs font-extrabold uppercase tracking-wider text-cyan-300">
                     <span className="flex items-center gap-1.5">
                       <Users className="h-4 w-4" aria-hidden="true" />
@@ -10729,8 +11045,8 @@ export function MonsterBrawlArena({
 
           {/* REVIVE QUESTION TRIAL */}
           {overlay === 'REVIVE_QUIZ' && activeQuestion && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm sm:p-6">
-              <div className="max-h-[94%] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/50 bg-slate-900 p-6 shadow-2xl sm:p-8">
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm sm:p-4">
+              <div className="max-h-[92dvh] w-full max-w-4xl overflow-y-auto rounded-3xl border border-emerald-400/50 bg-slate-900 p-4 shadow-2xl sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
                   <span className="flex items-center gap-2 uppercase tracking-wider text-emerald-300">
                     <Heart className="h-4 w-4" aria-hidden="true" />
@@ -10757,8 +11073,8 @@ export function MonsterBrawlArena({
                   <span className="shrink-0 pl-2">{activeQuestion.section}</span>
                 </div>
 
-                <div className="mt-4 rounded-2xl border border-slate-700 bg-slate-950 p-5 sm:p-7">
-                  <h3 className="font-display text-xl font-bold leading-snug text-white sm:text-2xl lg:text-[26px]">
+                <div className="mt-3 rounded-2xl border border-slate-700 bg-slate-950 p-4 sm:p-5">
+                  <h3 className="font-display text-lg font-bold leading-snug text-white sm:text-2xl">
                     {activeQuestion.question}
                   </h3>
                 </div>
@@ -10784,12 +11100,12 @@ export function MonsterBrawlArena({
                               type="button"
                               disabled={submittingAnswer}
                               onClick={() => void submitAnswerChoice(choice)}
-                              className={`flex cursor-pointer items-center gap-3.5 rounded-2xl border bg-slate-950 px-4 py-4 text-left text-base font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-5 ${optionStyles}`}
+                              className={`flex cursor-pointer items-center gap-3 rounded-2xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-4 sm:text-base ${optionStyles}`}
                             >
-                              <span className="font-mono-num flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
+                              <span className="font-mono-num flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                                 {optionNum}
                               </span>
-                              <span className="flex-1 text-base leading-snug sm:text-lg">{choice}</span>
+                              <span className="flex-1 text-sm leading-snug sm:text-base">{choice}</span>
                             </button>
                           );
                         })}
@@ -10905,23 +11221,43 @@ export function MonsterBrawlArena({
           {overlay === 'VICTORY' && (() => {
             const hasUnfinishedQuestions =
               brawlDeck.length > 0 && hud.questionsAnswered < brawlDeck.length;
-            const myScore = mePlayer?.score ?? 0;
-            const rivalScore = topRival?.score ?? 0;
-            const competeOutcome = isCompeteMode && topRival
-              ? myScore > rivalScore
-                ? '1ST PLACE CHAMPION!'
-                : myScore < rivalScore
-                ? '2ND PLACE — RIVAL OUTSCORED YOU'
-                : 'TIED FINISH!'
-              : null;
+            const myTime = hud.runTimeSec;
+            const myXp = hud.xp;
+            const rivalAlive = topRival?.brawlStats
+              ? (topRival.brawlStats.alive ?? topRival.brawlStats.hp > 0)
+              : false;
+            const rivalTime = topRival?.brawlStats?.survivedSec ?? 0;
+            const rivalXp = topRival?.brawlStats?.xp ?? 0;
+            const myLeads =
+              isCompeteMode && topRival
+                ? !rivalAlive
+                  ? 1
+                  : myTime !== rivalTime
+                  ? myTime > rivalTime
+                    ? 1
+                    : -1
+                  : myXp > rivalXp
+                  ? 1
+                  : myXp < rivalXp
+                  ? -1
+                  : 0
+                : 0;
+            const competeOutcome =
+              isCompeteMode && topRival
+                ? myLeads > 0
+                  ? '1ST PLACE SURVIVOR!'
+                  : myLeads < 0
+                  ? 'RIVAL AHEAD IN SURVIVAL / XP'
+                  : 'TIED AT THE TOP!'
+                : null;
             return (
-              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-                <div className="w-full max-w-lg rounded-2xl border border-amber-400/60 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/40 p-6 text-center shadow-[0_0_45px_rgba(250,204,21,0.2)]">
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-4">
+                <div className="max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-amber-400/60 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/40 p-4 text-center shadow-[0_0_45px_rgba(250,204,21,0.2)] sm:p-5">
                   <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-400/50 bg-amber-400/20 text-amber-300 shadow-lg">
                     <Crown className="h-9 w-9" aria-hidden="true" />
                   </div>
                   <div className="mt-3 text-xs font-extrabold uppercase tracking-widest text-emerald-400">
-                    {isCompeteMode ? 'Head-to-Head Arena Finale' : 'Mega Boss Defeated'}
+                    {isCompeteMode ? 'Own-Map Survival & XP Finale' : 'Mega Boss Defeated'}
                   </div>
                   <h2 className="font-display mt-1 text-3xl font-black tracking-tight text-white">
                     {competeOutcome || 'VICTORY!'}
@@ -10936,10 +11272,10 @@ export function MonsterBrawlArena({
                     <div className="mt-4 grid grid-cols-2 gap-2.5 text-left">
                       <div className="rounded-xl border border-emerald-500/45 bg-emerald-500/10 p-3">
                         <div className="text-[10px] font-black uppercase tracking-wider text-emerald-300">
-                          You ({mePlayer?.nickname || myNickname})
+                          You ({mePlayer?.nickname || myNickname}) · Alive
                         </div>
                         <div className="font-mono-num mt-0.5 text-lg font-black text-white">
-                          {myScore.toLocaleString()} pts
+                          {formatMmSs(myTime)} · {myXp.toLocaleString()} XP
                         </div>
                         <div className="font-mono-num text-[11px] text-slate-300">
                           {hud.kills} kills · Lv.{hud.level}
@@ -10947,10 +11283,10 @@ export function MonsterBrawlArena({
                       </div>
                       <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 p-3">
                         <div className="text-[10px] font-black uppercase tracking-wider text-rose-300">
-                          Rival ({topRival.nickname})
+                          {topRival.nickname} · {rivalAlive ? 'Alive' : 'KO'}
                         </div>
                         <div className="font-mono-num mt-0.5 text-lg font-black text-white">
-                          {rivalScore.toLocaleString()} pts
+                          {formatMmSs(rivalTime)} · {rivalXp.toLocaleString()} XP
                         </div>
                         <div className="font-mono-num text-[11px] text-slate-300">
                           {topRival.brawlStats?.kills ?? 0} kills · Lv.{topRival.brawlStats?.level ?? 1}
@@ -11082,8 +11418,8 @@ export function MonsterBrawlArena({
 
           {/* GAME OVER SCREEN (or Spectating Banner in Co-op) */}
           {overlay === 'GAME_OVER' && !spectating && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-md rounded-2xl border border-rose-500/50 bg-slate-900 p-6 text-center shadow-2xl">
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm sm:p-4">
+              <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-rose-500/50 bg-slate-900 p-4 text-center shadow-2xl sm:p-5">
                 <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-500/20 text-rose-400">
                   <Skull className="h-8 w-8" aria-hidden="true" />
                 </div>
@@ -11100,21 +11436,66 @@ export function MonsterBrawlArena({
                   GAME OVER
                 </h2>
                 <p className="mt-1.5 text-xs text-slate-400">
-                  {isCompeteMode && topRival
-                    ? hud.aliveTeammateCount > 0
-                      ? `${topRival.nickname} is still fighting (${topRival.score.toLocaleString()} pts vs your ${(mePlayer?.score ?? 0).toLocaleString()} pts).`
-                      : `You vs ${topRival.nickname} ended on Wave ${hud.wave} (${diffProfile.label} mode).`
+                  {isCompeteMode && topRival ? (() => {
+                    const rivalAlive = topRival.brawlStats
+                      ? (topRival.brawlStats.alive ?? topRival.brawlStats.hp > 0)
+                      : true;
+                    const rivalTime = topRival.brawlStats?.survivedSec ?? 0;
+                    const rivalXp = topRival.brawlStats?.xp ?? 0;
+                    return rivalAlive
+                      ? `${topRival.nickname} is still surviving on their map (${formatMmSs(rivalTime)} · ${rivalXp.toLocaleString()} XP).`
+                      : `Final tally: You ${formatMmSs(hud.runTimeSec)} (${hud.xp.toLocaleString()} XP) vs ${topRival.nickname} ${formatMmSs(rivalTime)} (${rivalXp.toLocaleString()} XP).`;
+                  })()
                     : coopScale.playerCount > 1 && hud.aliveTeammateCount > 0
                     ? `${hud.aliveTeammateCount} teammate${hud.aliveTeammateCount > 1 ? 's' : ''} still fighting in the arena.`
                     : `You fell on Wave ${hud.wave} (${diffProfile.label} mode).`}
                 </p>
 
+                {isCompeteMode && topRival && (() => {
+                  const rivalAlive = topRival.brawlStats
+                    ? (topRival.brawlStats.alive ?? topRival.brawlStats.hp > 0)
+                    : true;
+                  const rivalTime = topRival.brawlStats?.survivedSec ?? 0;
+                  const rivalXp = topRival.brawlStats?.xp ?? 0;
+                  return (
+                    <div className="mt-4 grid grid-cols-2 gap-2.5 text-left">
+                      <div className="rounded-xl border border-slate-700 bg-slate-950/90 p-3">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-rose-300">
+                          You ({mePlayer?.nickname || myNickname}) · KO
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-base font-black text-white">
+                          {formatMmSs(hud.runTimeSec)} · {hud.xp.toLocaleString()} XP
+                        </div>
+                        <div className="font-mono-num text-[11px] text-slate-400">
+                          Wave {hud.wave} · Lv.{hud.level}
+                        </div>
+                      </div>
+                      <div
+                        className={`rounded-xl border p-3 ${
+                          rivalAlive
+                            ? 'border-emerald-500/45 bg-emerald-500/10'
+                            : 'border-slate-700 bg-slate-950/90'
+                        }`}
+                      >
+                        <div className="text-[10px] font-black uppercase tracking-wider text-cyan-300">
+                          {topRival.nickname} · {rivalAlive ? 'Still Alive' : 'KO'}
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-base font-black text-white">
+                          {formatMmSs(rivalTime)} · {rivalXp.toLocaleString()} XP
+                        </div>
+                        <div className="font-mono-num text-[11px] text-slate-400">
+                          Wave {topRival.brawlStats?.wave ?? 1} · Lv.{topRival.brawlStats?.level ?? 1}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="mt-5 grid grid-cols-2 gap-2.5 text-left sm:grid-cols-3">
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
-                    <div className="text-[11px] font-semibold text-slate-400">Time Spent</div>
+                    <div className="text-[11px] font-semibold text-slate-400">Time Survived</div>
                     <div className="font-mono-num mt-0.5 text-base font-extrabold text-white">
-                      {String(Math.floor(hud.runTimeSec / 60)).padStart(2, '0')}:
-                      {String(hud.runTimeSec % 60).padStart(2, '0')}
+                      {formatMmSs(hud.runTimeSec)}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-3">
@@ -11180,14 +11561,14 @@ export function MonsterBrawlArena({
                     </button>
                   )}
 
-                  {coopScale.playerCount > 1 && hud.aliveTeammateCount > 0 && (
+                  {isCollabMultiplayer && hud.aliveTeammateCount > 0 && (
                     <button
                       type="button"
                       onClick={() => setSpectating(true)}
                       className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-cyan-400"
                     >
                       <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{isCompeteMode ? 'Spectate Rival' : 'Spectate Squad'}</span>
+                      <span>Spectate Squad</span>
                     </button>
                   )}
 
@@ -11253,7 +11634,7 @@ export function MonsterBrawlArena({
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <span className="font-display flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-200">
                 <Trophy className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                {isCompeteMode ? 'Compete Standings' : 'Co-op Squad'}
+                {isCompeteMode ? 'Against Standings' : 'Co-op Squad'}
               </span>
               <span className="font-mono-num text-[11px] text-slate-400">
                 {connectedCount} online
@@ -11269,7 +11650,7 @@ export function MonsterBrawlArena({
                 }`}
               >
                 {isCompeteMode
-                  ? `Compete Vs. (${coopScale.playerCount}P): ${coopScale.coopHpMult.toFixed(2)}x HP · Steal orbs & outscore`
+                  ? `Against (${coopScale.playerCount}P): Separate maps · Longest survival + most XP wins`
                   : `Scaled for ${coopScale.playerCount} players: ${coopScale.coopHpMult.toFixed(2)}x HP · ${coopScale.coopSpawnMult.toFixed(2)}x Spawns`}
               </div>
             )}
@@ -11278,10 +11659,12 @@ export function MonsterBrawlArena({
               {sortedPlayers.map((p, idx) => {
                 const isMe = p.id === playerId;
                 const st = p.brawlStats;
-                const playerKo = Boolean(st && st.hp <= 0);
+                const playerKo = Boolean(st && ((st.alive === false) || st.hp <= 0));
                 const hpRatio = st
                   ? Math.max(0, Math.min(100, Math.round((st.hp / Math.max(1, st.maxHp)) * 100)))
                   : 100;
+                const survTime = isMe ? hud.runTimeSec : st?.survivedSec ?? 0;
+                const shownXp = isMe ? hud.xp : st?.xp ?? 0;
                 return (
                   <div
                     key={p.id}
@@ -11303,15 +11686,19 @@ export function MonsterBrawlArena({
                         ) : null}
                       </span>
                       <span className="font-mono-num shrink-0 font-extrabold text-amber-300">
-                        {p.score.toLocaleString()}
+                        {isCompeteMode ? formatMmSs(survTime) : p.score.toLocaleString()}
                       </span>
                     </div>
                     <div className="font-mono-num mt-1 flex items-center justify-between text-[11px] text-slate-400">
                       <span>
-                        {playerKo ? 'KO' : `Lv.${st?.level ?? 1}`} · Wave {st?.wave ?? 1}
+                        {isCompeteMode
+                          ? `${playerKo ? 'KO' : 'Alive'} · ${shownXp.toLocaleString()} XP`
+                          : `${playerKo ? 'KO' : `Lv.${st?.level ?? 1}`} · Wave ${st?.wave ?? 1}`}
                       </span>
                       <span>
-                        {st?.kills ?? 0} kills · {p.correctCount} Qs
+                        {isCompeteMode
+                          ? `Lv.${st?.level ?? 1} · W${st?.wave ?? 1}`
+                          : `${st?.kills ?? 0} kills · ${p.correctCount} Qs`}
                       </span>
                     </div>
                     {st && (

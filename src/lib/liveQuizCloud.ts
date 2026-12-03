@@ -716,7 +716,23 @@ export function subscribeCloudRoom(
           ...(brawlStats ? { brawlStats } : {}),
         };
       })
-      .sort((a, b) => b.score - a.score || b.correctCount - a.correctCount);
+      .sort((a, b) => {
+        if (
+          latestRoomData?.gameMode === 'monster-brawl' &&
+          latestRoomData?.brawlMode === 'compete'
+        ) {
+          const aAlive = a.brawlStats ? a.brawlStats.alive !== false && a.brawlStats.hp > 0 : true;
+          const bAlive = b.brawlStats ? b.brawlStats.alive !== false && b.brawlStats.hp > 0 : true;
+          if (aAlive !== bAlive) return bAlive ? 1 : -1;
+          const aSurv = a.brawlStats?.survivedSec ?? 0;
+          const bSurv = b.brawlStats?.survivedSec ?? 0;
+          if (bSurv !== aSurv) return bSurv - aSurv;
+          const aXp = a.brawlStats?.xp ?? 0;
+          const bXp = b.brawlStats?.xp ?? 0;
+          if (bXp !== aXp) return bXp - aXp;
+        }
+        return b.score - a.score || b.correctCount - a.correctCount;
+      });
 
     onUpdate(
       {

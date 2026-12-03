@@ -545,8 +545,12 @@ interface RoomBrawlStats {
   hp: number;
   maxHp: number;
   weaponCount: number;
+  survivedSec?: number;
+  alive?: boolean;
   x?: number;
   y?: number;
+  vx?: number;
+  vy?: number;
   facing?: 1 | -1;
   shielded?: boolean;
 }
@@ -602,6 +606,8 @@ function createDefaultBrawlStats(): RoomBrawlStats {
     hp: 100,
     maxHp: 100,
     weaponCount: 1,
+    survivedSec: 0,
+    alive: true,
   };
 }
 
@@ -673,7 +679,11 @@ function sendJson(ws: WebSocket | null, payload: unknown): void {
   }
 }
 
-function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
+function serializeRoomForPlayer(
+  room: QuizRoom,
+  viewerId: string,
+  opts?: { omitBrawlDeck?: boolean }
+) {
   const currentCard = room.questions[room.currentIndex] || null;
   const playersList = Array.from(room.players.values())
     .map((p) => {
@@ -714,7 +724,20 @@ function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
             : null,
       };
     })
-    .sort((a, b) => b.score - a.score || b.correctCount - a.correctCount);
+    .sort((a, b) => {
+      if (room.gameMode === 'monster-brawl' && room.brawlMode === 'compete') {
+        const aAlive = a.brawlStats ? a.brawlStats.alive !== false && a.brawlStats.hp > 0 : true;
+        const bAlive = b.brawlStats ? b.brawlStats.alive !== false && b.brawlStats.hp > 0 : true;
+        if (aAlive !== bAlive) return bAlive ? 1 : -1;
+        const aSurv = a.brawlStats?.survivedSec ?? 0;
+        const bSurv = b.brawlStats?.survivedSec ?? 0;
+        if (bSurv !== aSurv) return bSurv - aSurv;
+        const aXp = a.brawlStats?.xp ?? 0;
+        const bXp = b.brawlStats?.xp ?? 0;
+        if (bXp !== aXp) return bXp - aXp;
+      }
+      return b.score - a.score || b.correctCount - a.correctCount;
+    });
 
   const currentChoices =
     currentCard && room.questionFormat === 'mcq'
@@ -752,7 +775,7 @@ function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
         }
       : null,
     brawlDeck:
-      room.gameMode === 'monster-brawl'
+      room.gameMode === 'monster-brawl' && !opts?.omitBrawlDeck
         ? room.questions.map((q, idx) => {
             const isMcqCard =
               room.questionFormat === 'mcq' ||
@@ -780,12 +803,15 @@ function serializeRoomForPlayer(room: QuizRoom, viewerId: string) {
   };
 }
 
-function broadcastRoomState(room: QuizRoom): void {
+function broadcastRoomState(
+  room: QuizRoom,
+  opts?: { omitBrawlDeck?: boolean }
+): void {
   for (const player of room.players.values()) {
     if (player.connected && player.socket) {
       sendJson(player.socket, {
         type: 'quiz:state',
-        room: serializeRoomForPlayer(room, player.id),
+        room: serializeRoomForPlayer(room, player.id, opts),
       });
     }
   }
@@ -1323,13 +1349,22 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         const nextMaxHp = Math.max(50, Math.min(1000, Math.round(Number(rawStats.maxHp) || 100)));
         const nextHp = Math.max(0, Math.min(nextMaxHp, Math.round(Number(rawStats.hp) || 0)));
         const nextWeapons = Math.max(1, Math.min(12, Math.round(Number(rawStats.weaponCount) || 1)));
+        const nextSurvivedSec =
+          typeof rawStats.survivedSec === 'number'
+            ? Math.max(0, Math.min(86400, Math.floor(rawStats.survivedSec)))
+            : player.brawlStats.survivedSec ?? 0;
+        const nextAlive =
+          typeof rawStats.alive === 'boolean' ? rawStats.alive : nextHp > 0;
         const nextX = typeof rawStats.x === 'number' ? Math.round(rawStats.x) : undefined;
         const nextY = typeof rawStats.y === 'number' ? Math.round(rawStats.y) : undefined;
+        const nextVx = typeof rawStats.vx === 'number' ? Math.round(rawStats.vx) : undefined;
+        const nextVy = typeof rawStats.vy === 'number' ? Math.round(rawStats.vy) : undefined;
         const nextFacing = rawStats.facing === -1 ? -1 : rawStats.facing === 1 ? 1 : undefined;
         const nextShielded = typeof rawStats.shielded === 'boolean' ? rawStats.shielded : undefined;
 
         const prevWave = player.brawlStats.wave;
         const prevLevel = player.brawlStats.level;
+        const prevAlive = player.brawlStats.alive !== false && player.brawlStats.hp > 0;
         player.brawlStats = {
           xp: nextXp,
           level: nextLevel,
@@ -1338,8 +1373,12 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           hp: nextHp,
           maxHp: nextMaxHp,
           weaponCount: nextWeapons,
+          survivedSec: nextSurvivedSec,
+          alive: nextAlive,
           ...(nextX !== undefined ? { x: nextX } : {}),
           ...(nextY !== undefined ? { y: nextY } : {}),
+          ...(nextVx !== undefined ? { vx: nextVx } : {}),
+          ...(nextVy !== undefined ? { vy: nextVy } : {}),
           ...(nextFacing !== undefined ? { facing: nextFacing } : {}),
           ...(nextShielded !== undefined ? { shielded: nextShielded } : {}),
         };
@@ -1349,13 +1388,16 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         }
 
         const now = Date.now();
+        const becameKo = prevAlive && !nextAlive;
+        const broadcastMinInterval = room.brawlMode === 'compete' ? 500 : 900;
         if (
-          now - room.lastBrawlBroadcastAt >= 850 ||
+          now - room.lastBrawlBroadcastAt >= broadcastMinInterval ||
           nextWave !== prevWave ||
-          nextLevel !== prevLevel
+          nextLevel !== prevLevel ||
+          becameKo
         ) {
           room.lastBrawlBroadcastAt = now;
-          broadcastRoomState(room);
+          broadcastRoomState(room, { omitBrawlDeck: true });
         }
         return;
       }
@@ -1413,7 +1455,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           streak: player.streak,
           gradingSource: outcome.source,
         });
-        broadcastRoomState(room);
+        broadcastRoomState(room, { omitBrawlDeck: true });
         return;
       }
 

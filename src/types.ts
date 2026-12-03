@@ -619,8 +619,12 @@ export interface QuizBrawlStats {
   hp: number;
   maxHp: number;
   weaponCount?: number;
+  survivedSec?: number;
+  alive?: boolean;
   x?: number;
   y?: number;
+  vx?: number;
+  vy?: number;
   facing?: 1 | -1;
   shielded?: boolean;
 }
@@ -640,7 +644,7 @@ export interface BrawlNetMonster {
   xpValue: number;
   facing: 1 | -1;
   spawnTimer: number;
-  isBoss: boolean;
+  isBoss?: boolean;
   isFinalBoss?: boolean;
   isMegaBoss?: boolean;
   isOmegaBoss?: boolean;
@@ -698,6 +702,7 @@ export interface BrawlWorldSnapshot {
 export interface BrawlHeroPacket {
   playerId: string;
   nickname: string;
+  seq?: number;
   x: number;
   y: number;
   vx: number;
@@ -713,7 +718,7 @@ export interface BrawlHeroPacket {
   dashing: boolean;
   starterReady?: boolean;
   teamReadyEpoch?: number;
-  abilities: Record<string, number>;
+  abilities?: Record<string, number>;
 }
 
 export interface BrawlDamageEvent {

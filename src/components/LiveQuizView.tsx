@@ -135,6 +135,13 @@ const SAMPLE_CSV = `Question,Answer,Section
 
 const SESSION_STORAGE_KEY = 'studydeck_live_quiz_session';
 
+function formatMmSs(secRaw: number): string {
+  const sec = Math.max(0, Math.floor(secRaw || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 function playQuizTone(kind: 'submit' | 'correct' | 'wrong' | 'finish', muted: boolean) {
   if (muted) return;
   try {
@@ -231,6 +238,7 @@ export function LiveQuizView({
       setGameMode(launchRequest.gameMode);
     }
     if (launchRequest.subject) {
+      setActiveMcqSubjectFilter(launchRequest.subject);
       setCollapsedMcqSubjects((prev) => {
         const next = new Set(prev);
         next.delete(launchRequest.subject!);
@@ -309,6 +317,7 @@ export function LiveQuizView({
   const [bulkMoveMcqSubject, setBulkMoveMcqSubject] = useState('');
   const [movingMcqBusy, setMovingMcqBusy] = useState(false);
   const [collapsedMcqSubjects, setCollapsedMcqSubjects] = useState<Set<string>>(() => new Set());
+  const [activeMcqSubjectFilter, setActiveMcqSubjectFilter] = useState<string>('ALL');
   const [renamingMcqSubject, setRenamingMcqSubject] = useState<string | null>(null);
   const [renameMcqSubjectDraft, setRenameMcqSubjectDraft] = useState('');
   const [movingMcqDeckId, setMovingMcqDeckId] = useState<string | null>(null);
@@ -669,7 +678,12 @@ export function LiveQuizView({
 
           if (msg.type === 'quiz:state' && msg.room) {
             clockOffsetRef.current = msg.room.serverNow - Date.now();
-            setRoom(msg.room);
+            const nextRoom = msg.room;
+            setRoom((prev) =>
+              prev && prev.code === nextRoom.code && nextRoom.brawlDeck === undefined && prev.brawlDeck
+                ? { ...nextRoom, brawlDeck: prev.brawlDeck }
+                : nextRoom
+            );
           }
         } catch {
           // ignore malformed messages
@@ -1479,6 +1493,29 @@ export function LiveQuizView({
       });
   }, [decks, workspace?.mcqSubjects, workspace?.mcqFolders]);
 
+  const displayedMcqSubjectGroups = useMemo(() => {
+    if (activeMcqSubjectFilter === 'ALL') return mcqSubjectGroups;
+    const filtered = mcqSubjectGroups.filter((g) => g.subject === activeMcqSubjectFilter);
+    return filtered.length > 0 ? filtered : mcqSubjectGroups;
+  }, [mcqSubjectGroups, activeMcqSubjectFilter]);
+
+  const ensureMcqSubjectRegistered = useCallback(
+    (rawName: string) => {
+      const clean = rawName.trim();
+      if (!clean || clean === 'General' || !onUpdateWorkspace) return;
+      onUpdateWorkspace((prev) => {
+        if ((prev.mcqSubjects || []).some((s) => s.toLowerCase() === clean.toLowerCase())) {
+          return prev;
+        }
+        return {
+          ...prev,
+          mcqSubjects: [...(prev.mcqSubjects || []), clean],
+        };
+      });
+    },
+    [onUpdateWorkspace]
+  );
+
   const toggleMcqSubject = (subjectName: string) => {
     setCollapsedMcqSubjects((prev) => {
       const next = new Set(prev);
@@ -1816,6 +1853,9 @@ export function LiveQuizView({
         }));
       }
       await fetchDecks();
+      if (activeMcqSubjectFilter === oldSubject) {
+        setActiveMcqSubjectFilter(newSubject);
+      }
       setRenamingMcqSubject(null);
       setInfoMsg(
         groupDecks.length > 0
@@ -1840,6 +1880,7 @@ export function LiveQuizView({
     }
     setImportSubject(clean);
     setBuilderSubject(clean);
+    setActiveMcqSubjectFilter(clean);
     setCollapsedMcqSubjects((prev) => {
       const next = new Set(prev);
       next.delete(clean);
@@ -1856,6 +1897,9 @@ export function LiveQuizView({
         ...prev,
         mcqSubjects: (prev.mcqSubjects || []).filter((s) => s !== subjectName),
       }));
+    }
+    if (activeMcqSubjectFilter === subjectName) {
+      setActiveMcqSubjectFilter('ALL');
     }
     setInfoMsg(`Removed empty subject "${subjectName}".`);
   };
@@ -2728,7 +2772,7 @@ export function LiveQuizView({
                     <div className="font-mono-num mt-0.5 text-base font-bold text-[var(--ink)]">
                       {room.gameMode === 'monster-brawl'
                         ? `${BRAWL_DIFFICULTIES[room.brawlDifficulty || 'easy'].label} · ${
-                            room.brawlMode === 'compete' ? 'Compete (Vs.)' : 'Collab (Co-op)'
+                            room.brawlMode === 'compete' ? 'Against (Own Map)' : 'Collab (Co-op)'
                           }`
                         : `${room.timerSeconds}s`}
                     </div>
@@ -2745,14 +2789,14 @@ export function LiveQuizView({
                   >
                     {room.brawlMode === 'compete' ? (
                       <>
-                        <strong>Head-to-Head Compete ({connectedCount}P):</strong> Fight on the same
-                        arena map with independent XP bars &amp; upgrades. Steal XP orbs &amp; hearts,
-                        stay shielded during quizzes, and claim 1st place by outscoring &amp; outlasting your rival!
+                        <strong>Against Mode · Own-Map Survival ({connectedCount}P):</strong> Each
+                        player fights on their own separate 60fps arena map. Outlast your rival
+                        with the longest survival time and highest XP to win!
                       </>
                     ) : (
                       <>
                         <strong>Collab Squad ({connectedCount}P):</strong> Fight together on the
-                        expanded arena map with a collective Team XP bar, synchronized Team Quizzes,
+                        shared arena map with a collective Team XP bar, synchronized Team Quizzes,
                         shared Heart heals, and Mega Boss victory!
                       </>
                     )}
@@ -3152,7 +3196,7 @@ export function LiveQuizView({
                   <span>
                     {room.gameMode === 'monster-brawl'
                       ? room.brawlMode === 'compete'
-                        ? 'Monster Brawl · Head-to-Head Compete Results'
+                        ? 'Monster Brawl · Against (Own-Map Survival) Results'
                         : 'Monster Brawl · Collab Squad Results'
                       : 'Final Podium'}
                   </span>
@@ -3181,6 +3225,10 @@ export function LiveQuizView({
                     }
                     const place = rankIdx + 1;
                     const isFirst = place === 1;
+                    const isCompeteBrawl =
+                      room.gameMode === 'monster-brawl' &&
+                      room.brawlMode === 'compete' &&
+                      Boolean(p.brawlStats);
                     return (
                       <div
                         key={p.id}
@@ -3196,9 +3244,23 @@ export function LiveQuizView({
                         <div className="font-display mt-1 truncate text-xl font-extrabold text-[var(--ink)]">
                           {p.nickname}
                         </div>
-                        <div className="font-mono-num mt-2 text-2xl font-extrabold text-[var(--e3)]">
-                          {p.score.toLocaleString()} pts
-                        </div>
+                        {isCompeteBrawl && p.brawlStats ? (
+                          <>
+                            <div className="font-mono-num mt-2 text-2xl font-extrabold text-[var(--e3)]">
+                              {formatMmSs(p.brawlStats.survivedSec ?? 0)}
+                              <span className="ml-1.5 text-xs font-bold uppercase text-[var(--mute)]">
+                                {p.brawlStats.alive !== false ? 'Alive' : 'KO'}
+                              </span>
+                            </div>
+                            <div className="font-mono-num mt-1 text-xs font-bold text-[var(--ink)]">
+                              {p.brawlStats.xp.toLocaleString()} XP · {p.score.toLocaleString()} pts
+                            </div>
+                          </>
+                        ) : (
+                          <div className="font-mono-num mt-2 text-2xl font-extrabold text-[var(--e3)]">
+                            {p.score.toLocaleString()} pts
+                          </div>
+                        )}
                         <div className="font-mono-num mt-1 text-xs text-[var(--mute)]">
                           {p.correctCount}
                           {room.gameMode === 'monster-brawl' ? '' : `/${room.totalQuestions}`} correct ·
@@ -3256,10 +3318,19 @@ export function LiveQuizView({
                       </div>
                       <div className="font-mono-num flex flex-wrap items-center gap-4 text-[var(--mute)]">
                         {room.gameMode === 'monster-brawl' && p.brawlStats && (
-                          <span className="text-[var(--e2)]">
-                            Lv.{p.brawlStats.level} · W{p.brawlStats.wave} · {p.brawlStats.kills}{' '}
-                            kills
-                          </span>
+                          <>
+                            {room.brawlMode === 'compete' && (
+                              <span className="font-bold text-[var(--e3)]">
+                                {formatMmSs(p.brawlStats.survivedSec ?? 0)} (
+                                {p.brawlStats.alive !== false ? 'Alive' : 'KO'}) ·{' '}
+                                {p.brawlStats.xp.toLocaleString()} XP
+                              </span>
+                            )}
+                            <span className="text-[var(--e2)]">
+                              Lv.{p.brawlStats.level} · W{p.brawlStats.wave} · {p.brawlStats.kills}{' '}
+                              kills
+                            </span>
+                          </>
                         )}
                         <span>
                           {p.correctCount}
@@ -3433,10 +3504,10 @@ export function LiveQuizView({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-                2-Player Mode (Collab vs. Compete)
+                2-Player Mode (Collab vs. Against)
               </span>
               <span className="text-[11px] text-[var(--mute)]">
-                Choose shared teamwork or head-to-head rivalry
+                Play together on one map or compete on your own maps
               </span>
             </div>
             <div className="grid gap-2.5 sm:grid-cols-2">
@@ -3456,16 +3527,16 @@ export function LiveQuizView({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-display text-sm font-extrabold text-[var(--ink)]">
-                      Collab (2P Co-op Squad)
+                      Collab (Shared Map Co-op)
                     </span>
                     {brawlMode === 'collab' && (
-                      <span className="font-mono-num rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-500">
+                      <span className="font-mono-num text-[10px] font-bold uppercase text-emerald-500">
                         Selected
                       </span>
                     )}
                   </div>
                   <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
-                    Collective Team XP bar, synchronized group quizzes, shared Heart heals, squad revive &amp; joint Mega Boss victory.
+                    Shared arena map with collective Team XP bar, synchronized Team Quizzes, shared Heart heals &amp; squad revive.
                   </p>
                 </div>
               </button>
@@ -3486,16 +3557,16 @@ export function LiveQuizView({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-display text-sm font-extrabold text-[var(--ink)]">
-                      Compete (2P Head-to-Head)
+                      Against (Own-Map Survival &amp; XP)
                     </span>
                     {brawlMode === 'compete' && (
-                      <span className="font-mono-num rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-rose-500">
+                      <span className="font-mono-num text-[10px] font-bold uppercase text-rose-500">
                         Selected
                       </span>
                     )}
                   </div>
                   <p className="mt-1 text-[11px] leading-snug text-[var(--mute)]">
-                    Independent XP bars &amp; upgrades with no team pause. Steal XP orbs &amp; hearts, build faster, and outscore your rival!
+                    Each player gets their own smooth 60fps arena map. See who survives longest with the highest XP!
                   </p>
                 </div>
               </button>
@@ -3505,10 +3576,12 @@ export function LiveQuizView({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-                Monster Brawl Difficulty ({brawlMode === 'compete' ? 'Compete' : 'Co-op'} Scaled by Players)
+                Monster Brawl Difficulty ({brawlMode === 'compete' ? 'Own-Map Solo Scale' : 'Co-op Scaled by Players'})
               </span>
               <span className="text-[11px] text-[var(--mute)]">
-                More players = stronger monsters &amp; larger waves
+                {brawlMode === 'compete'
+                  ? 'Each player faces fair solo waves on their own map'
+                  : 'More players = stronger monsters & larger waves'}
               </span>
             </div>
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
@@ -3894,7 +3967,7 @@ export function LiveQuizView({
             return (
               <div
                 key={subj.subjId}
-                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
+                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
@@ -3911,8 +3984,8 @@ export function LiveQuizView({
                       {subj.subjName}
                     </span>
                     <span className="font-mono-num shrink-0 text-xs text-[var(--mute)]">
-                      ({subj.sections.length} deck{subj.sections.length === 1 ? '' : 's'} ·{' '}
-                      {subj.totalCards} cards)
+                      {subj.sections.length} deck{subj.sections.length === 1 ? '' : 's'} ·{' '}
+                      {subj.totalCards} cards
                     </span>
                   </button>
                   <button
@@ -3924,14 +3997,14 @@ export function LiveQuizView({
                           : Array.from(new Set([...prev, ...subjSecIds]))
                       )
                     }
-                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
                   >
                     {allSubjSelected ? 'Uncheck subject' : 'Select subject'}
                   </button>
                 </div>
 
                 {!isSubjCollapsed && (
-                  <div className="mt-2.5 space-y-2">
+                  <div className="mt-3 space-y-3">
                     {subjFolders.map((folder) => {
                       const folderSections = subj.sections.filter((s) =>
                         folder.sectionNames.includes(s.secName)
@@ -3955,11 +4028,8 @@ export function LiveQuizView({
                       const isOpen = expandedQuizFolders.has(folderKey);
 
                       return (
-                        <div
-                          key={folder.id}
-                          className="rounded-xl border border-[var(--line)] bg-[var(--card)]"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                        <div key={folder.id} className="border-t border-[var(--line)]/70 pt-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                             <button
                               type="button"
                               onClick={() => toggleQuizFolder(folderKey)}
@@ -3985,7 +4055,7 @@ export function LiveQuizView({
                               </span>
                             </button>
 
-                            <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
+                            <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--e3)]">
                               <input
                                 type="checkbox"
                                 checked={allFolderSelected}
@@ -3997,7 +4067,7 @@ export function LiveQuizView({
                                   )
                                 }
                               />
-                              <span>
+                              <span className="whitespace-nowrap">
                                 {allFolderSelected
                                   ? 'Folder Selected'
                                   : selectedCount > 0
@@ -4008,7 +4078,7 @@ export function LiveQuizView({
                           </div>
 
                           {isOpen && (
-                            <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                            <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                               {folderSections.map(renderHostSecCard)}
                             </div>
                           )}
@@ -4037,8 +4107,8 @@ export function LiveQuizView({
                           );
 
                           return (
-                            <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--card)]">
-                              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                            <div className="border-t border-[var(--line)]/70 pt-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                                 <button
                                   type="button"
                                   onClick={() => toggleQuizFolder(otherKey)}
@@ -4060,7 +4130,7 @@ export function LiveQuizView({
                                   </span>
                                 </button>
 
-                                <label className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-semibold text-[var(--e3)]">
+                                <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--e3)]">
                                   <input
                                     type="checkbox"
                                     checked={allOtherSelected}
@@ -4072,7 +4142,7 @@ export function LiveQuizView({
                                       )
                                     }
                                   />
-                                  <span>
+                                  <span className="whitespace-nowrap">
                                     {allOtherSelected
                                       ? 'All Selected'
                                       : selectedCount > 0
@@ -4083,7 +4153,7 @@ export function LiveQuizView({
                               </div>
 
                               {isOpen && (
-                                <div className="grid gap-2 border-t border-[var(--line)] bg-[var(--bg)] p-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                                   {unfolderedSections.map(renderHostSecCard)}
                                 </div>
                               )}
@@ -4276,30 +4346,28 @@ export function LiveQuizView({
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
       <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6">
         {/* Header & Mode Switch */}
-        <div className="sd-card flex flex-wrap items-start justify-between gap-4 p-5">
+        <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-5">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--e3)]">
               <Gamepad2 className="h-4 w-4" aria-hidden="true" />
               <span>
-                Multiplayer Study Arena ·{' '}
+                Multiplayer Arena ·{' '}
                 {byokConfig
-                  ? `Marking with Your ${
+                  ? `${
                       byokConfig.provider === 'gemini'
                         ? 'Gemini'
                         : byokConfig.provider === 'grok'
-                        ? 'Grok (xAI)'
+                        ? 'Grok'
                         : 'Custom'
-                    } API Key`
-                  : 'Site Live Quiz Grading'}
+                    } Grading`
+                  : 'Instant Quiz & Brawl'}
               </span>
             </div>
             <h1 className="font-display mt-1 text-2xl font-extrabold tracking-tight text-[var(--ink)]">
               Live Quiz
             </h1>
-            <p className="mt-1 max-w-2xl text-sm text-[var(--mute)]">
-              Play directly from your StudyWeb Flashcards or build &amp; manage Multiple Choice sets,
-              launch a 4-letter lobby alongside friends, and boost card mastery automatically when you
-              answer right.
+            <p className="mt-1 max-w-2xl text-xs text-[var(--mute)]">
+              Launch from StudyWeb Flashcards or Multiple Choice sets, invite friends with a 4-letter code, and auto-master cards as you play.
             </p>
           </div>
 
@@ -4308,7 +4376,7 @@ export function LiveQuizView({
               type="button"
               aria-pressed={subTab === 'flashcards'}
               onClick={() => setSubTab('flashcards')}
-              className="sd-seg-btn"
+              className="sd-seg-btn whitespace-nowrap shrink-0"
             >
               Flashcards
             </button>
@@ -4319,7 +4387,7 @@ export function LiveQuizView({
                 setSubTab('multiple-choice');
                 setQuestionFormat('mcq');
               }}
-              className="sd-seg-btn"
+              className="sd-seg-btn whitespace-nowrap shrink-0"
             >
               Multiple Choice
             </button>
@@ -4327,7 +4395,7 @@ export function LiveQuizView({
               type="button"
               aria-pressed={subTab === 'join'}
               onClick={() => setSubTab('join')}
-              className="sd-seg-btn"
+              className="sd-seg-btn whitespace-nowrap shrink-0"
             >
               Join Code
             </button>
@@ -4384,7 +4452,7 @@ export function LiveQuizView({
               <button
                 type="button"
                 onClick={() => onRequestDecks()}
-                className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Refresh Cards</span>
@@ -4506,8 +4574,7 @@ export function LiveQuizView({
                   Multiple Choice Question Source
                 </h2>
                 <p className="text-xs text-[var(--mute)]">
-                  Create, edit, merge, or mass-select custom 4-option MCQ sets, or auto-generate
-                  4-choice questions from your StudyWeb Flashcards.
+                  Create, edit, merge, or organize 4-option MCQ sets by Subject, or auto-generate from Flashcards.
                 </p>
               </div>
               <div className="sd-seg shrink-0">
@@ -4515,7 +4582,7 @@ export function LiveQuizView({
                   type="button"
                   aria-pressed={mcqSource === 'custom'}
                   onClick={() => setMcqSource('custom')}
-                  className="sd-seg-btn"
+                  className="sd-seg-btn whitespace-nowrap shrink-0"
                 >
                   <Database className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Custom MCQ Sets ({decks.length})</span>
@@ -4524,7 +4591,7 @@ export function LiveQuizView({
                   type="button"
                   aria-pressed={mcqSource === 'flashcards'}
                   onClick={() => setMcqSource('flashcards')}
-                  className="sd-seg-btn"
+                  className="sd-seg-btn whitespace-nowrap shrink-0"
                 >
                   <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Auto-MCQ from Flashcards ({validSnapshotCards.length})</span>
@@ -4620,29 +4687,25 @@ export function LiveQuizView({
               <>
                 {/* Custom MCQ Sets Manager & Creator */}
                 <div className="sd-card space-y-4 p-5">
-                  <datalist id="mcq-subject-suggestions">
-                    {mcqSubjectSuggestions.map((s) => (
-                      <option key={s} value={s} />
-                    ))}
-                  </datalist>
-
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
                     <div>
                       <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                        Saved Multiple Choice Sets ({decks.length})
+                        Saved Multiple Choice Sets{' '}
+                        <span className="font-mono-num text-xs font-medium text-[var(--mute)]">
+                          ({decks.length} sets · {mcqSubjectGroups.length} subjects)
+                        </span>
                       </h2>
                       <p className="text-xs text-[var(--mute)]">
-                        Organized into Subjects — click a set to select its sections, or check
-                        multiple sets to move subjects, merge, delete, or play combined.
+                        Filter by Subject tab, click any set to play, or check sets to move, merge, or play combined.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {mcqSubjectGroups.length > 1 && (
+                      {displayedMcqSubjectGroups.length > 1 && (
                         <>
                           <button
                             type="button"
                             onClick={() => setCollapsedMcqSubjects(new Set())}
-                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
+                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] hover:underline whitespace-nowrap shrink-0"
                           >
                             Expand all
                           </button>
@@ -4650,10 +4713,10 @@ export function LiveQuizView({
                             type="button"
                             onClick={() =>
                               setCollapsedMcqSubjects(
-                                new Set(mcqSubjectGroups.map((g) => g.subject))
+                                new Set(displayedMcqSubjectGroups.map((g) => g.subject))
                               )
                             }
-                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] hover:underline"
+                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] hover:underline whitespace-nowrap shrink-0"
                           >
                             Collapse all
                           </button>
@@ -4664,7 +4727,7 @@ export function LiveQuizView({
                           <button
                             type="button"
                             onClick={() => setSelectedMcqDeckIds(decks.map((d) => d.id))}
-                            className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                            className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
                           >
                             Select all
                           </button>
@@ -4675,7 +4738,7 @@ export function LiveQuizView({
                               setShowMcqMergeBar(false);
                               setConfirmBulkDeleteMcq(false);
                             }}
-                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:underline"
+                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:underline whitespace-nowrap shrink-0"
                           >
                             Clear
                           </button>
@@ -4684,21 +4747,57 @@ export function LiveQuizView({
                       <button
                         type="button"
                         onClick={() => setShowCreateMcqSubject((v) => !v)}
-                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
                       >
                         <Plus className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                        <span>+ New Subject</span>
+                        <span>+ Subject</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowMcqCreator((v) => !v)}
-                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{showMcqCreator ? 'Hide Builder / Import' : 'New MCQ Set'}</span>
                       </button>
                     </div>
                   </div>
+
+                  {/* Subject Filter Directory Strip */}
+                  {mcqSubjectGroups.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--line)]/70 pb-3">
+                      <button
+                        type="button"
+                        onClick={() => setActiveMcqSubjectFilter('ALL')}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                          activeMcqSubjectFilter === 'ALL'
+                            ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                            : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        All Subjects{' '}
+                        <span className="font-mono-num ml-1 opacity-80">{decks.length}</span>
+                      </button>
+                      {mcqSubjectGroups.map((g) => {
+                        const active = activeMcqSubjectFilter === g.subject;
+                        return (
+                          <button
+                            key={g.subject}
+                            type="button"
+                            onClick={() => setActiveMcqSubjectFilter(g.subject)}
+                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                                : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                            }`}
+                          >
+                            {g.subject}{' '}
+                            <span className="font-mono-num ml-1 opacity-80">{g.decks.length}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {/* Inline New Subject Creator */}
                   {showCreateMcqSubject && (
@@ -4781,17 +4880,17 @@ export function LiveQuizView({
                                 className="sd-input mt-1 text-sm"
                               />
                             </label>
-                            <label className="block text-xs font-semibold text-[var(--mute)]">
-                              Subject Group
-                              <input
-                                type="text"
-                                list="mcq-subject-suggestions"
-                                value={builderSubject}
-                                onChange={(e) => setBuilderSubject(e.target.value)}
-                                placeholder="e.g. Biology"
-                                className="sd-input mt-1 text-sm"
-                              />
-                            </label>
+                            <div className="text-xs font-semibold text-[var(--mute)]">
+                              <span>Subject</span>
+                              <div className="mt-1">
+                                <LiveSubjectSelect
+                                  value={builderSubject}
+                                  onChange={setBuilderSubject}
+                                  subjects={mcqSubjectSuggestions}
+                                  onCreateSubject={ensureMcqSubjectRegistered}
+                                />
+                              </div>
+                            </div>
                             <label className="block text-xs font-semibold text-[var(--mute)]">
                               Section Tag
                               <input
@@ -5009,17 +5108,17 @@ D) Vacuole`}
                                 className="sd-input mt-1 text-sm"
                               />
                             </label>
-                            <label className="block text-xs font-semibold text-[var(--mute)]">
-                              Subject Group
-                              <input
-                                type="text"
-                                list="mcq-subject-suggestions"
-                                value={importSubject}
-                                onChange={(e) => setImportSubject(e.target.value)}
-                                placeholder="e.g. Biology"
-                                className="sd-input mt-1 text-sm"
-                              />
-                            </label>
+                            <div className="text-xs font-semibold text-[var(--mute)]">
+                              <span>Subject</span>
+                              <div className="mt-1">
+                                <LiveSubjectSelect
+                                  value={importSubject}
+                                  onChange={setImportSubject}
+                                  subjects={mcqSubjectSuggestions}
+                                  onCreateSubject={ensureMcqSubjectRegistered}
+                                />
+                              </div>
+                            </div>
                           </div>
 
                           <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -5078,13 +5177,13 @@ D) Vacuole`}
                         </span>
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              list="mcq-subject-suggestions"
+                            <LiveSubjectSelect
                               value={bulkMoveMcqSubject}
-                              onChange={(e) => setBulkMoveMcqSubject(e.target.value)}
-                              placeholder="Assign Subject…"
-                              className="sd-input w-36 py-1 text-xs"
+                              onChange={setBulkMoveMcqSubject}
+                              subjects={mcqSubjectSuggestions}
+                              onCreateSubject={ensureMcqSubjectRegistered}
+                              emptyLabel="Assign Subject…"
+                              compact
                             />
                             <button
                               type="button"
@@ -5095,10 +5194,10 @@ D) Vacuole`}
                                   bulkMoveMcqSubject
                                 )
                               }
-                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap disabled:opacity-50"
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap shrink-0 disabled:opacity-50"
                             >
                               <Folder className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                              <span>Move to Subject</span>
+                              <span>Move</span>
                             </button>
                           </div>
 
@@ -5164,13 +5263,12 @@ D) Vacuole`}
                             placeholder="Merged MCQ Set Name"
                             className="sd-input max-w-xs py-1.5 text-xs"
                           />
-                          <input
-                            type="text"
-                            list="mcq-subject-suggestions"
+                          <LiveSubjectSelect
                             value={mergeMcqSubject}
-                            onChange={(e) => setMergeMcqSubject(e.target.value)}
-                            placeholder="Target Subject"
-                            className="sd-input w-40 py-1.5 text-xs"
+                            onChange={setMergeMcqSubject}
+                            subjects={mcqSubjectSuggestions}
+                            onCreateSubject={ensureMcqSubjectRegistered}
+                            compact
                           />
                           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--mute)]">
                             <input
@@ -5206,8 +5304,8 @@ D) Vacuole`}
                       <strong>Auto-MCQ from Flashcards</strong>.
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      {mcqSubjectGroups.map((group) => {
+                    <div className="space-y-5">
+                      {displayedMcqSubjectGroups.map((group) => {
                         const isCollapsed = collapsedMcqSubjects.has(group.subject);
                         const groupIds = group.decks.map((d) => d.id);
                         const allGroupSelected =
@@ -5216,17 +5314,13 @@ D) Vacuole`}
                         const isRenamingGroup = renamingMcqSubject === group.subject;
 
                         return (
-                          <div
-                            key={group.subject}
-                            className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
+                          <section key={group.subject} className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2">
                               {isRenamingGroup ? (
                                 <div className="flex flex-1 items-center gap-1.5">
                                   <input
                                     type="text"
                                     autoFocus
-                                    list="mcq-subject-suggestions"
                                     value={renameMcqSubjectDraft}
                                     onChange={(e) => setRenameMcqSubjectDraft(e.target.value)}
                                     onKeyDown={(e) => {
@@ -5436,25 +5530,12 @@ D) Vacuole`}
 
                                           {isMoving && (
                                             <div className="mt-2 flex items-center gap-1">
-                                              <input
-                                                type="text"
-                                                autoFocus
-                                                list="mcq-subject-suggestions"
-                                                value={moveMcqSubjectDraft}
-                                                onChange={(e) => setMoveMcqSubjectDraft(e.target.value)}
-                                                onKeyDown={(e) => {
-                                                  if (e.key === 'Enter') {
-                                                    e.preventDefault();
-                                                    void handleMoveMcqDecksToSubject(
-                                                      [deck.id],
-                                                      moveMcqSubjectDraft
-                                                    );
-                                                  } else if (e.key === 'Escape') {
-                                                    setMovingMcqDeckId(null);
-                                                  }
-                                                }}
-                                                placeholder="Subject name…"
-                                                className="sd-input py-1 text-[11px]"
+                                              <LiveSubjectSelect
+                                                value={moveMcqSubjectDraft || 'General'}
+                                                onChange={setMoveMcqSubjectDraft}
+                                                subjects={mcqSubjectSuggestions}
+                                                onCreateSubject={ensureMcqSubjectRegistered}
+                                                compact
                                               />
                                               <button
                                                 type="button"
@@ -5491,7 +5572,7 @@ D) Vacuole`}
                                             setMoveMcqSubjectDraft(deck.subject || 'General');
                                             setRenamingMcqDeckId(null);
                                           }}
-                                          className="sd-btn px-2 py-1 text-[11px]"
+                                          className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
                                           title="Change subject group"
                                         >
                                           <Folder className="h-3 w-3" aria-hidden="true" />
@@ -5504,7 +5585,7 @@ D) Vacuole`}
                                             setRenameMcqTitleDraft(deck.title);
                                             setMovingMcqDeckId(null);
                                           }}
-                                          className="sd-btn px-2 py-1 text-[11px]"
+                                          className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
                                           title="Rename set"
                                         >
                                           <Pencil className="h-3 w-3" aria-hidden="true" />
@@ -5517,7 +5598,7 @@ D) Vacuole`}
                                               ? setEditingMcqDeckId(null)
                                               : void handleOpenEditMcqDeck(deck)
                                           }
-                                          className={`sd-btn px-2 py-1 text-[11px] ${
+                                          className={`sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0 ${
                                             isEditing ? 'border-[var(--e2)] text-[var(--e2)]' : ''
                                           }`}
                                         >
@@ -5533,7 +5614,7 @@ D) Vacuole`}
                                               setConfirmDeleteDeckId(deck.id);
                                             }
                                           }}
-                                          className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)]"
+                                          className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap shrink-0"
                                         >
                                           <Trash2 className="h-3 w-3" aria-hidden="true" />
                                           {confirmDeleteDeckId === deck.id && <span>Confirm</span>}
@@ -5545,7 +5626,7 @@ D) Vacuole`}
                               </div>
                               )
                             )}
-                          </div>
+                          </section>
                         );
                       })}
                     </div>
@@ -5566,13 +5647,12 @@ D) Vacuole`}
                             className="sd-input max-w-xs py-1.5 text-sm font-bold"
                             placeholder="Set title"
                           />
-                          <input
-                            type="text"
-                            list="mcq-subject-suggestions"
+                          <LiveSubjectSelect
                             value={editingMcqSubject}
-                            onChange={(e) => setEditingMcqSubject(e.target.value)}
-                            className="sd-input w-40 py-1.5 text-xs font-semibold"
-                            placeholder="Subject group"
+                            onChange={setEditingMcqSubject}
+                            subjects={mcqSubjectSuggestions}
+                            onCreateSubject={ensureMcqSubjectRegistered}
+                            compact
                           />
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -5957,5 +6037,114 @@ D) Vacuole`}
         )}
       </div>
     </div>
+  );
+}
+
+interface LiveSubjectSelectProps {
+  value: string;
+  onChange: (next: string) => void;
+  subjects: string[];
+  onCreateSubject?: (name: string) => void;
+  emptyLabel?: string;
+  compact?: boolean;
+}
+
+function LiveSubjectSelect({
+  value,
+  onChange,
+  subjects,
+  onCreateSubject,
+  emptyLabel,
+  compact = false,
+}: LiveSubjectSelectProps) {
+  const [creating, setCreating] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  const optionsList = useMemo(() => {
+    const cleanVal = value.trim();
+    if (cleanVal && !subjects.includes(cleanVal)) {
+      return [...subjects, cleanVal];
+    }
+    return subjects;
+  }, [subjects, value]);
+
+  if (creating) {
+    return (
+      <div className="flex items-center gap-1">
+        <input
+          type="text"
+          autoFocus
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const clean = draft.trim();
+              if (clean) {
+                onCreateSubject?.(clean);
+                onChange(clean);
+              }
+              setDraft('');
+              setCreating(false);
+            } else if (e.key === 'Escape') {
+              setDraft('');
+              setCreating(false);
+            }
+          }}
+          placeholder="New subject…"
+          className={`sd-input min-w-0 flex-1 text-xs ${compact ? 'w-28 py-1' : ''}`}
+        />
+        <button
+          type="button"
+          onClick={() => {
+            const clean = draft.trim();
+            if (clean) {
+              onCreateSubject?.(clean);
+              onChange(clean);
+            }
+            setDraft('');
+            setCreating(false);
+          }}
+          className="sd-btn-pri p-1"
+          title="Save subject"
+        >
+          <Check className="h-3 w-3" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setDraft('');
+            setCreating(false);
+          }}
+          className="sd-btn p-1"
+          title="Cancel"
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <select
+      value={value}
+      onChange={(e) => {
+        if (e.target.value === '__NEW__') {
+          setDraft('');
+          setCreating(true);
+        } else {
+          onChange(e.target.value);
+        }
+      }}
+      className={`sd-input ${compact ? 'w-36 py-1 text-xs' : 'text-sm'}`}
+    >
+      {emptyLabel !== undefined && <option value="">{emptyLabel}</option>}
+      {optionsList.map((s) => (
+        <option key={s} value={s}>
+          {s}
+        </option>
+      ))}
+      <option value="__NEW__">+ New subject…</option>
+    </select>
   );
 }
