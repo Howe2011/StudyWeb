@@ -2342,6 +2342,8 @@ export default function App() {
           {activeTab === 'subjects' && (
             <SubjectsView
               workspace={workspace}
+              selectedSubjectId={selectedSubjectId}
+              onSelectSubjectId={setSelectedSubjectId}
               initialQuickAddOpen={openQuickAddSignal}
               stopwatch={stopwatch}
               onStartStopwatch={handleStartStopwatch}
@@ -2350,6 +2352,13 @@ export default function App() {
                 handleNavigate('notes', { subjectId, topicId })
               }
               onOpenSubjectCards={(subjectId) => handleNavigate('flashcards', { subjectId })}
+              onOpenTopicCards={(subjectId, topicId) =>
+                handleNavigate('flashcards', {
+                  subjectId,
+                  topicId,
+                  startTopicFlashcards: true,
+                })
+              }
               onShareSubject={handleShareSubject}
               onNavigate={(tab) => handleNavigate(tab)}
             />
@@ -2375,6 +2384,9 @@ export default function App() {
                   topicId,
                   startTopicFlashcards: true,
                 })
+              }
+              onOpenSubjectChecklist={(subjectId) =>
+                handleNavigate('subjects', { subjectId })
               }
               onNavigate={(tab) => handleNavigate(tab)}
             />

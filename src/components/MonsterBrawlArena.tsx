@@ -681,7 +681,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     name: 'Drift Ripper',
     role: 'aoe',
     aimType: 'movement',
-    tagline: 'Launches piercing spinning buzzsaws ahead in the direction you move.',
+    tagline: 'Heavy rebounding buzzsaws launched along your stride—shreds front & rear while kiting.',
     color: '#06b6d4',
     accentBg: 'rgba(6, 182, 212, 0.16)',
     icon: 'sawblade',
@@ -689,23 +689,23 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Drift Blades',
-        desc: 'Launches a heavy spinning buzzsaw ahead in your movement direction that shreds all enemies it passes through.',
+        desc: 'Launches a heavy spinning buzzsaw along your move direction that rebounds off walls and grinds through swarms repeatedly.',
       },
       2: {
-        title: 'Twin Turbines',
-        desc: 'Fires 2 serrated sawblades in a v-spread that rip through monster ranks.',
+        title: 'Slipstream Twin',
+        desc: 'Fires 1 surging saw forward and 1 back-drifting saw behind you to shred pursuers while kiting.',
       },
       3: {
-        title: 'Serrated Laceration',
-        desc: 'Pierced enemies bleed for 45% bonus damage over 3s.',
+        title: 'Serrated Shredder',
+        desc: 'Sawblades slice & destroy incoming enemy bullets and inflict Deep Bleed (+45% DMG over 3s).',
       },
       4: {
-        title: 'Triple Ripper',
-        desc: 'Launches 3 heavy sawblades with +35% projectile velocity.',
+        title: 'Tri-Turbine Rush',
+        desc: 'Launches 3 high-velocity forward saws (+35% speed, +25% size) plus 1 rear sweeper.',
       },
       5: {
         title: 'Apex Maelstrom',
-        desc: '★ MAX EVOLUTION: 5 high-speed turbine saws that shred enemy bullets and tear through monster swarms!',
+        desc: '★ MAX EVOLUTION: 5 rebounding turbine saws (3 forward + 2 angled rear) that shred bullets and rapidly saw through bosses!',
         isEvolution: true,
       },
     },
@@ -715,7 +715,7 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     name: 'Blaze Surge',
     role: 'single',
     aimType: 'movement',
-    tagline: 'Blasts surging high-pressure dragonfire lances along your movement vector.',
+    tagline: 'Smart-snapping dragonfire lances along your stride with scorch wakes and combustion bursts.',
     color: '#f97316',
     accentBg: 'rgba(249, 115, 22, 0.16)',
     icon: 'pyrojet',
@@ -723,23 +723,23 @@ export const ABILITY_CATALOG: Record<AbilityId, AbilityDef> = {
     perks: {
       1: {
         title: 'Dragonfire Lance',
-        desc: 'Blasts a searing beam of dragonfire in your movement direction, incinerating the first enemies in your path.',
+        desc: 'Blasts a searing single-target lance along your move path (auto-snaps ±28° to foes), crushing elites & bosses with heavy Ignite.',
       },
       2: {
-        title: 'Thermal Scorch',
-        desc: 'Leaves a flaming scorch path on the ground beneath the lance dealing lingering fire damage.',
+        title: 'Thermal Wake',
+        desc: 'Leaves burning scorch pools along the lance path that slow and roast enemies crossing your trail.',
       },
       3: {
-        title: 'Twin Surge',
-        desc: 'Blasts dual parallel thermal lances with +30% pierce depth and damage.',
+        title: 'Twin Surge & Exhaust',
+        desc: 'Fires dual parallel forward lances (+30% DMG) plus a fiery rear exhaust jet behind you when moving.',
       },
       4: {
         title: 'Combustion Burst',
-        desc: 'Burning enemies struck by the lance detonate in a fiery explosion dealing 60 AoE damage.',
+        desc: 'Striking an already-burning enemy detonates them in a fiery blast dealing heavy AoE damage and brief stagger.',
       },
       5: {
         title: 'Infernal Overdrive',
-        desc: '★ MAX EVOLUTION: Blasts 4 blazing meteor-lances in your wake that melt armor and obliterate elite bosses!',
+        desc: '★ MAX EVOLUTION: 4 roaring meteor-lances (twin forward + twin rear wake) that shatter enemy armor (+35% DMG taken)!',
         isEvolution: true,
       },
     },
@@ -925,7 +925,7 @@ export const WILDCARD_UPGRADES: Record<WildcardUpgradeId, WildcardUpgradeDef> = 
   chaos_roulette: {
     id: 'chaos_roulette',
     name: 'Chaos Roulette',
-    chaosDesc: 'Every 10s randomizes a surging Lv.4 bonus weapon override (+20% Haste)!',
+    chaosDesc: 'Every 10s rotates a surging Lv.4 bonus weapon you haven’t maxed (+22% Attack Speed)!',
     flair: 'PURE UNPREDICTABILITY',
     color: '#c084fc',
   },
@@ -933,7 +933,7 @@ export const WILDCARD_UPGRADES: Record<WildcardUpgradeId, WildcardUpgradeDef> = 
     id: 'pinball_ricochet',
     name: 'Pinball Ricochet',
     chaosDesc:
-      'Bullets bank up to 6x off edges & walls—snapping toward nearby monsters (+35% DMG, +14% Speed & +1 Pierce per bounce)!',
+      'Bullets bank up to 3x off edges & walls—snapping toward foes (+20% DMG, +10% Speed per bounce)!',
     flair: 'SMART BANK-SHOTS',
     color: '#22d3ee',
   },
@@ -941,77 +941,78 @@ export const WILDCARD_UPGRADES: Record<WildcardUpgradeId, WildcardUpgradeDef> = 
     id: 'entropy_storm',
     name: 'Entropy Storm',
     chaosDesc:
-      'Shots launch +1 wild stray bolt (45% DMG) and pulse 2 stray bolts every 0.55s (+15% Crit Chance)!',
-    flair: 'ERRATIC BULLET HELL',
+      'Grants +18% Crit Chance and fires a burst of 3 seeking Entropy Bolts every 1.1s without disrupting your aim!',
+    flair: 'SEEKING VOLLEYS',
     color: '#f472b6',
   },
   quantum_flux: {
     id: 'quantum_flux',
     name: 'Quantum Flux',
-    chaosDesc: 'Cycles every 8s: Colossus (+70% AoE, +40% DMG, -25% Spd) ↔ Micro (+45% Spd & Fire Rate)!',
+    chaosDesc: 'Cycles every 8s: Colossus (+45% AoE, +35% DMG, -5% Spd) ↔ Micro (+35% Spd & Fire Rate, +15% Crit)!',
     flair: 'UNSTABLE REALITY',
     color: '#a78bfa',
   },
   temporal_dilation: {
     id: 'temporal_dilation',
     name: 'Temporal Dilation Field',
-    chaosDesc: 'Slows nearby enemies & bullets by 35% (240px), while granting +20% attack & move speed!',
+    chaosDesc: 'Slows nearby enemies & bullets by 30% (225px), while granting +12% attack & move speed!',
     flair: 'CHRONO FIELD',
     color: '#38bdf8',
   },
   gravity_singularity: {
     id: 'gravity_singularity',
     name: 'Gravity Singularity',
-    chaosDesc: 'Every 12s, summons a crushing black hole vortex that pulls all monsters on screen toward center!',
-    flair: 'BLACK HOLE VORTEX',
+    chaosDesc:
+      'Every 11s, deploys a remote black hole onto distant monster packs (safe from pulling foes onto you) that implodes for AoE stun damage!',
+    flair: 'REMOTE BLACK HOLE',
     color: '#818cf8',
   },
   spectral_mirror: {
     id: 'spectral_mirror',
     name: 'Spectral Doppelganger',
-    chaosDesc: 'Summons 2 spectral clones that mimic projectiles at 32% DMG and fire harassing darts!',
+    chaosDesc: 'Summons 2 translucent clones that mimic every other shot at 40% DMG and fire homing darts!',
     flair: 'PHANTOM CLONES',
     color: '#f472b6',
   },
   hyper_drive: {
     id: 'hyper_drive',
     name: 'Hyper-Drive Surge',
-    chaosDesc: 'Every 18s, gain 3.2s of Hyper-Drive: infinite dash, 2.4x fire rate & +65% move speed!',
+    chaosDesc: 'Every 15s, gain 3.5s of Hyper-Drive: infinite dash, 1.75x fire rate, +45% move speed & +20% Crit!',
     flair: 'HYPER-DRIVE SURGE',
     color: '#22c55e',
   },
   prismatic_chain: {
     id: 'prismatic_chain',
     name: 'Prismatic Chain Reaction',
-    chaosDesc: 'Every monster kill forks prismatic chain lightning to 2 nearby enemies!',
+    chaosDesc: 'Every kill forks shocking lightning to 3 nearby foes (34+ DMG) and briefly slows them!',
     flair: 'CHAIN LIGHTNING',
     color: '#facc15',
   },
   loot_goblin_frenzy: {
     id: 'loot_goblin_frenzy',
     name: 'Loot Goblin Frenzy',
-    chaosDesc: 'Summons a frantic Golden Loot Goblin that scurries around dropping massive XP gems & health!',
-    flair: 'GOLDEN GOBLIN',
+    chaosDesc: 'Passively +15% XP & +8% DMG. Every 16s spawns a Golden Goblin whose plunder grants 5s +25% DMG Frenzy!',
+    flair: 'GOLDEN PLUNDER',
     color: '#fbbf24',
   },
   supernova_resonance: {
     id: 'supernova_resonance',
     name: 'Supernova Resonance',
-    chaosDesc: 'Every 9th enemy killed triggers a 230px tactical blast (70 + 6/Lv DMG)!',
-    flair: 'BLAST PULSE',
+    chaosDesc: 'Every 7th kill (or every 6s off a nearby Boss/Elite) triggers a 220px Solar Nova (95 + 9/Lv DMG)!',
+    flair: 'SOLAR PULSE',
     color: '#f97316',
   },
   orbital_satellite_swarm: {
     id: 'orbital_satellite_swarm',
     name: 'Orbital Plasma Satellites',
-    chaosDesc: 'Surrounds you with 4 spinning plasma satellites (16+ DMG) that slice foes and block shots!',
+    chaosDesc: '4 armored plasma satellites (28 + 3.2/Lv DMG) rapidly slice nearby foes and vaporize enemy bullets!',
     flair: 'DEFENSIVE ORBITALS',
     color: '#3b82f6',
   },
   vampiric_blood_ritual: {
     id: 'vampiric_blood_ritual',
     name: 'Vampiric Blood Surge',
-    chaosDesc: 'Slain foes have a 20% chance (45% Elites) to drop Blood Orbs (+2 HP, +4 XP & 1.6s +40% Crit Surge)!',
+    chaosDesc: 'Slain foes have a 22% chance (50% Elites) to drop Blood Orbs (+4 HP, +6 XP & 2.2s +35% Crit Surge)!',
     flair: 'BLOOD FRENZY',
     color: '#dc2626',
   },
@@ -1148,6 +1149,9 @@ interface ProjectileEntity {
   spinAngle?: number;
   fromClone?: boolean;
   destroyEnemyBullets?: boolean;
+  grindTimer?: number;
+  baseDamage?: number;
+  bleedDps?: number;
 }
 
 interface GroundZoneEntity {
@@ -1163,6 +1167,7 @@ interface GroundZoneEntity {
   tickTimer: number;
   pullsInward?: boolean;
   slowMult?: number;
+  implodeDmg?: number;
 }
 
 interface LaserBeamEffect {
@@ -1779,6 +1784,11 @@ export function MonsterBrawlArena({
   const lastChoiceOrderRef = useRef<Map<string, string[]>>(new Map());
 
   const reducedMotionRef = useRef(false);
+  const [cleanVfx, setCleanVfx] = useState(false);
+  const cleanVfxRef = useRef(false);
+  useEffect(() => {
+    cleanVfxRef.current = cleanVfx;
+  }, [cleanVfx]);
   useEffect(() => {
     reducedMotionRef.current =
       typeof window !== 'undefined' &&
@@ -1985,13 +1995,16 @@ export function MonsterBrawlArena({
     chaosTimer: 0,
     quantumPhase: 'colossus' as 'colossus' | 'micro',
     quantumTimer: 8,
-    gravityTimer: 12,
-    hyperDriveTimer: 18,
+    gravityTimer: 11,
+    hyperDriveTimer: 15,
     hyperDriveActive: 0,
-    entropyPulseTimer: 0.55,
-    cloneAttackTimer: 0.78,
-    lootGoblinTimer: 18,
+    entropyPulseTimer: 1.1,
+    cloneAttackTimer: 0.9,
+    spectralShotToggle: false,
+    lootGoblinTimer: 16,
+    goldenFrenzyTimer: 0,
     supernovaKills: 0,
+    supernovaBossTimer: 6,
     vampiricCritTimer: 0,
     satelliteAngle: 0,
     quizCooldownTimer: 0,
@@ -2441,8 +2454,9 @@ export function MonsterBrawlArena({
         audioRef.current?.play('evolution', mutedRef.current);
         if (opt.wildId === 'chaos_roulette') {
           mods.chaosRoulette = true;
-          mods.attackRateMult *= 1.2;
-          const pool = OFFENSIVE_STARTERS;
+          mods.attackRateMult *= 1.22;
+          const unmaxed = OFFENSIVE_STARTERS.filter((id) => sim.abilities[id] < 4);
+          const pool = unmaxed.length > 0 ? unmaxed : OFFENSIVE_STARTERS;
           const picked = pool[Math.floor(Math.random() * pool.length)];
           sim.chaosWeapon = picked;
           sim.chaosTimer = 10;
@@ -2530,7 +2544,8 @@ export function MonsterBrawlArena({
           });
         } else if (opt.wildId === 'loot_goblin_frenzy') {
           mods.lootGoblinFrenzy = true;
-          sim.lootGoblinTimer = 18;
+          mods.dmgMult *= 1.08;
+          sim.lootGoblinTimer = 16;
           sim.monsters.push({
             uid: sim.nextUid++,
             kind: 'stalker',
@@ -2916,13 +2931,16 @@ export function MonsterBrawlArena({
     sim.chaosTimer = 0;
     sim.quantumPhase = 'colossus';
     sim.quantumTimer = 8;
-    sim.gravityTimer = 12;
-    sim.hyperDriveTimer = 18;
+    sim.gravityTimer = 11;
+    sim.hyperDriveTimer = 15;
     sim.hyperDriveActive = 0;
-    sim.entropyPulseTimer = 0.55;
-    sim.cloneAttackTimer = 0.78;
-    sim.lootGoblinTimer = 18;
+    sim.entropyPulseTimer = 1.1;
+    sim.cloneAttackTimer = 0.9;
+    sim.spectralShotToggle = false;
+    sim.lootGoblinTimer = 16;
+    sim.goldenFrenzyTimer = 0;
     sim.supernovaKills = 0;
+    sim.supernovaBossTimer = 6;
     sim.vampiricCritTimer = 0;
     sim.satelliteAngle = 0;
     sim.quizCooldownTimer = 0;
@@ -3429,7 +3447,8 @@ export function MonsterBrawlArena({
           : 1;
       const impXpBonus =
         difficultyRef.current === 'impossible' && sim.abilities.magnet >= 4 ? 1.2 : 1;
-      const scaledAmount = Math.max(1, Math.round(amount * comboMult * impXpBonus));
+      const goblinXpBonus = sim.buildMods.lootGoblinFrenzy ? 1.15 : 1;
+      const scaledAmount = Math.max(1, Math.round(amount * comboMult * impXpBonus * goblinXpBonus));
       sim.hero.xp += scaledAmount;
       sim.hero.xpInLevel += scaledAmount;
       while (sim.hero.xpInLevel >= xpReqFor(sim.hero.level)) {
@@ -3692,7 +3711,10 @@ export function MonsterBrawlArena({
       m.flashTimer = 0.12;
       let finalDmg = dmg * mods.dmgMult * diffWeaponMult;
       if (mods.quantumFlux && sim.quantumPhase === 'colossus') {
-        finalDmg *= 1.4;
+        finalDmg *= 1.35;
+      }
+      if (sim.goldenFrenzyTimer > 0) {
+        finalDmg *= 1.25;
       }
 
       const isToughTarget =
@@ -3722,14 +3744,18 @@ export function MonsterBrawlArena({
         finalDmg *= 1.35;
       }
 
-      // Wild Card: Entropy Storm +15% crit proc & Vampiric Blood +40% crit surge
+      // Wild Card bonus crit procs (Vampiric, Entropy Storm, Quantum Micro, Hyper-Drive)
       let effectiveCrit = crit;
-      if (!effectiveCrit && sim.vampiricCritTimer > 0 && Math.random() < 0.4) {
-        effectiveCrit = true;
-        finalDmg *= 1.35;
-      } else if (!effectiveCrit && mods.entropyStorm && Math.random() < 0.15) {
-        effectiveCrit = true;
-        finalDmg *= 1.32;
+      if (!effectiveCrit) {
+        const bonusCritChance =
+          (sim.vampiricCritTimer > 0 ? 0.35 : 0) +
+          (mods.entropyStorm ? 0.18 : 0) +
+          (mods.quantumFlux && sim.quantumPhase === 'micro' ? 0.15 : 0) +
+          (sim.hyperDriveActive > 0 ? 0.2 : 0);
+        if (bonusCritChance > 0 && Math.random() < Math.min(0.75, bonusCritChance)) {
+          effectiveCrit = true;
+          finalDmg *= 1.35;
+        }
       }
 
       // Venom Spore Lv.2 Corrosive Acid: +22% damage from ALL weapons while inside poison clouds
@@ -3789,20 +3815,33 @@ export function MonsterBrawlArena({
         }
       }
 
-      sim.dmgTexts.push({
-        x: m.x + (Math.random() - 0.5) * 16,
-        y: m.y - m.radius - 6,
-        vy: -54,
-        text: effectiveCrit ? `${Math.round(finalDmg)}!` : `${Math.round(finalDmg)}`,
-        color: effectiveCrit ? '#fde047' : m.inPoisonZone && sim.abilities.poison >= 2 ? '#86efac' : '#ffffff',
-        life: 0.65,
-        maxLife: 0.65,
-        big: effectiveCrit,
-      });
+      const isCleanMode = cleanVfxRef.current;
+      const maxDmgTexts = isCleanMode ? 16 : 36;
+      const shouldShowDmgText =
+        effectiveCrit ||
+        m.isBoss ||
+        (!isCleanMode &&
+          (sim.dmgTexts.length < 18 || (finalDmg >= 28 && sim.dmgTexts.length < maxDmgTexts)));
+      if (shouldShowDmgText) {
+        if (sim.dmgTexts.length >= maxDmgTexts) {
+          const nonBigIdx = sim.dmgTexts.findIndex((t) => !t.big);
+          sim.dmgTexts.splice(nonBigIdx >= 0 ? nonBigIdx : 0, 1);
+        }
+        sim.dmgTexts.push({
+          x: m.x + (Math.random() - 0.5) * 14,
+          y: m.y - m.radius - 6,
+          vy: -48,
+          text: effectiveCrit ? `${Math.round(finalDmg)}!` : `${Math.round(finalDmg)}`,
+          color: effectiveCrit ? '#fde047' : m.inPoisonZone && sim.abilities.poison >= 2 ? '#86efac' : '#f1f5f9',
+          life: effectiveCrit ? 0.58 : 0.45,
+          maxLife: effectiveCrit ? 0.58 : 0.45,
+          big: effectiveCrit,
+        });
+      }
 
-      if (effectiveCrit && !reducedMotionRef.current) {
-        sim.shakeTimer = Math.max(sim.shakeTimer, 0.08);
-        sim.shakePower = Math.max(sim.shakePower, 3);
+      if (effectiveCrit && finalDmg >= 55 && !reducedMotionRef.current && !isCleanMode) {
+        sim.shakeTimer = Math.max(sim.shakeTimer, 0.05);
+        sim.shakePower = Math.max(sim.shakePower, 1.8);
       }
       audioRef.current?.play('hit', mutedRef.current);
     };
@@ -4243,7 +4282,7 @@ export function MonsterBrawlArena({
                   }
                 } else {
                   // Feed Collective Team XP Pool directly when Guest collects XP!
-                  grantHeroXp(cr.kind === 'blood' ? 4 : cr.value);
+                  grantHeroXp(cr.kind === 'blood' ? 6 : cr.value);
                   if (cr.kind === 'blood') {
                     hostHealGrantsRef.current[pickerId] =
                       (hostHealGrantsRef.current[pickerId] || 0) + cr.value;
@@ -4416,7 +4455,10 @@ export function MonsterBrawlArena({
             if (sim.chaosTimer <= 0) {
               sim.chaosTimer = 10;
               const prevWeapon = sim.chaosWeapon;
-              const pool = OFFENSIVE_STARTERS;
+              const unmaxed = OFFENSIVE_STARTERS.filter((id) => sim.abilities[id] < 4);
+              const basePool = unmaxed.length > 0 ? unmaxed : OFFENSIVE_STARTERS;
+              const altPool = basePool.filter((id) => id !== prevWeapon);
+              const pool = altPool.length > 0 ? altPool : basePool;
               const picked = pool[Math.floor(Math.random() * pool.length)];
               sim.chaosWeapon = picked;
               if (prevWeapon === 'prism' && picked !== 'prism' && sim.abilities.prism === 0) {
@@ -4434,13 +4476,27 @@ export function MonsterBrawlArena({
               });
             }
           }
-          if (sim.buildMods.entropyStorm) {
+          if (sim.buildMods.entropyStorm && sim.monsters.length > 0) {
             sim.entropyPulseTimer -= dt;
             if (sim.entropyPulseTimer <= 0) {
-              sim.entropyPulseTimer = 0.55;
-              for (let e = 0; e < 2; e++) {
-                const ea = Math.random() * Math.PI * 2;
-                const espd = 460 + Math.random() * 190;
+              sim.entropyPulseTimer = 1.1;
+              let entTarget: MonsterEntity | null = null;
+              let bestEntDist = 620;
+              for (const em of sim.monsters) {
+                if (em.spawnTimer > 0 || em.hp <= 0) continue;
+                const ed = Math.hypot(em.x - hero.x, em.y - hero.y);
+                if (ed < bestEntDist) {
+                  bestEntDist = ed;
+                  entTarget = em;
+                }
+              }
+              const baseAng = entTarget
+                ? Math.atan2(entTarget.y - hero.y, entTarget.x - hero.x)
+                : hero.aimAngle;
+              const boltDmg = Math.max(22, Math.round(26 + hero.level * 2.8));
+              for (let e = 0; e < 3; e++) {
+                const ea = baseAng + (e - 1) * 0.42;
+                const espd = 540;
                 sim.projectiles.push({
                   id: sim.nextProjId++,
                   x: hero.x + Math.cos(ea) * 16,
@@ -4448,14 +4504,15 @@ export function MonsterBrawlArena({
                   vx: Math.cos(ea) * espd,
                   vy: Math.sin(ea) * espd,
                   radius: 5.5,
-                  damage: Math.max(10, Math.round(12 + hero.level * 1.4)),
+                  damage: boltDmg,
+                  baseDamage: boltDmg,
                   life: 1.15,
                   fromEnemy: false,
                   color: '#f472b6',
-                  homing: false,
+                  homing: true,
                   kind: 'cluster_shard',
                   hitSource: 'neutral',
-                  screenBounce: sim.buildMods.pinballRicochet ? 6 : 0,
+                  screenBounce: sim.buildMods.pinballRicochet ? 3 : 0,
                   pierce: 1 + sim.buildMods.pierceBonus,
                   hitUids: [],
                 });
@@ -4483,32 +4540,62 @@ export function MonsterBrawlArena({
             sim.gravityTimer -= dt;
             if (sim.gravityTimer <= 0) {
               sim.gravityTimer = 11;
-              const gx = hero.x;
-              const gy = hero.y;
+              // Spawn remote black hole on the densest monster cluster AWAY from the hero (min 220px away)
+              let gx = hero.x + Math.cos(hero.aimAngle) * 265;
+              let gy = hero.y + Math.sin(hero.aimAngle) * 265;
+              let bestClusterScore = -1;
+              for (const cand of sim.monsters) {
+                if (cand.spawnTimer > 0 || cand.hp <= 0 || cand.isLootGoblin) continue;
+                const dh = Math.hypot(cand.x - hero.x, cand.y - hero.y);
+                if (dh < 190 || dh > 520) continue;
+                let countNear = cand.isBoss ? 3 : cand.isElite ? 2 : 1;
+                for (const other of sim.monsters) {
+                  if (other.uid === cand.uid || other.spawnTimer > 0 || other.hp <= 0) continue;
+                  if (Math.hypot(other.x - cand.x, other.y - cand.y) <= 220) countNear += 1;
+                }
+                if (countNear > bestClusterScore) {
+                  bestClusterScore = countNear;
+                  gx = cand.x;
+                  gy = cand.y;
+                }
+              }
+              // Guarantee at least 220px separation from the hero so it NEVER drags monsters onto you
+              const distFromHero = Math.hypot(gx - hero.x, gy - hero.y);
+              if (distFromHero < 220) {
+                const pushAng =
+                  distFromHero > 4
+                    ? Math.atan2(gy - hero.y, gx - hero.x)
+                    : hero.aimAngle;
+                gx = hero.x + Math.cos(pushAng) * 260;
+                gy = hero.y + Math.sin(pushAng) * 260;
+              }
+              gx = clamp(gx, ARENA_MARGIN + 90, WORLD_W - ARENA_MARGIN - 90);
+              gy = clamp(gy, ARENA_MARGIN + 90, WORLD_H - ARENA_MARGIN - 90);
               sim.groundZones.push({
                 id: sim.nextUid++,
                 x: gx,
                 y: gy,
-                radius: 420,
-                life: 4.8,
-                maxLife: 4.8,
+                radius: 270,
+                life: 4.2,
+                maxLife: 4.2,
                 color: '#6366f1',
                 kind: 'static',
-                dps: 48 + hero.level * 3,
+                dps: 54 + hero.level * 3.5,
                 tickTimer: 0,
-                slowMult: 0.35,
+                slowMult: 0.38,
                 pullsInward: true,
+                implodeDmg: Math.round(95 + hero.level * 10),
               });
               audioRef.current?.play('laser', mutedRef.current);
-              sim.novas.push({ x: gx, y: gy, maxRadius: 420, life: 0.65, maxLife: 0.65, color: '#818cf8' });
+              sim.novas.push({ x: gx, y: gy, maxRadius: 270, life: 0.45, maxLife: 0.45, color: '#818cf8' });
               sim.dmgTexts.push({
-                x: hero.x,
-                y: hero.y - 48,
-                vy: -32,
-                text: 'GRAVITY SINGULARITY!',
-                color: '#818cf8',
-                life: 1.5,
-                maxLife: 1.5,
+                x: gx,
+                y: gy - 32,
+                vy: -28,
+                text: 'SINGULARITY!',
+                color: '#a5b4fc',
+                life: 1.2,
+                maxLife: 1.2,
                 big: true,
               });
             }
@@ -4517,42 +4604,43 @@ export function MonsterBrawlArena({
             if (sim.hyperDriveActive > 0) {
               sim.hyperDriveActive -= dt;
               hero.dashCooldown = 0;
-              if (Math.random() < 0.45) {
-                sim.afterImages.push({ x: hero.x, y: hero.y, life: 0.25, color: '#22c55e' });
+              if (Math.random() < 0.25) {
+                sim.afterImages.push({ x: hero.x, y: hero.y, life: 0.2, color: '#22c55e' });
               }
             } else {
               sim.hyperDriveTimer -= dt;
               if (sim.hyperDriveTimer <= 0) {
-                sim.hyperDriveTimer = 18;
-                sim.hyperDriveActive = 3.2;
+                sim.hyperDriveTimer = 15;
+                sim.hyperDriveActive = 3.5;
                 audioRef.current?.play('levelup', mutedRef.current);
                 sim.dmgTexts.push({
                   x: hero.x,
                   y: hero.y - 48,
                   vy: -32,
-                  text: 'HYPER-DRIVE SURGE (3.2s)!',
+                  text: 'HYPER-DRIVE (3.5s)!',
                   color: '#22c55e',
-                  life: 1.6,
-                  maxLife: 1.6,
+                  life: 1.4,
+                  maxLife: 1.4,
                   big: true,
                 });
-                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: 200, life: 0.45, maxLife: 0.45, color: '#22c55e' });
+                sim.novas.push({ x: hero.x, y: hero.y, maxRadius: 175, life: 0.38, maxLife: 0.38, color: '#22c55e' });
               }
             }
           }
           if (sim.buildMods.spectralMirror && sim.monsters.length > 0) {
             sim.cloneAttackTimer -= dt;
             if (sim.cloneAttackTimer <= 0) {
-              sim.cloneAttackTimer = 0.78;
+              sim.cloneAttackTimer = 0.9;
               const cloneOffsets = [
                 { x: -46, y: -26 },
                 { x: 46, y: 26 },
               ];
+              const dartDmg = Math.max(14, Math.round(16 + hero.level * 2.0));
               for (const off of cloneOffsets) {
                 const cx = hero.x + off.x;
                 const cy = hero.y + off.y;
                 let cloneTarget: MonsterEntity | null = null;
-                let bestCd = 480;
+                let bestCd = 500;
                 for (const m of sim.monsters) {
                   if (m.spawnTimer > 0) continue;
                   const md = Math.hypot(m.x - cx, m.y - cy);
@@ -4567,18 +4655,19 @@ export function MonsterBrawlArena({
                     id: sim.nextProjId++,
                     x: cx,
                     y: cy,
-                    vx: Math.cos(ca) * 580,
-                    vy: Math.sin(ca) * 580,
-                    radius: 6,
-                    damage: Math.max(10, Math.round(11 + hero.level * 1.4)),
-                    life: 1.05,
+                    vx: Math.cos(ca) * 600,
+                    vy: Math.sin(ca) * 600,
+                    radius: 5.5,
+                    damage: dartDmg,
+                    baseDamage: dartDmg,
+                    life: 1.0,
                     fromEnemy: false,
                     color: '#f472b6',
                     homing: true,
                     kind: 'decoy_dart',
                     hitSource: 'single',
                     pierce: 1 + sim.buildMods.pierceBonus,
-                    screenBounce: sim.buildMods.pinballRicochet ? 6 : 0,
+                    screenBounce: sim.buildMods.pinballRicochet ? 3 : 0,
                     fromClone: true,
                     hitUids: [],
                   });
@@ -4586,26 +4675,49 @@ export function MonsterBrawlArena({
               }
             }
           }
+          if (sim.buildMods.supernovaResonance && worldAuthority) {
+            sim.supernovaBossTimer -= dt;
+            if (sim.supernovaBossTimer <= 0) {
+              const tough = sim.monsters.find(
+                (m) => (m.isBoss || m.isElite) && m.spawnTimer <= 0 && m.hp > 0 && Math.hypot(m.x - hero.x, m.y - hero.y) <= 560
+              );
+              if (tough) {
+                sim.supernovaBossTimer = 6.0;
+                const novaDmg = Math.round(95 + hero.level * 9);
+                sim.novas.push({ x: tough.x, y: tough.y, maxRadius: 210, life: 0.4, maxLife: 0.4, color: '#f97316' });
+                for (const om of sim.monsters) {
+                  if (om.spawnTimer <= 0 && om.hp > 0 && Math.hypot(om.x - tough.x, om.y - tough.y) <= 210 + om.radius) {
+                    damageMonster(om, novaDmg, 0, 0, true, isGuestCoop, 'aoe');
+                  }
+                }
+              } else {
+                sim.supernovaBossTimer = 1.5;
+              }
+            }
+          }
+          if (sim.goldenFrenzyTimer > 0) {
+            sim.goldenFrenzyTimer = Math.max(0, sim.goldenFrenzyTimer - dt);
+          }
           if (sim.buildMods.lootGoblinFrenzy) {
             const hasGoblin = sim.monsters.some((m) => m.isLootGoblin && m.hp > 0);
             if (!hasGoblin) {
               sim.lootGoblinTimer -= dt;
               if (sim.lootGoblinTimer <= 0) {
-                sim.lootGoblinTimer = 18;
+                sim.lootGoblinTimer = 16;
                 const ga = Math.random() * Math.PI * 2;
                 sim.monsters.push({
                   uid: sim.nextUid++,
                   kind: 'stalker',
-                  x: clamp(hero.x + Math.cos(ga) * 220, ARENA_MARGIN + 80, WORLD_W - ARENA_MARGIN - 80),
-                  y: clamp(hero.y + Math.sin(ga) * 220, ARENA_MARGIN + 80, WORLD_H - ARENA_MARGIN - 80),
+                  x: clamp(hero.x + Math.cos(ga) * 210, ARENA_MARGIN + 80, WORLD_W - ARENA_MARGIN - 80),
+                  y: clamp(hero.y + Math.sin(ga) * 210, ARENA_MARGIN + 80, WORLD_H - ARENA_MARGIN - 80),
                   vx: 0,
                   vy: 0,
                   radius: 20,
-                  hp: 150 + hero.level * 18,
-                  maxHp: 150 + hero.level * 18,
-                  speed: 195,
+                  hp: 120 + hero.level * 14,
+                  maxHp: 120 + hero.level * 14,
+                  speed: 175,
                   damage: 0,
-                  xpValue: 75,
+                  xpValue: 85,
                   facing: 1,
                   phaseOffset: Math.random() * Math.PI * 2,
                   shootCooldown: 999,
@@ -4621,10 +4733,10 @@ export function MonsterBrawlArena({
                   x: hero.x,
                   y: hero.y - 46,
                   vy: -30,
-                  text: 'GOLDEN LOOT GOBLIN RETURNED!',
+                  text: 'GOLDEN GOBLIN!',
                   color: '#fbbf24',
-                  life: 1.5,
-                  maxLife: 1.5,
+                  life: 1.4,
+                  maxLife: 1.4,
                   big: true,
                 });
               }
@@ -4634,25 +4746,25 @@ export function MonsterBrawlArena({
             sim.vampiricCritTimer = Math.max(0, sim.vampiricCritTimer - dt);
           }
           if (sim.buildMods.orbitalSatellites) {
-            sim.satelliteAngle = (sim.satelliteAngle || 0) + dt * 3.8;
+            sim.satelliteAngle = (sim.satelliteAngle || 0) + dt * 4.2;
             const satCount = 4;
-            const satDist = 86;
-            const satDmg = 16 + hero.level * 1.6;
+            const satDist = 96;
+            const satDmg = 28 + hero.level * 3.2;
             for (let s = 0; s < satCount; s++) {
               const sa = sim.satelliteAngle + (s * Math.PI * 2) / satCount;
               const sx = hero.x + Math.cos(sa) * satDist;
               const sy = hero.y + Math.sin(sa) * satDist;
               for (let p = sim.projectiles.length - 1; p >= 0; p--) {
                 const pr = sim.projectiles[p];
-                if (pr.fromEnemy && Math.hypot(pr.x - sx, pr.y - sy) <= pr.radius + 14) {
+                if (pr.fromEnemy && Math.hypot(pr.x - sx, pr.y - sy) <= pr.radius + 17) {
                   sim.projectiles.splice(p, 1);
-                  sim.particles.push({ x: sx, y: sy, vx: 0, vy: -15, size: 4, color: '#3b82f6', life: 0.25, maxLife: 0.25 });
+                  sim.particles.push({ x: sx, y: sy, vx: 0, vy: -15, size: 4, color: '#60a5fa', life: 0.22, maxLife: 0.22 });
                 }
               }
               for (const m of sim.monsters) {
-                if (m.spawnTimer <= 0 && (!m.satHitCooldown || m.satHitCooldown <= 0) && Math.hypot(m.x - sx, m.y - sy) <= m.radius + 15) {
-                  m.satHitCooldown = 0.34;
-                  damageMonster(m, satDmg, Math.cos(sa) * 85, Math.sin(sa) * 85, false, isGuestCoop, 'aoe');
+                if (m.spawnTimer <= 0 && (!m.satHitCooldown || m.satHitCooldown <= 0) && Math.hypot(m.x - sx, m.y - sy) <= m.radius + 17) {
+                  m.satHitCooldown = 0.24;
+                  damageMonster(m, satDmg, Math.cos(sa) * 115, Math.sin(sa) * 115, false, isGuestCoop, 'aoe');
                 }
               }
             }
@@ -4666,8 +4778,8 @@ export function MonsterBrawlArena({
           const magnetLvl = sim.abilities.magnet;
           const quantumSpdMult = sim.buildMods.quantumFlux
             ? sim.quantumPhase === 'colossus'
-              ? 0.75
-              : 1.45
+              ? 0.95
+              : 1.35
             : 1;
           const speedMult =
             (1 +
@@ -4676,8 +4788,9 @@ export function MonsterBrawlArena({
               (sim.adrenalineTimer > 0 ? 0.4 : 0) +
               (sim.boltHasteTimer > 0 ? 0.12 : 0) +
               (sim.comboCount >= 10 ? 0.08 : 0) +
-              (sim.buildMods.temporalDilation ? 0.2 : 0) +
-              (sim.hyperDriveActive > 0 ? 0.65 : 0)) *
+              (sim.goldenFrenzyTimer > 0 ? 0.2 : 0) +
+              (sim.buildMods.temporalDilation ? 0.12 : 0) +
+              (sim.hyperDriveActive > 0 ? 0.45 : 0)) *
             sim.buildMods.moveSpeedMult *
             quantumSpdMult;
           const moveSpeed = 242 * speedMult;
@@ -5078,22 +5191,23 @@ export function MonsterBrawlArena({
             sim.chaosWeapon === id ? Math.max(sim.abilities[id], 4) : sim.abilities[id];
           const effAttackRateMult =
             sim.buildMods.attackRateMult *
-            (sim.buildMods.quantumFlux && sim.quantumPhase === 'micro' ? 1.45 : 1) *
-            (sim.buildMods.temporalDilation ? 1.2 : 1) *
-            (sim.hyperDriveActive > 0 ? 2.4 : 1);
+            (sim.buildMods.quantumFlux && sim.quantumPhase === 'micro' ? 1.35 : 1) *
+            (sim.buildMods.temporalDilation ? 1.12 : 1) *
+            (sim.hyperDriveActive > 0 ? 1.75 : 1);
           const weaponDt = dt * effAttackRateMult;
           const effAoeMult =
             sim.buildMods.aoeMult *
-            (sim.buildMods.quantumFlux ? (sim.quantumPhase === 'colossus' ? 1.7 : 0.7) : 1);
+            (sim.buildMods.quantumFlux ? (sim.quantumPhase === 'colossus' ? 1.45 : 0.9) : 1);
 
-          const pushPlayerProj = (proj: ProjectileEntity, triggerEntropy = false) => {
+          const pushPlayerProj = (proj: ProjectileEntity, _triggerEntropy = false) => {
             const mods = sim.buildMods;
             if (!proj.fromEnemy) {
+              proj.baseDamage = proj.baseDamage ?? proj.damage;
               if (mods.pierceBonus > 0) {
                 proj.pierce = (proj.pierce || 1) + mods.pierceBonus;
               }
               if (mods.pinballRicochet) {
-                proj.screenBounce = Math.max(proj.screenBounce || 0, 6);
+                proj.screenBounce = Math.max(proj.screenBounce || 0, 3);
               }
               if (mods.spreadRad > 0) {
                 const jitter = (Math.random() - 0.5) * mods.spreadRad;
@@ -5102,52 +5216,30 @@ export function MonsterBrawlArena({
                 proj.vx = Math.cos(ang) * spd;
                 proj.vy = Math.sin(ang) * spd;
               }
-              if (mods.entropyStorm) {
-                const chaosScale = 0.85 + Math.random() * 0.36;
-                proj.vx *= chaosScale;
-                proj.vy *= chaosScale;
-              }
             }
             sim.projectiles.push(proj);
             if (!proj.fromEnemy && mods.spectralMirror && !proj.fromClone) {
-              const cloneOffsets = [
-                { x: -44, y: -24 },
-                { x: 44, y: 24 },
-              ];
-              for (const off of cloneOffsets) {
-                sim.projectiles.push({
-                  ...proj,
-                  id: sim.nextProjId++,
-                  x: proj.x + off.x,
-                  y: proj.y + off.y,
-                  damage: Math.max(5, Math.round(proj.damage * 0.32)),
-                  color: '#f472b6',
-                  fromClone: true,
-                  hitUids: [],
-                });
+              sim.spectralShotToggle = !sim.spectralShotToggle;
+              if (sim.spectralShotToggle) {
+                const cloneOffsets = [
+                  { x: -44, y: -24 },
+                  { x: 44, y: 24 },
+                ];
+                for (const off of cloneOffsets) {
+                  sim.projectiles.push({
+                    ...proj,
+                    id: sim.nextProjId++,
+                    x: proj.x + off.x,
+                    y: proj.y + off.y,
+                    damage: Math.max(6, Math.round(proj.damage * 0.4)),
+                    baseDamage: Math.max(6, Math.round((proj.baseDamage ?? proj.damage) * 0.4)),
+                    screenBounce: mods.pinballRicochet ? 1 : 0,
+                    color: '#f472b6',
+                    fromClone: true,
+                    hitUids: [],
+                  });
+                }
               }
-            }
-            if (triggerEntropy && mods.entropyStorm) {
-              const ea = Math.random() * Math.PI * 2;
-              const espd = 460 + Math.random() * 190;
-              sim.projectiles.push({
-                id: sim.nextProjId++,
-                x: hero.x + Math.cos(ea) * 14,
-                y: hero.y + Math.sin(ea) * 14,
-                vx: Math.cos(ea) * espd,
-                vy: Math.sin(ea) * espd,
-                radius: 5.5,
-                damage: Math.max(8, Math.round(proj.damage * 0.45)),
-                life: 1.15,
-                fromEnemy: false,
-                color: '#f472b6',
-                homing: false,
-                kind: 'cluster_shard',
-                hitSource: proj.hitSource || 'neutral',
-                screenBounce: mods.pinballRicochet ? 6 : 0,
-                pierce: 1 + mods.pierceBonus,
-                hitUids: [],
-              });
             }
           };
 
@@ -5306,10 +5398,10 @@ export function MonsterBrawlArena({
                       m.bleedTimer = 2.5;
                       m.bleedDmg = Math.round(slashDmg * 0.35);
                     }
-                    // Lv.6 Cyclone vacuum pull
-                    if (slashLvl >= 6 && d > 30) {
-                      m.vx -= (dx / d) * 90;
-                      m.vy -= (dy / d) * 90;
+                    // Lv.6 Cyclone vacuum pull (keeps safe 105px ring so monsters are grouped in arc, never onto player)
+                    if (slashLvl >= 6 && d > 105) {
+                      m.vx -= (dx / d) * 85;
+                      m.vy -= (dy / d) * 85;
                     }
                     const dirLen = d || 1;
                     damageMonster(
@@ -5725,89 +5817,246 @@ export function MonsterBrawlArena({
             }
           }
 
-          // WEAPON 16: Drift Ripper (MOVE-AIM Spinning Buzzsaw Blades)
+          // WEAPON 16: Drift Ripper (MOVE-AIM Rebounding & Grinding Turbine Buzzsaws — front + rear kite coverage)
           const sawbladeLvl = effLvl('sawblade');
           if (sawbladeLvl > 0) {
             sim.cooldowns.sawblade -= weaponDt;
             if (sim.cooldowns.sawblade <= 0 && (nearest || sim.monsters.length > 0)) {
-              sim.cooldowns.sawblade = Math.max(0.48, 1.25 - (sawbladeLvl - 1) * 0.16);
+              sim.cooldowns.sawblade = Math.max(0.45, 1.12 - (sawbladeLvl - 1) * 0.14);
               audioRef.current?.play('sawblade', mutedRef.current);
-              const isApex = sawbladeLvl >= 5;
-              const count = (isApex ? 5 : sawbladeLvl >= 4 ? 3 : sawbladeLvl >= 2 ? 2 : 1) + sim.buildMods.bonusProjectiles;
-              const moveAng = Math.abs(hero.vx) > 0.1 || Math.abs(hero.vy) > 0.1 ? hero.moveAngle : hero.aimAngle;
-              for (let s = 0; s < count; s++) {
-                const a = moveAng + (s - (count - 1) / 2) * (0.3 + sim.buildMods.spreadRad * 0.15);
+              const isMovingNow = Math.abs(hero.vx) > 8 || Math.abs(hero.vy) > 8;
+              const baseAng = isMovingNow
+                ? hero.moveAngle
+                : nearest
+                ? Math.atan2(nearest.y - hero.y, nearest.x - hero.x)
+                : hero.aimAngle;
+              const bladeSpeed = sawbladeLvl >= 4 ? 755 : 570;
+              const bladeRadius = (sawbladeLvl >= 4 ? 17 : 13.5) * Math.min(1.3, 0.85 + effAoeMult * 0.15);
+              const bladeDmg = Math.round(48 + sawbladeLvl * 16);
+              const bladeRicochet = sawbladeLvl >= 4 ? 3 : 2;
+              const angles: number[] = [];
+              const extraProjs = sim.buildMods.bonusProjectiles;
+              if (sawbladeLvl === 1) {
+                angles.push(baseAng);
+              } else if (sawbladeLvl <= 3) {
+                // 1 forward + 1 rear slipstream blade to shred pursuers while kiting
+                angles.push(baseAng, baseAng + Math.PI);
+              } else if (sawbladeLvl === 4) {
+                // 3 forward arc + 1 rear sweeper
+                angles.push(baseAng - 0.28, baseAng, baseAng + 0.28, baseAng + Math.PI);
+              } else {
+                // Lv.5 Apex Maelstrom: 3 forward + 2 angled rear sweepers
+                angles.push(
+                  baseAng - 0.34,
+                  baseAng,
+                  baseAng + 0.34,
+                  baseAng + Math.PI - 0.28,
+                  baseAng + Math.PI + 0.28
+                );
+              }
+              for (let ep = 0; ep < extraProjs; ep++) {
+                const sign = ep % 2 === 0 ? 1 : -1;
+                angles.push(baseAng + sign * (0.48 + Math.floor(ep / 2) * 0.2));
+              }
+              angles.forEach((a, s) => {
                 pushPlayerProj(
                   {
                     id: sim.nextProjId++,
-                    x: hero.x + Math.cos(a) * 16,
-                    y: hero.y + Math.sin(a) * 16,
-                    vx: Math.cos(a) * 520,
-                    vy: Math.sin(a) * 520,
-                    radius: 12,
-                    damage: 42 + sawbladeLvl * 14,
-                    life: 1.8,
-                    maxLife: 1.8,
+                    x: hero.x + Math.cos(a) * 18,
+                    y: hero.y + Math.sin(a) * 18,
+                    vx: Math.cos(a) * bladeSpeed,
+                    vy: Math.sin(a) * bladeSpeed,
+                    radius: bladeRadius,
+                    damage: bladeDmg,
+                    baseDamage: bladeDmg,
+                    life: sawbladeLvl >= 5 ? 2.2 : 1.85,
+                    maxLife: sawbladeLvl >= 5 ? 2.2 : 1.85,
                     fromEnemy: false,
-                    color: '#06b6d4',
+                    color: sawbladeLvl >= 5 ? '#22d3ee' : '#06b6d4',
                     homing: false,
                     kind: 'sawblade',
                     hitSource: 'aoe',
-                    pierce: 6 + sawbladeLvl * 2,
+                    pierce: 9 + sawbladeLvl * 3,
+                    ricochet: bladeRicochet,
                     spinAngle: 0,
+                    grindTimer: 0.26,
                     bleedOnHit: sawbladeLvl >= 3,
+                    bleedDps: sawbladeLvl >= 3 ? Math.max(14, Math.round(bladeDmg * 0.15)) : undefined,
                     destroyEnemyBullets: sawbladeLvl >= 3,
                     hitUids: [],
                   },
                   s === 0
                 );
-              }
+              });
             }
           }
 
-          // WEAPON 17: Blaze Surge (MOVE-AIM Thermal Dragonfire Lance)
+          // WEAPON 17: Blaze Surge (MOVE-AIM Smart-Snapping Dragonfire Lance + Thermal Wake + Combustion Burst)
           const pyrojetLvl = effLvl('pyrojet');
           if (pyrojetLvl > 0) {
             sim.cooldowns.pyrojet -= weaponDt;
-            if (sim.cooldowns.pyrojet <= 0) {
-              sim.cooldowns.pyrojet = Math.max(0.42, 1.05 - (pyrojetLvl - 1) * 0.14);
+            if (sim.cooldowns.pyrojet <= 0 && (nearest || sim.monsters.length > 0)) {
+              sim.cooldowns.pyrojet = Math.max(0.46, 1.02 - (pyrojetLvl - 1) * 0.12);
               audioRef.current?.play('laser', mutedRef.current);
-              const count = pyrojetLvl >= 3 ? 2 : 1;
-              const moveAng = Math.abs(hero.vx) > 0.1 || Math.abs(hero.vy) > 0.1 ? hero.moveAngle : hero.aimAngle;
-              for (let c = 0; c < count; c++) {
-                const a = moveAng + (c - (count - 1) / 2) * 0.22;
-                const length = 220 + pyrojetLvl * 45;
-                const x2 = hero.x + Math.cos(a) * length;
-                const y2 = hero.y + Math.sin(a) * length;
-                const laserVfx = {
-                  x1: hero.x,
-                  y1: hero.y,
-                  x2,
-                  y2,
-                  width: pyrojetLvl >= 2 ? 22 : 14,
-                  color: '#f97316',
-                };
-                sim.lasers.push({ ...laserVfx, life: 0.3, maxLife: 0.3 });
-                if (isRealtimeCoop && c === 0) {
-                  pendingLaserRef.current = laserVfx;
-                }
-                for (const m of sim.monsters) {
-                  if (m.spawnTimer > 0) continue;
-                  const distToLine = distToSegment(m.x, m.y, hero.x, hero.y, x2, y2);
-                  if (distToLine <= m.radius + 18) {
-                    m.burnTimer = 3.0;
-                    m.burnDmg = 18 + pyrojetLvl * 5;
-                    damageMonster(
-                      m,
-                      Math.round(55 + pyrojetLvl * 18),
-                      Math.cos(a) * 180,
-                      Math.sin(a) * 180,
-                      true,
-                      isGuestCoop,
-                      'aoe'
-                    );
+              const isMovingNow = Math.abs(hero.vx) > 8 || Math.abs(hero.vy) > 8;
+              let moveAng = isMovingNow
+                ? hero.moveAngle
+                : nearest
+                ? Math.atan2(nearest.y - hero.y, nearest.x - hero.x)
+                : hero.aimAngle;
+              const fwdLength = Math.round((290 + pyrojetLvl * 52) * Math.min(1.25, 0.85 + effAoeMult * 0.15));
+              // Smart-snap up to ±28° toward highest-priority monster inside forward corridor
+              let bestSnapAng: number | null = null;
+              let bestSnapScore = -1;
+              for (const m of sim.monsters) {
+                if (m.spawnTimer > 0 || m.hp <= 0) continue;
+                const md = Math.hypot(m.x - hero.x, m.y - hero.y);
+                if (md > fwdLength + 80 || md < 10) continue;
+                const ma = Math.atan2(m.y - hero.y, m.x - hero.x);
+                let diff = ma - moveAng;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                if (Math.abs(diff) <= 0.49) {
+                  const score = (m.isBoss ? 1000 : m.isElite ? 400 : 100) - md * 0.2;
+                  if (score > bestSnapScore) {
+                    bestSnapScore = score;
+                    bestSnapAng = ma;
                   }
                 }
+              }
+              if (bestSnapAng !== null) {
+                moveAng = bestSnapAng;
+              }
+
+              const fireBlazeLance = (
+                ox: number,
+                oy: number,
+                ang: number,
+                len: number,
+                width: number,
+                dmg: number,
+                color: string,
+                syncCoop: boolean
+              ) => {
+                const x2 = ox + Math.cos(ang) * len;
+                const y2 = oy + Math.sin(ang) * len;
+                const laserVfx = { x1: ox, y1: oy, x2, y2, width, color };
+                sim.lasers.push({ ...laserVfx, life: 0.24, maxLife: 0.24 });
+                if (isRealtimeCoop && syncCoop) {
+                  pendingLaserRef.current = laserVfx;
+                }
+                const hitHalfWidth = width * 0.65 + 10;
+                const hitCombustion: MonsterEntity[] = [];
+                for (const m of sim.monsters) {
+                  if (m.spawnTimer > 0 || m.hp <= 0) continue;
+                  const distToLine = distToSegment(m.x, m.y, ox, oy, x2, y2);
+                  if (distToLine <= m.radius + hitHalfWidth) {
+                    const wasBurning = Boolean(m.burnTimer && m.burnTimer > 0.15);
+                    m.burnTimer = 3.2;
+                    m.burnDmg = Math.max(m.burnDmg || 0, 22 + pyrojetLvl * 7);
+                    if (pyrojetLvl >= 5) {
+                      m.armorBroken = true;
+                    }
+                    damageMonster(
+                      m,
+                      dmg,
+                      Math.cos(ang) * 140,
+                      Math.sin(ang) * 140,
+                      pyrojetLvl >= 4 && wasBurning,
+                      isGuestCoop,
+                      'single'
+                    );
+                    if (pyrojetLvl >= 4 && wasBurning && hitCombustion.length < 3) {
+                      hitCombustion.push(m);
+                    }
+                  }
+                }
+                // Lv.4+ Combustion Burst on already-burning targets
+                for (const bm of hitCombustion) {
+                  const blastRad = 105 * Math.min(1.3, effAoeMult);
+                  const blastDmg = Math.round(75 + pyrojetLvl * 16);
+                  sim.novas.push({
+                    x: bm.x,
+                    y: bm.y,
+                    maxRadius: blastRad,
+                    life: 0.26,
+                    maxLife: 0.26,
+                    color: '#fb923c',
+                  });
+                  for (const om of sim.monsters) {
+                    if (om.spawnTimer > 0 || om.hp <= 0) continue;
+                    if (Math.hypot(om.x - bm.x, om.y - bm.y) <= blastRad + om.radius) {
+                      if (!om.isBoss) om.stunTimer = Math.max(om.stunTimer || 0, 0.22);
+                      damageMonster(om, blastDmg, 0, 0, false, isGuestCoop, 'aoe');
+                    }
+                  }
+                }
+              };
+
+              const baseLanceDmg = Math.round((64 + pyrojetLvl * 22) * (pyrojetLvl >= 3 ? 1.25 : 1));
+              const lanceWidth = pyrojetLvl >= 5 ? 18 : pyrojetLvl >= 2 ? 15 : 12;
+              const perpX = -Math.sin(moveAng);
+              const perpY = Math.cos(moveAng);
+
+              if (pyrojetLvl < 3) {
+                fireBlazeLance(hero.x, hero.y, moveAng, fwdLength, lanceWidth, baseLanceDmg, '#f97316', true);
+              } else {
+                // Lv.3+ Dual parallel forward lances
+                const off = 14;
+                fireBlazeLance(
+                  hero.x + perpX * off,
+                  hero.y + perpY * off,
+                  moveAng,
+                  fwdLength,
+                  lanceWidth,
+                  Math.round(baseLanceDmg * 0.72),
+                  pyrojetLvl >= 5 ? '#fb923c' : '#f97316',
+                  true
+                );
+                fireBlazeLance(
+                  hero.x - perpX * off,
+                  hero.y - perpY * off,
+                  moveAng,
+                  fwdLength,
+                  lanceWidth,
+                  Math.round(baseLanceDmg * 0.72),
+                  pyrojetLvl >= 5 ? '#fb923c' : '#f97316',
+                  false
+                );
+              }
+
+              // Lv.3–4 Rear exhaust jet when moving; Lv.5 Twin angled rear-wake meteor lances
+              if (pyrojetLvl >= 5) {
+                const rearLen = Math.round(fwdLength * 0.78);
+                fireBlazeLance(hero.x, hero.y, moveAng + Math.PI - 0.24, rearLen, 14, Math.round(baseLanceDmg * 0.7), '#ef4444', false);
+                fireBlazeLance(hero.x, hero.y, moveAng + Math.PI + 0.24, rearLen, 14, Math.round(baseLanceDmg * 0.7), '#ef4444', false);
+              } else if (pyrojetLvl >= 3 && isMovingNow) {
+                fireBlazeLance(hero.x, hero.y, moveAng + Math.PI, Math.round(fwdLength * 0.58), 14, Math.round(baseLanceDmg * 0.65), '#fb923c', false);
+              }
+
+              // Lv.2+ Thermal Wake: leave a compact burning scorch pool along the beam (capped to keep arena clean)
+              if (pyrojetLvl >= 2) {
+                const scorchZones = sim.groundZones.filter((z) => z.kind === 'scorch');
+                if (scorchZones.length >= 4) {
+                  const oldestIdx = sim.groundZones.findIndex((z) => z.kind === 'scorch');
+                  if (oldestIdx >= 0) sim.groundZones.splice(oldestIdx, 1);
+                }
+                const dropDist = Math.min(185, fwdLength * 0.45);
+                const sx = clamp(hero.x + Math.cos(moveAng) * dropDist, ARENA_MARGIN + 50, WORLD_W - ARENA_MARGIN - 50);
+                const sy = clamp(hero.y + Math.sin(moveAng) * dropDist, ARENA_MARGIN + 50, WORLD_H - ARENA_MARGIN - 50);
+                sim.groundZones.push({
+                  id: sim.nextUid++,
+                  x: sx,
+                  y: sy,
+                  radius: (46 + pyrojetLvl * 7) * Math.min(1.25, effAoeMult),
+                  life: 2.8,
+                  maxLife: 2.8,
+                  color: '#f97316',
+                  kind: 'scorch',
+                  dps: Math.round(24 + pyrojetLvl * 9),
+                  tickTimer: 0,
+                  slowMult: 0.78,
+                });
               }
             }
           }
@@ -6372,7 +6621,8 @@ export function MonsterBrawlArena({
           m.poisonDmg = 0;
         }
         for (const gz of sim.groundZones) {
-          const pullRad = gz.kind === 'static' && gz.pullsInward ? Math.max(gz.radius, 640) : gz.radius;
+          const isSingularity = gz.kind === 'static' && Boolean(gz.pullsInward);
+          const pullRad = isSingularity ? Math.max(gz.radius, 500) : gz.radius;
           for (const m of sim.monsters) {
             if (m.spawnTimer > 0) continue;
             const gdx = gz.x - m.x;
@@ -6388,10 +6638,23 @@ export function MonsterBrawlArena({
                 m.slowFactor = Math.min(m.slowFactor ?? 1, gz.slowMult);
               }
             }
-            if (gz.pullsInward && gd <= pullRad + m.radius && gd > 18) {
-              const pullStrength = gz.kind === 'static' ? (m.isBoss ? 120 : 260) : 135;
-              m.x += (gdx / gd) * pullStrength * dt;
-              m.y += (gdy / gd) * pullStrength * dt;
+            if (gz.pullsInward && gd <= pullRad + m.radius && gd > 22) {
+              const pullStrength = isSingularity ? (m.isBoss ? 105 : 235) : 120;
+              const nextX = m.x + (gdx / gd) * pullStrength * dt;
+              const nextY = m.y + (gdy / gd) * pullStrength * dt;
+              const curHeroDist = Math.hypot(m.x - hero.x, m.y - hero.y);
+              const nextHeroDist = Math.hypot(nextX - hero.x, nextY - hero.y);
+              // Safety cushion: never drag monsters into the player's personal 130px safety bubble
+              if (nextHeroDist >= 130 || nextHeroDist >= curHeroDist) {
+                m.x = nextX;
+                m.y = nextY;
+                if (isSingularity && curHeroDist < 190) {
+                  m.yankTimer = Math.max(m.yankTimer || 0, 0.25);
+                }
+              } else if (isSingularity) {
+                // Suppress contact damage if hero walks right through an active vortex
+                m.yankTimer = Math.max(m.yankTimer || 0, 0.25);
+              }
             }
           }
         }
@@ -6400,6 +6663,17 @@ export function MonsterBrawlArena({
           const gz = sim.groundZones[gi];
           gz.life -= dt;
           if (gz.life <= 0) {
+            if (gz.implodeDmg && gz.implodeDmg > 0) {
+              sim.novas.push({ x: gz.x, y: gz.y, maxRadius: gz.radius * 0.95, life: 0.35, maxLife: 0.35, color: '#a5b4fc' });
+              for (const m of sim.monsters) {
+                if (m.spawnTimer > 0 || m.hp <= 0) continue;
+                const d = Math.hypot(m.x - gz.x, m.y - gz.y);
+                if (d <= gz.radius + m.radius) {
+                  if (!m.isBoss) m.stunTimer = Math.max(m.stunTimer || 0, 0.85);
+                  damageMonster(m, gz.implodeDmg, 0, 0, true, isGuestCoop, 'aoe');
+                }
+              }
+            }
             sim.groundZones.splice(gi, 1);
             continue;
           }
@@ -6721,7 +6995,7 @@ export function MonsterBrawlArena({
                     kind: synPhantomOverload ? 'drone_laser' : 'decoy_dart',
                     hitSource: 'single',
                     pierce: (dec.isSuper ? 3 : 1) + sim.buildMods.pierceBonus,
-                    screenBounce: sim.buildMods.pinballRicochet ? 4 : 0,
+                    screenBounce: sim.buildMods.pinballRicochet ? 3 : 0,
                     hitUids: [],
                   });
                 }
@@ -6742,7 +7016,39 @@ export function MonsterBrawlArena({
           }
 
           if (pr.spinAngle !== undefined) {
-            pr.spinAngle += dt * 18;
+            pr.spinAngle += dt * (pr.kind === 'sawblade' ? 22 : 18);
+          }
+
+          // Drift Ripper sawblade periodic multi-hit grind reset (re-hits bosses & packs as it slices through)
+          if (!pr.fromEnemy && pr.kind === 'sawblade' && pr.grindTimer !== undefined) {
+            pr.grindTimer -= dt;
+            if (pr.grindTimer <= 0) {
+              pr.grindTimer = 0.28;
+              pr.hitUids = [];
+            }
+          }
+
+          // Friendly bullet-shredding projectiles (e.g. Drift Ripper Lv.3+)
+          if (!pr.fromEnemy && pr.destroyEnemyBullets) {
+            for (let ep = sim.projectiles.length - 1; ep >= 0; ep--) {
+              if (ep === i) continue;
+              const epr = sim.projectiles[ep];
+              if (!epr || !epr.fromEnemy) continue;
+              if (Math.hypot(epr.x - pr.x, epr.y - pr.y) <= pr.radius + epr.radius + 4) {
+                sim.projectiles.splice(ep, 1);
+                if (ep < i) i -= 1;
+                sim.particles.push({
+                  x: epr.x,
+                  y: epr.y,
+                  vx: (Math.random() - 0.5) * 60,
+                  vy: (Math.random() - 0.5) * 60,
+                  size: 3.5,
+                  color: '#67e8f9',
+                  life: 0.2,
+                  maxLife: 0.2,
+                });
+              }
+            }
           }
 
           // Boomerang Shuriken Lv.2+ return arc back toward hero
@@ -6787,8 +7093,8 @@ export function MonsterBrawlArena({
           const projDt =
             pr.fromEnemy &&
             sim.buildMods.temporalDilation &&
-            Math.hypot(pr.x - hero.x, pr.y - hero.y) <= 240
-              ? dt * 0.65
+            Math.hypot(pr.x - hero.x, pr.y - hero.y) <= 225
+              ? dt * 0.7
               : dt;
           pr.x += pr.vx * projDt;
           pr.y += pr.vy * projDt;
@@ -6861,26 +7167,26 @@ export function MonsterBrawlArena({
               while (diff < -Math.PI) diff += Math.PI * 2;
               nextAng = curAng + diff * 0.78 + (Math.random() - 0.5) * 0.1;
             }
-            const spd = Math.min(1250, Math.hypot(pr.vx, pr.vy) * 1.14);
+            const spd = Math.min(980, Math.hypot(pr.vx, pr.vy) * 1.1);
             pr.vx = Math.cos(nextAng) * spd;
             pr.vy = Math.sin(nextAng) * spd;
-            pr.damage = Math.min(600, Math.round(pr.damage * 1.35));
-            pr.pierce = (pr.pierce || 1) + 1;
-            pr.life = Math.max(pr.life, 1.05);
-            pr.hitUids = [];
-            for (let sp = 0; sp < 3; sp++) {
-              const sa = nextAng + (Math.random() - 0.5) * 1.4;
-              sim.particles.push({
-                x: pr.x,
-                y: pr.y,
-                vx: Math.cos(sa) * 90,
-                vy: Math.sin(sa) * 90,
-                size: 5,
-                color: '#22d3ee',
-                life: 0.25,
-                maxLife: 0.25,
-              });
+            const dmgCap = Math.min(340, Math.round((pr.baseDamage ?? pr.damage) * 2.2));
+            pr.damage = Math.min(dmgCap, Math.round(pr.damage * 1.2));
+            if (pr.screenBounce === 2) {
+              pr.pierce = (pr.pierce || 1) + 1;
             }
+            pr.life = Math.min(0.85, Math.max(pr.life, 0.55));
+            pr.hitUids = [];
+            sim.particles.push({
+              x: pr.x,
+              y: pr.y,
+              vx: Math.cos(nextAng) * 70,
+              vy: Math.sin(nextAng) * 70,
+              size: 4,
+              color: '#22d3ee',
+              life: 0.2,
+              maxLife: 0.2,
+            });
           };
 
           if (bouncedScreen) {
@@ -6983,7 +7289,7 @@ export function MonsterBrawlArena({
                   if (pr.bleedOnHit) {
                     m.marked = true;
                     m.bleedTimer = 3.0;
-                    m.bleedDmg = 15;
+                    m.bleedDmg = Math.max(m.bleedDmg || 0, pr.bleedDps ?? 15);
                   }
                   if (pr.kind === 'harpoon_spear') {
                     const hLvl = effHarpoonLvl;
@@ -7192,7 +7498,7 @@ export function MonsterBrawlArena({
                           homing: true,
                           kind: 'cluster_shard',
                           hitSource: 'single',
-                          screenBounce: sim.buildMods.pinballRicochet ? 6 : 0,
+                          screenBounce: sim.buildMods.pinballRicochet ? 3 : 0,
                           hitUids: [],
                         });
                       }
@@ -7259,9 +7565,9 @@ export function MonsterBrawlArena({
           // Wild Card: Temporal Dilation Field slow
           if (sim.buildMods.temporalDilation) {
             const dHero = Math.hypot(m.x - hero.x, m.y - hero.y);
-            if (dHero <= 240) {
+            if (dHero <= 225) {
               m.slowTimer = Math.max(m.slowTimer || 0, 0.25);
-              m.slowFactor = Math.min(m.slowFactor ?? 1, 0.65);
+              m.slowFactor = Math.min(m.slowFactor ?? 1, 0.7);
             }
           }
 
@@ -7301,16 +7607,16 @@ export function MonsterBrawlArena({
                 (hostKillGrantsRef.current[killerId] || 0) + 1;
             }
 
-            // Wild Card: Prismatic Chain Reaction
+            // Wild Card: Prismatic Chain Reaction (3 jumps + brief shock slow)
             if (sim.buildMods.prismaticChain) {
               const chainPts: Array<{ x: number; y: number }> = [{ x: m.x, y: m.y }];
               const hitSet = new Set<number>([m.uid]);
               let cx = m.x;
               let cy = m.y;
-              const chainDmg = Math.round(22 + hero.level * 2.2);
-              for (let c = 0; c < 2; c++) {
+              const chainDmg = Math.round(34 + hero.level * 3.8);
+              for (let c = 0; c < 3; c++) {
                 let nextTarget: MonsterEntity | null = null;
-                let bestDist = 230;
+                let bestDist = 270;
                 for (const om of sim.monsters) {
                   if (om.spawnTimer > 0 || om.hp <= 0 || hitSet.has(om.uid)) continue;
                   const d = Math.hypot(om.x - cx, om.y - cy);
@@ -7322,37 +7628,43 @@ export function MonsterBrawlArena({
                 if (!nextTarget) break;
                 hitSet.add(nextTarget.uid);
                 chainPts.push({ x: nextTarget.x, y: nextTarget.y });
+                nextTarget.slowTimer = Math.max(nextTarget.slowTimer || 0, 0.6);
+                nextTarget.slowFactor = Math.min(nextTarget.slowFactor ?? 1, 0.75);
                 damageMonster(nextTarget, chainDmg, 0, 0, false, isGuestCoop, 'aoe');
                 cx = nextTarget.x;
                 cy = nextTarget.y;
               }
               if (chainPts.length > 1) {
-                sim.bolts.push({ points: chainPts, life: 0.22, maxLife: 0.22 });
+                sim.bolts.push({ points: chainPts, life: 0.2, maxLife: 0.2 });
               }
             }
 
-            // Wild Card: Supernova Resonance
+            // Wild Card: Supernova Resonance (every 7th kill)
             if (sim.buildMods.supernovaResonance) {
               sim.supernovaKills = (sim.supernovaKills || 0) + 1;
-              if (sim.supernovaKills % 9 === 0) {
+              if (sim.supernovaKills % 7 === 0) {
+                sim.supernovaBossTimer = 6.0;
                 audioRef.current?.play('boss', mutedRef.current);
-                sim.novas.push({ x: m.x, y: m.y, maxRadius: 230, life: 0.45, maxLife: 0.45, color: '#f97316' });
-                sim.shakeTimer = 0.3;
-                sim.shakePower = 8;
-                const novaDmg = Math.round(70 + hero.level * 6);
+                sim.novas.push({ x: m.x, y: m.y, maxRadius: 220, life: 0.4, maxLife: 0.4, color: '#f97316' });
+                if (!reducedMotionRef.current) {
+                  sim.shakeTimer = Math.max(sim.shakeTimer, 0.16);
+                  sim.shakePower = Math.max(sim.shakePower, 3.5);
+                }
+                const novaDmg = Math.round(95 + hero.level * 9);
                 sim.dmgTexts.push({
                   x: m.x,
                   y: m.y - 40,
                   vy: -34,
-                  text: `SUPERNOVA PULSE (${novaDmg} DMG)!`,
+                  text: `SUPERNOVA ${novaDmg}!`,
                   color: '#f97316',
-                  life: 1.2,
-                  maxLife: 1.2,
+                  life: 1.0,
+                  maxLife: 1.0,
                   big: true,
                 });
                 for (const om of sim.monsters) {
-                  if (om.uid !== m.uid && om.spawnTimer <= 0 && om.hp > 0 && Math.hypot(om.x - m.x, om.y - m.y) <= 230 + om.radius) {
-                    damageMonster(om, novaDmg, 0, 0, true, isGuestCoop, 'aoe');
+                  if (om.uid !== m.uid && om.spawnTimer <= 0 && om.hp > 0 && Math.hypot(om.x - m.x, om.y - m.y) <= 220 + om.radius) {
+                    const ka = Math.atan2(om.y - m.y, om.x - m.x);
+                    damageMonster(om, novaDmg, Math.cos(ka) * 110, Math.sin(ka) * 110, true, isGuestCoop, 'aoe');
                   }
                 }
               }
@@ -7360,7 +7672,7 @@ export function MonsterBrawlArena({
 
             // Wild Card: Vampiric Blood Surge
             if (sim.buildMods.vampiricBlood) {
-              const dropChance = m.isBoss ? 1.0 : m.isElite ? 0.45 : 0.2;
+              const dropChance = m.isBoss ? 1.0 : m.isElite ? 0.5 : 0.22;
               if (Math.random() < dropChance) {
                 sim.crystals.push({
                   id: sim.nextCrystalId++,
@@ -7368,29 +7680,30 @@ export function MonsterBrawlArena({
                   y: m.y,
                   vx: (Math.random() - 0.5) * 70,
                   vy: (Math.random() - 0.5) * 70,
-                  value: 2,
+                  value: 4,
                   kind: 'blood',
                   life: 24,
                 });
               }
             }
 
-            // Wild Card: Loot Goblin Frenzy fountain
+            // Wild Card: Loot Goblin Frenzy fountain + 5s Golden Frenzy (+25% DMG, +20% Spd)
             if (m.isLootGoblin) {
+              sim.goldenFrenzyTimer = 5.0;
               audioRef.current?.play('evolution', mutedRef.current);
               sim.dmgTexts.push({
                 x: m.x,
                 y: m.y - 50,
                 vy: -32,
-                text: 'GOBLIN PLUNDERED! (+8 GEMS, +3 HEARTS)',
+                text: 'GOLDEN FRENZY (+25% DMG · 5s)!',
                 color: '#fbbf24',
-                life: 2.0,
-                maxLife: 2.0,
+                life: 1.8,
+                maxLife: 1.8,
                 big: true,
               });
               for (let g = 0; g < 8; g++) {
                 const ga = Math.random() * Math.PI * 2;
-                const gs = 60 + Math.random() * 120;
+                const gs = 60 + Math.random() * 110;
                 sim.crystals.push({
                   id: sim.nextCrystalId++,
                   x: m.x,
@@ -7939,7 +8252,7 @@ export function MonsterBrawlArena({
             // Ranged Drake / Boss attacks aimed at nearest unshielded target (paused while stunned)
             const arch = MONSTER_ARCHETYPES[m.kind];
             if (!isStunned && arch.rangedFire && targetDist < 520) {
-              const rangedDt = sim.buildMods.temporalDilation && targetDist <= 290 ? dt * 0.45 : dt;
+              const rangedDt = sim.buildMods.temporalDilation && targetDist <= 225 ? dt * 0.65 : dt;
               m.shootCooldown -= rangedDt;
               if (m.shootCooldown <= 0) {
                 m.shootCooldown = (m.isBoss ? 2.4 : 3.2) * scale.profile.rangedCooldownMult;
@@ -8111,19 +8424,19 @@ export function MonsterBrawlArena({
               if (!isCollab) {
                 // Compete mode: Guest immediately earns their own XP / Heart / Blood Surge independently!
                 if (cr.kind === 'blood') {
-                  sim.vampiricCritTimer = 1.6;
+                  sim.vampiricCritTimer = 2.2;
                   if (!sim.omegaOverdrive) {
                     hero.hp = Math.min(hero.maxHp, hero.hp + cr.value);
                   }
-                  grantHeroXp(4);
+                  grantHeroXp(6);
                   sim.dmgTexts.push({
                     x: hero.x,
                     y: hero.y - 34,
                     vy: -34,
-                    text: sim.omegaOverdrive ? 'BLOOD SURGE (+40% CRIT)!' : `BLOOD ORB (+${cr.value} HP · CRIT)!`,
-                    color: '#ef4444',
-                    life: 0.95,
-                    maxLife: 0.95,
+                    text: sim.omegaOverdrive ? '+35% CRIT' : `+${cr.value} HP · CRIT`,
+                    color: '#f87171',
+                    life: 0.75,
+                    maxLife: 0.75,
                   });
                 } else if (cr.kind === 'heart') {
                   const effHeal = sim.omegaOverdrive
@@ -8168,19 +8481,19 @@ export function MonsterBrawlArena({
               }
             } else {
               if (cr.kind === 'blood') {
-                sim.vampiricCritTimer = 1.6;
+                sim.vampiricCritTimer = 2.2;
                 if (!sim.omegaOverdrive) {
                   hero.hp = Math.min(hero.maxHp, hero.hp + cr.value);
                 }
-                grantHeroXp(4);
+                grantHeroXp(6);
                 sim.dmgTexts.push({
                   x: hero.x,
                   y: hero.y - 34,
                   vy: -34,
-                  text: sim.omegaOverdrive ? 'BLOOD SURGE (+40% CRIT)!' : `BLOOD ORB (+${cr.value} HP · CRIT)!`,
-                  color: '#ef4444',
-                  life: 0.95,
-                  maxLife: 0.95,
+                  text: sim.omegaOverdrive ? '+35% CRIT' : `+${cr.value} HP · CRIT`,
+                  color: '#f87171',
+                  life: 0.75,
+                  maxLife: 0.75,
                 });
               } else if (cr.kind === 'heart') {
                 const effHeal = sim.omegaOverdrive
@@ -8675,14 +8988,43 @@ export function MonsterBrawlArena({
         ctx.stroke();
       }
 
+      // Soft-cap transient VFX arrays so late-game builds stay crisp & readable
+      const isCleanFx = cleanVfxRef.current;
+      const maxParticlesCap = isCleanFx ? 35 : 85;
+      if (sim.particles.length > maxParticlesCap) {
+        sim.particles.splice(0, sim.particles.length - maxParticlesCap);
+      }
+      if (sim.novas.length > (isCleanFx ? 6 : 10)) {
+        sim.novas.splice(0, sim.novas.length - (isCleanFx ? 6 : 10));
+      }
+      if (sim.bolts.length > (isCleanFx ? 7 : 14)) {
+        sim.bolts.splice(0, sim.bolts.length - (isCleanFx ? 7 : 14));
+      }
+      if (sim.lasers.length > (isCleanFx ? 8 : 16)) {
+        sim.lasers.splice(0, sim.lasers.length - (isCleanFx ? 8 : 16));
+      }
+      const nonSingularityZones = sim.groundZones.filter((z) => !(z.kind === 'static' && z.pullsInward));
+      if (nonSingularityZones.length > 9) {
+        const dropId = nonSingularityZones[0].id;
+        const dropIdx = sim.groundZones.findIndex((z) => z.id === dropId);
+        if (dropIdx >= 0) sim.groundZones.splice(dropIdx, 1);
+      }
+
+      // Adaptive late-game friendly VFX fade (0.45 when super busy -> 1.0 when calm)
+      const friendlyProjCount = sim.projectiles.reduce((acc, p) => acc + (p.fromEnemy ? 0 : 1), 0);
+      const fxBusyScore =
+        friendlyProjCount / 42 + sim.lasers.length / 8 + sim.groundZones.length / 7;
+      const fxAlphaMult =
+        (isCleanFx ? 0.5 : 1.0) * clamp(1.06 - fxBusyScore * 0.24, 0.44, 1.0);
+
       // 2. Nova shockwaves
       for (const nv of sim.novas) {
         const prog = 1 - nv.life / nv.maxLife;
         const rad = nv.maxRadius * prog;
         ctx.save();
-        ctx.globalAlpha = Math.max(0, 1 - prog);
+        ctx.globalAlpha = Math.max(0, 1 - prog) * 0.72 * fxAlphaMult;
         ctx.strokeStyle = nv.color;
-        ctx.lineWidth = 10 * (1 - prog) + 2;
+        ctx.lineWidth = (6 * (1 - prog) + 1.5) * (isCleanFx ? 0.75 : 1);
         ctx.beginPath();
         ctx.arc(nv.x, nv.y, rad, 0, Math.PI * 2);
         ctx.stroke();
@@ -8694,28 +9036,28 @@ export function MonsterBrawlArena({
         if (gz.kind === 'static' && gz.pullsInward) {
           const fade = Math.min(1, gz.life / 0.5);
           ctx.save();
-          ctx.globalAlpha = fade * 0.72;
-          const bhGrad = ctx.createRadialGradient(gz.x, gz.y, 12, gz.x, gz.y, gz.radius);
-          bhGrad.addColorStop(0, 'rgba(15, 23, 42, 0.96)');
-          bhGrad.addColorStop(0.28, 'rgba(79, 70, 229, 0.55)');
-          bhGrad.addColorStop(1, 'rgba(99, 102, 241, 0.04)');
+          ctx.globalAlpha = fade * (isCleanFx ? 0.34 : 0.48);
+          const bhGrad = ctx.createRadialGradient(gz.x, gz.y, 10, gz.x, gz.y, gz.radius);
+          bhGrad.addColorStop(0, 'rgba(15, 23, 42, 0.88)');
+          bhGrad.addColorStop(0.25, 'rgba(79, 70, 229, 0.36)');
+          bhGrad.addColorStop(1, 'rgba(99, 102, 241, 0.02)');
           ctx.fillStyle = bhGrad;
           ctx.beginPath();
           ctx.arc(gz.x, gz.y, gz.radius, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = '#818cf8';
-          ctx.lineWidth = 2.5;
-          ctx.setLineDash([12, 8]);
+          ctx.lineWidth = 2;
+          ctx.setLineDash([12, 10]);
           ctx.beginPath();
-          ctx.arc(gz.x, gz.y, gz.radius * 0.85, tSec * 2.2, tSec * 2.2 + Math.PI * 2);
+          ctx.arc(gz.x, gz.y, gz.radius * 0.88, tSec * 2.0, tSec * 2.0 + Math.PI * 2);
           ctx.stroke();
           ctx.beginPath();
-          ctx.arc(gz.x, gz.y, gz.radius * 0.45, -tSec * 3.5, -tSec * 3.5 + Math.PI * 2);
+          ctx.arc(gz.x, gz.y, gz.radius * 0.44, -tSec * 3.2, -tSec * 3.2 + Math.PI * 2);
           ctx.stroke();
           ctx.setLineDash([]);
           ctx.fillStyle = '#020617';
           ctx.beginPath();
-          ctx.arc(gz.x, gz.y, 26 + Math.sin(tSec * 10) * 3, 0, Math.PI * 2);
+          ctx.arc(gz.x, gz.y, 20 + Math.sin(tSec * 10) * 2.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = '#c7d2fe';
           ctx.lineWidth = 2;
@@ -8723,21 +9065,21 @@ export function MonsterBrawlArena({
           ctx.restore();
           continue;
         }
-        const alpha = Math.min(1, gz.life / 0.5) * 0.42;
+        const fade = Math.min(1, gz.life / 0.5);
         ctx.save();
-        ctx.globalAlpha = alpha;
+        ctx.globalAlpha = fade * 0.16 * fxAlphaMult;
         ctx.fillStyle = gz.color;
         ctx.beginPath();
         ctx.arc(gz.x, gz.y, gz.radius, 0, Math.PI * 2);
         ctx.fill();
+        ctx.globalAlpha = fade * 0.42 * fxAlphaMult;
         ctx.strokeStyle = gz.color;
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash(gz.kind === 'scorch' ? [6, 5] : []);
         ctx.beginPath();
-        ctx.arc(gz.x, gz.y, gz.radius * (0.45 + Math.sin(tSec * 4 + gz.id) * 0.15), 0, Math.PI * 2);
+        ctx.arc(gz.x, gz.y, gz.radius, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
         ctx.restore();
       }
 
@@ -8745,9 +9087,9 @@ export function MonsterBrawlArena({
       for (const hs of sim.hammers) {
         const prog = 1 - hs.life / hs.maxLife;
         ctx.save();
-        ctx.globalAlpha = Math.max(0, 1 - prog);
+        ctx.globalAlpha = Math.max(0, 1 - prog) * 0.72 * fxAlphaMult;
         ctx.strokeStyle = '#eab308';
-        ctx.lineWidth = 6 * (1 - prog) + 2;
+        ctx.lineWidth = 4.5 * (1 - prog) + 1.5;
         ctx.beginPath();
         ctx.arc(hs.x, hs.y, hs.radius * (0.3 + prog * 0.7), 0, Math.PI * 2);
         ctx.stroke();
@@ -8755,26 +9097,27 @@ export function MonsterBrawlArena({
           const sa = (sp * Math.PI) / 3;
           ctx.beginPath();
           ctx.moveTo(hs.x, hs.y);
-          ctx.lineTo(hs.x + Math.cos(sa) * hs.radius * 0.85, hs.y + Math.sin(sa) * hs.radius * 0.85);
+          ctx.lineTo(hs.x + Math.cos(sa) * hs.radius * 0.78, hs.y + Math.sin(sa) * hs.radius * 0.78);
           ctx.stroke();
         }
         ctx.restore();
       }
 
       // 2D. Laser Beams
+      const laserWidthScale = sim.lasers.length > 6 ? 0.72 : 0.9;
       for (const lb of sim.lasers) {
-        const alpha = lb.life / lb.maxLife;
+        const alpha = (lb.life / lb.maxLife) * Math.max(0.45, fxAlphaMult * 0.85);
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.strokeStyle = lb.color;
-        ctx.lineWidth = lb.width;
+        ctx.lineWidth = Math.max(3, lb.width * laserWidthScale);
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(lb.x1, lb.y1);
         ctx.lineTo(lb.x2, lb.y2);
         ctx.stroke();
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = Math.max(3, lb.width * 0.4);
+        ctx.lineWidth = Math.max(1.8, lb.width * laserWidthScale * 0.34);
         ctx.beginPath();
         ctx.moveTo(lb.x1, lb.y1);
         ctx.lineTo(lb.x2, lb.y2);
@@ -9545,24 +9888,23 @@ export function MonsterBrawlArena({
           ctx.restore();
         }
 
-        // Wild Card: Temporal Dilation Field visual clock aura
+        // Wild Card: Temporal Dilation Field visual clock aura (subtle, non-obstructive)
         if (!isDefeated && sim.buildMods.temporalDilation) {
           ctx.save();
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.05)';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([8, 6]);
+          ctx.strokeStyle = isCleanFx ? 'rgba(56, 189, 248, 0.16)' : 'rgba(56, 189, 248, 0.26)';
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.025)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([8, 8]);
           ctx.beginPath();
-          ctx.arc(hero.x, hero.y, 240, 0, Math.PI * 2);
+          ctx.arc(hero.x, hero.y, 225, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
           ctx.setLineDash([]);
-          // Draw subtle rotating clock notches
           for (let k = 0; k < 12; k++) {
             const ka = (k * Math.PI * 2) / 12 + tSec * 0.15;
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.32)';
             ctx.beginPath();
-            ctx.arc(hero.x + Math.cos(ka) * 236, hero.y + Math.sin(ka) * 236, 3, 0, Math.PI * 2);
+            ctx.arc(hero.x + Math.cos(ka) * 221, hero.y + Math.sin(ka) * 221, 2.2, 0, Math.PI * 2);
             ctx.fill();
           }
           ctx.restore();
@@ -9578,16 +9920,14 @@ export function MonsterBrawlArena({
             const cx = hero.x + off.x;
             const cy = hero.y + off.y + Math.sin(tSec * 4 + off.x) * 3;
             ctx.save();
-            ctx.globalAlpha = 0.65;
+            ctx.globalAlpha = 0.48;
             ctx.fillStyle = '#f472b6';
-            ctx.shadowColor = '#f472b6';
-            ctx.shadowBlur = 12;
             ctx.beginPath();
-            ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+            ctx.arc(cx, cy, 12, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = '#fdf2f8';
             ctx.beginPath();
-            ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+            ctx.arc(cx, cy, 7, 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
           }
@@ -9596,7 +9936,7 @@ export function MonsterBrawlArena({
         // Wild Card: Orbital Plasma Satellites
         if (!isDefeated && sim.buildMods.orbitalSatellites) {
           const satCount = 4;
-          const satDist = 86;
+          const satDist = 96;
           for (let s = 0; s < satCount; s++) {
             const sa = (sim.satelliteAngle || 0) + (s * Math.PI * 2) / satCount;
             const sx = hero.x + Math.cos(sa) * satDist;
@@ -9604,11 +9944,12 @@ export function MonsterBrawlArena({
             ctx.save();
             ctx.translate(sx, sy);
             ctx.fillStyle = '#3b82f6';
-            ctx.shadowColor = '#60a5fa';
-            ctx.shadowBlur = 12;
             ctx.beginPath();
-            ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+            ctx.arc(0, 0, 8, 0, Math.PI * 2);
             ctx.fill();
+            ctx.strokeStyle = '#93c5fd';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
             ctx.fillStyle = '#eff6ff';
             ctx.beginPath();
             ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
@@ -9633,136 +9974,169 @@ export function MonsterBrawlArena({
 
       // 7. Crescent Slash Arcs
       for (const sl of sim.slashes) {
-        const alpha = sl.life / sl.maxLife;
+        const alpha = (sl.life / sl.maxLife) * Math.max(0.42, fxAlphaMult * 0.82);
         ctx.save();
         ctx.translate(sl.x, sl.y);
         ctx.rotate(sl.angle);
         ctx.globalAlpha = alpha;
         ctx.strokeStyle = sl.color;
-        ctx.lineWidth = 14 * alpha + 4;
+        ctx.lineWidth = 10 * (sl.life / sl.maxLife) + 3;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.arc(0, 0, sl.radius * 0.85, -Math.PI * 0.55, Math.PI * 0.55);
         ctx.stroke();
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 4 * alpha;
+        ctx.lineWidth = 2.8 * (sl.life / sl.maxLife);
         ctx.beginPath();
         ctx.arc(0, 0, sl.radius * 0.88, -Math.PI * 0.45, Math.PI * 0.45);
         ctx.stroke();
         ctx.restore();
       }
 
-      // 8. Projectiles
-      for (const pr of sim.projectiles) {
-        ctx.save();
-        if (pr.kind === 'shuriken') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(pr.spinAngle || 0);
-          ctx.fillStyle = pr.color;
-          ctx.beginPath();
-          for (let sp = 0; sp < 4; sp++) {
-            const spa = (sp * Math.PI) / 2;
-            ctx.lineTo(Math.cos(spa) * 11, Math.sin(spa) * 11);
-            ctx.lineTo(Math.cos(spa + Math.PI / 4) * 4, Math.sin(spa + Math.PI / 4) * 4);
+      // 8. Projectiles — Friendly first (with adaptive fade), Enemy bullets ON TOP for crisp readability
+      const useBulletGlow = !isCleanFx && friendlyProjCount <= 18;
+      for (let pass = 0; pass < 2; pass++) {
+        const drawEnemyPass = pass === 1;
+        for (const pr of sim.projectiles) {
+          if (Boolean(pr.fromEnemy) !== drawEnemyPass) continue;
+          ctx.save();
+          if (!pr.fromEnemy) {
+            ctx.globalAlpha = pr.fromClone
+              ? Math.max(0.32, fxAlphaMult * 0.52)
+              : Math.max(0.55, fxAlphaMult * 0.92);
           }
-          ctx.closePath();
-          ctx.fill();
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-        } else if (pr.kind === 'sawblade') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(pr.spinAngle || 0);
-          ctx.fillStyle = pr.color;
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.arc(0, 0, pr.radius, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-          for (let st = 0; st < 6; st++) {
-            const sta = (st * Math.PI) / 3;
-            ctx.fillStyle = '#67e8f9';
+          if (pr.kind === 'shuriken') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(pr.spinAngle || 0);
+            ctx.fillStyle = pr.color;
             ctx.beginPath();
-            ctx.moveTo(Math.cos(sta) * pr.radius, Math.sin(sta) * pr.radius);
-            ctx.lineTo(Math.cos(sta + 0.3) * (pr.radius + 5), Math.sin(sta + 0.3) * (pr.radius + 5));
-            ctx.lineTo(Math.cos(sta + 0.6) * pr.radius, Math.sin(sta + 0.6) * pr.radius);
+            for (let sp = 0; sp < 4; sp++) {
+              const spa = (sp * Math.PI) / 2;
+              ctx.lineTo(Math.cos(spa) * 10, Math.sin(spa) * 10);
+              ctx.lineTo(Math.cos(spa + Math.PI / 4) * 3.8, Math.sin(spa + Math.PI / 4) * 3.8);
+            }
             ctx.closePath();
             ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+          } else if (pr.kind === 'sawblade') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(pr.spinAngle || 0);
+            const r = pr.radius;
+            for (let st = 0; st < 8; st++) {
+              const sta = (st * Math.PI) / 4;
+              ctx.fillStyle = '#a5f3fc';
+              ctx.beginPath();
+              ctx.moveTo(Math.cos(sta) * (r * 0.82), Math.sin(sta) * (r * 0.82));
+              ctx.lineTo(Math.cos(sta + 0.18) * (r + 5), Math.sin(sta + 0.18) * (r + 5));
+              ctx.lineTo(Math.cos(sta + 0.45) * (r * 0.85), Math.sin(sta + 0.45) * (r * 0.85));
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.fillStyle = pr.color;
+            ctx.strokeStyle = '#ecfeff';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(0, 0, r * 0.86, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.beginPath();
+            ctx.arc(0, 0, r * 0.34, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (pr.kind === 'wind_blade') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(Math.atan2(pr.vy, pr.vx));
+            ctx.strokeStyle = '#34d399';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.arc(0, 0, 13, -Math.PI * 0.4, Math.PI * 0.4);
+            ctx.stroke();
+          } else if (pr.kind === 'harpoon_spear') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(Math.atan2(pr.vy, pr.vx));
+            ctx.fillStyle = '#f59e0b';
+            ctx.beginPath();
+            ctx.moveTo(15, 0);
+            ctx.lineTo(-8, -6);
+            ctx.lineTo(-4, 0);
+            ctx.lineTo(-8, 6);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#fef3c7';
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          } else if (pr.kind === 'chrono_needle') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(Math.atan2(pr.vy, pr.vx));
+            ctx.strokeStyle = pr.color;
+            ctx.lineWidth = 3.2;
+            ctx.beginPath();
+            ctx.moveTo(-11, 0);
+            ctx.lineTo(13, 0);
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(9, 0, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (pr.kind === 'micro_rocket') {
+            ctx.translate(pr.x, pr.y);
+            ctx.rotate(Math.atan2(pr.vy, pr.vx));
+            ctx.fillStyle = '#fb923c';
+            ctx.beginPath();
+            ctx.moveTo(10, 0);
+            ctx.lineTo(-7, -4);
+            ctx.lineTo(-7, 4);
+            ctx.closePath();
+            ctx.fill();
+          } else if (pr.fromEnemy) {
+            // High-contrast enemy projectiles always pop clearly above friendly effects
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 2.6;
+            ctx.fillStyle = pr.color;
+            ctx.beginPath();
+            ctx.arc(pr.x, pr.y, pr.radius + 0.8, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fill();
+            ctx.strokeStyle = '#fef2f2';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(pr.x, pr.y, pr.radius * 0.42, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.fillStyle = pr.color;
+            if (useBulletGlow) {
+              ctx.shadowColor = pr.color;
+              ctx.shadowBlur = 6;
+            }
+            ctx.beginPath();
+            ctx.arc(pr.x, pr.y, pr.radius, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(pr.x, pr.y, pr.radius * 0.42, 0, Math.PI * 2);
+            ctx.fill();
           }
-        } else if (pr.kind === 'wind_blade') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(Math.atan2(pr.vy, pr.vx));
-          ctx.strokeStyle = '#34d399';
-          ctx.lineWidth = 5;
-          ctx.beginPath();
-          ctx.arc(0, 0, 14, -Math.PI * 0.4, Math.PI * 0.4);
-          ctx.stroke();
-        } else if (pr.kind === 'harpoon_spear') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(Math.atan2(pr.vy, pr.vx));
-          ctx.fillStyle = '#f59e0b';
-          ctx.beginPath();
-          ctx.moveTo(15, 0);
-          ctx.lineTo(-8, -6);
-          ctx.lineTo(-4, 0);
-          ctx.lineTo(-8, 6);
-          ctx.closePath();
-          ctx.fill();
-          ctx.strokeStyle = '#fef3c7';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        } else if (pr.kind === 'chrono_needle') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(Math.atan2(pr.vy, pr.vx));
-          ctx.strokeStyle = pr.color;
-          ctx.lineWidth = 4;
-          ctx.beginPath();
-          ctx.moveTo(-12, 0);
-          ctx.lineTo(14, 0);
-          ctx.stroke();
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(10, 0, 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        } else if (pr.kind === 'micro_rocket') {
-          ctx.translate(pr.x, pr.y);
-          ctx.rotate(Math.atan2(pr.vy, pr.vx));
-          ctx.fillStyle = '#fb923c';
-          ctx.beginPath();
-          ctx.moveTo(10, 0);
-          ctx.lineTo(-7, -4);
-          ctx.lineTo(-7, 4);
-          ctx.closePath();
-          ctx.fill();
-        } else {
-          ctx.fillStyle = pr.color;
-          ctx.shadowColor = pr.color;
-          ctx.shadowBlur = 10;
-          ctx.beginPath();
-          ctx.arc(pr.x, pr.y, pr.radius, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(pr.x, pr.y, pr.radius * 0.45, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.restore();
         }
-        ctx.restore();
       }
 
       // 9. Chain Lightning Bolts
       for (const lb of sim.bolts) {
         ctx.save();
-        ctx.globalAlpha = lb.life / lb.maxLife;
+        ctx.globalAlpha = (lb.life / lb.maxLife) * Math.max(0.45, fxAlphaMult * 0.85);
         ctx.strokeStyle = '#fde047';
-        ctx.lineWidth = 3.5;
+        ctx.lineWidth = sim.bolts.length > 6 ? 2.2 : 3.0;
         ctx.beginPath();
         lb.points.forEach((pt, idx) => {
           if (idx === 0) ctx.moveTo(pt.x, pt.y);
           else {
             const prev = lb.points[idx - 1];
-            const midX = (prev.x + pt.x) / 2 + (Math.random() - 0.5) * 24;
-            const midY = (prev.y + pt.y) / 2 + (Math.random() - 0.5) * 24;
+            const midX = (prev.x + pt.x) / 2 + (Math.random() - 0.5) * 18;
+            const midY = (prev.y + pt.y) / 2 + (Math.random() - 0.5) * 18;
             ctx.lineTo(midX, midY);
             ctx.lineTo(pt.x, pt.y);
           }
@@ -9774,30 +10148,33 @@ export function MonsterBrawlArena({
       // 10. Particles & Ambient Motes
       for (const p of sim.particles) {
         ctx.save();
-        ctx.globalAlpha = p.life / p.maxLife;
+        ctx.globalAlpha = (p.life / p.maxLife) * (isCleanFx ? 0.45 : 0.78);
         ctx.fillStyle = p.color;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
-      for (const mt of sim.ambientMotes) {
-        const mx = mt.x + Math.sin(tSec * 0.8 + mt.phase) * 18;
-        const my = mt.y + Math.cos(tSec * 0.6 + mt.phase) * 18;
-        ctx.fillStyle = `rgba(167, 243, 208, ${0.22 + Math.sin(tSec * 2 + mt.phase) * 0.14})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, 2.5, 0, Math.PI * 2);
-        ctx.fill();
+      if (!isCleanFx) {
+        for (const mt of sim.ambientMotes) {
+          const mx = mt.x + Math.sin(tSec * 0.8 + mt.phase) * 18;
+          const my = mt.y + Math.cos(tSec * 0.6 + mt.phase) * 18;
+          ctx.fillStyle = `rgba(167, 243, 208, ${0.14 + Math.sin(tSec * 2 + mt.phase) * 0.08})`;
+          ctx.beginPath();
+          ctx.arc(mx, my, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
 
-      // 11. Floating Damage Numbers
+      // 11. Floating Damage Numbers (crisp, non-blocking)
       for (const dtTxt of sim.dmgTexts) {
         ctx.save();
-        ctx.globalAlpha = dtTxt.life / dtTxt.maxLife;
-        ctx.font = dtTxt.big ? '800 18px system-ui, sans-serif' : '700 14px system-ui, sans-serif';
+        const textFade = dtTxt.life / dtTxt.maxLife;
+        ctx.globalAlpha = dtTxt.big ? textFade * 0.94 : textFade * 0.72;
+        ctx.font = dtTxt.big ? '800 15px system-ui, sans-serif' : '700 12px system-ui, sans-serif';
         ctx.textAlign = 'center';
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
+        ctx.lineWidth = dtTxt.big ? 3 : 2.4;
         ctx.strokeText(dtTxt.text, dtTxt.x, dtTxt.y);
         ctx.fillStyle = dtTxt.color;
         ctx.fillText(dtTxt.text, dtTxt.x, dtTxt.y);
@@ -10259,6 +10636,21 @@ export function MonsterBrawlArena({
             <Users className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
             <span className="hidden xl:inline">Players</span>
             <span className="font-mono-num">({room.players.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCleanVfx((v) => !v)}
+            title={cleanVfx ? 'Switch to Normal Effects' : 'Reduce Friendly Visual Effects'}
+            aria-label={cleanVfx ? 'Disable clean effects mode' : 'Enable clean effects mode'}
+            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold ${
+              cleanVfx
+                ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline">{cleanVfx ? 'Clean VFX' : 'VFX'}</span>
           </button>
 
           <button

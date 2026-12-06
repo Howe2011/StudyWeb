@@ -1923,8 +1923,9 @@ function minutesToTime(totalMins: number): string {
 }
 
 /**
- * Builds a balanced spaced-repetition revision timetable ahead of upcoming exams or across active subjects,
- * respecting busy blocks, manual sessions, weekday/weekend start times, and daily study hours.
+ * Builds a clean, balanced subject-only revision timetable (no subtopics) ahead of upcoming exams,
+ * respecting busy blocks, manual sessions, done blocks, exam dates, daily hours, and start times.
+ * Never removes exam dates, busy blocks, done sessions, or manually added/moved sessions.
  */
 export function autoGenerateStudySchedule(
   ws: WorkspaceData,
@@ -1932,61 +1933,88 @@ export function autoGenerateStudySchedule(
     sessionsPerDay?: number;
     durationMins?: number;
     daysAhead?: number;
+    startDate?: string;
     preferredStartTime?: string;
     weekdayStart?: string;
     weekendStart?: string;
     availHours?: number[];
+    breakMins?: number;
+    subjectIds?: string[];
+    subjectWeights?: Record<string, number>;
+    boostCloseExams?: boolean;
+    avoidBackToBack?: boolean;
+    maxSameSubjectPerDay?: number;
   }
 ): CalendarStudyBlock[] {
-  if (ws.subjects.length === 0) return ws.calendarBlocks;
+  const allSubjects = ws.subjects;
+  if (allSubjects.length === 0) return ws.calendarBlocks;
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const todayIso = today.toISOString().slice(0, 10);
+  const allowedSet =
+    opts?.subjectIds && opts.subjectIds.length > 0 ? new Set(opts.subjectIds) : null;
+  const activeSubjects = allowedSet
+    ? allSubjects.filter((s) => allowedSet.has(s.id))
+    : allSubjects;
+  if (activeSubjects.length === 0) return ws.calendarBlocks;
 
-  // Preserve done, exam, busy, manually moved/added, or past blocks
+  const baseDate = opts?.startDate
+    ? new Date(`${opts.startDate}T12:00:00`)
+    : new Date();
+  if (Number.isNaN(baseDate.getTime())) return ws.calendarBlocks;
+  const startIso = baseDate.toISOString().slice(0, 10);
+
+  // ALWAYS preserve done, exam, busy, manually created/moved, or blocks before startIso
   const keepBlocks = ws.calendarBlocks.filter(
     (b) =>
       b.done ||
       b.kind === 'exam' ||
       b.kind === 'busy' ||
       b.manual ||
-      b.date < todayIso
+      b.date < startIso
   );
 
+  // Gather latest exam date per subject (from both subjects[].examDate and calendarBlocks kind==='exam')
+  const latestExamBySubj = new Map<string, string>();
+  const allExams = getUnifiedExamsForWorkspace(allSubjects, ws.calendarBlocks);
+  for (const ex of allExams) {
+    if (!ex.subjectId) continue;
+    const prev = latestExamBySubj.get(ex.subjectId);
+    if (!prev || ex.date > prev) latestExamBySubj.set(ex.subjectId, ex.date);
+  }
+
   const prefs = ws.plannerPrefs || DEFAULT_PLANNER_PREFS;
-  const weekdayStartStr = opts?.weekdayStart || opts?.preferredStartTime || prefs.weekdayStart || '16:30';
+  const weekdayStartStr =
+    opts?.weekdayStart || opts?.preferredStartTime || prefs.weekdayStart || '16:30';
   const weekendStartStr = opts?.weekendStart || prefs.weekendStart || '09:30';
   const availHours =
     opts?.availHours && opts.availHours.length === 7 ? opts.availHours : prefs.availHours;
-  const durationMins = opts?.durationMins || 25;
-  const daysAhead = opts?.daysAhead || 14;
+  const durationMins = Math.max(15, Math.min(180, opts?.durationMins || 45));
+  const daysAhead = Math.max(1, Math.min(90, opts?.daysAhead || 14));
+  const breakMins = Math.max(0, Math.min(30, opts?.breakMins ?? 10));
+  const boostCloseExams = opts?.boostCloseExams !== false;
+  const avoidBackToBack = opts?.avoidBackToBack !== false;
+  const maxSamePerDay = Math.max(1, opts?.maxSameSubjectPerDay ?? 2);
 
-  // Build weighted rotation pool prioritized by proximity of exam date & subject weight
-  const pool: Array<{ subject: StudySubject; topic?: StudyTopic; score: number }> = [];
-  for (const subj of ws.subjects) {
-    let urgency = subj.weight * 2;
-    if (subj.examDate) {
-      const exTime = new Date(subj.examDate + 'T09:00:00').getTime();
-      const daysUntil = Math.max(1, Math.ceil((exTime - today.getTime()) / (24 * 3600 * 1000)));
-      if (daysUntil <= 45) {
-        urgency += Math.max(1, Math.round(30 / daysUntil));
-      }
-    }
-    const subjTopics = ws.topics.filter((t) => t.subjectId === subj.id && !t.completed);
-    const repeatCount = Math.max(1, Math.min(6, urgency));
-    for (let r = 0; r < repeatCount; r++) {
-      const topic = subjTopics.length > 0 ? subjTopics[r % subjTopics.length] : undefined;
-      pool.push({ subject: subj, topic, score: urgency });
+  // Track cumulative assigned minutes per subject for fair weighted distribution
+  const assignedCount = new Map<string, number>();
+  for (const s of activeSubjects) assignedCount.set(s.id, 0);
+
+  // Precompute weak topic count per subject (gentle priority signal)
+  const weakRatioBySubj = new Map<string, number>();
+  for (const s of activeSubjects) {
+    const sTopics = ws.topics.filter((t) => t.subjectId === s.id);
+    if (sTopics.length === 0) {
+      weakRatioBySubj.set(s.id, 0);
+    } else {
+      const weak = sTopics.filter((t) => t.confidence === 1).length;
+      weakRatioBySubj.set(s.id, weak / sTopics.length);
     }
   }
-  pool.sort((a, b) => b.score - a.score);
 
   const generated: CalendarStudyBlock[] = [];
-  let cursor = 0;
+  const startNoon = new Date(`${startIso}T12:00:00`).getTime();
 
   for (let d = 0; d < daysAhead; d++) {
-    const dt = new Date(today.getTime() + d * 24 * 3600 * 1000);
+    const dt = new Date(startNoon + d * 86400000);
     const dateStr = dt.toISOString().slice(0, 10);
     const dowMon0 = (dt.getDay() + 6) % 7; // Mon=0 .. Sun=6
     const dayHours = availHours[dowMon0] ?? 2;
@@ -1996,9 +2024,24 @@ export function autoGenerateStudySchedule(
 
     if (capMins < durationMins) continue;
 
-    // Busy/manual intervals on that day
-    const occupied = keepBlocks
-      .filter((b) => b.date === dateStr && (b.kind === 'busy' || b.manual || b.kind === 'exam'))
+    // Eligible subjects on this date (skip subjects whose last exam has already passed)
+    const eligible = activeSubjects.filter((s) => {
+      const lastExam = latestExamBySubj.get(s.id);
+      if (!lastExam) return true;
+      return dateStr <= lastExam;
+    });
+    if (eligible.length === 0) continue;
+
+    // Account for manual/done/busy/exam blocks already on this date
+    const dayExisting = keepBlocks.filter((b) => b.date === dateStr);
+    const alreadyStudyMins = dayExisting
+      .filter((b) => b.kind !== 'busy' && b.kind !== 'exam')
+      .reduce((sum, b) => sum + (b.durationMins || 0), 0);
+
+    const remainingCapMins = capMins - alreadyStudyMins;
+    if (remainingCapMins < durationMins) continue;
+
+    const occupied = dayExisting
       .map((b) => {
         const s = timeToMinutes(b.startTime, 9 * 60);
         const e = b.endTime ? timeToMinutes(b.endTime, s + b.durationMins) : s + b.durationMins;
@@ -2007,63 +2050,92 @@ export function autoGenerateStudySchedule(
       .sort((a, b) => a.s - b.s);
 
     let cursorMin = timeToMinutes(dowMon0 >= 5 ? weekendStartStr : weekdayStartStr, 16 * 60 + 30);
+    const endOfDayMin = 22 * 60;
     let usedMins = 0;
-    let sessionIdx = 0;
     let lastSubjId = '';
+    const todayCount = new Map<string, number>();
 
-    while (usedMins + durationMins <= capMins && cursorMin + durationMins <= 21 * 60 + 30) {
-      // Shift past any busy/manual overlap
-      for (const iv of occupied) {
-        if (cursorMin < iv.e && cursorMin + durationMins > iv.s) {
-          cursorMin = iv.e + 5;
+    for (const b of dayExisting) {
+      if (b.subjectId && b.kind !== 'busy' && b.kind !== 'exam') {
+        todayCount.set(b.subjectId, (todayCount.get(b.subjectId) || 0) + 1);
+      }
+    }
+
+    while (usedMins + durationMins <= remainingCapMins && cursorMin + durationMins <= endOfDayMin) {
+      // Advance cursor past any overlapping block
+      let shifted = true;
+      while (shifted) {
+        shifted = false;
+        for (const iv of occupied) {
+          if (cursorMin < iv.e && cursorMin + durationMins > iv.s) {
+            cursorMin = iv.e + Math.min(breakMins, 10);
+            shifted = true;
+          }
         }
       }
-      if (cursorMin + durationMins > 21 * 60 + 30) break;
+      if (cursorMin + durationMins > endOfDayMin) break;
 
-      // Interleave subjects when possible
-      let pick = pool[cursor % pool.length];
-      if (ws.subjects.length > 1 && pick.subject.id === lastSubjId) {
-        const altIdx = pool.findIndex((p, idx) => idx >= cursor % pool.length && p.subject.id !== lastSubjId);
-        if (altIdx >= 0) pick = pool[altIdx];
-      }
-      cursor += 1;
-      lastSubjId = pick.subject.id;
+      // Score each eligible subject: higher weight / closer exam / fewer assigned so far wins
+      const pickBest = (candidates: StudySubject[]): StudySubject | null => {
+        if (candidates.length === 0) return null;
+        let best = candidates[0];
+        let bestScore = -Infinity;
+        for (const s of candidates) {
+          const baseWeight = opts?.subjectWeights?.[s.id] ?? s.weight ?? 2;
+          let targetWeight = Math.max(0.5, baseWeight);
+          targetWeight += (weakRatioBySubj.get(s.id) || 0) * 0.6;
 
-      // Check exam proximity for past-paper blocks in final 9 days
-      let isExamClose = false;
-      if (pick.subject.examDate) {
-        const exTime = new Date(pick.subject.examDate + 'T09:00:00').getTime();
-        const daysLeft = Math.ceil((exTime - dt.getTime()) / (24 * 3600 * 1000));
-        if (daysLeft >= 0 && daysLeft <= 9) isExamClose = true;
-      }
+          if (boostCloseExams) {
+            const nextExam = allExams.find((ex) => ex.subjectId === s.id && ex.date >= dateStr);
+            if (nextExam) {
+              const exNoon = new Date(`${nextExam.date}T12:00:00`).getTime();
+              const daysLeft = Math.max(0, Math.round((exNoon - dt.getTime()) / 86400000));
+              if (daysLeft === 0) targetWeight *= 0.25; // Exam is today; lighten extra blocks
+              else if (daysLeft <= 3) targetWeight *= 2.0;
+              else if (daysLeft <= 7) targetWeight *= 1.65;
+              else if (daysLeft <= 14) targetWeight *= 1.35;
+              else if (daysLeft <= 30) targetWeight *= 1.15;
+            }
+          }
 
-      const kind: CalendarStudyBlock['kind'] =
-        isExamClose && sessionIdx % 2 === 0
-          ? 'past-paper'
-          : sessionIdx % 3 === 1
-          ? 'flashcards'
-          : 'revision';
+          const countSoFar = (assignedCount.get(s.id) || 0) + 0.5;
+          const sameDayPenalty = (todayCount.get(s.id) || 0) * 0.45;
+          const score = targetWeight / countSoFar - sameDayPenalty;
+          if (score > bestScore) {
+            bestScore = score;
+            best = s;
+          }
+        }
+        return best;
+      };
+
+      const underCap = eligible.filter((s) => (todayCount.get(s.id) || 0) < maxSamePerDay);
+      const pool1 = underCap.length > 0 ? underCap : eligible;
+      const pool2 =
+        avoidBackToBack && pool1.length > 1
+          ? pool1.filter((s) => s.id !== lastSubjId)
+          : pool1;
+      const picked = pickBest(pool2.length > 0 ? pool2 : pool1);
+      if (!picked) break;
 
       generated.push({
         id: makeId('blk'),
         date: dateStr,
         startTime: minutesToTime(cursorMin),
         durationMins,
-        title:
-          kind === 'past-paper'
-            ? `${pick.subject.name}: Exam questions`
-            : pick.topic
-            ? `${pick.subject.name}: ${pick.topic.name}`
-            : `${pick.subject.name} ${kind === 'flashcards' ? 'Flashcards' : 'Revision'}`,
-        subjectId: pick.subject.id,
-        topicId: pick.topic?.id,
-        kind,
+        title: picked.name,
+        subjectId: picked.id,
+        kind: 'revision',
         done: false,
       });
 
-      sessionIdx += 1;
+      occupied.push({ s: cursorMin, e: cursorMin + durationMins });
+      occupied.sort((a, b) => a.s - b.s);
+      assignedCount.set(picked.id, (assignedCount.get(picked.id) || 0) + 1);
+      todayCount.set(picked.id, (todayCount.get(picked.id) || 0) + 1);
+      lastSubjId = picked.id;
       usedMins += durationMins;
-      cursorMin += durationMins + (sessionIdx % 4 === 0 ? 15 : 5);
+      cursorMin += durationMins + breakMins;
     }
   }
 
