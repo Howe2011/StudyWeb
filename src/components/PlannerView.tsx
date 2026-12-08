@@ -27,8 +27,15 @@ type TodoViewFilter = 'all' | 'star' | 'today' | 'done' | 'c:exam' | 'c:hw' | 'c
 type TodoGroupMode = 'due' | 'cat' | 'sub' | 'pri' | 'none';
 type TodoSortMode = 'due' | 'pri' | 'new' | 'az';
 
+const TEST_EXAM_TITLE_RE =
+  /\b(exam|exams|test|tests|mock|mocks|quiz|quizzes|assessment|finals|paper\s*\d+)\b/i;
+
+function isExamOrTestTask(td: Pick<TodoTaskItem, 'category' | 'title'>): boolean {
+  return td.category === 'exam' || TEST_EXAM_TITLE_RE.test(td.title || '');
+}
+
 const CAT_META: Record<TodoCategory, { label: string; color: string }> = {
-  exam: { label: 'Exam', color: 'var(--e1)' },
+  exam: { label: 'Exam', color: '#CA8A04' },
   hw: { label: 'Homework', color: 'var(--e2)' },
   oth: { label: 'Other', color: 'var(--e3)' },
 };
@@ -481,11 +488,18 @@ export function PlannerView({
                     )}
                     {nextExamTask && (
                       <>
-                        {' · '}Next exam: {nextExamTask.title} (
-                        {dayDiff(todayStr, nextExamTask.dueDate) === 0
-                          ? 'today'
-                          : `in ${dayDiff(todayStr, nextExamTask.dueDate)} days`}
-                        )
+                        {' · '}
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-bold text-[#111827] align-middle">
+                          <span className="font-mono-num rounded bg-[#111827] px-1 py-px text-[9px] font-black tracking-wide text-[#FDE047] tabular-nums">
+                            EXAM · {formatShortDate(nextExamTask.dueDate)}
+                          </span>
+                          <span>{nextExamTask.title}</span>
+                          <span className="font-mono-num text-[10px] font-semibold text-[#111827]/80 tabular-nums">
+                            {dayDiff(todayStr, nextExamTask.dueDate) === 0
+                              ? 'today'
+                              : `${dayDiff(todayStr, nextExamTask.dueDate)}d`}
+                          </span>
+                        </span>
                       </>
                     )}
                   </p>
@@ -631,7 +645,7 @@ export function PlannerView({
                 </div>
                 {(
                   [
-                    ['c:exam', 'Exam', counts.exam, CAT_META.exam.color],
+                    ['c:exam', 'Exam / Test', counts.exam, CAT_META.exam.color],
                     ['c:hw', 'Homework', counts.hw, CAT_META.hw.color],
                     ['c:oth', 'Other', counts.oth, CAT_META.oth.color],
                   ] as const
@@ -644,16 +658,24 @@ export function PlannerView({
                       setExpandedId(null);
                     }}
                     className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                      viewFilter === v
+                      v === 'c:exam' && viewFilter === v
+                        ? 'border-[#111827] bg-[#FDE047] text-[#111827] font-extrabold'
+                        : viewFilter === v
                         ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
                         : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <span
-                        className="h-2.5 w-2.5 rounded-full"
-                        style={{ backgroundColor: color }}
-                      />
+                      {v === 'c:exam' ? (
+                        <span className="rounded border border-[#111827] bg-[#FDE047] px-1.5 py-px text-[9px] font-black tracking-wide text-[#111827]">
+                          EXAM
+                        </span>
+                      ) : (
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: color }}
+                        />
+                      )}
                       <span>{label}</span>
                     </span>
                     <span className="font-mono-num text-[11px] opacity-80">{cnt}</span>
@@ -758,19 +780,37 @@ export function PlannerView({
                         <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
                           {items.map((td) => {
                             const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
-                            const cat = CAT_META[td.category || 'oth'];
+                            const isExamItem = isExamOrTestTask(td);
+                            const cat = CAT_META[isExamItem ? 'exam' : td.category || 'oth'];
+                            const isTestWord = /\b(test|tests|quiz|quizzes)\b/i.test(td.title || '') && !/\b(exam|exams|mock|finals)\b/i.test(td.title || '');
+                            const examBadgeText = isTestWord ? 'TEST' : 'EXAM';
                             const diff = td.dueDate ? dayDiff(todayStr, td.dueDate) : null;
                             const isExpanded = expandedId === td.id;
                             const isAddedToday = td.addedToday === todayStr;
 
                             return (
-                              <div key={td.id} className="p-3">
+                              <div
+                                key={td.id}
+                                className={`p-3 transition-colors ${
+                                  isExamItem && !td.done
+                                    ? 'bg-[#FDE047]/15'
+                                    : ''
+                                }`}
+                              >
                                 <div className="flex items-start gap-3">
                                   <button
                                     type="button"
                                     onClick={() => handleToggleDone(td)}
                                     aria-label="Complete task"
-                                    style={{ borderColor: td.done ? 'var(--ok)' : cat.color }}
+                                    style={{
+                                      borderColor: td.done
+                                        ? 'var(--ok)'
+                                        : isExamItem
+                                        ? '#111827'
+                                        : cat.color,
+                                      backgroundColor:
+                                        !td.done && isExamItem ? '#FDE047' : undefined,
+                                    }}
                                     className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
                                       td.done
                                         ? 'bg-[var(--ok)] text-white'
@@ -785,19 +825,39 @@ export function PlannerView({
                                     onClick={() => setExpandedId(isExpanded ? null : td.id)}
                                     className="min-w-0 flex-1 cursor-pointer text-left"
                                   >
-                                    <div
-                                      className={`text-sm font-semibold ${
-                                        td.done
-                                          ? 'line-through text-[var(--mute)]'
-                                          : 'text-[var(--ink)]'
-                                      }`}
-                                    >
-                                      {td.title}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {isExamItem && (
+                                        <span
+                                          className={`font-mono-num inline-flex shrink-0 items-center gap-1 rounded border border-[#111827] bg-[#FDE047] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#111827] tabular-nums ${
+                                            td.done ? 'opacity-60' : ''
+                                          }`}
+                                        >
+                                          <span className="rounded bg-[#111827] px-1 py-px text-[9px] text-[#FDE047]">
+                                            {examBadgeText}
+                                          </span>
+                                          {td.dueDate && (
+                                            <span>{formatShortDate(td.dueDate)}</span>
+                                          )}
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`text-sm font-semibold ${
+                                          td.done
+                                            ? 'line-through text-[var(--mute)]'
+                                            : isExamItem
+                                            ? 'font-bold text-[var(--ink)]'
+                                            : 'text-[var(--ink)]'
+                                        }`}
+                                      >
+                                        {td.title}
+                                      </span>
                                     </div>
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mute)]">
-                                      <span style={{ color: cat.color }} className="font-semibold">
-                                        {cat.label}
-                                      </span>
+                                      {!isExamItem && (
+                                        <span style={{ color: cat.color }} className="font-semibold">
+                                          {cat.label}
+                                        </span>
+                                      )}
                                       {subj && (
                                         <span className="font-semibold" style={{ color: subj.color }}>
                                           {subj.name}

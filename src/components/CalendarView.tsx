@@ -727,7 +727,7 @@ export function CalendarView({
         </div>
       )}
 
-      <div className="mx-auto max-w-6xl space-y-4 px-4 py-5 sm:px-6">
+      <div className="mx-auto max-w-7xl space-y-4 px-4 py-5 sm:px-6">
         {/* Clean Compact Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-4">
           <div>
@@ -792,13 +792,13 @@ export function CalendarView({
                       if (calMode === 'month') setCalMode('week');
                     }}
                     title={`Jump to ${ex.displayLabel} on ${formatShortExamDate(ex.date)} (${ex.startTime})`}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-bold text-[#111827] transition-opacity hover:opacity-90 whitespace-nowrap"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#111827] bg-[#FDE047] px-2.5 py-1 text-xs font-bold text-[#111827] transition-opacity hover:opacity-90 whitespace-nowrap"
                   >
-                    <span className="font-mono-num rounded bg-[#111827] px-1 py-px text-[9px] font-black tracking-wide text-[#FDE047] tabular-nums">
+                    <span className="font-mono-num rounded bg-[#111827] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#FDE047] tabular-nums">
                       EXAM · {formatShortExamDate(ex.date)}
                     </span>
-                    <span className="max-w-[140px] truncate">{ex.displayLabel}</span>
-                    <span className="font-mono-num text-[10px] font-semibold text-[#111827]/75 tabular-nums">
+                    <span className="max-w-[160px] truncate">{ex.displayLabel}</span>
+                    <span className="font-mono-num text-[11px] font-bold text-[#111827]/80 tabular-nums">
                       {dLeft === 0 ? 'today' : `${dLeft}d`}
                     </span>
                   </button>
@@ -931,11 +931,11 @@ export function CalendarView({
                         className="flex cursor-pointer items-baseline gap-1.5 text-left"
                         title={oneDay ? 'Back to week view' : `Focus on ${formatShortExamDate(iso)}`}
                       >
-                        <span className="text-[11px] font-semibold text-[var(--mute)]">
+                        <span className="text-xs font-bold text-[var(--ink)]/75">
                           {DAYS_SHORT[dowMon0(iso)]}
                         </span>
                         <span
-                          className={`font-display font-mono-num text-lg font-bold tabular-nums ${
+                          className={`font-display font-mono-num text-xl font-extrabold tabular-nums ${
                             isToday ? 'text-[var(--e3)]' : 'text-[var(--ink)]'
                           }`}
                         >
@@ -945,7 +945,7 @@ export function CalendarView({
 
                       <div className="flex items-center gap-1">
                         {totalMins > 0 && (
-                          <span className="font-mono-num text-[10px] text-[var(--mute)] tabular-nums">
+                          <span className="font-mono-num text-[11px] font-semibold text-[var(--ink)]/70 tabular-nums">
                             {totalMins >= 60
                               ? `${(totalMins / 60).toFixed(totalMins % 60 === 0 ? 0 : 1)}h`
                               : `${totalMins}m`}
@@ -969,21 +969,21 @@ export function CalendarView({
                         key={ex.id}
                         type="button"
                         onClick={() => openExamEditor(ex)}
-                        className={`flex w-full cursor-pointer flex-col gap-0.5 rounded-lg border border-[#111827] bg-[#FDE047] text-left text-[#111827] transition-opacity hover:opacity-90 ${
-                          oneDay ? 'p-3' : 'p-2'
+                        className={`flex w-full cursor-pointer flex-col gap-1 rounded-lg border border-[#111827] bg-[#FDE047] text-left text-[#111827] transition-opacity hover:opacity-90 ${
+                          oneDay ? 'p-3.5' : 'p-2.5'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-mono-num rounded bg-[#111827] px-1.5 py-px text-[9px] font-black tracking-wide text-[#FDE047] tabular-nums">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-mono-num rounded bg-[#111827] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#FDE047] tabular-nums">
                             EXAM · {formatShortExamDate(ex.date)}
                           </span>
-                          <span className="font-mono-num text-[10px] font-bold text-[#111827]/80 tabular-nums">
+                          <span className="font-mono-num text-[11px] font-bold text-[#111827]/85 tabular-nums">
                             {ex.startTime}
                           </span>
                         </div>
                         <span
                           className={`font-extrabold leading-snug text-[#111827] ${
-                            oneDay ? 'text-sm' : 'text-xs'
+                            oneDay ? 'text-base' : 'text-[13px]'
                           }`}
                         >
                           {ex.displayLabel}
@@ -1021,15 +1021,16 @@ export function CalendarView({
                               className="min-w-0 flex-1 cursor-pointer text-left"
                             >
                               <div
-                                className={`truncate font-semibold text-[var(--ink)] ${
-                                  oneDay ? 'text-sm' : 'text-[11px]'
+                                className={`line-clamp-2 font-semibold leading-snug text-[var(--ink)] ${
+                                  oneDay ? 'text-[15px]' : 'text-[12.5px]'
                                 } ${td.done ? 'line-through' : ''}`}
+                                title={td.title}
                               >
                                 {td.title}
                               </div>
-                              <div className="flex items-center gap-1 text-[10px] text-[var(--mute)]">
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink)]/70">
                                 <span
-                                  className="h-1.5 w-1.5 rounded-full"
+                                  className="h-2 w-2 shrink-0 rounded-full"
                                   style={{ backgroundColor: tCol }}
                                 />
                                 <span className="truncate">
@@ -1066,14 +1067,14 @@ export function CalendarView({
                             style={{
                               backgroundColor: isBusy
                                 ? 'var(--card)'
-                                : `color-mix(in srgb, ${col} 12%, var(--card))`,
+                                : `color-mix(in srgb, ${col} 8%, var(--card))`,
                               borderColor: isBusy
                                 ? 'var(--line)'
-                                : `color-mix(in srgb, ${col} 35%, var(--line))`,
+                                : `color-mix(in srgb, ${col} 38%, var(--line))`,
                             }}
-                            className={`group flex cursor-grab items-start gap-1.5 rounded-lg border transition-colors hover:border-[var(--ink)]/40 active:cursor-grabbing ${
-                              oneDay ? 'p-3' : 'p-2'
-                            } ${b.done ? 'opacity-50' : ''} ${
+                            className={`group flex cursor-grab items-start gap-2 rounded-lg border transition-colors hover:border-[var(--ink)]/45 active:cursor-grabbing ${
+                              oneDay ? 'p-3.5' : 'p-2.5'
+                            } ${b.done ? 'opacity-55' : ''} ${
                               dragBlockId === b.id ? 'opacity-35' : ''
                             }`}
                           >
@@ -1085,7 +1086,7 @@ export function CalendarView({
                                   handlePatchBlock(b.id, { done: !b.done });
                                 }}
                                 aria-label={b.done ? 'Mark not done' : 'Mark done'}
-                                className="mt-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-110"
+                                className="mt-0.5 flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 transition-transform hover:scale-110"
                                 style={{
                                   borderColor: b.done ? 'var(--ok)' : col,
                                   backgroundColor: b.done ? 'var(--ok)' : 'transparent',
@@ -1097,7 +1098,7 @@ export function CalendarView({
                               </button>
                             ) : (
                               <Clock
-                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mute)]"
+                                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]"
                                 aria-hidden="true"
                               />
                             )}
@@ -1107,13 +1108,14 @@ export function CalendarView({
                               className="min-w-0 flex-1 cursor-pointer text-left"
                             >
                               <div
-                                className={`truncate font-bold text-[var(--ink)] ${
-                                  oneDay ? 'text-sm' : 'text-xs'
+                                className={`line-clamp-2 font-bold leading-snug text-[var(--ink)] ${
+                                  oneDay ? 'text-[15px]' : 'text-[13px]'
                                 } ${b.done ? 'line-through' : ''}`}
+                                title={b.title}
                               >
                                 {b.title}
                               </div>
-                              <div className="font-mono-num mt-0.5 text-[10px] text-[var(--mute)] tabular-nums">
+                              <div className="font-mono-num mt-0.5 text-[11px] font-medium text-[var(--ink)]/75 tabular-nums">
                                 {oneDay ? `${b.startTime}–${endLabel}` : b.startTime} ·{' '}
                                 {b.durationMins}m
                                 {!isBusy && b.kind !== 'revision'
@@ -1184,7 +1186,7 @@ export function CalendarView({
                       setRefDate(iso);
                       setCalMode('day');
                     }}
-                    className={`group flex min-h-[104px] cursor-pointer flex-col gap-1 rounded-lg border p-1.5 transition-colors ${
+                    className={`group flex min-h-[116px] cursor-pointer flex-col gap-1.5 rounded-lg border p-2 transition-colors ${
                       isDropHere
                         ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))]'
                         : isToday
@@ -1194,7 +1196,7 @@ export function CalendarView({
                   >
                     <div className="flex items-center justify-between">
                       <span
-                        className={`font-mono-num text-xs font-bold tabular-nums ${
+                        className={`font-mono-num text-[13px] font-bold tabular-nums ${
                           isToday ? 'text-[var(--e3)]' : 'text-[var(--ink)]'
                         }`}
                       >
@@ -1210,7 +1212,7 @@ export function CalendarView({
                         aria-label={`Add to ${formatShortExamDate(iso)}`}
                         className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-0 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] group-hover:opacity-100"
                       >
-                        <Plus className="h-3 w-3" aria-hidden="true" />
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </div>
 
@@ -1222,10 +1224,10 @@ export function CalendarView({
                           e.stopPropagation();
                           openExamEditor(ex);
                         }}
-                        className="flex w-full cursor-pointer items-center gap-1 truncate rounded border border-[#111827] bg-[#FDE047] px-1 py-0.5 text-left text-[10px] font-extrabold text-[#111827]"
+                        className="flex w-full cursor-pointer items-center gap-1 truncate rounded border border-[#111827] bg-[#FDE047] px-1.5 py-0.5 text-left text-[11px] font-extrabold text-[#111827]"
                         title={`EXAM · ${formatShortExamDate(ex.date)} · ${ex.displayLabel} (${ex.startTime})`}
                       >
-                        <span className="font-mono-num shrink-0 rounded bg-[#111827] px-1 text-[8px] font-black text-[#FDE047] tabular-nums">
+                        <span className="font-mono-num shrink-0 rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047] tabular-nums">
                           EXAM · {formatShortExamDate(ex.date)}
                         </span>
                         <span className="truncate">{ex.displayLabel}</span>
@@ -1256,14 +1258,18 @@ export function CalendarView({
                             backgroundColor:
                               b.kind === 'busy'
                                 ? 'var(--card)'
-                                : `color-mix(in srgb, ${col} 18%, var(--card))`,
+                                : `color-mix(in srgb, ${col} 10%, var(--card))`,
+                            borderColor:
+                              b.kind === 'busy'
+                                ? 'var(--line)'
+                                : `color-mix(in srgb, ${col} 35%, var(--line))`,
                           }}
-                          className={`flex w-full cursor-pointer items-center gap-1 truncate rounded border border-[var(--line)]/60 px-1.5 py-0.5 text-left text-[10px] font-semibold text-[var(--ink)] ${
-                            b.done ? 'line-through opacity-50' : ''
+                          className={`flex w-full cursor-pointer items-center gap-1.5 truncate rounded border px-1.5 py-0.5 text-left text-[11px] font-semibold text-[var(--ink)] ${
+                            b.done ? 'line-through opacity-55' : ''
                           }`}
                         >
                           <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            className="h-2 w-2 shrink-0 rounded-full"
                             style={{ backgroundColor: col }}
                           />
                           <span className="truncate">{b.title}</span>
@@ -1279,8 +1285,8 @@ export function CalendarView({
                           e.stopPropagation();
                           setEditingTodoId(td.id);
                         }}
-                        className={`truncate rounded border border-[var(--line)] bg-[var(--card)] px-1.5 py-0.5 text-left text-[10px] font-medium text-[var(--ink)] ${
-                          td.done ? 'line-through opacity-50' : ''
+                        className={`truncate rounded border border-[var(--line)] bg-[var(--card)] px-1.5 py-0.5 text-left text-[11px] font-medium text-[var(--ink)] ${
+                          td.done ? 'line-through opacity-55' : ''
                         }`}
                       >
                         ✓ {td.title}
@@ -1288,7 +1294,7 @@ export function CalendarView({
                     ))}
 
                     {combinedCount > shownCount && (
-                      <span className="font-mono-num text-[10px] text-[var(--mute)] tabular-nums">
+                      <span className="font-mono-num text-[11px] font-medium text-[var(--ink)]/70 tabular-nums">
                         +{combinedCount - shownCount} more
                       </span>
                     )}
@@ -1373,11 +1379,11 @@ export function CalendarView({
                         {dayTodos.map((td) => (
                           <div
                             key={td.id}
-                            className={`flex items-center justify-between gap-3 px-3 py-2 text-xs ${
+                            className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm ${
                               td.done ? 'opacity-55' : ''
                             }`}
                           >
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
                               <button
                                 type="button"
                                 onClick={() => handleToggleTodo(td.id)}
@@ -1399,7 +1405,7 @@ export function CalendarView({
                                 {td.title}
                               </button>
                             </div>
-                            <span className="shrink-0 text-[var(--mute)]">
+                            <span className="shrink-0 text-xs font-medium text-[var(--ink)]/70">
                               Task
                               {td.subjectId && subjById.get(td.subjectId)
                                 ? ` · ${subjById.get(td.subjectId)?.name}`
@@ -1414,8 +1420,8 @@ export function CalendarView({
                           return (
                             <div
                               key={b.id}
-                              className={`flex items-center justify-between gap-3 px-3 py-2 text-xs ${
-                                b.done ? 'opacity-50' : ''
+                              className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm ${
+                                b.done ? 'opacity-55' : ''
                               }`}
                             >
                               <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -1423,7 +1429,7 @@ export function CalendarView({
                                   <button
                                     type="button"
                                     onClick={() => handlePatchBlock(b.id, { done: !b.done })}
-                                    className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border"
+                                    className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-2"
                                     style={{
                                       borderColor: b.done ? 'var(--ok)' : col,
                                       backgroundColor: b.done ? 'var(--ok)' : 'transparent',
@@ -1439,9 +1445,9 @@ export function CalendarView({
                                 <button
                                   type="button"
                                   onClick={() => setEditingBlockId(b.id)}
-                                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
                                 >
-                                  <span className="font-mono-num shrink-0 text-[var(--mute)] tabular-nums">
+                                  <span className="font-mono-num shrink-0 text-xs font-semibold text-[var(--ink)]/75 tabular-nums">
                                     {b.startTime}
                                   </span>
                                   <span
@@ -1453,7 +1459,7 @@ export function CalendarView({
                                   </span>
                                 </button>
                               </div>
-                              <span className="font-mono-num shrink-0 text-[var(--mute)] tabular-nums">
+                              <span className="font-mono-num shrink-0 text-xs font-medium text-[var(--ink)]/70 tabular-nums">
                                 {b.durationMins}m · {KIND_LABELS[b.kind]}
                               </span>
                             </div>
@@ -1467,7 +1473,7 @@ export function CalendarView({
             </div>
           )}
 
-          <p className="text-[11px] text-[var(--mute)]">
+          <p className="text-xs text-[var(--mute)]">
             Drag any session onto another day to move it · click <strong>+</strong> on any day to add · click an item to edit or start a timer.
           </p>
         </section>

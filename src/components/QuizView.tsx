@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -11,10 +11,14 @@ import {
   FolderOpen,
   FolderPlus,
   Gamepad2,
+  GripVertical,
   HelpCircle,
+  Layers,
   ListChecks,
   Merge,
   MoveRight,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -35,6 +39,7 @@ import {
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
+  buildMcqChoices,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
@@ -43,6 +48,7 @@ import { makeId } from '../lib/workspaceStore';
 import {
   McqFolderGroup,
   QuizDeckSummary,
+  StudyFlashcard,
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
@@ -73,6 +79,11 @@ export function QuizView({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [infoActionTab, setInfoActionTab] = useState<WorkspaceTab | null>(null);
+  const [showImportFcModal, setShowImportFcModal] = useState(false);
+  const [fcImportSearch, setFcImportSearch] = useState('');
+  const [importingFcKey, setImportingFcKey] = useState<string | null>(null);
+  const [convertingDeckId, setConvertingDeckId] = useState<string | null>(null);
 
   // Subject filtering & search (dedicated page per subject — no 'ALL' dump)
   const [activeSubjectFilter, setActiveSubjectFilter] = useState<string>(
@@ -512,6 +523,117 @@ export function QuizView({
     }
   };
 
+  const [quizSidebarCollapsed, setQuizSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('studydeck_quiz_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleQuizSidebar = () => {
+    setQuizSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('studydeck_quiz_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const [quizDragItem, setQuizDragItem] = useState<
+    | { type: 'deck'; deckId: string; subject: string }
+    | { type: 'folder'; folderId: string; subject: string }
+    | null
+  >(null);
+  const [quizDropTarget, setQuizDropTarget] = useState<string | null>(null);
+
+  const handleAssignDeckToFolderFast = (
+    deckId: string,
+    sourceSubject: string,
+    targetSubject: string,
+    targetFolderId: string
+  ) => {
+    const cleanSource = (sourceSubject || 'General').trim() || 'General';
+    const cleanTarget = (targetSubject || 'General').trim() || 'General';
+    if (cleanSource !== cleanTarget) {
+      void handleMoveDeck(deckId, cleanTarget, targetFolderId);
+      return;
+    }
+    const targetFolder = targetFolderId
+      ? (workspace.mcqFolders || []).find((f) => f.id === targetFolderId)
+      : undefined;
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      mcqFolders: (prev.mcqFolders || []).map((f) => {
+        const folderSubj = (f.subject || 'General').trim() || 'General';
+        if (folderSubj !== cleanTarget) return f;
+        const without = (f.deckIds || []).filter((id) => id !== deckId);
+        if (targetFolderId && f.id === targetFolderId) {
+          return { ...f, deckIds: [...without, deckId] };
+        }
+        return { ...f, deckIds: without };
+      }),
+    }));
+    setInfoMsg(
+      targetFolder
+        ? `Moved set into folder "${targetFolder.name}".`
+        : 'Removed set from folder.'
+    );
+  };
+
+  const handleMoveFolderToSubject = async (folderId: string, targetSubject: string) => {
+    const cleanTarget = targetSubject.trim() || 'General';
+    const folder = (workspace.mcqFolders || []).find((f) => f.id === folderId);
+    if (!folder) return;
+    const currentSubj = (folder.subject || 'General').trim() || 'General';
+    if (currentSubj === cleanTarget) return;
+    const memberIds = folder.deckIds || [];
+    try {
+      let latestMode = backendMode;
+      for (const id of memberIds) {
+        latestMode = await updateMcqDeckMetaApi(latestMode, id, { subject: cleanTarget });
+      }
+      if (latestMode !== backendMode) setBackendMode(latestMode);
+      ensureSubjectRegistered(cleanTarget);
+      const memberSet = new Set(memberIds);
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          if (f.id === folderId) {
+            return { ...f, subject: cleanTarget };
+          }
+          return { ...f, deckIds: (f.deckIds || []).filter((id) => !memberSet.has(id)) };
+        }),
+      }));
+      setDecks((prev) =>
+        prev.map((d) => (memberSet.has(d.id) ? { ...d, subject: cleanTarget } : d))
+      );
+      setSelectedDeckIds((prev) => prev.filter((id) => !memberSet.has(id)));
+      await refreshDecks(latestMode);
+      setInfoMsg(`Moved folder "${folder.name}" to ${cleanTarget}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not move folder.');
+    }
+  };
+
+  const handleReorderMcqFolder = (sourceFolderId: string, targetFolderId: string) => {
+    if (!sourceFolderId || !targetFolderId || sourceFolderId === targetFolderId) return;
+    onUpdateWorkspace((prev) => {
+      const list = [...(prev.mcqFolders || [])];
+      const fromIdx = list.findIndex((f) => f.id === sourceFolderId);
+      const toIdx = list.findIndex((f) => f.id === targetFolderId);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return {
+        ...prev,
+        mcqFolders: list,
+      };
+    });
+  };
+
   // Action: Bulk Move
   const handleBulkMove = async () => {
     if (!selectedDeckIds.length) return;
@@ -887,6 +1009,218 @@ export function QuizView({
     }
   };
 
+  // Flashcard deck groups available to import into MCQ sets
+  const flashcardDeckGroups = useMemo(() => {
+    const subjById = new Map(workspace.subjects.map((s) => [s.id, s]));
+    const map = new Map<
+      string,
+      {
+        key: string;
+        subjectId: string;
+        subjectName: string;
+        subjectColor: string;
+        sectionName: string;
+        cards: StudyFlashcard[];
+      }
+    >();
+    for (const c of workspace.flashcards) {
+      const subj = subjById.get(c.subjectId);
+      const subjectName = subj?.name?.trim() || 'General';
+      const subjectColor = subj?.color || '#3b82f6';
+      const sectionName = (c.sectionName || 'General').trim() || 'General';
+      const key = `${c.subjectId}::${sectionName}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.cards.push(c);
+      } else {
+        map.set(key, {
+          key,
+          subjectId: c.subjectId,
+          subjectName,
+          subjectColor,
+          sectionName,
+          cards: [c],
+        });
+      }
+    }
+    const q = fcImportSearch.trim().toLowerCase();
+    return Array.from(map.values())
+      .filter(
+        (g) =>
+          !q ||
+          g.sectionName.toLowerCase().includes(q) ||
+          g.subjectName.toLowerCase().includes(q)
+      )
+      .sort((a, b) => {
+        const aMatch = a.subjectName.toLowerCase() === effectiveSubjectFilter.toLowerCase() ? 0 : 1;
+        const bMatch = b.subjectName.toLowerCase() === effectiveSubjectFilter.toLowerCase() ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+        return a.subjectName.localeCompare(b.subjectName) || a.sectionName.localeCompare(b.sectionName);
+      });
+  }, [workspace.flashcards, workspace.subjects, fcImportSearch, effectiveSubjectFilter]);
+
+  // Convert an MCQ Set -> Flashcards deck (1-click sync)
+  const handleConvertMcqDeckToFlashcards = async (deck: QuizDeckSummary) => {
+    setConvertingDeckId(deck.id);
+    setErrorMsg(null);
+    setInfoActionTab(null);
+    try {
+      const cards = await loadMcqDeckCardsApi(backendMode, deck.id);
+      if (!cards.length) {
+        setErrorMsg(`"${deck.title}" has no questions to convert.`);
+        return;
+      }
+
+      const deckSubjName = (deck.subject || 'General').trim() || 'General';
+      const deckSection = deck.title.trim() || 'Imported Quiz';
+      let addedCount = 0;
+
+      onUpdateWorkspace((prev) => {
+        const nowIso = new Date().toISOString();
+        const nowTs = Date.now();
+        let targetSubj = prev.subjects.find(
+          (s) => s.name.trim().toLowerCase() === deckSubjName.toLowerCase()
+        );
+        const nextSubjects = [...prev.subjects];
+        if (!targetSubj) {
+          const palette = ['#2563eb', '#16a34a', '#9333ea', '#d97706', '#e11d48', '#0891b2'];
+          targetSubj = {
+            id: makeId('sub'),
+            name: deckSubjName,
+            examBoard: '',
+            color: palette[nextSubjects.length % palette.length],
+            examDate: '',
+            weight: 2,
+            createdAt: nowIso,
+          };
+          nextSubjects.push(targetSubj);
+        }
+
+        const existingKeys = new Set(
+          prev.flashcards
+            .filter(
+              (fc) =>
+                fc.subjectId === targetSubj!.id &&
+                (fc.sectionName || 'General').trim().toLowerCase() === deckSection.toLowerCase()
+            )
+            .map((fc) => `${fc.q.trim().toLowerCase()}|||${fc.a.trim().toLowerCase()}`)
+        );
+
+        const created: StudyFlashcard[] = [];
+        for (const c of cards) {
+          const q = String(c.question || '').trim();
+          const a = String(c.answer || '').trim();
+          if (!q || !a) continue;
+          const dupKey = `${q.toLowerCase()}|||${a.toLowerCase()}`;
+          if (existingKeys.has(dupKey)) continue;
+          existingKeys.add(dupKey);
+          created.push({
+            id: makeId('fc'),
+            subjectId: targetSubj.id,
+            sectionName: deckSection,
+            q,
+            a,
+            box: 1,
+            dueAt: nowTs,
+            flagged: false,
+            createdAt: nowIso,
+          });
+        }
+        addedCount = created.length;
+
+        if (!created.length) return prev;
+        return {
+          ...prev,
+          subjects: nextSubjects,
+          flashcards: [...created, ...prev.flashcards],
+        };
+      });
+
+      setInfoActionTab('flashcards');
+      setInfoMsg(
+        addedCount > 0
+          ? `Sent ${addedCount} card${addedCount === 1 ? '' : 's'} from "${deck.title}" to Flashcards (${deckSubjName}).`
+          : `All questions from "${deck.title}" are already in Flashcards (${deckSubjName}).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to send set to Flashcards.');
+    } finally {
+      setConvertingDeckId(null);
+    }
+  };
+
+  // Import a Flashcards deck -> MCQ Set with auto-generated 4-option distractors
+  const handleImportFlashcardDeckToMcq = async (group: {
+    key: string;
+    subjectName: string;
+    sectionName: string;
+    cards: StudyFlashcard[];
+  }) => {
+    const valid = group.cards.filter((c) => c.q.trim() && c.a.trim());
+    if (!valid.length) return;
+    setImportingFcKey(group.key);
+    setErrorMsg(null);
+    setInfoActionTab(null);
+    try {
+      // Include all cards in the same subject as a distractor pool for richer options
+      const sameSubjCards = workspace.flashcards
+        .filter((c) => c.subjectId === valid[0].subjectId && c.q.trim() && c.a.trim())
+        .map((c) => ({
+          question: c.q.trim(),
+          answer: c.a.trim(),
+          section: (c.sectionName || 'General').trim() || 'General',
+        }));
+
+      const pool = sameSubjCards.length >= valid.length ? sameSubjCards : valid.map((c) => ({
+        question: c.q.trim(),
+        answer: c.a.trim(),
+        section: group.sectionName,
+      }));
+
+      const mcqCards = valid.map((c, idx) => {
+        const q = c.q.trim();
+        const a = c.a.trim();
+        const poolIdx = pool.findIndex((p) => p.question === q && p.answer === a);
+        const options =
+          poolIdx >= 0
+            ? buildMcqChoices(pool, poolIdx, `${group.key}:${idx}`)
+            : buildMcqChoices(
+                valid.map((v) => ({ question: v.q.trim(), answer: v.a.trim(), section: group.sectionName })),
+                idx,
+                `${group.key}:${idx}`
+              );
+        return {
+          question: q,
+          answer: a,
+          section: group.sectionName,
+          options: options.length >= 2 ? options : undefined,
+        };
+      });
+
+      const targetSub = group.subjectName.trim() || effectiveSubjectFilter || 'General';
+      ensureSubjectRegistered(targetSub);
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(
+        backendMode,
+        group.sectionName,
+        {
+          subject: targetSub,
+          cards: mcqCards,
+        }
+      );
+      if (savedMode !== backendMode) setBackendMode(savedMode);
+      await refreshDecks(savedMode);
+      setActiveSubjectFilter(targetSub);
+      setShowImportFcModal(false);
+      setInfoMsg(
+        `Created MCQ set "${newDeck.title}" (${newDeck.cardCount} questions) from Flashcards.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to import Flashcards deck.');
+    } finally {
+      setImportingFcKey(null);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg)] p-4 sm:p-6 lg:p-8">
       {/* Header & Main Actions */}
@@ -907,6 +1241,18 @@ export function QuizView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setFcImportSearch('');
+              setShowImportFcModal(true);
+            }}
+            title="Convert any Flashcard deck into an MCQ Quiz set"
+            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+          >
+            <Layers className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+            <span>From Flashcards</span>
+          </button>
           <button
             type="button"
             onClick={() => onNavigate('quiz')}
@@ -973,12 +1319,32 @@ export function QuizView({
         </div>
       )}
       {infoMsg && (
-        <div className="mb-4 flex items-center justify-between rounded-xl border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-4 py-2.5 text-xs text-[var(--ok)]">
-          <div className="flex items-center gap-2">
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-4 py-2.5 text-xs text-[var(--ok)]">
+          <div className="flex flex-wrap items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{infoMsg}</span>
+            {infoActionTab === 'flashcards' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInfoMsg(null);
+                  setInfoActionTab(null);
+                  onNavigate('flashcards');
+                }}
+                className="cursor-pointer font-semibold underline underline-offset-2 hover:opacity-80"
+              >
+                Open Flashcards →
+              </button>
+            )}
           </div>
-          <button type="button" onClick={() => setInfoMsg(null)} className="p-0.5 hover:opacity-75">
+          <button
+            type="button"
+            onClick={() => {
+              setInfoMsg(null);
+              setInfoActionTab(null);
+            }}
+            className="p-0.5 hover:opacity-75"
+          >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -1291,142 +1657,255 @@ D) Vacuole`}
           Loading Multiple Choice sets…
         </div>
       ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[248px_1fr]">
-          {/* Left Subject Directory Rail */}
-          <aside className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 lg:sticky lg:top-4">
-            <div className="mb-2 flex items-center justify-between px-1.5">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                Subjects
-              </span>
+        <div
+          className={`grid items-start gap-6 transition-all ${
+            quizSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+          }`}
+        >
+          {/* Left Subject Directory Rail (Collapsible + Drop Target) */}
+          {quizSidebarCollapsed ? (
+            <aside className="flex flex-row items-center gap-1.5 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--card)] p-1.5 lg:sticky lg:top-4 lg:flex-col lg:overflow-visible">
               <button
                 type="button"
-                onClick={() => {
-                  setNewSubjectName('');
-                  setShowNewSubjectModal(true);
-                }}
-                title="Create new subject"
-                className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+                onClick={toggleQuizSidebar}
+                title="Expand subjects sidebar"
+                aria-label="Expand subjects sidebar"
+                className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--ink)]"
               >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
               </button>
-            </div>
-
-            <nav className="space-y-0.5" aria-label="MCQ Subject directory">
+              <div className="hidden h-px w-6 bg-[var(--line)] lg:block" />
               {allSubjects.map((subjName) => {
-                const count = decks.filter(
-                  (d) => ((d.subject || 'General').trim() || 'General') === subjName
-                ).length;
-                const folderCount = (workspace.mcqFolders || []).filter(
-                  (f) => ((f.subject || 'General').trim() || 'General') === subjName
-                ).length;
                 const isActive = effectiveSubjectFilter === subjName;
-                const isRenaming = renamingSubject === subjName;
-                const isEmpty = count === 0 && folderCount === 0;
-
-                if (isRenaming) {
-                  return (
-                    <div key={subjName} className="flex items-center gap-1 px-1 py-1">
-                      <input
-                        type="text"
-                        autoFocus
-                        value={renameSubjectDraft}
-                        onChange={(e) => setRenameSubjectDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void handleRenameSubject(subjName, renameSubjectDraft);
-                          } else if (e.key === 'Escape') {
-                            setRenamingSubject(null);
-                          }
-                        }}
-                        className="sd-input min-w-0 flex-1 py-1 text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleRenameSubject(subjName, renameSubjectDraft)}
-                        className="sd-btn-pri p-1"
-                        title="Save"
-                      >
-                        <Check className="h-3 w-3" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRenamingSubject(null)}
-                        className="sd-btn p-1"
-                        title="Cancel"
-                      >
-                        <X className="h-3 w-3" aria-hidden="true" />
-                      </button>
-                    </div>
-                  );
-                }
-
+                const dropKey = `subj:${subjName}`;
+                const canDropHere = Boolean(quizDragItem && quizDragItem.subject !== subjName);
+                const isDropOver = canDropHere && quizDropTarget === dropKey;
                 return (
-                  <div
+                  <button
                     key={subjName}
-                    className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      isActive
-                        ? 'bg-[var(--ink)] text-[var(--bg)] font-semibold'
+                    type="button"
+                    title={subjName}
+                    aria-label={subjName}
+                    onClick={() => setActiveSubjectFilter(subjName)}
+                    onDragOver={(e: DragEvent<HTMLButtonElement>) => {
+                      if (!canDropHere) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (quizDropTarget !== dropKey) setQuizDropTarget(dropKey);
+                    }}
+                    onDragLeave={() => {
+                      if (quizDropTarget === dropKey) setQuizDropTarget(null);
+                    }}
+                    onDrop={(e: DragEvent<HTMLButtonElement>) => {
+                      e.preventDefault();
+                      setQuizDropTarget(null);
+                      if (!quizDragItem || quizDragItem.subject === subjName) return;
+                      if (quizDragItem.type === 'deck') {
+                        void handleMoveDeck(quizDragItem.deckId, subjName, '');
+                      } else {
+                        void handleMoveFolderToSubject(quizDragItem.folderId, subjName);
+                      }
+                      setQuizDragItem(null);
+                    }}
+                    className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[11px] font-bold transition-all ${
+                      isDropOver
+                        ? 'scale-110 bg-[color-mix(in_srgb,var(--e3)_15%,var(--card))] text-[var(--e3)] ring-2 ring-[var(--e3)]'
+                        : isActive
+                        ? 'bg-[var(--ink)] text-[var(--bg)]'
                         : 'text-[var(--ink)] hover:bg-[var(--bg)]'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => setActiveSubjectFilter(subjName)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-0.5 text-left"
-                    >
-                      <span className="truncate">{subjName}</span>
-                      <span
-                        className={`font-mono-num shrink-0 text-[11px] ${
-                          isActive ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
-                        }`}
-                      >
-                        {count}
-                      </span>
-                    </button>
+                    {subjName.slice(0, 2).toUpperCase()}
+                  </button>
+                );
+              })}
+            </aside>
+          ) : (
+            <aside className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 lg:sticky lg:top-4">
+              <div className="mb-2 flex items-center justify-between px-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
+                  Subjects
+                </span>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewSubjectName('');
+                      setShowNewSubjectModal(true);
+                    }}
+                    title="Create new subject"
+                    className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleQuizSidebar}
+                    title="Collapse subjects sidebar"
+                    aria-label="Collapse subjects sidebar"
+                    className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+                  >
+                    <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
 
-                    {subjName !== 'General' && (
-                      <div
-                        className={`flex shrink-0 items-center gap-0.5 ${
-                          isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
-                        }`}
-                      >
+              <nav className="space-y-0.5" aria-label="MCQ Subject directory">
+                {allSubjects.map((subjName) => {
+                  const count = decks.filter(
+                    (d) => ((d.subject || 'General').trim() || 'General') === subjName
+                  ).length;
+                  const folderCount = (workspace.mcqFolders || []).filter(
+                    (f) => ((f.subject || 'General').trim() || 'General') === subjName
+                  ).length;
+                  const isActive = effectiveSubjectFilter === subjName;
+                  const isRenaming = renamingSubject === subjName;
+                  const isEmpty = count === 0 && folderCount === 0;
+                  const dropKey = `subj:${subjName}`;
+                  const canDropHere = Boolean(quizDragItem && quizDragItem.subject !== subjName);
+                  const isDropOver = canDropHere && quizDropTarget === dropKey;
+
+                  if (isRenaming) {
+                    return (
+                      <div key={subjName} className="flex items-center gap-1 px-1 py-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renameSubjectDraft}
+                          onChange={(e) => setRenameSubjectDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleRenameSubject(subjName, renameSubjectDraft);
+                            } else if (e.key === 'Escape') {
+                              setRenamingSubject(null);
+                            }
+                          }}
+                          className="sd-input min-w-0 flex-1 py-1 text-xs"
+                        />
                         <button
                           type="button"
-                          onClick={() => {
-                            setRenamingSubject(subjName);
-                            setRenameSubjectDraft(subjName);
-                          }}
-                          title="Rename Subject"
-                          className={`rounded p-1 ${
-                            isActive
-                              ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
-                              : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                          onClick={() => void handleRenameSubject(subjName, renameSubjectDraft)}
+                          className="sd-btn-pri p-1"
+                          title="Save"
+                        >
+                          <Check className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRenamingSubject(null)}
+                          className="sd-btn p-1"
+                          title="Cancel"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={subjName}
+                      onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                        if (!canDropHere) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (quizDropTarget !== dropKey) setQuizDropTarget(dropKey);
+                      }}
+                      onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          if (quizDropTarget === dropKey) setQuizDropTarget(null);
+                        }
+                      }}
+                      onDrop={(e: DragEvent<HTMLDivElement>) => {
+                        e.preventDefault();
+                        setQuizDropTarget(null);
+                        if (!quizDragItem || quizDragItem.subject === subjName) return;
+                        if (quizDragItem.type === 'deck') {
+                          void handleMoveDeck(quizDragItem.deckId, subjName, '');
+                        } else {
+                          void handleMoveFolderToSubject(quizDragItem.folderId, subjName);
+                        }
+                        setQuizDragItem(null);
+                      }}
+                      className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-all ${
+                        isDropOver
+                          ? 'bg-[color-mix(in_srgb,var(--e3)_15%,var(--card))] text-[var(--ink)] font-semibold ring-2 ring-[var(--e3)]'
+                          : isActive
+                          ? 'bg-[var(--ink)] text-[var(--bg)] font-semibold'
+                          : canDropHere
+                          ? 'text-[var(--ink)] hover:bg-[var(--bg)] ring-1 ring-dashed ring-[var(--line)]'
+                          : 'text-[var(--ink)] hover:bg-[var(--bg)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setActiveSubjectFilter(subjName)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-0.5 text-left"
+                      >
+                        <span className="truncate">{subjName}</span>
+                        <span
+                          className={`font-mono-num shrink-0 text-[11px] tabular-nums ${
+                            isDropOver
+                              ? 'font-bold text-[var(--e3)]'
+                              : isActive
+                              ? 'text-[var(--bg)]/80'
+                              : 'text-[var(--mute)]'
                           }`}
                         >
-                          <Pencil className="h-3 w-3" aria-hidden="true" />
-                        </button>
-                        {isEmpty && (
+                          {isDropOver ? 'Drop' : count}
+                        </span>
+                      </button>
+
+                      {subjName !== 'General' && (
+                        <div
+                          className={`flex shrink-0 items-center gap-0.5 ${
+                            isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                          }`}
+                        >
                           <button
                             type="button"
-                            onClick={() => handleDeleteEmptySubject(subjName)}
-                            title="Delete Empty Subject"
+                            onClick={() => {
+                              setRenamingSubject(subjName);
+                              setRenameSubjectDraft(subjName);
+                            }}
+                            title="Rename Subject"
                             className={`rounded p-1 ${
                               isActive
                                 ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
-                                : 'text-[var(--bad)] hover:opacity-80'
+                                : 'text-[var(--mute)] hover:text-[var(--ink)]'
                             }`}
                           >
-                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
                           </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </nav>
-          </aside>
+                          {isEmpty && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEmptySubject(subjName)}
+                              title="Delete Empty Subject"
+                              className={`rounded p-1 ${
+                                isActive
+                                  ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
+                                  : 'text-[var(--bad)] hover:opacity-80'
+                              }`}
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </nav>
+
+              {quizDragItem && (
+                <p className="mt-2.5 border-t border-[var(--line)] pt-2 text-[11px] font-medium text-[var(--e3)]">
+                  Drop onto a subject to move this {quizDragItem.type === 'deck' ? 'set' : 'folder'}.
+                </p>
+              )}
+            </aside>
+          )}
 
           {/* Dedicated Page for Selected Subject */}
           <div className="min-w-0 space-y-5">
@@ -1653,11 +2132,14 @@ D) Vacuole`}
                   </button>
                   <button
                     type="button"
-                    onClick={() => onNavigate('quiz')}
+                    onClick={() => {
+                      setFcImportSearch('');
+                      setShowImportFcModal(true);
+                    }}
                     className="sd-btn px-4 py-2 text-xs whitespace-nowrap shrink-0"
                   >
-                    <Gamepad2 className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                    <span>Auto-MCQ from Flashcards</span>
+                    <Layers className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                    <span>Import from Flashcards</span>
                   </button>
                 </div>
               </div>
@@ -1667,41 +2149,125 @@ D) Vacuole`}
                   return (
                     <section key={group.subject} className="space-y-4">
                       <div className="space-y-5">
-                          {/* Flat Hairline Folder Sections (single card elevation overall) */}
+                          {/* Draggable & Droppable Folder Sections */}
                           {group.folderGroups.map(({ folder, decks: folderDecks, totalCards }) => {
                             const isFolderCollapsed = collapsedFolders.has(folder.id);
                             const folderDeckIds = folderDecks.map((d) => d.id);
                             const allFolderSelected =
                               folderDeckIds.length > 0 &&
                               folderDeckIds.every((id) => selectedDeckIds.includes(id));
+                            const folderDropKey = `folder:${folder.id}`;
+                            const isDeckHovering =
+                              quizDropTarget === folderDropKey && quizDragItem?.type === 'deck';
+                            const isFolderHovering =
+                              quizDropTarget === folderDropKey &&
+                              quizDragItem?.type === 'folder' &&
+                              quizDragItem.folderId !== folder.id;
+                            const isFolderDragged =
+                              quizDragItem?.type === 'folder' &&
+                              quizDragItem.folderId === folder.id;
 
                             return (
-                              <div key={folder.id} className="space-y-3">
-                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)]/70 pb-1.5">
-                                  <div className="flex items-center gap-2">
+                              <div
+                                key={folder.id}
+                                onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                  if (!quizDragItem) return;
+                                  if (
+                                    quizDragItem.type === 'folder' &&
+                                    quizDragItem.folderId === folder.id
+                                  ) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  if (quizDropTarget !== folderDropKey) {
+                                    setQuizDropTarget(folderDropKey);
+                                  }
+                                }}
+                                onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                    if (quizDropTarget === folderDropKey) setQuizDropTarget(null);
+                                  }
+                                }}
+                                onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setQuizDropTarget(null);
+                                  if (!quizDragItem) return;
+                                  if (quizDragItem.type === 'deck') {
+                                    handleAssignDeckToFolderFast(
+                                      quizDragItem.deckId,
+                                      quizDragItem.subject,
+                                      folder.subject || group.subject,
+                                      folder.id
+                                    );
+                                    if (isFolderCollapsed) toggleFolderCollapse(folder.id);
+                                  } else if (
+                                    quizDragItem.type === 'folder' &&
+                                    quizDragItem.folderId !== folder.id
+                                  ) {
+                                    handleReorderMcqFolder(quizDragItem.folderId, folder.id);
+                                  }
+                                  setQuizDragItem(null);
+                                }}
+                                className={`overflow-hidden rounded-xl border transition-all ${
+                                  isFolderDragged ? 'opacity-40' : ''
+                                } ${
+                                  isDeckHovering || isFolderHovering
+                                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))] ring-2 ring-[var(--e3)]'
+                                    : 'border-[var(--line)] bg-[var(--bg)]/50'
+                                }`}
+                              >
+                                <div
+                                  draggable
+                                  onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                    setQuizDragItem({
+                                      type: 'folder',
+                                      folderId: folder.id,
+                                      subject: (folder.subject || group.subject || 'General').trim() || 'General',
+                                    });
+                                    e.dataTransfer.effectAllowed = 'move';
+                                    e.dataTransfer.setData('text/plain', folder.name);
+                                  }}
+                                  onDragEnd={() => {
+                                    setQuizDragItem(null);
+                                    setQuizDropTarget(null);
+                                  }}
+                                  className="flex cursor-grab flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 active:cursor-grabbing"
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <GripVertical
+                                      className="h-4 w-4 shrink-0 text-[var(--mute)]/60 hover:text-[var(--ink)]"
+                                      aria-hidden="true"
+                                    />
                                     <button
                                       type="button"
                                       onClick={() => toggleFolderCollapse(folder.id)}
-                                      className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
+                                      className="flex min-w-0 cursor-pointer items-center gap-2 text-left"
                                     >
                                       {isFolderCollapsed ? (
-                                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
                                       ) : (
-                                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                      )}
+                                      {isFolderCollapsed ? (
+                                        <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                      ) : (
+                                        <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                      )}
+                                      <span className="truncate text-sm font-bold text-[var(--ink)]">
+                                        {folder.name}
+                                      </span>
+                                      <span className="font-mono-num shrink-0 text-xs text-[var(--mute)] tabular-nums">
+                                        {folderDecks.length} set{folderDecks.length === 1 ? '' : 's'} ·{' '}
+                                        {totalCards} Qs
+                                      </span>
+                                      {isDeckHovering && (
+                                        <span className="text-xs font-bold text-[var(--e3)]">
+                                          · Drop set here
+                                        </span>
                                       )}
                                     </button>
-                                    {isFolderCollapsed ? (
-                                      <Folder className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                                    ) : (
-                                      <FolderOpen className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                                    )}
-                                    <span className="text-xs font-bold text-[var(--ink)]">
-                                      {folder.name}
-                                    </span>
-                                    <span className="font-mono-num text-[11px] text-[var(--mute)]">
-                                      {folderDecks.length} set{folderDecks.length === 1 ? '' : 's'} ·{' '}
-                                      {totalCards} Qs
-                                    </span>
                                   </div>
 
                                   <div className="flex items-center gap-1.5">
@@ -1746,9 +2312,9 @@ D) Vacuole`}
                                         setShowFolderModal(true);
                                       }}
                                       title="Edit Folder Members & Name"
-                                      className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+                                      className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
                                     >
-                                      <Edit3 className="h-3 w-3" aria-hidden="true" />
+                                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
                                     </button>
                                     {confirmDeleteFolderId === folder.id ? (
                                       <div className="flex items-center gap-1">
@@ -1772,109 +2338,222 @@ D) Vacuole`}
                                         type="button"
                                         onClick={() => setConfirmDeleteFolderId(folder.id)}
                                         title="Delete Folder"
-                                        className="p-1 text-[var(--bad)] hover:opacity-75"
+                                        className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--bad)]"
                                       >
-                                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
                                     )}
                                   </div>
                                 </div>
 
-                                {!isFolderCollapsed &&
-                                  (folderDecks.length === 0 ? (
-                                    <div className="rounded-xl border border-dashed border-[var(--line)] py-3 text-center text-[11px] text-[var(--mute)]">
-                                      Folder is empty. Check sets and click Assign to add them.
-                                    </div>
-                                  ) : (
-                                    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                                      {folderDecks.map((deck) => (
-                                        <McqDeckCard
-                                          key={deck.id}
-                                          deck={deck}
-                                          isSelected={selectedDeckIds.includes(deck.id)}
-                                          onToggleSelect={() =>
-                                            setSelectedDeckIds((prev) =>
-                                              prev.includes(deck.id)
-                                                ? prev.filter((id) => id !== deck.id)
-                                                : [...prev, deck.id]
-                                            )
-                                          }
-                                          onPlayClassic={() =>
-                                            handleLaunchDecks([deck.id], 'classic', group.subject)
-                                          }
-                                          onPlayBrawl={() =>
-                                            handleLaunchDecks([deck.id], 'monster-brawl', group.subject)
-                                          }
-                                          onEdit={() => void handleOpenEditDeck(deck)}
-                                          onRemoveFromFolder={() =>
-                                            handleRemoveDeckFromFolder(folder.id, deck.id)
-                                          }
-                                          isConfirmDeleting={confirmDeleteDeckId === deck.id}
-                                          onSetConfirmDeleting={(conf) =>
-                                            setConfirmDeleteDeckId(conf ? deck.id : null)
-                                          }
-                                          onDelete={() => void handleDeleteDeck(deck.id)}
-                                          onOpenMove={() => {
-                                            const existingFolder = (workspace.mcqFolders || []).find((f) =>
-                                              (f.deckIds || []).includes(deck.id)
-                                            );
-                                            setMovingDeckId(deck.id);
-                                            setQuickMoveSubject(deck.subject || 'General');
-                                            setQuickMoveFolderId(existingFolder?.id || '');
-                                          }}
-                                        />
-                                      ))}
-                                    </div>
-                                  ))}
+                                {!isFolderCollapsed && (
+                                  <div className="border-t border-[var(--line)] bg-[var(--card)]/60 p-3">
+                                    {folderDecks.length === 0 ? (
+                                      <div className="rounded-lg border border-dashed border-[var(--line)] py-5 text-center text-xs text-[var(--mute)]">
+                                        Drag &amp; drop sets here to add them to this folder
+                                      </div>
+                                    ) : (
+                                      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                                        {folderDecks.map((deck) => (
+                                          <McqDeckCard
+                                            key={deck.id}
+                                            deck={deck}
+                                            isSelected={selectedDeckIds.includes(deck.id)}
+                                            isDragging={
+                                              quizDragItem?.type === 'deck' &&
+                                              quizDragItem.deckId === deck.id
+                                            }
+                                            onDragStart={(e) => {
+                                              e.stopPropagation();
+                                              setQuizDragItem({
+                                                type: 'deck',
+                                                deckId: deck.id,
+                                                subject:
+                                                  (deck.subject || group.subject || 'General').trim() ||
+                                                  'General',
+                                              });
+                                              e.dataTransfer.effectAllowed = 'move';
+                                              e.dataTransfer.setData('text/plain', deck.id);
+                                            }}
+                                            onDragEnd={() => {
+                                              setQuizDragItem(null);
+                                              setQuizDropTarget(null);
+                                            }}
+                                            onToggleSelect={() =>
+                                              setSelectedDeckIds((prev) =>
+                                                prev.includes(deck.id)
+                                                  ? prev.filter((id) => id !== deck.id)
+                                                  : [...prev, deck.id]
+                                              )
+                                            }
+                                            onPlayClassic={() =>
+                                              handleLaunchDecks([deck.id], 'classic', group.subject)
+                                            }
+                                            onPlayBrawl={() =>
+                                              handleLaunchDecks([deck.id], 'monster-brawl', group.subject)
+                                            }
+                                            onEdit={() => void handleOpenEditDeck(deck)}
+                                            onSendToFlashcards={() =>
+                                              void handleConvertMcqDeckToFlashcards(deck)
+                                            }
+                                            isConvertingToFlashcards={convertingDeckId === deck.id}
+                                            onRemoveFromFolder={() =>
+                                              handleRemoveDeckFromFolder(folder.id, deck.id)
+                                            }
+                                            isConfirmDeleting={confirmDeleteDeckId === deck.id}
+                                            onSetConfirmDeleting={(conf) =>
+                                              setConfirmDeleteDeckId(conf ? deck.id : null)
+                                            }
+                                            onDelete={() => void handleDeleteDeck(deck.id)}
+                                            onOpenMove={() => {
+                                              const existingFolder = (workspace.mcqFolders || []).find((f) =>
+                                                (f.deckIds || []).includes(deck.id)
+                                              );
+                                              setMovingDeckId(deck.id);
+                                              setQuickMoveSubject(deck.subject || 'General');
+                                              setQuickMoveFolderId(existingFolder?.id || '');
+                                            }}
+                                          />
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
 
-                          {/* Unfoldered Decks */}
-                          {group.unfolderedDecks.length > 0 && (
-                            <div className="space-y-2.5">
-                              {group.folderGroups.length > 0 && (
-                                <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                                  Other Sets in {group.subject}
-                                </div>
-                              )}
-                              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                                {group.unfolderedDecks.map((deck) => (
-                                  <McqDeckCard
-                                    key={deck.id}
-                                    deck={deck}
-                                    isSelected={selectedDeckIds.includes(deck.id)}
-                                    onToggleSelect={() =>
-                                      setSelectedDeckIds((prev) =>
-                                        prev.includes(deck.id)
-                                          ? prev.filter((id) => id !== deck.id)
-                                          : [...prev, deck.id]
-                                      )
-                                    }
-                                    onPlayClassic={() =>
-                                      handleLaunchDecks([deck.id], 'classic', group.subject)
-                                    }
-                                    onPlayBrawl={() =>
-                                      handleLaunchDecks([deck.id], 'monster-brawl', group.subject)
-                                    }
-                                    onEdit={() => void handleOpenEditDeck(deck)}
-                                    isConfirmDeleting={confirmDeleteDeckId === deck.id}
-                                    onSetConfirmDeleting={(conf) =>
-                                      setConfirmDeleteDeckId(conf ? deck.id : null)
-                                    }
-                                    onDelete={() => void handleDeleteDeck(deck.id)}
-                                    onOpenMove={() => {
-                                      const existingFolder = (workspace.mcqFolders || []).find((f) =>
-                                        (f.deckIds || []).includes(deck.id)
-                                      );
-                                      setMovingDeckId(deck.id);
-                                      setQuickMoveSubject(deck.subject || 'General');
-                                      setQuickMoveFolderId(existingFolder?.id || '');
-                                    }}
-                                  />
-                                ))}
+                          {/* Unfoldered Decks (Drop zone to remove from folder) */}
+                          {(group.unfolderedDecks.length > 0 ||
+                            (group.folderGroups.length > 0 && quizDragItem?.type === 'deck')) && (() => {
+                            const unfolderedKey = `unfoldered:${group.subject}`;
+                            const isUnfolderedHover =
+                              quizDropTarget === unfolderedKey && quizDragItem?.type === 'deck';
+                            return (
+                              <div
+                                onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                  if (quizDragItem?.type !== 'deck' || group.folderGroups.length === 0) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  if (quizDropTarget !== unfolderedKey) {
+                                    setQuizDropTarget(unfolderedKey);
+                                  }
+                                }}
+                                onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                    if (quizDropTarget === unfolderedKey) setQuizDropTarget(null);
+                                  }
+                                }}
+                                onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                  if (quizDragItem?.type !== 'deck' || group.folderGroups.length === 0) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  setQuizDropTarget(null);
+                                  handleAssignDeckToFolderFast(
+                                    quizDragItem.deckId,
+                                    quizDragItem.subject,
+                                    group.subject,
+                                    ''
+                                  );
+                                  setQuizDragItem(null);
+                                }}
+                                className={`space-y-2.5 rounded-xl transition-all ${
+                                  group.folderGroups.length > 0
+                                    ? isUnfolderedHover
+                                      ? 'border border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] p-3 ring-2 ring-[var(--e3)]'
+                                      : 'border border-dashed border-[var(--line)]/80 p-3'
+                                    : ''
+                                }`}
+                              >
+                                {group.folderGroups.length > 0 && (
+                                  <div className="flex items-center justify-between text-xs font-bold text-[var(--mute)]">
+                                    <span>
+                                      Other Sets in {group.subject} ({group.unfolderedDecks.length})
+                                    </span>
+                                    {isUnfolderedHover && (
+                                      <span className="text-[var(--e3)]">
+                                        Drop to remove from folder
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {group.unfolderedDecks.length === 0 ? (
+                                  <div className="py-4 text-center text-xs text-[var(--mute)]">
+                                    Drop a set here to move it out of its folder
+                                  </div>
+                                ) : (
+                                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                                    {group.unfolderedDecks.map((deck) => (
+                                      <McqDeckCard
+                                        key={deck.id}
+                                        deck={deck}
+                                        isSelected={selectedDeckIds.includes(deck.id)}
+                                        isDragging={
+                                          quizDragItem?.type === 'deck' &&
+                                          quizDragItem.deckId === deck.id
+                                        }
+                                        onDragStart={(e) => {
+                                          e.stopPropagation();
+                                          setQuizDragItem({
+                                            type: 'deck',
+                                            deckId: deck.id,
+                                            subject:
+                                              (deck.subject || group.subject || 'General').trim() ||
+                                              'General',
+                                          });
+                                          e.dataTransfer.effectAllowed = 'move';
+                                          e.dataTransfer.setData('text/plain', deck.id);
+                                        }}
+                                        onDragEnd={() => {
+                                          setQuizDragItem(null);
+                                          setQuizDropTarget(null);
+                                        }}
+                                        onToggleSelect={() =>
+                                          setSelectedDeckIds((prev) =>
+                                            prev.includes(deck.id)
+                                              ? prev.filter((id) => id !== deck.id)
+                                              : [...prev, deck.id]
+                                          )
+                                        }
+                                        onPlayClassic={() =>
+                                          handleLaunchDecks([deck.id], 'classic', group.subject)
+                                        }
+                                        onPlayBrawl={() =>
+                                          handleLaunchDecks([deck.id], 'monster-brawl', group.subject)
+                                        }
+                                        onEdit={() => void handleOpenEditDeck(deck)}
+                                        onSendToFlashcards={() =>
+                                          void handleConvertMcqDeckToFlashcards(deck)
+                                        }
+                                        isConvertingToFlashcards={convertingDeckId === deck.id}
+                                        isConfirmDeleting={confirmDeleteDeckId === deck.id}
+                                        onSetConfirmDeleting={(conf) =>
+                                          setConfirmDeleteDeckId(conf ? deck.id : null)
+                                        }
+                                        onDelete={() => void handleDeleteDeck(deck.id)}
+                                        onOpenMove={() => {
+                                          const existingFolder = (workspace.mcqFolders || []).find((f) =>
+                                            (f.deckIds || []).includes(deck.id)
+                                          );
+                                          setMovingDeckId(deck.id);
+                                          setQuickMoveSubject(deck.subject || 'General');
+                                          setQuickMoveFolderId(existingFolder?.id || '');
+                                        }}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
                               </div>
-                            </div>
+                            );
+                          })()}
+
+                          {!group.isEmpty && (
+                            <p className="text-[11px] text-[var(--mute)]">
+                              Tip: Drag sets into folders, out to Other Sets, or onto another subject in the sidebar. Drag folders to reorder.
+                            </p>
                           )}
 
                           {group.isEmpty && (
@@ -2407,6 +3086,118 @@ D) Vacuole`}
           </div>
         </div>
       )}
+
+      {/* Import from Flashcards Modal */}
+      {showImportFcModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          onClick={() => setShowImportFcModal(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--card)] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-4">
+              <div>
+                <h3 className="font-display text-base font-bold text-[var(--ink)]">
+                  Import from Flashcards
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--mute)]">
+                  Turn any flashcard deck into a 4-option multiple choice set.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowImportFcModal(false)}
+                className="cursor-pointer rounded-lg p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="border-b border-[var(--line)] px-5 py-3">
+              <div className="relative">
+                <Search
+                  className="absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--mute)]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={fcImportSearch}
+                  onChange={(e) => setFcImportSearch(e.target.value)}
+                  placeholder="Search flashcard decks or subjects…"
+                  className="sd-input pl-8 text-xs"
+                  autoFocus
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-3">
+              {flashcardDeckGroups.length === 0 ? (
+                <div className="py-10 text-center">
+                  <Layers className="mx-auto h-8 w-8 text-[var(--mute)]/60" aria-hidden="true" />
+                  <p className="mt-2 text-xs font-semibold text-[var(--ink)]">
+                    No flashcard decks found
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--mute)]">
+                    {workspace.flashcards.length === 0
+                      ? 'Add some flashcards first, then pull them in here with one click.'
+                      : 'Try a different search term.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {flashcardDeckGroups.map((group) => {
+                    const isBusy = importingFcKey === group.key;
+                    return (
+                      <div
+                        key={group.key}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/50 px-3.5 py-2.5 transition-colors hover:border-[var(--mute)]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: group.subjectColor }}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate text-xs font-semibold text-[var(--ink)]">
+                              {group.sectionName}
+                            </span>
+                          </div>
+                          <div className="font-mono-num mt-0.5 pl-4 text-[11px] text-[var(--mute)] tabular-nums">
+                            {group.subjectName} · {group.cards.length} card
+                            {group.cards.length === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(importingFcKey)}
+                          onClick={() => void handleImportFlashcardDeckToMcq(group)}
+                          className="sd-btn-pri shrink-0 px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isBusy ? (
+                            <>
+                              <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              <span>Creating…</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="h-3 w-3" aria-hidden="true" />
+                              <span>Import</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2536,10 +3327,15 @@ function SubjectSelectField({
 interface McqDeckCardProps {
   deck: QuizDeckSummary;
   isSelected: boolean;
+  isDragging?: boolean;
+  onDragStart?: (e: DragEvent<HTMLDivElement>) => void;
+  onDragEnd?: () => void;
   onToggleSelect: () => void;
   onPlayClassic: () => void;
   onPlayBrawl: () => void;
   onEdit: () => void;
+  onSendToFlashcards?: () => void;
+  isConvertingToFlashcards?: boolean;
   onRemoveFromFolder?: () => void;
   isConfirmDeleting: boolean;
   onSetConfirmDeleting: (confirm: boolean) => void;
@@ -2550,10 +3346,15 @@ interface McqDeckCardProps {
 function McqDeckCard({
   deck,
   isSelected,
+  isDragging,
+  onDragStart,
+  onDragEnd,
   onToggleSelect,
   onPlayClassic,
   onPlayBrawl,
   onEdit,
+  onSendToFlashcards,
+  isConvertingToFlashcards,
   onRemoveFromFolder,
   isConfirmDeleting,
   onSetConfirmDeleting,
@@ -2562,14 +3363,25 @@ function McqDeckCard({
 }: McqDeckCardProps) {
   return (
     <div
-      className={`group flex flex-col justify-between rounded-xl border p-3.5 transition-colors ${
+      draggable={Boolean(onDragStart)}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
+      className={`group flex flex-col justify-between rounded-xl border p-3.5 transition-all ${
+        onDragStart ? 'cursor-grab active:cursor-grabbing' : ''
+      } ${isDragging ? 'scale-[0.98] opacity-40' : ''} ${
         isSelected
           ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))]'
           : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
       }`}
     >
       <div>
-        <div className="flex items-start gap-2.5">
+        <div className="flex items-start gap-2">
+          {onDragStart && (
+            <GripVertical
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]/45 transition-colors group-hover:text-[var(--mute)]"
+              aria-hidden="true"
+            />
+          )}
           <input
             type="checkbox"
             checked={isSelected}
@@ -2581,7 +3393,7 @@ function McqDeckCard({
             <h3 className="truncate font-semibold text-sm text-[var(--ink)]" title={deck.title}>
               {deck.title}
             </h3>
-            <div className="font-mono-num mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)]">
+            <div className="font-mono-num mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)] tabular-nums">
               <span className="font-semibold text-[var(--ink)]">{deck.cardCount} Qs</span>
               <span aria-hidden="true">·</span>
               <span>
@@ -2593,7 +3405,7 @@ function McqDeckCard({
 
         {deck.sections.length > 0 && (
           <p
-            className="mt-2 truncate pl-6 text-[11px] text-[var(--mute)]"
+            className="mt-2 truncate pl-10 text-[11px] text-[var(--mute)]"
             title={deck.sections.map((s) => `${s.name} (${s.count})`).join(' · ')}
           >
             {deck.sections.map((s) => `${s.name} (${s.count})`).join(' · ')}
@@ -2625,6 +3437,22 @@ function McqDeckCard({
         </div>
 
         <div className="flex items-center gap-1">
+          {onSendToFlashcards && (
+            <button
+              type="button"
+              disabled={isConvertingToFlashcards}
+              onClick={onSendToFlashcards}
+              title="Send to Flashcards"
+              aria-label={`Send ${deck.title} to Flashcards`}
+              className="cursor-pointer rounded p-1 text-[var(--mute)] hover:text-[var(--e2)] disabled:opacity-40"
+            >
+              {isConvertingToFlashcards ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenMove}

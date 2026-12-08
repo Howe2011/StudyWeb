@@ -11,6 +11,7 @@ import { AuthVaultModal } from './components/AuthVaultModal';
 import { CalendarView } from './components/CalendarView';
 import { CommunityTypeFilter, CommunityView } from './components/CommunityView';
 import { CustomizeModal } from './components/CustomizeModal';
+import { DailyBriefingModal } from './components/DailyBriefingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FlashcardsView } from './components/FlashcardsView';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
@@ -27,6 +28,7 @@ import { SubjectsView } from './components/SubjectsView';
 import { TimerEngineMode, TimerView } from './components/TimerView';
 import { TopBar } from './components/TopBar';
 import { OfflineIndicator } from './components/PwaControls';
+import { NotebookLmImportModal } from './components/NotebookLmImportModal';
 import { UniversalImportModal } from './components/UniversalImportModal';
 import { FloatingTimerPipController } from './lib/floatingTimerPip';
 import {
@@ -231,6 +233,17 @@ function readInitialShareCode(): string | null {
   return null;
 }
 
+function getLocalCalendarDateIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function dailyBriefingStorageKey(uid?: string | null): string {
+  return `studyweb_daily_briefing_dismissed:${uid || 'local'}`;
+}
+
 export default function App() {
   const [initialShareCode, setInitialShareCode] = useState<string | null>(() =>
     readInitialShareCode()
@@ -283,6 +296,7 @@ export default function App() {
   const [look, setLook] = useState<AppearanceSettings>(() => loadInitialLook());
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [notebookLmModalOpen, setNotebookLmModalOpen] = useState(false);
   const [shareTarget, setShareTarget] = useState<ShareTargetConfig | null>(null);
   const [userSharedItems, setUserSharedItems] = useState<SharedStudyItem[]>([]);
   const [userSharedLoadedUid, setUserSharedLoadedUid] = useState<string | null>(null);
@@ -296,6 +310,59 @@ export default function App() {
   const [chunkCount, setChunkCount] = useState(0);
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [briefingTodayIso, setBriefingTodayIso] = useState<string>(() => getLocalCalendarDateIso());
+  const [dailyBriefingOpen, setDailyBriefingOpen] = useState<boolean>(() => {
+    try {
+      const today = getLocalCalendarDateIso();
+      return localStorage.getItem(dailyBriefingStorageKey(null)) !== today;
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const checkForNewDay = () => {
+      const today = getLocalCalendarDateIso();
+      setBriefingTodayIso(today);
+      try {
+        const key = dailyBriefingStorageKey(firebaseUser?.uid);
+        const localKey = dailyBriefingStorageKey(null);
+        const dismissed =
+          localStorage.getItem(key) === today || localStorage.getItem(localKey) === today;
+        setDailyBriefingOpen(!dismissed);
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    checkForNewDay();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkForNewDay();
+    };
+    const onFocus = () => checkForNewDay();
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [firebaseUser?.uid]);
+
+  const handleDismissDailyBriefing = useCallback(() => {
+    const today = getLocalCalendarDateIso();
+    setDailyBriefingOpen(false);
+    try {
+      localStorage.setItem(dailyBriefingStorageKey(null), today);
+      if (firebaseUser?.uid) {
+        localStorage.setItem(dailyBriefingStorageKey(firebaseUser.uid), today);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [firebaseUser?.uid]);
+
   const [accountLoadError, setAccountLoadError] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error' | 'offline'>(
@@ -2615,6 +2682,10 @@ export default function App() {
             setImportModalOpen(false);
             handleNavigate('vault', { vaultSection: 'data' });
           }}
+          onOpenNotebookLm={() => {
+            setImportModalOpen(false);
+            setNotebookLmModalOpen(true);
+          }}
           onApplyImport={(updater, _msg, targetSubjectId, targetTopicId) => {
             updateWorkspace(updater);
             if (targetSubjectId) setSelectedSubjectId(targetSubjectId);
@@ -2623,6 +2694,26 @@ export default function App() {
           }}
         />
       )}
+
+      <NotebookLmImportModal
+        open={notebookLmModalOpen}
+        onClose={() => setNotebookLmModalOpen(false)}
+        workspace={workspace}
+        defaultSubjectId={
+          selectedSubjectId === 'ALL' ? workspace.subjects[0]?.id || '' : selectedSubjectId
+        }
+        activeTopic={
+          selectedTopicId
+            ? workspace.topics.find((t) => t.id === selectedTopicId) || null
+            : null
+        }
+        onUpdateWorkspace={updateWorkspace}
+        onImported={(subjId, topicId) => {
+          if (subjId) setSelectedSubjectId(subjId);
+          if (topicId) setSelectedTopicId(topicId);
+          setNotebookLmModalOpen(false);
+        }}
+      />
 
       <ShareItemModal
         open={Boolean(shareTarget)}
@@ -2746,6 +2837,44 @@ export default function App() {
           setTimerMode('stopwatch');
           void handleOpenFloatingPip();
         }}
+      />
+
+      <DailyBriefingModal
+        open={dailyBriefingOpen && !authModalOpen && !importModalOpen && !customizeOpen}
+        todayIso={briefingTodayIso}
+        workspace={workspace}
+        displayName={accountDisplayName}
+        onDismiss={handleDismissDailyBriefing}
+        onToggleTodo={(todoId) => {
+          updateWorkspace((prev) => ({
+            ...prev,
+            todos: prev.todos.map((t) =>
+              t.id === todoId
+                ? {
+                    ...t,
+                    done: !t.done,
+                    doneAt: !t.done ? new Date().toISOString() : undefined,
+                  }
+                : t
+            ),
+            updatedAt: new Date().toISOString(),
+          }));
+        }}
+        onToggleBlockDone={(blockId) => {
+          updateWorkspace((prev) => ({
+            ...prev,
+            calendarBlocks: prev.calendarBlocks.map((b) =>
+              b.id === blockId ? { ...b, done: !b.done } : b
+            ),
+            updatedAt: new Date().toISOString(),
+          }));
+        }}
+        onOpenPlanner={() => {
+          setPlannerSubTab('todo');
+          handleNavigate('planner');
+        }}
+        onOpenCalendar={() => handleNavigate('calendar')}
+        onOpenFlashcards={() => handleNavigate('flashcards')}
       />
 
       <OfflineIndicator />

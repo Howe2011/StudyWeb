@@ -102,6 +102,7 @@ interface UniversalImportModalProps {
   workspace: WorkspaceData;
   defaultSubjectId?: string;
   onOpenApiKeySettings?: () => void;
+  onOpenNotebookLm?: () => void;
   onApplyImport: (
     updater: (prev: WorkspaceData) => WorkspaceData,
     summaryMsg: string,
@@ -198,6 +199,7 @@ export function UniversalImportModal({
   workspace,
   defaultSubjectId,
   onOpenApiKeySettings,
+  onOpenNotebookLm,
   onApplyImport,
 }: UniversalImportModalProps) {
   const byokConfig = useByokConfig();
@@ -1450,7 +1452,7 @@ export function UniversalImportModal({
             </h2>
             <p className="mt-0.5 text-xs text-[var(--mute)]">
               Ingest pasted notes, Quizlet &amp; Gizmo decks, revision webpages (Save My Exams, BBC
-              Bitesize), PDF/DOCX, or Google Docs — customize the autoformatter before saving.
+              Bitesize), PDF/DOCX, Google Docs, or NotebookLM — customize the autoformatter before saving.
             </p>
           </div>
           <button
@@ -1530,6 +1532,18 @@ export function UniversalImportModal({
                 >
                   Google Docs
                 </button>
+                {onOpenNotebookLm && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={false}
+                    aria-pressed={false}
+                    onClick={onOpenNotebookLm}
+                    className="sd-seg-btn whitespace-nowrap"
+                  >
+                    NotebookLM
+                  </button>
+                )}
               </div>
 
               <button

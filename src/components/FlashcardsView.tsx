@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -17,8 +17,11 @@ import {
   FolderPlus,
   Gamepad2,
   GitMerge,
+  GripVertical,
   Layers,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -37,7 +40,8 @@ import {
 import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
-import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
+import { buildMcqChoices, cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
+import { persistMcqDeckApi } from '../lib/mcqDeckApi';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -772,6 +776,162 @@ export function FlashcardsView({
         ? `Moved deck "${deckName}" into folder "${targetFolder.name}".`
         : `Removed deck "${deckName}" from folders.`
     );
+  };
+
+  const [fcSidebarCollapsed, setFcSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('studydeck_flashcards_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleFcSidebar = () => {
+    setFcSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('studydeck_flashcards_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const [fcDragItem, setFcDragItem] = useState<
+    | { type: 'deck'; subjectId: string; deckName: string }
+    | { type: 'folder'; folderId: string; subjectId: string }
+    | null
+  >(null);
+  const [fcDropTarget, setFcDropTarget] = useState<string | null>(null);
+
+  const handleMoveDeckToSubject = (
+    sourceSubjectId: string,
+    deckName: string,
+    targetSubjectId: string
+  ) => {
+    if (!targetSubjectId || sourceSubjectId === targetSubjectId) return;
+    const targetSubj = subjById.get(targetSubjectId);
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      flashcards: prev.flashcards.map((c) => {
+        if (c.subjectId === sourceSubjectId && (c.sectionName || 'General') === deckName) {
+          const { topicId: _dropTopic, ...rest } = c;
+          return { ...rest, subjectId: targetSubjectId };
+        }
+        return c;
+      }),
+      deckGroups: (prev.deckGroups || []).map((g) =>
+        g.subjectId === sourceSubjectId
+          ? { ...g, sectionNames: g.sectionNames.filter((s) => s !== deckName) }
+          : g
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+    setSelectedSections((prev) => prev.filter((k) => !k.startsWith(`${sourceSubjectId}::`)));
+    setMoveFeedback(`Moved deck "${deckName}" to ${targetSubj?.name || 'subject'}.`);
+  };
+
+  const handleMoveFolderToSubject = (folderId: string, targetSubjectId: string) => {
+    const folder = (workspace.deckGroups || []).find((g) => g.id === folderId);
+    if (!folder || !targetSubjectId || folder.subjectId === targetSubjectId) return;
+    const targetSubj = subjById.get(targetSubjectId);
+    const memberSet = new Set(folder.sectionNames);
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      flashcards: prev.flashcards.map((c) => {
+        if (c.subjectId === folder.subjectId && memberSet.has(c.sectionName || 'General')) {
+          const { topicId: _dropTopic, ...rest } = c;
+          return { ...rest, subjectId: targetSubjectId };
+        }
+        return c;
+      }),
+      deckGroups: (prev.deckGroups || []).map((g) => {
+        if (g.id === folderId) {
+          return { ...g, subjectId: targetSubjectId, linkedTopicIds: [] };
+        }
+        if (g.subjectId === folder.subjectId) {
+          return { ...g, sectionNames: g.sectionNames.filter((s) => !memberSet.has(s)) };
+        }
+        return g;
+      }),
+      updatedAt: new Date().toISOString(),
+    }));
+    setSelectedSections([]);
+    setMoveFeedback(`Moved folder "${folder.name}" to ${targetSubj?.name || 'subject'}.`);
+  };
+
+  const handleReorderDeckFolder = (sourceFolderId: string, targetFolderId: string) => {
+    if (!sourceFolderId || !targetFolderId || sourceFolderId === targetFolderId) return;
+    onUpdateWorkspace((prev) => {
+      const list = [...(prev.deckGroups || [])];
+      const fromIdx = list.findIndex((g) => g.id === sourceFolderId);
+      const toIdx = list.findIndex((g) => g.id === targetFolderId);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return {
+        ...prev,
+        deckGroups: list,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  };
+
+  const [convertingToQuiz, setConvertingToQuiz] = useState(false);
+
+  const handleConvertCardsToMcqSet = async (
+    title: string,
+    cards: StudyFlashcard[],
+    subjectName: string,
+    openMcqAfter = false
+  ) => {
+    if (!cards.length || convertingToQuiz) return;
+    setConvertingToQuiz(true);
+    try {
+      // Include sibling subject cards as extra distractor pool for better 4-option MCQs
+      const poolCards = [
+        ...cards,
+        ...subjectCards.filter((sc) => !cards.some((c) => c.id === sc.id)),
+      ].map((c) => ({
+        question: c.q.trim(),
+        answer: c.a.trim(),
+        section: c.sectionName || title || 'General',
+      }));
+
+      const mcqCards = cards.map((c, idx) => ({
+        question: c.q.trim(),
+        answer: c.a.trim(),
+        section: c.sectionName || title || 'General',
+        options: buildMcqChoices(poolCards, idx, `${title}-${idx}`),
+      }));
+
+      const cleanSubj = subjectName.trim() || 'General';
+      await persistMcqDeckApi('server', title, {
+        subject: cleanSubj,
+        cards: mcqCards,
+      });
+
+      onUpdateWorkspace((prev) => {
+        const existing = prev.mcqSubjects || [];
+        const hasSubj = existing.some((s) => s.toLowerCase() === cleanSubj.toLowerCase());
+        return hasSubj
+          ? prev
+          : { ...prev, mcqSubjects: [...existing, cleanSubj], updatedAt: new Date().toISOString() };
+      });
+
+      setMoveFeedback(
+        `Created MCQ Quiz set "${title}" (${mcqCards.length} questions) in ${cleanSubj}.`
+      );
+      if (openMcqAfter) {
+        onNavigate('mcq');
+      }
+    } catch (err) {
+      setMoveFeedback(
+        err instanceof Error ? err.message : 'Could not create MCQ Quiz set.'
+      );
+    } finally {
+      setConvertingToQuiz(false);
+    }
   };
 
   // Reset filters only when dedicated subject changes
@@ -2097,151 +2257,270 @@ export function FlashcardsView({
 
   const isWideWorkspace = screen === 'setup' || screen === 'manage';
 
-  const renderSubjectSidebar = () => (
-    <aside className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 lg:sticky lg:top-4">
-      <div className="mb-2 flex items-center justify-between px-1.5">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-          Subjects
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            setNewSubjectNameDraft('');
-            setShowNewSubjectModal(true);
-          }}
-          title="Create new subject"
-          className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
-        >
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-      </div>
-
-      <nav className="space-y-0.5" aria-label="Flashcard Subject directory">
-        {sortedSubjects.map((subj) => {
-          const cardCount = workspace.flashcards.filter((c) => c.subjectId === subj.id).length;
-          const folderCount = (workspace.deckGroups || []).filter(
-            (f) => f.subjectId === subj.id
-          ).length;
-          const topicCount = workspace.topics.filter((t) => t.subjectId === subj.id).length;
-          const isActive = effectiveSubjectId === subj.id;
-          const isRenaming = renamingSubjectId === subj.id;
-          const isEmpty = cardCount === 0 && folderCount === 0 && topicCount === 0;
-
-          if (isRenaming) {
+  const renderSubjectSidebar = () => {
+    if (fcSidebarCollapsed) {
+      return (
+        <aside className="flex flex-row items-center gap-1.5 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--card)] p-1.5 lg:sticky lg:top-4 lg:flex-col lg:overflow-visible">
+          <button
+            type="button"
+            onClick={toggleFcSidebar}
+            title="Expand subjects sidebar"
+            aria-label="Expand subjects sidebar"
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+          >
+            <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <div className="hidden h-px w-6 bg-[var(--line)] lg:block" />
+          {sortedSubjects.map((subj) => {
+            const isActive = effectiveSubjectId === subj.id;
+            const dropKey = `subj:${subj.id}`;
+            const isDropOver =
+              fcDropTarget === dropKey && fcDragItem && fcDragItem.subjectId !== subj.id;
             return (
-              <div key={subj.id} className="flex items-center gap-1 px-1 py-1">
-                <input
-                  type="text"
-                  autoFocus
-                  value={renameSubjectDraft}
-                  onChange={(e) => setRenameSubjectDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRenameFlashcardSubject(subj.id, renameSubjectDraft);
-                    } else if (e.key === 'Escape') {
-                      setRenamingSubjectId(null);
-                    }
-                  }}
-                  className="sd-input min-w-0 flex-1 py-1 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleRenameFlashcardSubject(subj.id, renameSubjectDraft)}
-                  className="sd-btn-pri p-1"
-                  title="Save"
-                >
-                  <Check className="h-3 w-3" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRenamingSubjectId(null)}
-                  className="sd-btn p-1"
-                  title="Cancel"
-                >
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </button>
-              </div>
-            );
-          }
-
-          return (
-            <div
-              key={subj.id}
-              className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                isActive
-                  ? 'bg-[var(--ink)] text-[var(--bg)] font-semibold'
-                  : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-              }`}
-            >
               <button
+                key={subj.id}
                 type="button"
+                title={subj.name}
+                aria-label={subj.name}
                 onClick={() => {
                   onSelectSubjectId(subj.id);
                   setSelectedTopicFilter('ALL');
                 }}
-                className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-0.5 text-left"
+                onDragOver={(e: DragEvent<HTMLButtonElement>) => {
+                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
+                }}
+                onDragLeave={() => {
+                  if (fcDropTarget === dropKey) setFcDropTarget(null);
+                }}
+                onDrop={(e: DragEvent<HTMLButtonElement>) => {
+                  e.preventDefault();
+                  setFcDropTarget(null);
+                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
+                  if (fcDragItem.type === 'deck') {
+                    handleMoveDeckToSubject(fcDragItem.subjectId, fcDragItem.deckName, subj.id);
+                  } else {
+                    handleMoveFolderToSubject(fcDragItem.folderId, subj.id);
+                  }
+                  setFcDragItem(null);
+                }}
+                className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-all ${
+                  isDropOver
+                    ? 'scale-110 ring-2 ring-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_15%,var(--card))]'
+                    : isActive
+                    ? 'bg-[var(--ink)] text-[var(--bg)]'
+                    : 'hover:bg-[var(--bg)]'
+                }`}
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: subj.color || '#2F5F8A' }}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">{subj.name}</span>
-                </span>
                 <span
-                  className={`font-mono-num shrink-0 text-[11px] ${
-                    isActive ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
-                  }`}
-                >
-                  {cardCount}
-                </span>
+                  className="h-3 w-3 rounded-full"
+                  style={{ backgroundColor: subj.color || '#2F5F8A' }}
+                />
               </button>
+            );
+          })}
+        </aside>
+      );
+    }
 
+    return (
+      <aside className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 lg:sticky lg:top-4">
+        <div className="mb-2 flex items-center justify-between px-1.5">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
+            Subjects
+          </span>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setNewSubjectNameDraft('');
+                setShowNewSubjectModal(true);
+              }}
+              title="Create new subject"
+              className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleFcSidebar}
+              title="Collapse subjects sidebar"
+              aria-label="Collapse subjects sidebar"
+              className="cursor-pointer rounded p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            >
+              <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        <nav className="space-y-0.5" aria-label="Flashcard Subject directory">
+          {sortedSubjects.map((subj) => {
+            const cardCount = workspace.flashcards.filter((c) => c.subjectId === subj.id).length;
+            const folderCount = (workspace.deckGroups || []).filter(
+              (f) => f.subjectId === subj.id
+            ).length;
+            const topicCount = workspace.topics.filter((t) => t.subjectId === subj.id).length;
+            const isActive = effectiveSubjectId === subj.id;
+            const isRenaming = renamingSubjectId === subj.id;
+            const isEmpty = cardCount === 0 && folderCount === 0 && topicCount === 0;
+            const dropKey = `subj:${subj.id}`;
+            const canDropHere = Boolean(fcDragItem && fcDragItem.subjectId !== subj.id);
+            const isDropOver = canDropHere && fcDropTarget === dropKey;
+
+            if (isRenaming) {
+              return (
+                <div key={subj.id} className="flex items-center gap-1 px-1 py-1">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={renameSubjectDraft}
+                    onChange={(e) => setRenameSubjectDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleRenameFlashcardSubject(subj.id, renameSubjectDraft);
+                      } else if (e.key === 'Escape') {
+                        setRenamingSubjectId(null);
+                      }
+                    }}
+                    className="sd-input min-w-0 flex-1 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleRenameFlashcardSubject(subj.id, renameSubjectDraft)}
+                    className="sd-btn-pri p-1"
+                    title="Save"
+                  >
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingSubjectId(null)}
+                    className="sd-btn p-1"
+                    title="Cancel"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            }
+
+            return (
               <div
-                className={`flex shrink-0 items-center gap-0.5 ${
-                  isActive
-                    ? 'opacity-100'
-                    : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                key={subj.id}
+                onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                  if (!canDropHere) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
+                }}
+                onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    if (fcDropTarget === dropKey) setFcDropTarget(null);
+                  }
+                }}
+                onDrop={(e: DragEvent<HTMLDivElement>) => {
+                  e.preventDefault();
+                  setFcDropTarget(null);
+                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
+                  if (fcDragItem.type === 'deck') {
+                    handleMoveDeckToSubject(fcDragItem.subjectId, fcDragItem.deckName, subj.id);
+                  } else {
+                    handleMoveFolderToSubject(fcDragItem.folderId, subj.id);
+                  }
+                  setFcDragItem(null);
+                }}
+                className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-all ${
+                  isDropOver
+                    ? 'bg-[color-mix(in_srgb,var(--e3)_15%,var(--card))] text-[var(--ink)] font-semibold ring-2 ring-[var(--e3)]'
+                    : isActive
+                    ? 'bg-[var(--ink)] text-[var(--bg)] font-semibold'
+                    : canDropHere
+                    ? 'text-[var(--ink)] hover:bg-[var(--bg)] ring-1 ring-dashed ring-[var(--line)]'
+                    : 'text-[var(--ink)] hover:bg-[var(--bg)]'
                 }`}
               >
                 <button
                   type="button"
                   onClick={() => {
-                    setRenamingSubjectId(subj.id);
-                    setRenameSubjectDraft(subj.name);
+                    onSelectSubjectId(subj.id);
+                    setSelectedTopicFilter('ALL');
                   }}
-                  title="Rename Subject"
-                  className={`rounded p-1 ${
+                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-0.5 text-left"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: subj.color || '#2F5F8A' }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{subj.name}</span>
+                  </span>
+                  <span
+                    className={`font-mono-num shrink-0 text-[11px] tabular-nums ${
+                      isDropOver
+                        ? 'font-bold text-[var(--e3)]'
+                        : isActive
+                        ? 'text-[var(--bg)]/80'
+                        : 'text-[var(--mute)]'
+                    }`}
+                  >
+                    {isDropOver ? 'Drop' : cardCount}
+                  </span>
+                </button>
+
+                <div
+                  className={`flex shrink-0 items-center gap-0.5 ${
                     isActive
-                      ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
-                      : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                      ? 'opacity-100'
+                      : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                   }`}
                 >
-                  <Pencil className="h-3 w-3" aria-hidden="true" />
-                </button>
-                {isEmpty && (
                   <button
                     type="button"
-                    onClick={() => handleDeleteEmptyFlashcardSubject(subj.id, subj.name)}
-                    title="Delete Empty Subject"
+                    onClick={() => {
+                      setRenamingSubjectId(subj.id);
+                      setRenameSubjectDraft(subj.name);
+                    }}
+                    title="Rename Subject"
                     className={`rounded p-1 ${
                       isActive
                         ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
-                        : 'text-[var(--bad)] hover:opacity-80'
+                        : 'text-[var(--mute)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
                   </button>
-                )}
+                  {isEmpty && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteEmptyFlashcardSubject(subj.id, subj.name)}
+                      title="Delete Empty Subject"
+                      className={`rounded p-1 ${
+                        isActive
+                          ? 'text-[var(--bg)]/80 hover:text-[var(--bg)]'
+                          : 'text-[var(--bad)] hover:opacity-80'
+                      }`}
+                    >
+                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </nav>
-    </aside>
-  );
+            );
+          })}
+        </nav>
+
+        {fcDragItem && (
+          <p className="mt-2.5 border-t border-[var(--line)] pt-2 text-[11px] font-medium text-[var(--e3)]">
+            Drop onto a subject to move this {fcDragItem.type}.
+          </p>
+        )}
+      </aside>
+    );
+  };
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
@@ -2415,7 +2694,11 @@ export function FlashcardsView({
               </div>
             )}
 
-            <div className="grid items-start gap-6 lg:grid-cols-[248px_1fr]">
+            <div
+              className={`grid items-start gap-6 transition-all ${
+                fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+              }`}
+            >
               {renderSubjectSidebar()}
 
               {/* Dedicated Page for Selected Subject Only */}
@@ -2608,6 +2891,14 @@ export function FlashcardsView({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                          >
+                            <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                            <span>New Folder</span>
+                          </button>
                           {selectedSections.length >= 2 && (
                             <button
                               type="button"
@@ -2615,7 +2906,7 @@ export function FlashcardsView({
                               className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap"
                             >
                               <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Merge Selected ({selectedSections.length})</span>
+                              <span>Merge ({selectedSections.length})</span>
                             </button>
                           )}
                           {allWorkspaceDeckBuckets.length >= 2 && selectedSections.length < 2 && (
@@ -2626,7 +2917,7 @@ export function FlashcardsView({
                               title="Select 2 or more decks to merge"
                             >
                               <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Merge Decks</span>
+                              <span>Merge</span>
                             </button>
                           )}
                           {allWorkspaceDeckBuckets.length >= 1 && (
@@ -2636,7 +2927,7 @@ export function FlashcardsView({
                               className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
                             >
                               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Copy from Deck</span>
+                              <span>Copy</span>
                             </button>
                           )}
                           {activeSubjectDeckGroups.length > 0 && (
@@ -2664,76 +2955,71 @@ export function FlashcardsView({
                           <button
                             type="button"
                             onClick={() => setSelectedSections(sectionBuckets.map((b) => b.key))}
-                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
+                            className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
                           >
                             Select all
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedSections([])}
-                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
-                          >
-                            Clear
-                          </button>
+                          {selectedSections.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={convertingToQuiz}
+                                onClick={() => {
+                                  const picked = sectionBuckets.filter((b) =>
+                                    selectedSections.includes(b.key)
+                                  );
+                                  const pickedCards = picked.flatMap((b) => b.cards);
+                                  const label =
+                                    picked.length === 1
+                                      ? picked[0].name
+                                      : `${activeSubjectObj?.name || 'Study'} (${picked.length} decks)`;
+                                  void handleConvertCardsToMcqSet(
+                                    label,
+                                    pickedCards,
+                                    activeSubjectObj?.name || 'General',
+                                    true
+                                  );
+                                }}
+                                title="Turn selected flashcard decks into a Multiple Choice Quiz set"
+                                className="sd-btn px-2.5 py-1 text-xs font-semibold text-[var(--e2)] whitespace-nowrap disabled:opacity-50"
+                              >
+                                <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{convertingToQuiz ? 'Creating…' : 'Create Quiz Set'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSections([])}
+                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                              >
+                                Clear
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
 
-                      {linkedTopicsSummary.items.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--line)] pb-3">
-                          <span className="mr-1 text-[11px] font-semibold text-[var(--mute)]">
-                            Note link:
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedTopicFilter('ALL');
-                              setSelectedSections([]);
-                            }}
-                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                              selectedTopicFilter === 'ALL'
-                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                                : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                            }`}
-                          >
-                            All ({subjectCards.length})
-                          </button>
-                          {linkedTopicsSummary.unlinkedCount > 0 && (
+                      {moveFeedback && (
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-3 py-2 text-xs font-medium text-[var(--ink)]">
+                          <span>{moveFeedback}</span>
+                          <div className="flex items-center gap-2">
+                            {moveFeedback.startsWith('Created MCQ Quiz set') && (
+                              <button
+                                type="button"
+                                onClick={() => onNavigate('mcq')}
+                                className="cursor-pointer font-bold text-[var(--e3)] hover:underline whitespace-nowrap"
+                              >
+                                Open Quizzes →
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedTopicFilter('__unlinked__');
-                                setSelectedSections([]);
-                              }}
-                              className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                                selectedTopicFilter === '__unlinked__'
-                                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                                  : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                              }`}
+                              onClick={() => setMoveFeedback(null)}
+                              aria-label="Dismiss notification"
+                              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
                             >
-                              Standalone ({linkedTopicsSummary.unlinkedCount})
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
-                          )}
-                          {linkedTopicsSummary.items.map((tp) => {
-                            const active = selectedTopicFilter === tp.topicId;
-                            return (
-                              <button
-                                key={tp.topicId}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedTopicFilter(tp.topicId);
-                                  setSelectedSections([]);
-                                }}
-                                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                                  active
-                                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                                }`}
-                              >
-                                Linked: {tp.topicName}{' '}
-                                <span className="font-mono-num opacity-75">({tp.count})</span>
-                              </button>
-                            );
-                          })}
+                          </div>
                         </div>
                       )}
 
@@ -2749,7 +3035,9 @@ export function FlashcardsView({
                               memberBuckets.forEach((b) => assignedDeckNames.add(b.name));
                               return { folder, buckets: memberBuckets };
                             })
-                            .filter((fb) => fb.buckets.length > 0);
+                            .filter(
+                              (fb) => selectedTopicFilter === 'ALL' || fb.buckets.length > 0
+                            );
 
                           const unfolderedBuckets = sectionBuckets.filter(
                             (b) => !assignedDeckNames.has(b.name)
@@ -2802,16 +3090,38 @@ export function FlashcardsView({
                               );
                             }
 
+                            const isBeingDragged =
+                              fcDragItem?.type === 'deck' &&
+                              fcDragItem.subjectId === b.subjectId &&
+                              fcDragItem.deckName === b.name;
+
                             return (
                               <div
                                 key={b.key}
+                                draggable
+                                onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                  e.stopPropagation();
+                                  setFcDragItem({
+                                    type: 'deck',
+                                    subjectId: b.subjectId,
+                                    deckName: b.name,
+                                  });
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', b.name);
+                                }}
+                                onDragEnd={() => {
+                                  setFcDragItem(null);
+                                  setFcDropTarget(null);
+                                }}
                                 style={{
                                   borderColor: active ? b.color : undefined,
                                   backgroundColor: active
-                                    ? `color-mix(in srgb, ${b.color} 11%, var(--card))`
+                                    ? `color-mix(in srgb, ${b.color} 9%, var(--card))`
                                     : undefined,
                                 }}
-                                className="group relative overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-colors"
+                                className={`group relative cursor-grab overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-all hover:border-[var(--mute)] active:cursor-grabbing ${
+                                  isBeingDragged ? 'scale-[0.98] opacity-40' : ''
+                                }`}
                               >
                                 <button
                                   type="button"
@@ -2823,19 +3133,40 @@ export function FlashcardsView({
                                         : [...prev, b.key]
                                     )
                                   }
-                                  className="block w-full cursor-pointer px-3.5 py-3 pb-4 pr-16 text-left"
+                                  className="flex w-full cursor-pointer items-start gap-2 px-3 py-3 pb-4 pr-16 text-left"
                                 >
-                                  <div className="text-sm font-bold text-[var(--ink)]">{b.name}</div>
-                                  <div className="font-mono-num mt-1 text-xs text-[var(--mute)]">
-                                    {b.cards.length} cards · {mastered} mastered
-                                  </div>
-                                  {b.linkedTopicNames.length > 0 && (
-                                    <div className="mt-1 truncate text-[11px] font-medium text-[var(--e3)]">
-                                      Linked: {b.linkedTopicNames.join(', ')}
+                                  <GripVertical
+                                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]/50 transition-colors group-hover:text-[var(--mute)]"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-sm font-bold text-[var(--ink)]" title={b.name}>
+                                      {b.name}
                                     </div>
-                                  )}
+                                    <div className="font-mono-num mt-1 text-xs text-[var(--mute)] tabular-nums">
+                                      {b.cards.length} cards · {mastered} mastered
+                                    </div>
+                                  </div>
                                 </button>
                                 <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={convertingToQuiz}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleConvertCardsToMcqSet(
+                                        b.name,
+                                        b.cards,
+                                        activeSubjectObj?.name || 'General',
+                                        false
+                                      );
+                                    }}
+                                    title={`Create MCQ Quiz set from ${b.name}`}
+                                    aria-label={`Create MCQ Quiz set from ${b.name}`}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] opacity-0 transition-opacity hover:border-[var(--e2)] hover:text-[var(--e2)] group-hover:opacity-100 focus:opacity-100"
+                                  >
+                                    <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -2845,7 +3176,7 @@ export function FlashcardsView({
                                     }}
                                     title={`Rename deck ${b.name}`}
                                     aria-label={`Rename deck ${b.name}`}
-                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:border-[var(--e3)] hover:text-[var(--ink)]"
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] opacity-0 transition-opacity hover:border-[var(--e3)] hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
                                   >
                                     <Edit3 className="h-3 w-3" aria-hidden="true" />
                                   </button>
@@ -2890,16 +3221,90 @@ export function FlashcardsView({
                                   (folderMastered / Math.max(1, folderCards.length)) * 100
                                 );
 
+                                const folderDropKey = `folder:${folder.id}`;
+                                const isDeckHoveringFolder =
+                                  fcDropTarget === folderDropKey && fcDragItem?.type === 'deck';
+                                const isFolderHoveringFolder =
+                                  fcDropTarget === folderDropKey &&
+                                  fcDragItem?.type === 'folder' &&
+                                  fcDragItem.folderId !== folder.id;
+                                const isFolderDragged =
+                                  fcDragItem?.type === 'folder' &&
+                                  fcDragItem.folderId === folder.id;
+
                                 return (
                                   <div
                                     key={folder.id}
-                                    className={`relative overflow-hidden rounded-xl border transition-colors ${
-                                      allFolderSelected
+                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                      if (!fcDragItem) return;
+                                      if (
+                                        fcDragItem.type === 'folder' &&
+                                        fcDragItem.folderId === folder.id
+                                      ) {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
+                                      if (fcDropTarget !== folderDropKey) {
+                                        setFcDropTarget(folderDropKey);
+                                      }
+                                    }}
+                                    onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                        if (fcDropTarget === folderDropKey) setFcDropTarget(null);
+                                      }
+                                    }}
+                                    onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setFcDropTarget(null);
+                                      if (!fcDragItem) return;
+                                      if (fcDragItem.type === 'deck') {
+                                        handleMoveDeckToFolder(
+                                          folder.subjectId,
+                                          fcDragItem.deckName,
+                                          folder.id
+                                        );
+                                        setExpandedSetupFolders((prev) => {
+                                          const next = new Set(prev);
+                                          next.add(folder.id);
+                                          return next;
+                                        });
+                                      } else if (
+                                        fcDragItem.type === 'folder' &&
+                                        fcDragItem.folderId !== folder.id
+                                      ) {
+                                        handleReorderDeckFolder(fcDragItem.folderId, folder.id);
+                                      }
+                                      setFcDragItem(null);
+                                    }}
+                                    className={`relative overflow-hidden rounded-xl border transition-all ${
+                                      isFolderDragged ? 'opacity-40' : ''
+                                    } ${
+                                      isDeckHoveringFolder || isFolderHoveringFolder
+                                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] ring-2 ring-[var(--e3)]'
+                                        : allFolderSelected
                                         ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))]'
                                         : 'border-[var(--line)] bg-[var(--bg)]'
                                     }`}
                                   >
-                                    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3">
+                                    <div
+                                      draggable={renamingFolderId !== folder.id}
+                                      onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                        setFcDragItem({
+                                          type: 'folder',
+                                          folderId: folder.id,
+                                          subjectId: folder.subjectId,
+                                        });
+                                        e.dataTransfer.effectAllowed = 'move';
+                                        e.dataTransfer.setData('text/plain', folder.name);
+                                      }}
+                                      onDragEnd={() => {
+                                        setFcDragItem(null);
+                                        setFcDropTarget(null);
+                                      }}
+                                      className="flex cursor-grab flex-wrap items-center justify-between gap-2 px-3 py-3 active:cursor-grabbing"
+                                    >
                                       {renamingFolderId === folder.id ? (
                                         <form
                                           onSubmit={(e) => {
@@ -2928,98 +3333,132 @@ export function FlashcardsView({
                                           </button>
                                         </form>
                                       ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setExpandedSetupFolders((prev) => {
-                                              const next = new Set(prev);
-                                              if (next.has(folder.id)) next.delete(folder.id);
-                                              else next.add(folder.id);
-                                              return next;
-                                            })
-                                          }
-                                          aria-expanded={isExpanded}
-                                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
-                                        >
-                                          {isExpanded ? (
-                                            <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                          ) : (
-                                            <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
-                                          )}
-                                          {isExpanded ? (
-                                            <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                          ) : (
-                                            <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                          )}
-                                          <div className="min-w-0">
-                                            <div className="truncate text-sm font-bold text-[var(--ink)]">
-                                              {folder.name}
-                                            </div>
-                                            <div className="font-mono-num text-[11px] text-[var(--mute)]">
-                                              {memberBuckets.length} deck{memberBuckets.length === 1 ? '' : 's'} ·{' '}
-                                              {folderCards.length} cards · {folderMastered} mastered
-                                              {folder.linkedTopicIds && folder.linkedTopicIds.length > 0 && (
-                                                <span className="ml-1.5 font-sans font-semibold text-[var(--e3)]">
-                                                  · Linked:{' '}
-                                                  {folder.linkedTopicIds
-                                                    .map((id) => topicById.get(id)?.name)
-                                                    .filter(Boolean)
-                                                    .join(', ')}
+                                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                                          <GripVertical
+                                            className="h-4 w-4 shrink-0 text-[var(--mute)]/60 hover:text-[var(--ink)]"
+                                            aria-hidden="true"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setExpandedSetupFolders((prev) => {
+                                                const next = new Set(prev);
+                                                if (next.has(folder.id)) next.delete(folder.id);
+                                                else next.add(folder.id);
+                                                return next;
+                                              })
+                                            }
+                                            aria-expanded={isExpanded}
+                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                                          >
+                                            {isExpanded ? (
+                                              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                            ) : (
+                                              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                                            )}
+                                            {isExpanded ? (
+                                              <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                            ) : (
+                                              <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                            )}
+                                            <div className="min-w-0">
+                                              <div className="flex items-center gap-2">
+                                                <span className="truncate text-sm font-bold text-[var(--ink)]">
+                                                  {folder.name}
                                                 </span>
-                                              )}
+                                                {isDeckHoveringFolder && (
+                                                  <span className="text-[11px] font-bold text-[var(--e3)]">
+                                                    Drop deck here
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <div className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
+                                                {memberBuckets.length} deck{memberBuckets.length === 1 ? '' : 's'} ·{' '}
+                                                {folderCards.length} cards · {folderMastered} mastered
+                                              </div>
                                             </div>
-                                          </div>
-                                        </button>
+                                          </button>
+                                        </div>
                                       )}
 
                                       <div className="flex shrink-0 items-center gap-1.5">
                                         {renamingFolderId !== folder.id && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleOpenEditFolder(folder)}
+                                              title={`Edit folder ${folder.name}`}
+                                              aria-label={`Edit folder ${folder.name}`}
+                                              className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                            >
+                                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setRenamingFolderId(folder.id);
+                                                setRenameFolderDraft(folder.name);
+                                              }}
+                                              title={`Rename folder ${folder.name}`}
+                                              aria-label={`Rename folder ${folder.name}`}
+                                              className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                            >
+                                              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteDeckFolder(folder.id)}
+                                              title={`Remove folder ${folder.name} (keeps decks)`}
+                                              aria-label={`Remove folder ${folder.name}`}
+                                              className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                            </button>
+                                          </>
+                                        )}
+                                        {memberBuckets.length > 0 && (
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              setRenamingFolderId(folder.id);
-                                              setRenameFolderDraft(folder.name);
+                                              if (allFolderSelected) {
+                                                setSelectedSections((prev) =>
+                                                  prev.filter((k) => !memberKeys.includes(k))
+                                                );
+                                              } else {
+                                                setSelectedSections((prev) =>
+                                                  Array.from(new Set([...prev, ...memberKeys]))
+                                                );
+                                              }
                                             }}
-                                            title={`Rename folder ${folder.name}`}
-                                            aria-label={`Rename folder ${folder.name}`}
-                                            className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                                              allFolderSelected
+                                                ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
+                                                : someFolderSelected
+                                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
+                                                : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--mute)]'
+                                            }`}
                                           >
-                                            <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                            {allFolderSelected
+                                              ? 'Selected ✓'
+                                              : someFolderSelected
+                                              ? `${selectedInFolder}/${memberBuckets.length}`
+                                              : 'Select Folder'}
                                           </button>
                                         )}
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            if (allFolderSelected) {
-                                              setSelectedSections((prev) =>
-                                                prev.filter((k) => !memberKeys.includes(k))
-                                              );
-                                            } else {
-                                              setSelectedSections((prev) =>
-                                                Array.from(new Set([...prev, ...memberKeys]))
-                                              );
-                                            }
-                                          }}
-                                          className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                                            allFolderSelected
-                                              ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
-                                              : someFolderSelected
-                                              ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                                              : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--mute)]'
-                                          }`}
-                                        >
-                                          {allFolderSelected
-                                            ? 'Folder Selected ✓'
-                                            : someFolderSelected
-                                            ? `${selectedInFolder}/${memberBuckets.length} Decks`
-                                            : 'Select Folder'}
-                                        </button>
                                       </div>
                                     </div>
 
                                     {isExpanded && (
-                                      <div className="grid gap-2.5 border-t border-[var(--line)] bg-[var(--card)] p-3 sm:grid-cols-2 lg:grid-cols-3">
-                                        {memberBuckets.map((b) => renderSetupDeckCard(b))}
+                                      <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                        {memberBuckets.length === 0 ? (
+                                          <div className="rounded-lg border border-dashed border-[var(--line)] py-5 text-center text-xs text-[var(--mute)]">
+                                            Drag &amp; drop decks here to add them to this folder
+                                          </div>
+                                        ) : (
+                                          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                            {memberBuckets.map((b) => renderSetupDeckCard(b))}
+                                          </div>
+                                        )}
                                       </div>
                                     )}
 
@@ -3033,9 +3472,48 @@ export function FlashcardsView({
                                 );
                               })}
 
-                              {unfolderedBuckets.length > 0 && (
+                              {(unfolderedBuckets.length > 0 ||
+                                (folderBundles.length > 0 && fcDragItem?.type === 'deck')) && (
                                 folderBundles.length > 0 ? (
-                                  <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                                  <div
+                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                      if (fcDragItem?.type !== 'deck') return;
+                                      e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
+                                      if (fcDropTarget !== unfolderedDropKey) {
+                                        setFcDropTarget(unfolderedDropKey);
+                                      }
+                                    }}
+                                    onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                        if (fcDropTarget === unfolderedDropKey) {
+                                          setFcDropTarget(null);
+                                        }
+                                      }
+                                    }}
+                                    onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                      e.preventDefault();
+                                      setFcDropTarget(null);
+                                      if (fcDragItem?.type === 'deck') {
+                                        handleMoveDeckToFolder(
+                                          effectiveSubjectId,
+                                          fcDragItem.deckName,
+                                          null
+                                        );
+                                        setExpandedSetupFolders((prev) => {
+                                          const next = new Set(prev);
+                                          next.add(unfolderedDropKey);
+                                          return next;
+                                        });
+                                      }
+                                      setFcDragItem(null);
+                                    }}
+                                    className={`overflow-hidden rounded-xl border transition-all ${
+                                      fcDropTarget === unfolderedDropKey
+                                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] ring-2 ring-[var(--e3)]'
+                                        : 'border-[var(--line)] bg-[var(--bg)]'
+                                    }`}
+                                  >
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -3057,14 +3535,27 @@ export function FlashcardsView({
                                         )}
                                         <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                                         <span>Other Decks ({unfolderedBuckets.length})</span>
+                                        {fcDropTarget === unfolderedDropKey && (
+                                          <span className="font-bold text-[var(--e3)]">
+                                            · Drop to remove from folder
+                                          </span>
+                                        )}
                                       </span>
-                                      <span className="font-mono-num text-[11px] text-[var(--mute)]">
+                                      <span className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
                                         {unfolderedBuckets.reduce((s, b) => s + b.cards.length, 0)} cards
                                       </span>
                                     </button>
                                     {isUnfolderedExpanded && (
-                                      <div className="grid gap-2.5 border-t border-[var(--line)] bg-[var(--card)] p-3 sm:grid-cols-2 lg:grid-cols-3">
-                                        {unfolderedBuckets.map((b) => renderSetupDeckCard(b))}
+                                      <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                        {unfolderedBuckets.length === 0 ? (
+                                          <div className="rounded-lg border border-dashed border-[var(--line)] py-4 text-center text-xs text-[var(--mute)]">
+                                            Drop a deck here to move it out of its folder
+                                          </div>
+                                        ) : (
+                                          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                            {unfolderedBuckets.map((b) => renderSetupDeckCard(b))}
+                                          </div>
+                                        )}
                                       </div>
                                     )}
                                   </div>
@@ -3073,6 +3564,12 @@ export function FlashcardsView({
                                     {unfolderedBuckets.map((b) => renderSetupDeckCard(b))}
                                   </div>
                                 )
+                              )}
+
+                              {(folderBundles.length > 0 || unfolderedBuckets.length > 0) && (
+                                <p className="pt-1 text-[11px] text-[var(--mute)]">
+                                  Tip: Drag decks into folders, out to Other Decks, or onto another subject in the sidebar. Drag folders to reorder.
+                                </p>
                               )}
                             </>
                           );
@@ -3728,11 +4225,12 @@ export function FlashcardsView({
           const activeSelCount = selectedManageIds.size;
 
           const renderManageCardRow = (card: StudyFlashcard, showDeckMeta = true) => {
-            const linkedTopic = card.topicId ? topicById.get(card.topicId) : undefined;
             const subjName = subjById.get(card.subjectId)?.name || 'General';
             const checked = selectedManageIds.has(card.id);
             const isDue = card.dueAt <= nowMsManage;
             const daysUntilDue = Math.max(1, Math.ceil((card.dueAt - nowMsManage) / 86400000));
+            const boxDotColor =
+              card.box >= 4 ? 'var(--ok)' : card.box <= 2 ? 'var(--e2)' : 'var(--e3)';
 
             return (
               <div
@@ -3754,8 +4252,8 @@ export function FlashcardsView({
                     startY: e.clientY,
                   };
                 }}
-                className={`flex select-none flex-wrap items-start justify-between gap-3 px-4 py-3 text-sm transition-colors ${
-                  checked ? 'bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]' : ''
+                className={`group flex select-none items-start justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-[var(--bg)]/55 ${
+                  checked ? 'bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]' : ''
                 }`}
               >
                 <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -3771,85 +4269,62 @@ export function FlashcardsView({
                       })
                     }
                     aria-label={checked ? 'Deselect card' : 'Select card'}
-                    className="mt-0.5 shrink-0 cursor-pointer text-[var(--mute)] hover:text-[var(--e3)]"
+                    className={`mt-0.5 shrink-0 cursor-pointer transition-opacity ${
+                      checked
+                        ? 'text-[var(--e3)] opacity-100'
+                        : 'text-[var(--mute)] opacity-45 hover:text-[var(--e3)] group-hover:opacity-100'
+                    }`}
                   >
                     {checked ? (
-                      <CheckSquare className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+                      <CheckSquare className="h-4 w-4" aria-hidden="true" />
                     ) : (
                       <Square className="h-4 w-4" aria-hidden="true" />
                     )}
                   </button>
 
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="font-semibold text-[var(--ink)]">{card.q}</div>
-                    <div className="text-xs leading-relaxed text-[var(--mute)]">{card.a}</div>
-                    <div className="font-mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--mute)]">
-                      {showDeckMeta && (
-                        <>
-                          <span className="font-semibold text-[var(--ink)]">{subjName}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{card.sectionName || 'Core Deck'}</span>
-                          <span aria-hidden="true">·</span>
-                        </>
-                      )}
-                      {linkedTopic && (
-                        <>
-                          <span className="font-semibold text-[var(--e3)]">
-                            Linked: {linkedTopic.name}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                        </>
-                      )}
-                      <span
-                        className={
-                          card.box >= 4
-                            ? 'font-semibold text-[var(--ok)]'
-                            : card.box <= 2
-                            ? 'font-semibold text-[var(--e2)]'
-                            : ''
-                        }
-                      >
-                        Box {card.box}/5
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{isDue ? 'Due now' : `Due in ${daysUntilDue}d`}</span>
-                      {card.flagged && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-semibold text-[var(--e2)]">Flagged</span>
-                        </>
-                      )}
+                  <div className="grid min-w-0 flex-1 gap-1.5 sm:grid-cols-2 sm:gap-5">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold leading-snug text-[var(--ink)]">
+                        {card.q}
+                      </div>
+                      <div className="font-mono-num mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--mute)] tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: boxDotColor }}
+                          />
+                          Box {card.box}/5
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{isDue ? 'Due now' : `In ${daysUntilDue}d`}</span>
+                        {showDeckMeta && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate">{card.sectionName || subjName}</span>
+                          </>
+                        )}
+                        {card.flagged && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-[var(--e2)]">Flagged</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="min-w-0 text-[13px] leading-relaxed text-[var(--ink)]/80 sm:border-l sm:border-[var(--line)]/60 sm:pl-4">
+                      {card.a}
                     </div>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
-                  {card.box > 1 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateWorkspace((prev) => ({
-                          ...prev,
-                          flashcards: prev.flashcards.map((c) =>
-                            c.id === card.id ? { ...c, box: 1, dueAt: Date.now() } : c
-                          ),
-                          updatedAt: new Date().toISOString(),
-                        }))
-                      }
-                      title="Reset progress to Box 1 (due now)"
-                      aria-label="Reset progress to Box 1"
-                      className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  )}
+                <div className="flex shrink-0 items-center gap-1 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                   <button
                     type="button"
                     onClick={() => toggleFlagCard(card.id)}
                     aria-label="Toggle flag"
                     title="Flag card"
-                    className={`sd-btn h-8 w-8 p-0 ${
-                      card.flagged ? 'border-[var(--e2)] text-[var(--e2)]' : 'text-[var(--mute)]'
+                    className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg)] ${
+                      card.flagged ? 'text-[var(--e2)]' : 'text-[var(--mute)] hover:text-[var(--ink)]'
                     }`}
                   >
                     <Flag className="h-3.5 w-3.5" aria-hidden="true" />
@@ -3860,12 +4335,12 @@ export function FlashcardsView({
                       setEditModalCardId(card.id);
                       setEditQ(card.q);
                       setEditA(card.a);
-                      setEditTopicId(card.topicId || '');
+                      setEditTopicId('');
                       setEditSectionName(card.sectionName || 'Core Deck');
                     }}
                     aria-label="Edit card"
                     title="Edit card"
-                    className="sd-btn h-8 w-8 p-0"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--ink)]"
                   >
                     <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -3874,7 +4349,7 @@ export function FlashcardsView({
                     onClick={() => deleteCard(card.id)}
                     aria-label="Delete card"
                     title="Delete card"
-                    className="sd-btn h-8 w-8 p-0 text-[var(--bad)]"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--bad)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -4027,7 +4502,11 @@ export function FlashcardsView({
                 </div>
               )}
 
-              <div className="grid items-start gap-6 lg:grid-cols-[248px_1fr]">
+              <div
+                className={`grid items-start gap-6 transition-all ${
+                  fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+                }`}
+              >
                 {renderSubjectSidebar()}
 
                 <div className="min-w-0 space-y-4">
@@ -4058,14 +4537,14 @@ export function FlashcardsView({
                           </select>
                         </label>
                       )}
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
-                        Deck / Section Name *
+                      <label className="block text-xs font-semibold text-[var(--mute)] sm:col-span-2">
+                        Deck Name *
                         <input
                           type="text"
                           list="fc-deck-suggestions"
                           value={newSec}
                           onChange={(e) => setNewSec(e.target.value)}
-                          placeholder="e.g. Wall Street Crash"
+                          placeholder="e.g. Cell Division, Wall Street Crash"
                           className="sd-input mt-1 text-xs"
                         />
                         <datalist id="fc-deck-suggestions">
@@ -4073,21 +4552,6 @@ export function FlashcardsView({
                             <option key={sec} value={sec} />
                           ))}
                         </datalist>
-                      </label>
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
-                        Link to Study Notes (optional)
-                        <select
-                          value={newTopicId}
-                          onChange={(e) => setNewTopicId(e.target.value)}
-                          className="sd-input mt-1 text-xs"
-                        >
-                          <option value="">None — Keep separate from Study Notes</option>
-                          {addSubjectTopicsList.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name}
-                            </option>
-                          ))}
-                        </select>
                       </label>
                     </div>
                     <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -4146,457 +4610,255 @@ export function FlashcardsView({
               {/* BROWSE & ORGANIZE TAB */}
               {manageSubTab === 'browse' && (
                 <div className="space-y-4">
-                  {/* Filters, Sort & View Controls */}
-                  <div className="sd-card space-y-3 p-4">
-                    <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
-
-                      <select
-                        aria-label="Filter by deck section"
-                        value={manageSectionFilter}
-                        onChange={(e) => setManageSectionFilter(e.target.value)}
-                        className="sd-input py-1.5 text-xs font-semibold"
-                      >
-                        <option value="ALL">All Decks ({manageAvailableSections.length})</option>
-                        {manageAvailableSections.map((sec) => (
-                          <option key={sec} value={sec}>
-                            {sec}
-                          </option>
-                        ))}
-                      </select>
-
-                      <select
-                        aria-label="Filter by folder"
-                        value={manageFolderFilter}
-                        onChange={(e) => setManageFolderFilter(e.target.value)}
-                        className="sd-input py-1.5 text-xs font-semibold"
-                      >
-                        <option value="ALL">All Folders ({activeSubjectDeckGroups.length})</option>
-                        <option value="__unfoldered__">Unfoldered Decks</option>
-                        {activeSubjectDeckGroups.map((grp) => (
-                          <option key={grp.id} value={grp.id}>
-                            📁 {grp.name} ({grp.sectionNames.length} decks)
-                          </option>
-                        ))}
-                      </select>
-
-                      <select
-                        aria-label="Filter by optional note link"
-                        value={manageTopicFilter}
-                        onChange={(e) => {
-                          setManageTopicFilter(e.target.value);
-                          setManageSectionFilter('ALL');
-                        }}
-                        className="sd-input py-1.5 text-xs"
-                      >
-                        <option value="ALL">All (Standalone &amp; Linked)</option>
-                        <option value="__unlinked__">Standalone Only (No Note Link)</option>
-                        {subjectTopicsList.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            Linked: {t.name}
-                          </option>
-                        ))}
-                      </select>
-
-                      <select
-                        aria-label="Filter by card status"
-                        value={manageFilter}
-                        onChange={(e) =>
-                          setManageFilter(
-                            e.target.value as 'all' | 'due' | 'weak' | 'mid' | 'flagged' | 'mastered'
-                          )
-                        }
-                        className="sd-input py-1.5 text-xs"
-                      >
-                        <option value="all">All Statuses</option>
-                        <option value="due">Due Now</option>
-                        <option value="weak">Learning (Box 1–2)</option>
-                        <option value="mid">Reviewing (Box 3)</option>
-                        <option value="mastered">Mastered (Box 4–5)</option>
-                        <option value="flagged">Flagged Only</option>
-                      </select>
-
-                      <select
-                        aria-label="Sort cards"
-                        value={manageSort}
-                        onChange={(e) =>
-                          setManageSort(
-                            e.target.value as 'orig' | 'box-asc' | 'box-desc' | 'due' | 'az'
-                          )
-                        }
-                        className="sd-input py-1.5 text-xs"
-                      >
-                        <option value="orig">Sort: Subject &amp; Deck</option>
-                        <option value="box-asc">Sort: Weakest first (Box ↑)</option>
-                        <option value="box-desc">Sort: Strongest first (Box ↓)</option>
-                        <option value="due">Sort: Due soonest</option>
-                        <option value="az">Sort: A → Z</option>
-                      </select>
-
-                      <div className="relative">
-                        <Search
-                          className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          value={manageSearch}
-                          onChange={(e) => setManageSearch(e.target.value)}
-                          placeholder="Search cards…"
-                          className="sd-input py-1.5 pl-8 text-xs"
-                        />
-                      </div>
+                  {/* Clean Simple Search & Filter Bar */}
+                  <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--card)] p-3">
+                    <div className="relative min-w-[180px] flex-1">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        value={manageSearch}
+                        onChange={(e) => setManageSearch(e.target.value)}
+                        placeholder="Search questions or answers…"
+                        className="sd-input py-1.5 pl-9 text-xs"
+                      />
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (allVisibleSelected) {
-                              setSelectedManageIds(new Set());
-                            } else {
-                              setSelectedManageIds(new Set(manageFilteredCards.map((c) => c.id)));
-                            }
-                          }}
-                          className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                        >
-                          {allVisibleSelected ? 'Clear Selection' : `Select All (${manageFilteredCards.length})`}
-                        </button>
-                        {activeSelCount > 0 && !allVisibleSelected && (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedManageIds(new Set())}
-                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)]"
-                          >
-                            Deselect ({activeSelCount})
-                          </button>
-                        )}
-                        <span className="font-mono-num text-[var(--mute)]">
-                          Showing {manageFilteredCards.length} of {subjectCards.length}
-                        </span>
-                      </div>
+                    <select
+                      aria-label="Filter by deck"
+                      value={manageSectionFilter}
+                      onChange={(e) => setManageSectionFilter(e.target.value)}
+                      className="sd-input w-auto max-w-[170px] py-1.5 text-xs font-medium"
+                    >
+                      <option value="ALL">All decks ({manageAvailableSections.length})</option>
+                      {manageAvailableSections.map((sec) => (
+                        <option key={sec} value={sec}>
+                          {sec}
+                        </option>
+                      ))}
+                    </select>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {manageLayout === 'grouped' && manageFolderTree.length > 0 && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCollapsedManageFolders(new Set());
-                                setCollapsedManageGroups(new Set());
-                              }}
-                              className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
-                            >
-                              Expand all
-                            </button>
-                            <span className="text-[var(--line)]">·</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const allFolderKeys = new Set<string>();
-                                const allDeckKeys = new Set<string>();
-                                manageFolderTree.forEach((sg) => {
-                                  sg.folders.forEach((f) => {
-                                    allFolderKeys.add(f.folder.id);
-                                    f.sections.forEach((sec) => allDeckKeys.add(sec.key));
-                                  });
-                                  sg.unfolderedSections.forEach((sec) => allDeckKeys.add(sec.key));
-                                });
-                                setCollapsedManageFolders(allFolderKeys);
-                                setCollapsedManageGroups(allDeckKeys);
-                              }}
-                              className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)]"
-                            >
-                              Collapse all
-                            </button>
-                          </>
-                        )}
-                        <div className="sd-seg" role="group" aria-label="Browser layout">
-                          <button
-                            type="button"
-                            aria-pressed={manageLayout === 'grouped'}
-                            onClick={() => setManageLayout('grouped')}
-                            className="sd-seg-btn px-2.5 py-0.5 text-xs"
-                          >
-                            Folders &amp; Decks
-                          </button>
-                          <button
-                            type="button"
-                            aria-pressed={manageLayout === 'flat'}
-                            onClick={() => setManageLayout('flat')}
-                            className="sd-seg-btn px-2.5 py-0.5 text-xs"
-                          >
-                            Flat List
-                          </button>
-                        </div>
-                      </div>
+                    <select
+                      aria-label="Filter by card status"
+                      value={manageFilter}
+                      onChange={(e) =>
+                        setManageFilter(
+                          e.target.value as 'all' | 'due' | 'weak' | 'mid' | 'flagged' | 'mastered'
+                        )
+                      }
+                      className="sd-input w-auto py-1.5 text-xs"
+                    >
+                      <option value="all">All status</option>
+                      <option value="due">Due now</option>
+                      <option value="weak">Learning (Box 1–2)</option>
+                      <option value="mid">Reviewing (Box 3)</option>
+                      <option value="mastered">Mastered (Box 4–5)</option>
+                      <option value="flagged">Flagged</option>
+                    </select>
+
+                    <select
+                      aria-label="Sort cards"
+                      value={manageSort}
+                      onChange={(e) =>
+                        setManageSort(
+                          e.target.value as 'orig' | 'box-asc' | 'box-desc' | 'due' | 'az'
+                        )
+                      }
+                      className="sd-input w-auto py-1.5 text-xs"
+                    >
+                      <option value="orig">Default order</option>
+                      <option value="box-asc">Weakest first</option>
+                      <option value="box-desc">Strongest first</option>
+                      <option value="due">Due soonest</option>
+                      <option value="az">A → Z</option>
+                    </select>
+
+                    <div className="sd-seg shrink-0" role="group" aria-label="Browser layout">
+                      <button
+                        type="button"
+                        aria-pressed={manageLayout === 'grouped'}
+                        onClick={() => setManageLayout('grouped')}
+                        className="sd-seg-btn px-2.5 py-1 text-xs"
+                      >
+                        Grouped
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={manageLayout === 'flat'}
+                        onClick={() => setManageLayout('flat')}
+                        className="sd-seg-btn px-2.5 py-1 text-xs"
+                      >
+                        List
+                      </button>
                     </div>
                   </div>
 
-                  {/* Minimal Context Selection & Edit-Rollout Toolbar */}
-                  {manageFilteredCards.length > 0 && (
+                  {/* Subtle meta line + Contextual Bulk Bar (only shown when cards are selected) */}
+                  {activeSelCount > 0 ? (
                     <div
                       data-fc-keep-selection="true"
-                      className="sd-card space-y-2.5 bg-[color-mix(in_srgb,var(--e3)_4%,var(--card))] p-3 text-xs"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-4 py-2.5 text-xs"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-[var(--ink)]">
-                            {activeSelCount > 0
-                              ? `${activeSelCount} selected`
-                              : `${manageFilteredCards.length} cards`}
-                          </span>
-                          <span className="hidden text-[11px] text-[var(--mute)] sm:inline">
-                            {activeSelCount > 0
-                              ? '· Press anywhere to unselect'
-                              : '· Hold left-click & drag across cards to select'}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {/* Contextual actions shown automatically when cards are selected */}
-                          {activeSelCount > 0 && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openCopyFromDeckModal(
-                                    manageFilteredCards.filter((c) => selectedManageIds.has(c.id))
-                                  )
-                                }
-                                className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                              >
-                                <Copy className="h-3 w-3" aria-hidden="true" />
-                                <span>Copy to Deck</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setManageEditOpen(true);
-                                  setManageOrganizeOpen((v) => !v);
-                                }}
-                                className={`sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap ${
-                                  manageOrganizeOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
-                                }`}
-                              >
-                                <span>Move / Link</span>
-                              </button>
-                              {confirmBulkDelete ? (
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={handleBulkDeleteSelected}
-                                    className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-2.5 py-1 text-[11px] text-white whitespace-nowrap"
-                                  >
-                                    Confirm Delete ({activeSelCount})
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmBulkDelete(false)}
-                                    className="sd-btn px-2 py-1 text-[11px]"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmBulkDelete(true)}
-                                  className="sd-btn border-[var(--bad)] px-2.5 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap"
-                                >
-                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                  <span>Delete ({activeSelCount})</span>
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setSelectedManageIds(new Set())}
-                                className="sd-btn px-2 py-1 text-[11px] text-[var(--mute)]"
-                              >
-                                Clear
-                              </button>
-                            </>
-                          )}
-
-                          {allWorkspaceDeckBuckets.length >= 2 && (
-                            <button
-                              type="button"
-                              onClick={() => openMergeDecksModal()}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                              title="Merge two or more decks"
-                            >
-                              <GitMerge className="h-3 w-3" aria-hidden="true" />
-                              <span>Merge Decks</span>
-                            </button>
-                          )}
-
-                          {allWorkspaceDeckBuckets.length >= 1 && activeSelCount === 0 && (
-                            <button
-                              type="button"
-                              onClick={() => openCopyFromDeckModal()}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                              title="Select cards from a deck and copy to another deck"
-                            >
-                              <Copy className="h-3 w-3" aria-hidden="true" />
-                              <span>Copy from Deck</span>
-                            </button>
-                          )}
-
-                          {/* Roll-out toggle behind Edit icon */}
-                          <button
-                            type="button"
-                            onClick={() => setManageEditOpen((v) => !v)}
-                            aria-expanded={manageEditOpen}
-                            title="Roll out card edit & management actions"
-                            className={`sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap ${
-                              manageEditOpen
-                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                                : ''
-                            }`}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{manageEditOpen ? 'Hide Tools' : 'Edit'}</span>
-                          </button>
-                        </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-num font-bold text-[var(--ink)] tabular-nums">
+                          {activeSelCount} selected
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            allVisibleSelected
+                              ? setSelectedManageIds(new Set())
+                              : setSelectedManageIds(new Set(manageFilteredCards.map((c) => c.id)))
+                          }
+                          className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                        >
+                          {allVisibleSelected ? 'Clear all' : `Select all ${manageFilteredCards.length}`}
+                        </button>
                       </div>
 
-                      {/* Rolled-out Bulk Card Management Drawer */}
-                      {manageEditOpen && (
-                        <div className="space-y-2.5 border-t border-[var(--line)] pt-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="mr-1 text-[11px] font-semibold text-[var(--mute)]">
-                              {activeSelCount > 0
-                                ? `Selected (${activeSelCount}):`
-                                : `All matching (${manageFilteredCards.length}):`}
-                            </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleBulkBoxUpdate('reset')}
+                          className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          <span>Reset</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleBulkBoxUpdate('master')}
+                          className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                        >
+                          <CheckCircle2 className="h-3 w-3 text-[var(--ok)]" aria-hidden="true" />
+                          <span>Master</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleBulkBoxUpdate('swap')}
+                          className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                        >
+                          <ArrowLeftRight className="h-3 w-3" aria-hidden="true" />
+                          <span>Swap Q↔A</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setManageOrganizeOpen((v) => !v)}
+                          className={`sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap ${
+                            manageOrganizeOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                          }`}
+                        >
+                          <span>Move</span>
+                        </button>
+                        {confirmBulkDelete ? (
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              onClick={() => handleBulkBoxUpdate('reset')}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                              onClick={handleBulkDeleteSelected}
+                              className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-2.5 py-1 text-[11px] text-white whitespace-nowrap"
                             >
-                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                              <span>Reset to Box 1</span>
+                              Delete ({activeSelCount})
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleBulkBoxUpdate('master')}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                              onClick={() => setConfirmBulkDelete(false)}
+                              className="sd-btn px-2 py-1 text-[11px]"
                             >
-                              <CheckCircle2 className="h-3 w-3 text-[var(--ok)]" aria-hidden="true" />
-                              <span>Mark Mastered</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleBulkBoxUpdate('flag')}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                            >
-                              <Flag className="h-3 w-3 text-[var(--e2)]" aria-hidden="true" />
-                              <span>Flag</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleBulkBoxUpdate('unflag')}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                            >
-                              <XCircle className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
-                              <span>Unflag</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleBulkBoxUpdate('swap')}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                            >
-                              <ArrowLeftRight className="h-3 w-3" aria-hidden="true" />
-                              <span>Swap Q↔A</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleDuplicateSelectedCards}
-                              className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                            >
-                              <Copy className="h-3 w-3" aria-hidden="true" />
-                              <span>Duplicate</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setManageOrganizeOpen((v) => !v)}
-                              className={`sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap ${
-                                manageOrganizeOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
-                              }`}
-                            >
-                              <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
-                              <span>Move / Link Deck</span>
+                              Cancel
                             </button>
                           </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDelete(true)}
+                            className="sd-btn border-[var(--bad)]/60 px-2.5 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </div>
 
-                          {manageOrganizeOpen && (
-                            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-2">
-                              <span className="font-semibold text-[var(--mute)]">
-                                Move / Link:
-                              </span>
-                              <input
-                                type="text"
-                                list="fc-move-deck-suggestions"
-                                value={moveTargetSection}
-                                onChange={(e) => setMoveTargetSection(e.target.value)}
-                                placeholder="Deck / Section name…"
-                                className="sd-input w-44 py-1 text-xs"
-                              />
-                              <datalist id="fc-move-deck-suggestions">
-                                {manageAvailableSections.map((sec) => (
-                                  <option key={sec} value={sec} />
-                                ))}
-                              </datalist>
-                              {workspace.subjects.length > 1 && (
-                                <select
-                                  aria-label="Destination subject"
-                                  value={moveTargetSubjectId}
-                                  onChange={(e) => setMoveTargetSubjectId(e.target.value)}
-                                  className="sd-input w-auto max-w-[170px] py-1 text-xs"
-                                >
-                                  <option value="__keep__">Keep subject</option>
-                                  {workspace.subjects.map((s) => (
-                                    <option key={s.id} value={s.id}>
-                                      {s.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                              <select
-                                aria-label="Optional Study Notes link"
-                                value={moveTargetTopicId}
-                                onChange={(e) => setMoveTargetTopicId(e.target.value)}
-                                className="sd-input w-auto max-w-[230px] py-1 text-xs"
-                              >
-                                <option value="__keep__">Keep current note link</option>
-                                <option value="__unlink__">Separate (unlink from Notes)</option>
-                                {workspace.topics
-                                  .filter(
-                                    (t) =>
-                                      moveTargetSubjectId === '__keep__' ||
-                                      t.subjectId === moveTargetSubjectId
-                                  )
-                                  .map((t) => (
-                                    <option key={t.id} value={t.id}>
-                                      Link: {subjById.get(t.subjectId)?.name || 'Subject'} — {t.name}
-                                    </option>
-                                  ))}
-                              </select>
-                              <button
-                                type="button"
-                                disabled={
-                                  !moveTargetSection.trim() &&
-                                  moveTargetSubjectId === '__keep__' &&
-                                  moveTargetTopicId === '__keep__'
-                                }
-                                onClick={handleMoveTargetCards}
-                                className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap"
-                              >
-                                Apply to {activeSelCount > 0 ? activeSelCount : targetBulkCardIds.length} Card
-                                {targetBulkCardIds.length === 1 ? '' : 's'}
-                              </button>
-                            </div>
+                      {manageOrganizeOpen && (
+                        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--line)] pt-2">
+                          <input
+                            type="text"
+                            list="fc-move-deck-suggestions"
+                            value={moveTargetSection}
+                            onChange={(e) => setMoveTargetSection(e.target.value)}
+                            placeholder="Move to deck name…"
+                            className="sd-input w-48 py-1 text-xs"
+                          />
+                          <datalist id="fc-move-deck-suggestions">
+                            {manageAvailableSections.map((sec) => (
+                              <option key={sec} value={sec} />
+                            ))}
+                          </datalist>
+                          {workspace.subjects.length > 1 && (
+                            <select
+                              aria-label="Destination subject"
+                              value={moveTargetSubjectId}
+                              onChange={(e) => setMoveTargetSubjectId(e.target.value)}
+                              className="sd-input w-auto max-w-[170px] py-1 text-xs"
+                            >
+                              <option value="__keep__">Same subject</option>
+                              {workspace.subjects.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name}
+                                </option>
+                              ))}
+                            </select>
                           )}
+                          <button
+                            type="button"
+                            disabled={!moveTargetSection.trim() && moveTargetSubjectId === '__keep__'}
+                            onClick={handleMoveTargetCards}
+                            className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap"
+                          >
+                            Move {activeSelCount}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--mute)]">
+                      <span className="font-mono-num tabular-nums">
+                        {manageFilteredCards.length} of {subjectCards.length} cards · Drag decks into folders or subjects
+                      </span>
+                      {manageLayout === 'grouped' && manageFolderTree.length > 0 && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCollapsedManageFolders(new Set());
+                              setCollapsedManageGroups(new Set());
+                            }}
+                            className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                          >
+                            Expand all
+                          </button>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allFolderKeys = new Set<string>();
+                              const allDeckKeys = new Set<string>();
+                              manageFolderTree.forEach((sg) => {
+                                sg.folders.forEach((f) => {
+                                  allFolderKeys.add(f.folder.id);
+                                  f.sections.forEach((sec) => allDeckKeys.add(sec.key));
+                                });
+                                sg.unfolderedSections.forEach((sec) => allDeckKeys.add(sec.key));
+                              });
+                              setCollapsedManageFolders(allFolderKeys);
+                              setCollapsedManageGroups(allDeckKeys);
+                            }}
+                            className="cursor-pointer font-semibold hover:text-[var(--ink)]"
+                          >
+                            Collapse all
+                          </button>
                         </div>
                       )}
                     </div>
@@ -4629,16 +4891,35 @@ export function FlashcardsView({
                           return (
                             <div
                               key={`${currentFolderId || 'unfoldered'}::${sec.key}`}
+                              draggable={!isRenaming}
+                              onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                e.stopPropagation();
+                                setFcDragItem({
+                                  type: 'deck',
+                                  subjectId: sec.subjectId,
+                                  deckName: sec.sectionName,
+                                });
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', sec.sectionName);
+                              }}
+                              onDragEnd={() => {
+                                setFcDragItem(null);
+                                setFcDropTarget(null);
+                              }}
                               className={nestedInFolder ? 'bg-[var(--card)]' : ''}
                             >
                               <div
-                                className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 ${
+                                className={`flex cursor-grab flex-wrap items-center justify-between gap-2 px-4 py-2.5 active:cursor-grabbing ${
                                   nestedInFolder
                                     ? 'bg-[color-mix(in_srgb,var(--bg)_35%,var(--card))] pl-7'
                                     : 'bg-[color-mix(in_srgb,var(--bg)_45%,var(--card))]'
                                 }`}
                               >
                                 <div className="flex min-w-0 flex-1 items-center gap-2">
+                                  <GripVertical
+                                    className="h-4 w-4 shrink-0 text-[var(--mute)]/50 hover:text-[var(--ink)]"
+                                    aria-hidden="true"
+                                  />
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -4696,42 +4977,13 @@ export function FlashcardsView({
                                       </button>
                                     </form>
                                   ) : (
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="font-mono-num text-[11px] text-[var(--mute)] whitespace-nowrap">
-                                        {sec.cards.length} cards · {masteryPct}% mastered
-                                      </span>
-                                      {sec.linkedTopicNames.length > 0 && (
-                                        <span className="truncate text-[11px] font-semibold text-[var(--e3)]">
-                                          · Linked: {sec.linkedTopicNames.join(', ')}
-                                        </span>
-                                      )}
-                                    </div>
+                                    <span className="font-mono-num text-[11px] text-[var(--mute)] whitespace-nowrap tabular-nums">
+                                      {sec.cards.length} cards · {masteryPct}% mastered
+                                    </span>
                                   )}
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {sg.subjectFolders.length > 0 && (
-                                    <select
-                                      aria-label={`Move ${sec.sectionName} to folder`}
-                                      value={currentFolderId || ''}
-                                      onChange={(e) =>
-                                        handleMoveDeckToFolder(
-                                          sec.subjectId,
-                                          sec.sectionName,
-                                          e.target.value || null
-                                        )
-                                      }
-                                      title="Move deck to folder"
-                                      className="sd-input h-7 w-auto max-w-[155px] py-0 text-[11px] font-semibold"
-                                    >
-                                      <option value="">No Folder</option>
-                                      {sg.subjectFolders.map((f) => (
-                                        <option key={f.id} value={f.id}>
-                                          📁 {f.name}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  )}
+                                <div className="flex flex-wrap items-center gap-1">
                                   <button
                                     type="button"
                                     onClick={() => launchSession(sec.cards)}
@@ -4742,18 +4994,33 @@ export function FlashcardsView({
                                   </button>
                                   <button
                                     type="button"
+                                    disabled={convertingToQuiz}
+                                    onClick={() =>
+                                      void handleConvertCardsToMcqSet(
+                                        sec.sectionName,
+                                        sec.cards,
+                                        sg.subjectName,
+                                        false
+                                      )
+                                    }
+                                    title="Save as Multiple Choice Quiz set"
+                                    className="sd-btn px-2.5 py-1 text-[11px] text-[var(--e2)] whitespace-nowrap"
+                                  >
+                                    <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                    <span>Quiz</span>
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => {
                                       setAddSubjectId(sec.subjectId);
                                       setNewSec(sec.sectionName);
-                                      setNewTopicId(
-                                        sec.linkedTopicIds.length === 1 ? sec.linkedTopicIds[0] : ''
-                                      );
+                                      setNewTopicId('');
                                       setManageSubTab('add');
                                     }}
-                                    className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                    title="Add card to this deck"
+                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
                                   >
-                                    <Plus className="h-3 w-3" aria-hidden="true" />
-                                    <span>Add</span>
+                                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                                   </button>
                                   <button
                                     type="button"
@@ -4761,9 +5028,10 @@ export function FlashcardsView({
                                       setRenamingSectionKey(sec.key);
                                       setRenameSectionDraft(sec.sectionName);
                                     }}
-                                    className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                    title="Rename deck"
+                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
                                   >
-                                    Rename
+                                    <Edit3 className="h-3 w-3" aria-hidden="true" />
                                   </button>
                                   <button
                                     type="button"
@@ -4778,7 +5046,7 @@ export function FlashcardsView({
                                         return next;
                                       })
                                     }
-                                    className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                    className="sd-btn px-2 py-1 text-[11px] text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
                                   >
                                     {secAllSelected ? 'Unselect' : 'Select'}
                                   </button>
@@ -4839,9 +5107,61 @@ export function FlashcardsView({
                                   folderCardIds.every((id) => selectedManageIds.has(id));
 
                                 return (
-                                  <div key={folder.id}>
+                                  <div
+                                    key={folder.id}
+                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                      if (!fcDragItem) return;
+                                      if (fcDragItem.type === 'folder' && fcDragItem.folderId === folder.id) return;
+                                      e.preventDefault();
+                                      if (fcDropTarget !== `mfolder:${folder.id}`) {
+                                        setFcDropTarget(`mfolder:${folder.id}`);
+                                      }
+                                    }}
+                                    onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                        if (fcDropTarget === `mfolder:${folder.id}`) setFcDropTarget(null);
+                                      }
+                                    }}
+                                    onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setFcDropTarget(null);
+                                      if (!fcDragItem) return;
+                                      if (fcDragItem.type === 'deck') {
+                                        handleMoveDeckToFolder(folder.subjectId, fcDragItem.deckName, folder.id);
+                                        setCollapsedManageFolders((prev) => {
+                                          const next = new Set(prev);
+                                          next.delete(folder.id);
+                                          return next;
+                                        });
+                                      } else if (fcDragItem.folderId !== folder.id) {
+                                        handleReorderDeckFolder(fcDragItem.folderId, folder.id);
+                                      }
+                                      setFcDragItem(null);
+                                    }}
+                                    className={
+                                      fcDropTarget === `mfolder:${folder.id}`
+                                        ? 'ring-2 ring-inset ring-[var(--e3)]'
+                                        : ''
+                                    }
+                                  >
                                     {/* Folder Dropdown Header */}
-                                    <div className="flex flex-wrap items-center justify-between gap-2 bg-[color-mix(in_srgb,var(--e3)_7%,var(--card))] px-4 py-3">
+                                    <div
+                                      draggable={renamingFolderId !== folder.id}
+                                      onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                        setFcDragItem({
+                                          type: 'folder',
+                                          folderId: folder.id,
+                                          subjectId: folder.subjectId,
+                                        });
+                                        e.dataTransfer.effectAllowed = 'move';
+                                      }}
+                                      onDragEnd={() => {
+                                        setFcDragItem(null);
+                                        setFcDropTarget(null);
+                                      }}
+                                      className="flex cursor-grab flex-wrap items-center justify-between gap-2 bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))] px-4 py-3 active:cursor-grabbing"
+                                    >
                                       <div className="flex min-w-0 flex-1 items-center gap-2">
                                         {renamingFolderId === folder.id ? (
                                           <form
@@ -4871,65 +5191,47 @@ export function FlashcardsView({
                                             </button>
                                           </form>
                                         ) : (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setCollapsedManageFolders((prev) => {
-                                                const next = new Set(prev);
-                                                if (next.has(folder.id)) next.delete(folder.id);
-                                                else next.add(folder.id);
-                                                return next;
-                                              })
-                                            }
-                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                          >
-                                            {folderCollapsed ? (
-                                              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                            ) : (
-                                              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                            )}
-                                            {folderCollapsed ? (
-                                              <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                            ) : (
-                                              <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                            )}
-                                            <span className="truncate font-display text-sm font-extrabold text-[var(--ink)]">
-                                              {folder.name}
-                                            </span>
-                                            <span className="font-mono-num text-[11px] text-[var(--mute)] whitespace-nowrap">
-                                              · {folder.sectionNames.length} deck
-                                              {folder.sectionNames.length === 1 ? '' : 's'} · {totalCards} cards
-                                              {dueCards > 0 ? ` · ${dueCards} due` : ''}
-                                            </span>
-                                          </button>
+                                          <>
+                                            <GripVertical
+                                              className="h-4 w-4 shrink-0 text-[var(--mute)]/55"
+                                              aria-hidden="true"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setCollapsedManageFolders((prev) => {
+                                                  const next = new Set(prev);
+                                                  if (next.has(folder.id)) next.delete(folder.id);
+                                                  else next.add(folder.id);
+                                                  return next;
+                                                })
+                                              }
+                                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                            >
+                                              {folderCollapsed ? (
+                                                <ChevronRight className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                              ) : (
+                                                <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                              )}
+                                              {folderCollapsed ? (
+                                                <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                              ) : (
+                                                <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                              )}
+                                              <span className="truncate font-display text-sm font-extrabold text-[var(--ink)]">
+                                                {folder.name}
+                                              </span>
+                                              <span className="font-mono-num text-[11px] text-[var(--mute)] whitespace-nowrap tabular-nums">
+                                                {folder.sectionNames.length} deck
+                                                {folder.sectionNames.length === 1 ? '' : 's'} · {totalCards} cards
+                                                {dueCards > 0 ? ` · ${dueCards} due` : ''}
+                                              </span>
+                                            </button>
+                                          </>
                                         )}
                                       </div>
 
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        {workspace.topics.some((t) => t.subjectId === folder.subjectId) && (
-                                          <select
-                                            aria-label={`Link note to folder ${folder.name}`}
-                                            value={
-                                              folder.linkedTopicIds && folder.linkedTopicIds.length > 0
-                                                ? folder.linkedTopicIds[0]
-                                                : ''
-                                            }
-                                            onChange={(e) =>
-                                              handleSetFolderLinkedTopic(folder.id, e.target.value)
-                                            }
-                                            title="Link a Study Note to this folder"
-                                            className="sd-input h-7 w-auto max-w-[165px] py-0 text-[11px] font-semibold"
-                                          >
-                                            <option value="">Link Note (None)</option>
-                                            {workspace.topics
-                                              .filter((t) => t.subjectId === folder.subjectId)
-                                              .map((t) => (
-                                                <option key={t.id} value={t.id}>
-                                                  Linked: {t.name}
-                                                </option>
-                                              ))}
-                                          </select>
-                                        )}
+                                      <div className="flex flex-wrap items-center gap-1">
                                         {totalCards > 0 && (
                                           <button
                                             type="button"
@@ -4939,7 +5241,7 @@ export function FlashcardsView({
                                             className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
                                           >
                                             <Play className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                                            <span>Study Folder</span>
+                                            <span>Study</span>
                                           </button>
                                         )}
                                         <button
@@ -4948,17 +5250,10 @@ export function FlashcardsView({
                                             setRenamingFolderId(folder.id);
                                             setRenameFolderDraft(folder.name);
                                           }}
-                                          className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                                        >
-                                          Rename
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleOpenEditFolder(folder)}
-                                          className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                          title="Rename folder"
+                                          className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
                                         >
                                           <Edit3 className="h-3 w-3" aria-hidden="true" />
-                                          <span>Edit &amp; Link</span>
                                         </button>
                                         {folderCardIds.length > 0 && (
                                           <button
@@ -4974,7 +5269,7 @@ export function FlashcardsView({
                                                 return next;
                                               })
                                             }
-                                            className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                            className="sd-btn px-2 py-1 text-[11px] text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
                                           >
                                             {folderAllSelected ? 'Unselect' : 'Select'}
                                           </button>
@@ -4984,7 +5279,7 @@ export function FlashcardsView({
                                           onClick={() => handleDeleteDeckFolder(folder.id)}
                                           title="Delete folder (keeps decks & cards safe)"
                                           aria-label={`Delete folder ${folder.name}`}
-                                          className="sd-btn h-7 w-7 p-0 text-[var(--bad)]"
+                                          className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
                                         >
                                           <Trash2 className="h-3 w-3" aria-hidden="true" />
                                         </button>
@@ -4995,18 +5290,8 @@ export function FlashcardsView({
                                     {!folderCollapsed && (
                                       <div className="divide-y divide-[var(--line)] border-t border-[var(--line)]">
                                         {folderSections.length === 0 ? (
-                                          <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--card)] px-8 py-4 text-xs text-[var(--mute)]">
-                                            <span>
-                                              This folder is empty. Store current decks inside it using{' '}
-                                              <strong>Select Decks</strong> or any deck&apos;s folder selector.
-                                            </span>
-                                            <button
-                                              type="button"
-                                              onClick={() => handleOpenEditFolder(folder)}
-                                              className="sd-btn px-3 py-1 text-xs font-semibold text-[var(--e3)]"
-                                            >
-                                              + Store Decks
-                                            </button>
+                                          <div className="bg-[var(--card)] px-8 py-5 text-center text-xs text-[var(--mute)]">
+                                            Drag &amp; drop a deck here to add it to this folder.
                                           </div>
                                         ) : (
                                           folderSections.map((sec) =>
@@ -5019,18 +5304,55 @@ export function FlashcardsView({
                                 );
                               })}
 
-                              {/* Unfoldered / Standalone Decks */}
-                              {sg.unfolderedSections.length > 0 && (
-                                <>
+                              {/* Unfoldered / Standalone Decks (also a drop zone to remove from folder) */}
+                              {(sg.unfolderedSections.length > 0 ||
+                                (sg.folders.length > 0 && fcDragItem?.type === 'deck')) && (
+                                <div
+                                  onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                    if (fcDragItem?.type !== 'deck' || sg.folders.length === 0) return;
+                                    e.preventDefault();
+                                    if (fcDropTarget !== `munfoldered:${sg.subjectId}`) {
+                                      setFcDropTarget(`munfoldered:${sg.subjectId}`);
+                                    }
+                                  }}
+                                  onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+                                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                      if (fcDropTarget === `munfoldered:${sg.subjectId}`) {
+                                        setFcDropTarget(null);
+                                      }
+                                    }
+                                  }}
+                                  onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                    if (fcDragItem?.type !== 'deck' || sg.folders.length === 0) return;
+                                    e.preventDefault();
+                                    setFcDropTarget(null);
+                                    handleMoveDeckToFolder(sg.subjectId, fcDragItem.deckName, null);
+                                    setFcDragItem(null);
+                                  }}
+                                  className={
+                                    fcDropTarget === `munfoldered:${sg.subjectId}`
+                                      ? 'divide-y divide-[var(--line)] ring-2 ring-inset ring-[var(--e3)]'
+                                      : 'divide-y divide-[var(--line)]'
+                                  }
+                                >
                                   {sg.folders.length > 0 && (
                                     <div className="bg-[var(--bg)] px-4 py-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                                      Unfoldered Decks ({sg.unfolderedSections.length})
+                                      Other Decks ({sg.unfolderedSections.length})
+                                      {fcDropTarget === `munfoldered:${sg.subjectId}` && (
+                                        <span className="ml-2 text-[var(--e3)]">· Drop to unfolder</span>
+                                      )}
                                     </div>
                                   )}
-                                  {sg.unfolderedSections.map((sec) =>
-                                    renderManageDeckBlock(sec, null, false)
+                                  {sg.unfolderedSections.length === 0 ? (
+                                    <div className="px-4 py-4 text-center text-xs text-[var(--mute)]">
+                                      Drop a deck here to remove it from its folder.
+                                    </div>
+                                  ) : (
+                                    sg.unfolderedSections.map((sec) =>
+                                      renderManageDeckBlock(sec, null, false)
+                                    )
                                   )}
-                                </>
+                                </div>
                               )}
                             </div>
                           </div>
@@ -5072,32 +5394,15 @@ export function FlashcardsView({
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Deck / Section
-                <input
-                  type="text"
-                  value={editSectionName}
-                  onChange={(e) => setEditSectionName(e.target.value)}
-                  className="sd-input mt-1 text-xs"
-                />
-              </label>
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Link to Study Notes (optional)
-                <select
-                  value={editTopicId}
-                  onChange={(e) => setEditTopicId(e.target.value)}
-                  className="sd-input mt-1 text-xs"
-                >
-                  <option value="">None — Separate from Study Notes</option>
-                  {workspace.topics.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {subjById.get(t.subjectId)?.name || 'Subject'} — {t.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            <label className="block text-xs font-semibold text-[var(--mute)]">
+              Deck Name
+              <input
+                type="text"
+                value={editSectionName}
+                onChange={(e) => setEditSectionName(e.target.value)}
+                className="sd-input mt-1 text-xs"
+              />
+            </label>
             <label className="block text-xs font-semibold text-[var(--mute)]">
               Question
               <textarea
@@ -5281,60 +5586,6 @@ export function FlashcardsView({
                   )}
                 </div>
 
-                {/* Optional Linked Study Notes Selection */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[var(--ink)]">
-                      Link Study Notes to this Folder ({folderSelectedTopicsDraft.size}/{folderAvailableTopics.length})
-                    </span>
-                    {folderSelectedTopicsDraft.size > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setFolderSelectedTopicsDraft(new Set())}
-                        className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)]"
-                      >
-                        Unlink all
-                      </button>
-                    )}
-                  </div>
-
-                  {folderAvailableTopics.length === 0 ? (
-                    <p className="rounded-xl border border-dashed border-[var(--line)] p-3 text-center text-xs text-[var(--mute)]">
-                      No Study Notes in this subject yet.
-                    </p>
-                  ) : (
-                    <div className="max-h-40 space-y-1.5 overflow-y-auto rounded-xl border border-[var(--line)] p-2">
-                      {folderAvailableTopics.map((topic) => {
-                        const isChecked = folderSelectedTopicsDraft.has(topic.id);
-                        return (
-                          <label
-                            key={topic.id}
-                            className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-xs transition-colors ${
-                              isChecked
-                                ? 'bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] text-[var(--ink)] font-semibold'
-                                : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <input
-                                type="checkbox"
-                                checked={isChecked}
-                                onChange={(e) => {
-                                  const next = new Set(folderSelectedTopicsDraft);
-                                  if (e.target.checked) next.add(topic.id);
-                                  else next.delete(topic.id);
-                                  setFolderSelectedTopicsDraft(next);
-                                }}
-                                className="h-4 w-4 rounded accent-[var(--e3)]"
-                              />
-                              <span className="truncate">{topic.name}</span>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
               </div>
 
               <div className="flex items-center justify-between border-t border-[var(--line)] bg-[var(--bg)] px-5 py-3 text-xs">
