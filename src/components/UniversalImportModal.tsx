@@ -76,6 +76,7 @@ import {
 } from '../lib/noteFormat';
 import { parsePdfFile } from '../lib/pdfImporter';
 import { parseBackupJsonToWorkspace, parseDocxFile, parseUniversalStudyImport, QuizletDelimiterMode } from '../lib/smartImporter';
+import { ByokQuickModal } from './ByokQuickModal';
 import { FlowchartBlock } from './FlowchartBlock';
 import { SUBJECT_COLOR_SWATCHES } from '../lib/subjectCatalog';
 import {
@@ -268,6 +269,7 @@ export function UniversalImportModal({
   const [keptGoodFormatNotice, setKeptGoodFormatNotice] = useState(false);
   const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [aiElapsedMs, setAiElapsedMs] = useState(0);
+  const [byokQuickOpen, setByokQuickOpen] = useState(false);
   const aiAbortRef = useRef<AbortController | null>(null);
 
   // Google Docs state (in-memory token only)
@@ -1124,7 +1126,7 @@ export function UniversalImportModal({
   const handleAiAutoformat = async (forceRewrite = true) => {
     if (!byokConfig) {
       setErrorMsg(
-        'AI Autoformat requires your own API key. Add one in Account & Data (the website key is strictly for Live Quiz marking).'
+        'All AI features require your own API key. Click "API Key" to import your personal key.'
       );
       return;
     }
@@ -2529,19 +2531,11 @@ export function UniversalImportModal({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => {
-                            if (onOpenApiKeySettings) {
-                              onOpenApiKeySettings();
-                            } else {
-                              setErrorMsg(
-                                'Open Account & Data to paste your own Gemini, Grok, or OpenAI-compatible API key.'
-                              );
-                            }
-                          }}
+                          onClick={() => setByokQuickOpen(true)}
                           className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                         >
                           <KeyRound className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Add Your API Key for AI Autoformat</span>
+                          <span>Import API Key for AI Autoformat</span>
                         </button>
                       )}
                     </div>
@@ -3523,6 +3517,12 @@ export function UniversalImportModal({
           )}
         </div>
       </div>
+
+      <ByokQuickModal
+        open={byokQuickOpen}
+        onClose={() => setByokQuickOpen(false)}
+        reason="AI Autoformat and smart cleanup use your own personal API key."
+      />
     </div>
   );
 }

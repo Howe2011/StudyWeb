@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Gamepad2,
   HelpCircle,
+  KeyRound,
   Layers,
   ListChecks,
   LogOut,
@@ -64,6 +65,7 @@ import {
   persistMcqDeckApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
+import { syncMcqToFlashcards } from '../lib/practiceSync';
 import { applyFlashcardReview } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
@@ -91,6 +93,7 @@ import {
   StudyFlashcard,
   WorkspaceData,
 } from '../types';
+import { ByokQuickModal } from './ByokQuickModal';
 import {
   BrawlAnswerFeedback,
   BrawlCoopChannel,
@@ -101,6 +104,8 @@ import { QuizLaunchRequest } from './QuizView';
 
 interface LiveQuizViewProps {
   isActiveTab?: boolean;
+  embedded?: boolean;
+  externalRefreshNonce?: number;
   deckSnapshot: DeckSnapshot;
   defaultNickname: string;
   onRequestDecks: () => void;
@@ -189,6 +194,8 @@ function playQuizTone(kind: 'submit' | 'correct' | 'wrong' | 'finish', muted: bo
 
 export function LiveQuizView({
   isActiveTab = true,
+  embedded = false,
+  externalRefreshNonce,
   deckSnapshot,
   defaultNickname,
   onRequestDecks,
@@ -198,6 +205,7 @@ export function LiveQuizView({
   onConsumeLaunchRequest,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
+  const [byokModalOpen, setByokModalOpen] = useState(false);
   const [subTab, setSubTab] = useState<QuizSubTab>('flashcards');
   const [decks, setDecks] = useState<QuizDeckSummary[]>([]);
   const [loadingDecks, setLoadingDecks] = useState(true);
@@ -417,7 +425,7 @@ export function LiveQuizView({
 
   useEffect(() => {
     void fetchDecks();
-  }, [fetchDecks]);
+  }, [fetchDecks, externalRefreshNonce]);
 
   useEffect(() => {
     const wasActive = wasActiveTabRef.current;
@@ -1630,6 +1638,18 @@ export function LiveQuizView({
         cards: csvPreviewCards,
       });
       await fetchDecks(savedMode);
+      let syncedCount = 0;
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace((prev) => {
+          const synced = syncMcqToFlashcards(prev, {
+            subjectName: chosenSubject,
+            deckTitle: deck.title,
+            cards: csvPreviewCards.map((c) => ({ question: c.question, answer: c.answer })),
+          });
+          syncedCount = synced.addedCount;
+          return synced.workspace;
+        });
+      }
       setSelectedDeckId(deck.id);
       setSelectedSections(deck.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
@@ -1638,9 +1658,9 @@ export function LiveQuizView({
       setImportTitle('');
       setCsvText('');
       setInfoMsg(
-        `Saved "${deck.title}" in ${deck.subject || chosenSubject} (${deck.cardCount} questions across ${deck.sections.length} section${
-          deck.sections.length === 1 ? '' : 's'
-        }). Ready to play!`
+        `Saved "${deck.title}" in ${deck.subject || chosenSubject} (${deck.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }. Ready to play!`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save set.');
@@ -1713,6 +1733,18 @@ export function LiveQuizView({
         })),
       });
       await fetchDecks(savedMode);
+      let syncedCount = 0;
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace((prev) => {
+          const synced = syncMcqToFlashcards(prev, {
+            subjectName: chosenSubject,
+            deckTitle: deck.title,
+            cards: cardsToSave.map((c) => ({ question: c.question, answer: c.answer })),
+          });
+          syncedCount = synced.addedCount;
+          return synced.workspace;
+        });
+      }
       setSelectedDeckId(deck.id);
       setSelectedSections(deck.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
@@ -1723,7 +1755,9 @@ export function LiveQuizView({
       setBuilderOpts(['', '', '', '']);
       setBuilderCards([]);
       setInfoMsg(
-        `Saved Multiple Choice set "${deck.title}" in ${deck.subject || chosenSubject} (${deck.cardCount} questions).`
+        `Saved Multiple Choice set "${deck.title}" in ${deck.subject || chosenSubject} (${deck.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save Multiple Choice set.');
@@ -1942,11 +1976,27 @@ export function LiveQuizView({
       });
       const delMode = await deleteDeckSilently(oldId, savedMode);
       await fetchDecks(delMode);
+      let syncedCount = 0;
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace((prev) => {
+          const synced = syncMcqToFlashcards(prev, {
+            subjectName: targetSubject,
+            deckTitle: created.title,
+            cards: validCards.map((c) => ({ question: c.question, answer: c.answer })),
+          });
+          syncedCount = synced.addedCount;
+          return synced.workspace;
+        });
+      }
       setSelectedDeckId(created.id);
       setSelectedSections(created.sections.map((s) => s.name));
       setSelectedMcqDeckIds((prev) => prev.map((x) => (x === oldId ? created.id : x)));
       setEditingMcqDeckId(null);
-      setInfoMsg(`Saved updates to "${created.title}" in ${created.subject || targetSubject} (${created.cardCount} questions).`);
+      setInfoMsg(
+        `Saved updates to "${created.title}" in ${created.subject || targetSubject} (${created.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save changes.');
     } finally {
@@ -2336,11 +2386,13 @@ export function LiveQuizView({
 
         if (backendMode === 'server' && room) {
           const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const byok = getByokConfig();
           void sendWs({
             type: 'quiz:brawl-answer',
             requestId,
             questionId: question.id,
             answer: answerText,
+            ...(byok ? { byok } : {}),
           });
         }
 
@@ -4356,7 +4408,7 @@ export function LiveQuizView({
         {/* Header & Mode Switch */}
         <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-5">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--e3)]">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--e3)]">
               <Gamepad2 className="h-4 w-4" aria-hidden="true" />
               <span>
                 Multiplayer Arena ·{' '}
@@ -4367,15 +4419,25 @@ export function LiveQuizView({
                         : byokConfig.provider === 'grok'
                         ? 'Grok'
                         : 'Custom'
-                    } Grading`
-                  : 'Instant Quiz & Brawl'}
+                    } AI Grading`
+                  : 'Exact / Offline Grading'}
               </span>
+              {!embedded && (
+                <button
+                  type="button"
+                  onClick={() => setByokModalOpen(true)}
+                  className="sd-btn ml-1 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold normal-case tracking-normal"
+                >
+                  <KeyRound className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                  <span>{byokConfig ? 'API Key Ready' : 'Import API Key'}</span>
+                </button>
+              )}
             </div>
             <h1 className="font-display mt-1 text-2xl font-extrabold tracking-tight text-[var(--ink)]">
-              Live Quiz
+              {embedded ? 'Live Quiz & Monster Brawl' : 'Live Quiz'}
             </h1>
             <p className="mt-1 max-w-2xl text-xs text-[var(--mute)]">
-              Launch from StudyWeb Flashcards or Multiple Choice sets, invite friends with a 4-letter code, and auto-master cards as you play.
+              Launch from Flashcards or Multiple Choice sets, invite friends with a 4-letter code, and auto-master cards as you play.
             </p>
           </div>
 
@@ -6066,6 +6128,12 @@ D) Vacuole`}
           </form>
         )}
       </div>
+
+      <ByokQuickModal
+        open={byokModalOpen}
+        onClose={() => setByokModalOpen(false)}
+        reason="Semantic AI grading for typed answers in Live Quiz uses your own personal API key."
+      />
     </div>
   );
 }

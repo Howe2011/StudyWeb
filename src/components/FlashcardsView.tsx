@@ -40,8 +40,8 @@ import {
 import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
-import { buildMcqChoices, cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
-import { persistMcqDeckApi } from '../lib/mcqDeckApi';
+import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
+import { convertFlashcardsToMcqViaApi, isByokRequiredError } from '../lib/practiceSync';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -50,6 +50,7 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
+import { ByokQuickModal } from './ByokQuickModal';
 import { renderRichInline } from '../lib/inlineRichText';
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
@@ -73,6 +74,17 @@ interface FlashcardsViewProps {
   ) => Promise<{ ok: boolean; shareCode?: string; error?: string }>;
   launchTopicFilter?: { topicId: string; autoStart?: boolean; nonce: number } | null;
   onConsumeLaunchTopic?: () => void;
+  externalDeckLaunch?: {
+    subjectId: string;
+    deckName?: string;
+    screen?: 'setup' | 'play' | 'manage';
+    manageSubTab?: 'browse' | 'add';
+    algo?: 'smart' | 'cram';
+    nonce: number;
+  } | null;
+  onConsumeExternalDeckLaunch?: () => void;
+  onMcqDeckCreated?: () => void;
+  embedded?: boolean;
   onNavigate: (tab: WorkspaceTab) => void;
 }
 
@@ -209,6 +221,10 @@ export function FlashcardsView({
   onPublishDeckChanges,
   launchTopicFilter,
   onConsumeLaunchTopic,
+  externalDeckLaunch,
+  onConsumeExternalDeckLaunch,
+  onMcqDeckCreated,
+  embedded = false,
   onNavigate,
 }: FlashcardsViewProps) {
   const [screen, setScreen] = useState<ViewScreen>('setup');
@@ -878,61 +894,62 @@ export function FlashcardsView({
   };
 
   const [convertingToQuiz, setConvertingToQuiz] = useState(false);
+  const [byokModalOpen, setByokModalOpen] = useState(false);
+  const [pendingMcqConvert, setPendingMcqConvert] = useState<{
+    title: string;
+    cards: StudyFlashcard[];
+    subjectName: string;
+    openMcqAfter: boolean;
+  } | null>(null);
 
-  const handleConvertCardsToMcqSet = async (
-    title: string,
-    cards: StudyFlashcard[],
-    subjectName: string,
-    openMcqAfter = false
-  ) => {
-    if (!cards.length || convertingToQuiz) return;
-    setConvertingToQuiz(true);
-    try {
-      // Include sibling subject cards as extra distractor pool for better 4-option MCQs
-      const poolCards = [
-        ...cards,
-        ...subjectCards.filter((sc) => !cards.some((c) => c.id === sc.id)),
-      ].map((c) => ({
-        question: c.q.trim(),
-        answer: c.a.trim(),
-        section: c.sectionName || title || 'General',
-      }));
+  const handleConvertCardsToMcqSet = useCallback(
+    async (
+      title: string,
+      cards: StudyFlashcard[],
+      subjectName: string,
+      openMcqAfter = false
+    ) => {
+      if (!cards.length || convertingToQuiz) return;
+      setConvertingToQuiz(true);
+      try {
+        const cleanSubj = subjectName.trim() || 'General';
+        const result = await convertFlashcardsToMcqViaApi({
+          deckTitle: title,
+          subjectName: cleanSubj,
+          cards,
+          backendMode: 'server',
+        });
 
-      const mcqCards = cards.map((c, idx) => ({
-        question: c.q.trim(),
-        answer: c.a.trim(),
-        section: c.sectionName || title || 'General',
-        options: buildMcqChoices(poolCards, idx, `${title}-${idx}`),
-      }));
+        onUpdateWorkspace((prev) => {
+          const existing = prev.mcqSubjects || [];
+          const hasSubj = existing.some((s) => s.toLowerCase() === cleanSubj.toLowerCase());
+          return hasSubj
+            ? prev
+            : { ...prev, mcqSubjects: [...existing, cleanSubj], updatedAt: new Date().toISOString() };
+        });
 
-      const cleanSubj = subjectName.trim() || 'General';
-      await persistMcqDeckApi('server', title, {
-        subject: cleanSubj,
-        cards: mcqCards,
-      });
-
-      onUpdateWorkspace((prev) => {
-        const existing = prev.mcqSubjects || [];
-        const hasSubj = existing.some((s) => s.toLowerCase() === cleanSubj.toLowerCase());
-        return hasSubj
-          ? prev
-          : { ...prev, mcqSubjects: [...existing, cleanSubj], updatedAt: new Date().toISOString() };
-      });
-
-      setMoveFeedback(
-        `Created MCQ Quiz set "${title}" (${mcqCards.length} questions) in ${cleanSubj}.`
-      );
-      if (openMcqAfter) {
-        onNavigate('mcq');
+        onMcqDeckCreated?.();
+        setMoveFeedback(
+          `AI generated MCQ Quiz "${result.deck.title}" (${result.deck.cardCount} Qs via ${result.model}) in ${cleanSubj}.`
+        );
+        if (openMcqAfter) {
+          onNavigate('mcq');
+        }
+      } catch (err) {
+        if (isByokRequiredError(err)) {
+          setPendingMcqConvert({ title, cards, subjectName, openMcqAfter });
+          setByokModalOpen(true);
+        } else {
+          setMoveFeedback(
+            err instanceof Error ? err.message : 'Could not create MCQ Quiz set.'
+          );
+        }
+      } finally {
+        setConvertingToQuiz(false);
       }
-    } catch (err) {
-      setMoveFeedback(
-        err instanceof Error ? err.message : 'Could not create MCQ Quiz set.'
-      );
-    } finally {
-      setConvertingToQuiz(false);
-    }
-  };
+    },
+    [convertingToQuiz, onMcqDeckCreated, onNavigate, onUpdateWorkspace]
+  );
 
   // Reset filters only when dedicated subject changes
   useEffect(() => {
@@ -1238,6 +1255,67 @@ export function FlashcardsView({
     cardEffectiveTopicIds,
     launchSession,
     onConsumeLaunchTopic,
+  ]);
+
+  // Handle external deep-launch from PracticeView
+  useEffect(() => {
+    if (!externalDeckLaunch) return;
+    if (externalDeckLaunch.subjectId && externalDeckLaunch.subjectId !== effectiveSubjectId) {
+      onSelectSubjectId(externalDeckLaunch.subjectId);
+    }
+    setSelectedTopicFilter('ALL');
+
+    const targetSubjId = externalDeckLaunch.subjectId || effectiveSubjectId;
+    const deckName = externalDeckLaunch.deckName?.trim();
+
+    if (deckName) {
+      const key = `${targetSubjId}:::${deckName}`;
+      setSelectedSections([key]);
+      setManageSectionFilter(deckName);
+      setNewSec(deckName);
+    } else {
+      setManageSectionFilter('ALL');
+    }
+
+    if (externalDeckLaunch.manageSubTab) {
+      setManageSubTab(externalDeckLaunch.manageSubTab);
+    }
+    if (targetSubjId) {
+      setAddSubjectId(targetSubjId);
+    }
+
+    if (externalDeckLaunch.screen === 'play') {
+      const matching = workspace.flashcards.filter(
+        (c) =>
+          (!targetSubjId || c.subjectId === targetSubjId) &&
+          (!deckName || ((c.sectionName || 'Core Deck').trim() || 'Core Deck') === deckName)
+      );
+      if (matching.length > 0) {
+        const now = Date.now();
+        const due = matching.filter((c) => c.dueAt <= now);
+        if (externalDeckLaunch.algo === 'cram' || due.length === 0) {
+          setStudyAlgo('cram');
+          launchSession(matching);
+        } else {
+          setStudyAlgo('smart');
+          launchSession(due);
+        }
+      } else {
+        setScreen('setup');
+      }
+    } else if (externalDeckLaunch.screen) {
+      setScreen(externalDeckLaunch.screen);
+    } else {
+      setScreen('setup');
+    }
+    onConsumeExternalDeckLaunch?.();
+  }, [
+    externalDeckLaunch,
+    effectiveSubjectId,
+    onSelectSubjectId,
+    workspace.flashcards,
+    launchSession,
+    onConsumeExternalDeckLaunch,
   ]);
 
   const flipCard = useCallback(() => {
@@ -2532,6 +2610,7 @@ export function FlashcardsView({
         {/* SETUP SCREEN (2-Pane Subject Directory + Dedicated Subject Decks & Options) */}
         {screen === 'setup' && (
           <>
+            {!embedded && (
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--line)] pb-4">
               <div>
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -2672,6 +2751,55 @@ export function FlashcardsView({
                 })()}
               </div>
             </div>
+            )}
+
+            {embedded && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {linkedTopicsSummary.items.length > 0 && (
+                    <select
+                      aria-label="Filter by optional linked note topic"
+                      value={selectedTopicFilter}
+                      onChange={(e) => {
+                        setSelectedTopicFilter(e.target.value);
+                        setSelectedSections([]);
+                      }}
+                      className="sd-input w-auto max-w-[230px] py-1.5 text-xs font-semibold"
+                    >
+                      <option value="ALL">All Decks ({subjectCards.length})</option>
+                      {linkedTopicsSummary.unlinkedCount > 0 && (
+                        <option value="__unlinked__">
+                          Standalone Decks ({linkedTopicsSummary.unlinkedCount})
+                        </option>
+                      )}
+                      {linkedTopicsSummary.items.map((tp) => (
+                        <option key={tp.topicId} value={tp.topicId}>
+                          Linked: {tp.topicName} ({tp.count})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>+ Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScreen('manage')}
+                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Browse &amp; Manage</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {deckPublishNotice && (
               <div
@@ -2776,25 +2904,41 @@ export function FlashcardsView({
                   </div>
                 ) : (
                   <>
-                    {/* Sticky Deck Launcher Bar */}
-                    <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-5">
+                    {/* Clean Quick Study Launcher Bar */}
+                    <div className="sd-card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
                       <div>
                         <div className="font-display text-lg font-extrabold text-[var(--ink)]">
                           {basePool.length} card{basePool.length === 1 ? '' : 's'} ready in{' '}
                           {activeSubjectObj?.name || 'deck'}
                         </div>
-                        <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
+                        <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)] tabular-nums">
                           {selectedSections.length} deck{selectedSections.length === 1 ? '' : 's'} ·{' '}
-                          {basePool.filter((c) => c.box === 1 && !c.lastReviewedAt).length} new ·{' '}
                           {basePool.filter((c) => c.box >= 4).length} mastered ·{' '}
-                          {studyAlgo === 'smart'
-                            ? duePool.length > 0
-                              ? `${duePool.length} due now`
-                              : 'nothing due — try Cram'
-                            : 'cram: every card once'}
+                          {duePool.length} due now
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        <div className="sd-seg" role="radiogroup" aria-label="Cards to flip">
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={studyAlgo === 'smart'}
+                            onClick={() => setStudyAlgo('smart')}
+                            className="sd-seg-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            Due ({duePool.length})
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={studyAlgo === 'cram'}
+                            onClick={() => setStudyAlgo('cram')}
+                            className="sd-seg-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            All ({basePool.length})
+                          </button>
+                        </div>
+
                         {hasPausedSession && queue.length > 0 && (
                           <button
                             type="button"
@@ -2802,7 +2946,7 @@ export function FlashcardsView({
                               setAnimPhase('in');
                               setScreen('play');
                             }}
-                            className="sd-btn px-4 py-2.5 text-xs font-bold whitespace-nowrap"
+                            className="sd-btn px-3.5 py-2 text-xs font-bold whitespace-nowrap"
                           >
                             Resume · {queue.length} left
                           </button>
@@ -2811,64 +2955,13 @@ export function FlashcardsView({
                           type="button"
                           disabled={sessionStartCount === 0}
                           onClick={() => launchSession(effectiveReadyPool)}
-                          className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                          className="sd-btn-pri px-5 py-2 text-sm whitespace-nowrap"
                         >
                           {sessionStartCount > 0
-                            ? `${studyAlgo === 'smart' ? 'Review' : 'Cram'} · ${sessionStartCount}`
+                            ? `Flip · ${sessionStartCount}`
                             : 'Nothing due'}
                         </button>
                       </div>
-                    </div>
-
-                    {/* Smart Review vs Cram Mode Cards */}
-                    <div className="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Study mode">
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={studyAlgo === 'smart'}
-                        onClick={() => setStudyAlgo('smart')}
-                        className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
-                          studyAlgo === 'smart'
-                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                            : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-display text-base font-bold text-[var(--ink)]">
-                            ↻ Smart review {studyAlgo === 'smart' && '✓'}
-                          </span>
-                          <span className="font-mono-num text-xs font-bold text-[var(--e3)]">
-                            {duePool.length} due now
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
-                          Only cards that are due. Rate Again, Hard, Good, or Easy and each card returns at wider intervals.
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={studyAlgo === 'cram'}
-                        onClick={() => setStudyAlgo('cram')}
-                        className={`cursor-pointer rounded-2xl border-2 p-4 text-left transition-colors ${
-                          studyAlgo === 'cram'
-                            ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_10%,var(--card))]'
-                            : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-display text-base font-bold text-[var(--ink)]">
-                            ⚡ Cram {studyAlgo === 'cram' && '✓'}
-                          </span>
-                          <span className="font-mono-num text-xs font-bold text-[var(--e2)]">
-                            {basePool.length} cards
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs leading-relaxed text-[var(--mute)]">
-                          Study every selected card once, due or not. Ideal right before a test or live quiz.
-                        </p>
-                      </button>
                     </div>
 
                     {/* Decks & Folders for Dedicated Subject */}
@@ -2879,15 +2972,14 @@ export function FlashcardsView({
                             {activeSubjectObj?.name || 'Subject'} Decks &amp; Folders
                           </h2>
                           <p className="text-xs text-[var(--mute)]">
-                            Open folders or pick individual decks in this subject, or switch to{' '}
+                            Pick decks to flip or drag into folders ·{' '}
                             <button
                               type="button"
                               onClick={() => setScreen('manage')}
                               className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
                             >
-                              Browse &amp; Manage
-                            </button>{' '}
-                            to view &amp; edit cards.
+                              Browse &amp; Edit Cards
+                            </button>
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -2909,57 +3001,7 @@ export function FlashcardsView({
                               <span>Merge ({selectedSections.length})</span>
                             </button>
                           )}
-                          {allWorkspaceDeckBuckets.length >= 2 && selectedSections.length < 2 && (
-                            <button
-                              type="button"
-                              onClick={() => openMergeDecksModal()}
-                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                              title="Select 2 or more decks to merge"
-                            >
-                              <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Merge</span>
-                            </button>
-                          )}
-                          {allWorkspaceDeckBuckets.length >= 1 && (
-                            <button
-                              type="button"
-                              onClick={() => openCopyFromDeckModal()}
-                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                            >
-                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Copy</span>
-                            </button>
-                          )}
-                          {activeSubjectDeckGroups.length > 0 && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const allFIds = new Set(activeSubjectDeckGroups.map((g) => g.id));
-                                  sectionBuckets.forEach((b) => allFIds.add(`unfoldered:${b.subjectId}`));
-                                  setExpandedSetupFolders(allFIds);
-                                }}
-                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                              >
-                                Expand all
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setExpandedSetupFolders(new Set())}
-                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                              >
-                                Collapse all
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setSelectedSections(sectionBuckets.map((b) => b.key))}
-                            className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                          >
-                            Select all
-                          </button>
-                          {selectedSections.length > 0 && (
+                          {selectedSections.length > 0 ? (
                             <>
                               <button
                                 type="button"
@@ -2994,6 +3036,14 @@ export function FlashcardsView({
                                 Clear
                               </button>
                             </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSections(sectionBuckets.map((b) => b.key))}
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                            >
+                              Select all
+                            </button>
                           )}
                         </div>
                       </div>
@@ -3002,13 +3052,13 @@ export function FlashcardsView({
                         <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-3 py-2 text-xs font-medium text-[var(--ink)]">
                           <span>{moveFeedback}</span>
                           <div className="flex items-center gap-2">
-                            {moveFeedback.startsWith('Created MCQ Quiz set') && (
+                            {(moveFeedback.startsWith('Created MCQ Quiz set') || moveFeedback.startsWith('AI generated MCQ Quiz')) && (
                               <button
                                 type="button"
                                 onClick={() => onNavigate('mcq')}
                                 className="cursor-pointer font-bold text-[var(--e3)] hover:underline whitespace-nowrap"
                               >
-                                Open Quizzes →
+                                View Quiz Set →
                               </button>
                             )}
                             <button
@@ -3575,109 +3625,6 @@ export function FlashcardsView({
                           );
                         })()}
                       </div>
-                    </div>
-
-                    {/* Study Options Card */}
-                    <div className="sd-card overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() => setOptionsOpen((v) => !v)}
-                        aria-expanded={optionsOpen}
-                        className="flex w-full cursor-pointer items-center justify-between px-5 py-3.5 text-left"
-                      >
-                        <div>
-                          <span className="font-display text-base font-bold text-[var(--ink)]">
-                            Study options
-                          </span>
-                          <span className="ml-2 text-xs text-[var(--mute)]">
-                            size, shuffle, reverse, fill-in-the-blank, type answer
-                          </span>
-                        </div>
-                        <span className="text-xs font-bold text-[var(--mute)]">
-                          {optionsOpen ? 'Hide' : 'Show'}
-                        </span>
-                      </button>
-
-                      {optionsOpen && (
-                        <div className="space-y-3 border-t border-[var(--line)] px-5 py-4 text-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
-                            <span className="font-semibold text-[var(--ink)]">Session size</span>
-                            <div className="sd-seg">
-                              {[10, 20, 30, 0].map((n) => (
-                                <button
-                                  key={n}
-                                  type="button"
-                                  aria-pressed={sessionLimit === n}
-                                  onClick={() => setSessionLimit(n)}
-                                  className="sd-seg-btn"
-                                >
-                                  {n || 'All'}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="border-b border-[var(--line)] pb-3">
-                            <div className="mb-2 flex items-center gap-2">
-                              <span className="font-semibold text-[var(--ink)]">Question types</span>
-                              <span className="text-xs text-[var(--mute)]">
-                                none selected means all
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {CARD_CATEGORIES.map(([cat, label]) => {
-                                const pressed = selectedCategories.includes(cat);
-                                return (
-                                  <button
-                                    key={cat}
-                                    type="button"
-                                    aria-pressed={pressed}
-                                    onClick={() =>
-                                      setSelectedCategories((prev) =>
-                                        prev.includes(cat)
-                                          ? prev.filter((x) => x !== cat)
-                                          : [...prev, cat]
-                                      )
-                                    }
-                                    className={`cursor-pointer rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
-                                      pressed
-                                        ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
-                                        : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]'
-                                    }`}
-                                  >
-                                    {label}{' '}
-                                    <span className="opacity-70">{categoryCounts[cat]}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          <div className="grid gap-3 sm:grid-cols-2">
-                            {[
-                              { label: 'Shuffle cards', checked: optShuffle, set: setOptShuffle },
-                              { label: 'Reverse cards (A → Q)', checked: optReverse, set: setOptReverse },
-                              { label: 'Fill in the blank (cloze)', checked: optCloze, set: setOptCloze },
-                              { label: 'Type answer first', checked: optTypeFirst, set: setOptTypeFirst },
-                              { label: 'Flagged only', checked: optStarredOnly, set: setOptStarredOnly },
-                              { label: 'Weak cards only (Box 1–2)', checked: optWeakOnly, set: setOptWeakOnly },
-                            ].map((row) => (
-                              <label
-                                key={row.label}
-                                className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)]"
-                              >
-                                <span>{row.label}</span>
-                                <input
-                                  type="checkbox"
-                                  checked={row.checked}
-                                  onChange={(e) => row.set(e.target.checked)}
-                                />
-                                <span className="sd-sw-track" aria-hidden="true" />
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      )}
                     </div>
                   </>
                 )}
@@ -6033,6 +5980,28 @@ export function FlashcardsView({
           </div>
         </div>
       )}
+
+      <ByokQuickModal
+        open={byokModalOpen}
+        onClose={() => {
+          setByokModalOpen(false);
+          setPendingMcqConvert(null);
+        }}
+        reason="Generating multiple-choice distractors from flashcards requires your personal AI API key."
+        onSaved={() => {
+          const pending = pendingMcqConvert;
+          setByokModalOpen(false);
+          setPendingMcqConvert(null);
+          if (pending) {
+            void handleConvertCardsToMcqSet(
+              pending.title,
+              pending.cards,
+              pending.subjectName,
+              pending.openMcqAfter
+            );
+          }
+        }}
+      />
     </div>
   );
 }

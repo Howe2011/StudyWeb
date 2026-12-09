@@ -1,16 +1,32 @@
 import { FormEvent, useMemo, useState } from 'react';
 import {
+  ArrowRight,
+  CalendarDays,
+  CalendarPlus,
   Check,
   CheckSquare,
   Flag,
+  Palette,
   Play,
   Plus,
+  SlidersHorizontal,
   Star,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
+import {
+  EXAM_GROUP_STYLE,
+  isExamOrTestTask,
+  normalizePlannerGroups,
+  PLANNER_GROUP_SWATCHES,
+  resolveTaskGroupInfo,
+  sanitizeHexColor,
+} from '../lib/plannerGroups';
 import { makeId } from '../lib/workspaceStore';
 import {
+  CalendarStudyBlock,
+  PlannerGroupItem,
   StudySubject,
   TodoTaskItem,
   WorkspaceData,
@@ -20,25 +36,12 @@ interface PlannerViewProps {
   workspace: WorkspaceData;
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   onStartStudySession?: (subjectName?: string) => void;
+  onOpenCalendar?: (dateIso?: string) => void;
 }
 
-type TodoCategory = 'exam' | 'hw' | 'oth';
-type TodoViewFilter = 'all' | 'star' | 'today' | 'done' | 'c:exam' | 'c:hw' | 'c:oth';
+type TodoViewFilter = 'all' | 'star' | 'today' | 'done' | string; // `g:<groupId>` or `'g:exam'`
 type TodoGroupMode = 'due' | 'cat' | 'sub' | 'pri' | 'none';
 type TodoSortMode = 'due' | 'pri' | 'new' | 'az';
-
-const TEST_EXAM_TITLE_RE =
-  /\b(exam|exams|test|tests|mock|mocks|quiz|quizzes|assessment|finals|paper\s*\d+)\b/i;
-
-function isExamOrTestTask(td: Pick<TodoTaskItem, 'category' | 'title'>): boolean {
-  return td.category === 'exam' || TEST_EXAM_TITLE_RE.test(td.title || '');
-}
-
-const CAT_META: Record<TodoCategory, { label: string; color: string }> = {
-  exam: { label: 'Exam', color: '#CA8A04' },
-  hw: { label: 'Homework', color: 'var(--e2)' },
-  oth: { label: 'Other', color: 'var(--e3)' },
-};
 
 const PRI_LABELS: Record<0 | 1 | 2 | 3, string> = {
   0: 'No priority',
@@ -60,6 +63,13 @@ const SUBJ_ALIASES: Record<string, string> = {
   fr: 'french',
   sp: 'spanish',
 };
+
+function getLocalTodayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+}
 
 function addDaysIso(baseIso: string, days: number): string {
   const dt = new Date(`${baseIso}T12:00:00`);
@@ -88,14 +98,15 @@ function formatShortDate(iso: string): string {
 function parseSmartTodo(
   raw: string,
   todayStr: string,
-  subjects: StudySubject[]
+  subjects: StudySubject[],
+  groups: PlannerGroupItem[]
 ): {
   title: string;
   dueDate: string;
   priority: 0 | 1 | 2 | 3;
   tags: string[];
   estMins: number;
-  category: TodoCategory;
+  category: string;
   subjectId?: string;
 } {
   let r = ` ${raw} `;
@@ -122,7 +133,8 @@ function parseSmartTodo(
     r = r.replace(estMatch[0], ' ');
   }
 
-  const WD = 'monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues|tue|wed|thurs|thu|fri|sat|sun';
+  const WD =
+    'monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues|tue|wed|thurs|thu|fri|sat|sun';
   const todayMatch = r.match(/\s(?:on |by |due )?(today|tonight)\s/i);
   const tmrMatch = r.match(/\s(?:on |by |due )?(tomorrow|tmrw|tmr)\s/i);
   const inDaysMatch = r.match(/\sin (\d+) days?\s/i);
@@ -151,24 +163,45 @@ function parseSmartTodo(
   }
 
   const lower = raw.toLowerCase();
-  const words = lower.match(/[a-z0-9]+/g) || [];
-  let category: TodoCategory = 'oth';
+  const words: string[] = lower.match(/[a-z0-9]+/g) || [];
+  let category = 'oth';
   if (
     words.some((w) =>
-      ['test', 'tests', 'exam', 'exams', 'mock', 'mocks', 'quiz', 'quizzes', 'assessment', 'finals'].includes(
-        w
-      )
+      [
+        'test',
+        'tests',
+        'exam',
+        'exams',
+        'mock',
+        'mocks',
+        'quiz',
+        'quizzes',
+        'assessment',
+        'finals',
+      ].includes(w)
     )
   ) {
     category = 'exam';
   } else if (
     words.some((w) =>
-      ['hw', 'homework', 'assignment', 'worksheet', 'handin', 'essay', 'coursework', 'project'].includes(
-        w
-      )
+      [
+        'hw',
+        'homework',
+        'assignment',
+        'worksheet',
+        'handin',
+        'essay',
+        'coursework',
+        'project',
+      ].includes(w)
     )
   ) {
-    category = 'hw';
+    category = groups.find((g) => g.id === 'hw')?.id || groups[0]?.id || 'hw';
+  } else {
+    const customMatched = groups.find(
+      (g) => g.name.length >= 3 && words.includes(g.name.toLowerCase())
+    );
+    if (customMatched) category = customMatched.id;
   }
 
   let subjectId: string | undefined;
@@ -195,15 +228,23 @@ export function PlannerView({
   workspace,
   onUpdateWorkspace,
   onStartStudySession,
+  onOpenCalendar,
 }: PlannerViewProps) {
-  const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayStr = useMemo(() => getLocalTodayIso(), []);
+  const plannerGroups = useMemo(
+    () => normalizePlannerGroups(workspace.plannerGroups),
+    [workspace.plannerGroups]
+  );
 
-  // Smart To-Do state
+  // Quick add state
   const [quickInput, setQuickInput] = useState('');
   const [manualDue, setManualDue] = useState('');
-  const [addToToday, setAddToToday] = useState(false);
+  const [manualGroupId, setManualGroupId] = useState<string>('auto');
+  const [addToCalendar, setAddToCalendar] = useState(false);
 
+  // Compact filters & view state
   const [viewFilter, setViewFilter] = useState<TodoViewFilter>('all');
+  const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [searchQ, setSearchQ] = useState('');
   const [subjFilter, setSubjFilter] = useState('');
   const [priFilter, setPriFilter] = useState('');
@@ -216,17 +257,39 @@ export function PlannerView({
     null
   );
 
+  // Groups & Colors modal state
+  const [groupsModalOpen, setGroupsModalOpen] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupColor, setNewGroupColor] = useState(PLANNER_GROUP_SWATCHES[2]);
 
+  // Quick calendar schedule popover state
+  const [scheduleTodo, setScheduleTodo] = useState<TodoTaskItem | null>(null);
+  const [schedDate, setSchedDate] = useState(todayStr);
+  const [schedTime, setSchedTime] = useState('17:00');
+  const [schedMins, setSchedMins] = useState(45);
 
   const subjById = useMemo(
     () => new Map(workspace.subjects.map((s) => [s.id, s])),
     [workspace.subjects]
   );
 
+  const linkedBlockByTodoId = useMemo(() => {
+    const map = new Map<string, CalendarStudyBlock>();
+    for (const blk of workspace.calendarBlocks) {
+      if (blk.todoId && !map.has(blk.todoId)) {
+        map.set(blk.todoId, blk);
+      }
+    }
+    return map;
+  }, [workspace.calendarBlocks]);
+
   const parsedPreview = useMemo(
-    () => parseSmartTodo(quickInput, todayStr, workspace.subjects),
-    [quickInput, todayStr, workspace.subjects]
+    () => parseSmartTodo(quickInput, todayStr, workspace.subjects, plannerGroups),
+    [quickInput, todayStr, workspace.subjects, plannerGroups]
   );
+
+  const activeFilterCount =
+    (searchQ.trim() ? 1 : 0) + (subjFilter ? 1 : 0) + (priFilter !== '' ? 1 : 0) + (dueFilter ? 1 : 0);
 
   const commitTodoChange = (
     label: string | null,
@@ -242,27 +305,56 @@ export function PlannerView({
     }));
   };
 
+  const buildCalendarBlockForTodo = (
+    td: TodoTaskItem,
+    dateIso: string,
+    startTime: string,
+    durationMins: number
+  ): CalendarStudyBlock => {
+    const isExam = isExamOrTestTask(td);
+    const group = resolveTaskGroupInfo(
+      td,
+      plannerGroups,
+      td.subjectId ? subjById.get(td.subjectId) : undefined
+    );
+    return {
+      id: makeId('blk'),
+      date: dateIso,
+      startTime,
+      durationMins: Math.max(15, durationMins || td.estMins || 45),
+      title: td.title,
+      subjectId: td.subjectId,
+      groupId: isExam ? 'exam' : group.id,
+      todoId: td.id,
+      kind: isExam ? 'exam' : 'revision',
+      done: td.done,
+      manual: true,
+    };
+  };
+
   const handleAddSmartTodo = (e: FormEvent) => {
     e.preventDefault();
     if (!quickInput.trim()) return;
     const p = parsedPreview;
-    const catFromView: TodoCategory =
-      p.category !== 'oth'
+    const activeGroupFilter = viewFilter.startsWith('g:') ? viewFilter.slice(2) : '';
+    const resolvedCategory =
+      manualGroupId !== 'auto'
+        ? manualGroupId
+        : p.category !== 'oth'
         ? p.category
-        : viewFilter.startsWith('c:')
-        ? (viewFilter.slice(2) as TodoCategory)
-        : 'oth';
+        : activeGroupFilter || 'oth';
 
+    const dueDate = manualDue || p.dueDate || (viewFilter === 'today' ? todayStr : '');
     const item: TodoTaskItem = {
       id: makeId('todo'),
       title: p.title,
       subjectId: p.subjectId,
-      dueDate: manualDue || p.dueDate || (viewFilter === 'today' ? todayStr : ''),
+      dueDate,
       priority: p.priority,
       done: false,
-      category: catFromView,
+      category: resolvedCategory,
       starred: viewFilter === 'star',
-      addedToday: addToToday ? todayStr : '',
+      addedToday: viewFilter === 'today' ? todayStr : '',
       tags: p.tags,
       estMins: p.estMins || undefined,
       steps: [],
@@ -270,16 +362,32 @@ export function PlannerView({
       repeat: '',
       createdAt: new Date().toISOString(),
     };
-    commitTodoChange(null, (todos) => [item, ...todos]);
+
+    onUpdateWorkspace((prev) => {
+      const nextTodos = [item, ...prev.todos];
+      const nextBlocks = addToCalendar
+        ? [
+            ...prev.calendarBlocks,
+            buildCalendarBlockForTodo(item, dueDate || todayStr, isExamOrTestTask(item) ? '09:00' : '17:00', item.estMins || 45),
+          ]
+        : prev.calendarBlocks;
+      return {
+        ...prev,
+        todos: nextTodos,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
+    });
     setQuickInput('');
     setManualDue('');
-    setAddToToday(false);
+    setAddToCalendar(false);
   };
 
   const handleToggleDone = (td: TodoTaskItem) => {
     const markingDone = !td.done;
-    commitTodoChange(markingDone ? `"${td.title}" completed` : null, (todos) => {
-      const updated = todos.map((x) =>
+    setUndoSnapshot(markingDone ? { label: `"${td.title}" completed`, todos: workspace.todos } : null);
+    onUpdateWorkspace((prev) => {
+      const updated = prev.todos.map((x) =>
         x.id === td.id
           ? { ...x, done: markingDone, doneAt: markingDone ? todayStr : undefined }
           : x
@@ -307,16 +415,59 @@ export function PlannerView({
           createdAt: new Date().toISOString(),
         });
       }
-      return updated;
+      // Keep linked Calendar block done state in sync
+      const nextBlocks = prev.calendarBlocks.map((b) =>
+        b.todoId === td.id ? { ...b, done: markingDone } : b
+      );
+      return {
+        ...prev,
+        todos: updated,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
     });
   };
 
   const handleUpdateTask = (id: string, patch: Partial<TodoTaskItem>) => {
-    commitTodoChange(null, (todos) => todos.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    onUpdateWorkspace((prev) => {
+      const nextTodos = prev.todos.map((t) => (t.id === id ? { ...t, ...patch } : t));
+      const updatedTodo = nextTodos.find((t) => t.id === id);
+      // Sync category/title/subject changes to any linked Calendar block
+      const nextBlocks = updatedTodo
+        ? prev.calendarBlocks.map((b) => {
+            if (b.todoId !== id) return b;
+            const isExam = isExamOrTestTask(updatedTodo);
+            const grp = resolveTaskGroupInfo(
+              updatedTodo,
+              plannerGroups,
+              updatedTodo.subjectId ? subjById.get(updatedTodo.subjectId) : undefined
+            );
+            return {
+              ...b,
+              title: updatedTodo.title,
+              subjectId: updatedTodo.subjectId,
+              groupId: isExam ? 'exam' : grp.id,
+              kind: isExam ? ('exam' as const) : b.kind === 'exam' ? ('revision' as const) : b.kind,
+            };
+          })
+        : prev.calendarBlocks;
+      return {
+        ...prev,
+        todos: nextTodos,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
+    });
   };
 
   const handleDeleteTask = (id: string) => {
-    commitTodoChange('Task deleted', (todos) => todos.filter((t) => t.id !== id));
+    setUndoSnapshot({ label: 'Task deleted', todos: workspace.todos });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: prev.todos.filter((t) => t.id !== id),
+      calendarBlocks: prev.calendarBlocks.filter((b) => b.todoId !== id),
+      updatedAt: new Date().toISOString(),
+    }));
     if (expandedId === id) setExpandedId(null);
   };
 
@@ -335,18 +486,120 @@ export function PlannerView({
     }));
   };
 
+  // Custom group management
+  const handleCreateGroup = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = newGroupName.trim().slice(0, 32);
+    if (!clean) return;
+    if (clean.toLowerCase() === 'exam' || clean.toLowerCase() === 'exams') return;
+    const created: PlannerGroupItem = {
+      id: makeId('grp'),
+      name: clean,
+      color: sanitizeHexColor(newGroupColor),
+    };
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      plannerGroups: [...normalizePlannerGroups(prev.plannerGroups), created],
+      updatedAt: new Date().toISOString(),
+    }));
+    setNewGroupName('');
+    setNewGroupColor(
+      PLANNER_GROUP_SWATCHES[(plannerGroups.length + 1) % PLANNER_GROUP_SWATCHES.length]
+    );
+  };
+
+  const handleUpdateGroup = (groupId: string, patch: Partial<PlannerGroupItem>) => {
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      plannerGroups: normalizePlannerGroups(prev.plannerGroups).map((g) =>
+        g.id === groupId
+          ? {
+              ...g,
+              ...(patch.name !== undefined ? { name: patch.name.slice(0, 32) } : {}),
+              ...(patch.color !== undefined ? { color: sanitizeHexColor(patch.color, g.color) } : {}),
+            }
+          : g
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
+  const handleDeleteGroup = (groupId: string) => {
+    if (plannerGroups.length <= 1) return;
+    const fallbackGroup = plannerGroups.find((g) => g.id !== groupId)?.id || 'oth';
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      plannerGroups: normalizePlannerGroups(prev.plannerGroups).filter((g) => g.id !== groupId),
+      todos: prev.todos.map((t) => (t.category === groupId ? { ...t, category: fallbackGroup } : t)),
+      calendarBlocks: prev.calendarBlocks.map((b) =>
+        b.groupId === groupId ? { ...b, groupId: fallbackGroup } : b
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+    if (viewFilter === `g:${groupId}`) setViewFilter('all');
+  };
+
+  const openScheduleModal = (td: TodoTaskItem) => {
+    setScheduleTodo(td);
+    setSchedDate(td.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(td.dueDate) ? td.dueDate : todayStr);
+    setSchedTime(isExamOrTestTask(td) ? '09:00' : '17:00');
+    setSchedMins(td.estMins || (isExamOrTestTask(td) ? 90 : 45));
+  };
+
+  const handleConfirmSchedule = (e: FormEvent) => {
+    e.preventDefault();
+    if (!scheduleTodo || !schedDate) return;
+    const targetTodo = scheduleTodo;
+    onUpdateWorkspace((prev) => {
+      const existing = prev.calendarBlocks.find((b) => b.todoId === targetTodo.id);
+      const nextTodos =
+        targetTodo.dueDate !== schedDate
+          ? prev.todos.map((t) => (t.id === targetTodo.id ? { ...t, dueDate: schedDate } : t))
+          : prev.todos;
+      const nextBlocks = existing
+        ? prev.calendarBlocks.map((b) =>
+            b.id === existing.id
+              ? {
+                  ...b,
+                  date: schedDate,
+                  startTime: schedTime,
+                  durationMins: schedMins,
+                  manual: true,
+                }
+              : b
+          )
+        : [
+            ...prev.calendarBlocks,
+            buildCalendarBlockForTodo(targetTodo, schedDate, schedTime, schedMins),
+          ];
+      return {
+        ...prev,
+        todos: nextTodos,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setScheduleTodo(null);
+  };
+
   const counts = useMemo(() => {
     const allOpen = workspace.todos.filter((t) => !t.done);
+    const byGroup: Record<string, number> = { exam: 0 };
+    for (const g of plannerGroups) byGroup[g.id] = 0;
+
+    for (const t of allOpen) {
+      const info = resolveTaskGroupInfo(t, plannerGroups);
+      byGroup[info.id] = (byGroup[info.id] || 0) + 1;
+    }
+
     return {
       all: allOpen.length,
       star: allOpen.filter((t) => t.starred).length,
       today: allOpen.filter((t) => t.addedToday === todayStr || t.dueDate === todayStr).length,
       done: workspace.todos.filter((t) => t.done).length,
-      exam: allOpen.filter((t) => (t.category || 'oth') === 'exam').length,
-      hw: allOpen.filter((t) => (t.category || 'oth') === 'hw').length,
-      oth: allOpen.filter((t) => (t.category || 'oth') === 'oth').length,
+      byGroup,
     };
-  }, [workspace.todos, todayStr]);
+  }, [workspace.todos, plannerGroups, todayStr]);
 
   const filteredTodos = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -360,8 +613,10 @@ export function PlannerView({
           if (viewFilter === 'today' && !(t.addedToday === todayStr || t.dueDate === todayStr)) {
             return false;
           }
-          if (viewFilter.startsWith('c:') && (t.category || 'oth') !== viewFilter.slice(2)) {
-            return false;
+          if (viewFilter.startsWith('g:')) {
+            const targetGroupId = viewFilter.slice(2);
+            const info = resolveTaskGroupInfo(t, plannerGroups);
+            if (info.id !== targetGroupId) return false;
           }
         }
         if (q && !(t.title + ' ' + (t.note || '')).toLowerCase().includes(q)) return false;
@@ -387,6 +642,7 @@ export function PlannerView({
   }, [
     workspace.todos,
     viewFilter,
+    plannerGroups,
     searchQ,
     subjFilter,
     priFilter,
@@ -418,7 +674,8 @@ export function PlannerView({
           else addToGroup('Later', t);
         }
       } else if (groupMode === 'cat') {
-        addToGroup(CAT_META[t.category || 'oth'].label, t);
+        const info = resolveTaskGroupInfo(t, plannerGroups);
+        addToGroup(info.name, t);
       } else if (groupMode === 'sub') {
         const s = t.subjectId ? subjById.get(t.subjectId) : undefined;
         addToGroup(s?.name || 'No subject', t);
@@ -429,7 +686,7 @@ export function PlannerView({
 
     const orderHint: Record<string, string[]> = {
       due: ['Overdue', 'Today', 'Tomorrow', 'This week', 'Later', 'No date'],
-      cat: ['Exam', 'Homework', 'Other'],
+      cat: ['Exam', ...plannerGroups.map((g) => g.name)],
       pri: ['High', 'Medium', 'Low', 'No priority'],
     };
     const order = orderHint[groupMode];
@@ -439,10 +696,12 @@ export function PlannerView({
       const list = groups.get(lbl);
       if (list) out.push([lbl, list]);
     });
+    groups.forEach((list, lbl) => {
+      if (!order.includes(lbl)) out.push([lbl, list]);
+    });
     return out;
-  }, [filteredTodos, groupMode, viewFilter, todayStr, subjById]);
+  }, [filteredTodos, groupMode, viewFilter, todayStr, subjById, plannerGroups]);
 
-  // Daily progress header metrics
   const doneTodayCount = workspace.todos.filter((t) => t.done && t.doneAt === todayStr).length;
   const leftTodayCount = workspace.todos.filter(
     (t) => !t.done && ((t.dueDate && t.dueDate <= todayStr) || t.addedToday === todayStr)
@@ -451,746 +710,1057 @@ export function PlannerView({
     (t) => !t.done && t.dueDate && t.dueDate < todayStr
   ).length;
   const nextExamTask = workspace.todos
-    .filter((t) => !t.done && t.category === 'exam' && t.dueDate && t.dueDate >= todayStr)
+    .filter((t) => !t.done && isExamOrTestTask(t) && t.dueDate && t.dueDate >= todayStr)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
+
+  const previewGroupInfo = useMemo(() => {
+    if (manualGroupId !== 'auto') {
+      if (manualGroupId === 'exam') {
+        return { id: 'exam', name: 'Exam', color: EXAM_GROUP_STYLE.accent, isExam: true };
+      }
+      const matched = plannerGroups.find((g) => g.id === manualGroupId);
+      if (matched) return { id: matched.id, name: matched.name, color: matched.color, isExam: false };
+    }
+    return resolveTaskGroupInfo({ category: parsedPreview.category, title: parsedPreview.title }, plannerGroups);
+  }, [manualGroupId, parsedPreview, plannerGroups]);
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
-      <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--line)] pb-4">
-          <div>
-            <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-3xl">
+      <div className="mx-auto max-w-5xl space-y-4 px-4 py-5 sm:px-6">
+        {/* Clean Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3.5">
+          <div className="flex flex-wrap items-baseline gap-3">
+            <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)]">
               Planner
             </h1>
-            <p className="mt-1 text-sm text-[var(--mute)]">
-              Smart natural-language To-Do manager and Today&apos;s plan.
-            </p>
+            <span className="font-mono-num text-xs font-medium text-[var(--mute)] tabular-nums">
+              {counts.all} open · {counts.done} done
+              {overdueCount > 0 ? ` · ${overdueCount} overdue` : ''}
+            </span>
           </div>
-          <div className="font-mono-num text-xs font-semibold text-[var(--mute)]">
-            {counts.all} open · {counts.done} completed
+
+          <div className="flex items-center gap-2">
+            {undoSnapshot && (
+              <button
+                type="button"
+                onClick={handleUndo}
+                className="sd-btn px-3 py-1.5 text-xs text-[var(--e3)]"
+              >
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Undo</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setGroupsModalOpen(true)}
+              className="sd-btn px-3 py-1.5 text-xs"
+            >
+              <Palette className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Groups &amp; Colors</span>
+            </button>
+            {onOpenCalendar && (
+              <button
+                type="button"
+                onClick={() => onOpenCalendar()}
+                className="sd-btn px-3 py-1.5 text-xs font-semibold"
+              >
+                <CalendarDays className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                <span>Calendar</span>
+                <ArrowRight className="h-3 w-3 opacity-60" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="space-y-4">
-            {/* Progress Header Card */}
-            <div className="sd-card p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-lg font-bold text-[var(--ink)]">Today&apos;s Plan</h2>
-                  <p className="mt-0.5 text-xs text-[var(--mute)]">
-                    <strong className="text-[var(--ink)]">{doneTodayCount}</strong> done today,{' '}
-                    <strong className="text-[var(--ink)]">{leftTodayCount}</strong> left for today
-                    {overdueCount > 0 && (
-                      <>
-                        {' · '}
-                        <span className="font-bold text-[var(--bad)]">{overdueCount} overdue</span>
-                      </>
-                    )}
-                    {nextExamTask && (
-                      <>
-                        {' · '}
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-bold text-[#111827] align-middle">
-                          <span className="font-mono-num rounded bg-[#111827] px-1 py-px text-[9px] font-black tracking-wide text-[#FDE047] tabular-nums">
-                            EXAM · {formatShortDate(nextExamTask.dueDate)}
-                          </span>
-                          <span>{nextExamTask.title}</span>
-                          <span className="font-mono-num text-[10px] font-semibold text-[#111827]/80 tabular-nums">
-                            {dayDiff(todayStr, nextExamTask.dueDate) === 0
-                              ? 'today'
-                              : `${dayDiff(todayStr, nextExamTask.dueDate)}d`}
-                          </span>
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-                {undoSnapshot && (
-                  <button
-                    type="button"
-                    onClick={handleUndo}
-                    className="sd-btn px-3 py-1.5 text-xs text-[var(--e3)]"
-                  >
-                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Undo ({undoSnapshot.label})</span>
-                  </button>
-                )}
-              </div>
-              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
-                <div
-                  className="h-full rounded-full bg-[var(--e3)] transition-[width] duration-300"
-                  style={{
-                    width: `${
-                      doneTodayCount + leftTodayCount > 0
-                        ? Math.round((doneTodayCount / (doneTodayCount + leftTodayCount)) * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Natural Language Smart Add Card */}
-            <form onSubmit={handleAddSmartTodo} className="sd-card space-y-2.5 p-4">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <input
-                  type="text"
-                  value={quickInput}
-                  onChange={(e) => setQuickInput(e.target.value)}
-                  placeholder="Add a task, e.g. chem test friday !! ~30m #paper1"
-                  className="sd-input min-w-[220px] flex-1 py-2 text-sm"
-                />
-                <input
-                  type="date"
-                  value={manualDue}
-                  onChange={(e) => setManualDue(e.target.value)}
-                  aria-label="Due date override"
-                  className="sd-input w-auto py-2 text-xs"
-                />
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--mute)] whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={addToToday}
-                    onChange={(e) => setAddToToday(e.target.checked)}
-                    className="accent-[var(--e3)]"
-                  />
-                  <span>Add to Today</span>
-                </label>
-                <button type="submit" className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap">
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Add</span>
-                </button>
-              </div>
-
-              {/* Live Auto-detection Strip */}
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)]">
-                {!quickInput.trim() ? (
-                  <span>
-                    Tip: Type <code>today</code>, <code>tomorrow</code>, <code>friday</code>,{' '}
-                    <code>!</code>/<code>!!</code> priority, <code>~30m</code>, or{' '}
-                    <code>#tag</code>
+        {/* Compact Today Progress Strip */}
+        <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--mute)]">
+              <span className="font-bold text-[var(--ink)]">Today</span>
+              <span className="font-mono-num tabular-nums">
+                {doneTodayCount} done · {leftTodayCount} remaining
+              </span>
+              {nextExamTask && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCalendar?.(nextExamTask.dueDate)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-bold text-[#111827]"
+                >
+                  <span className="font-mono-num rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047] tabular-nums">
+                    EXAM · {formatShortDate(nextExamTask.dueDate)}
                   </span>
-                ) : (
-                  <>
-                    <span>Auto:</span>
-                    <span
-                      className="rounded-full border border-[var(--line)] px-2 py-0.5 font-semibold"
-                      style={{ color: CAT_META[parsedPreview.category].color }}
-                    >
-                      {CAT_META[parsedPreview.category].label}
-                    </span>
-                    {parsedPreview.subjectId && subjById.get(parsedPreview.subjectId) && (
-                      <span className="rounded-full border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--ink)]">
-                        {subjById.get(parsedPreview.subjectId)!.name}
-                      </span>
-                    )}
-                    {(manualDue || parsedPreview.dueDate) && (
-                      <span className="rounded-full border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--e3)]">
-                        {formatShortDate(manualDue || parsedPreview.dueDate)}
-                      </span>
-                    )}
-                    {parsedPreview.priority > 0 && (
-                      <span className="rounded-full border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--bad)]">
-                        ⚑ {PRI_LABELS[parsedPreview.priority]}
-                      </span>
-                    )}
-                    {parsedPreview.estMins > 0 && (
-                      <span className="rounded-full border border-[var(--line)] px-2 py-0.5">
-                        ⏱ {parsedPreview.estMins}m
-                      </span>
-                    )}
-                    {parsedPreview.tags.map((tg) => (
-                      <span
-                        key={tg}
-                        className="rounded-full border border-[var(--line)] px-2 py-0.5"
-                      >
-                        #{tg}
-                      </span>
-                    ))}
-                  </>
-                )}
-              </div>
-            </form>
-
-            {/* Left Filter Sidebar + Task Workspace */}
-            <div className="grid gap-5 lg:grid-cols-12">
-              <aside className="space-y-1.5 lg:col-span-3">
-                {(
-                  [
-                    ['all', 'All tasks', counts.all],
-                    ['today', 'Added to Today', counts.today],
-                    ['star', 'Important ★', counts.star],
-                    ['done', 'Completed', counts.done],
-                  ] as const
-                ).map(([v, label, cnt]) => (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => {
-                      setViewFilter(v);
-                      setExpandedId(null);
-                    }}
-                    className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                      viewFilter === v
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                        : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
-                    }`}
-                  >
-                    <span>{label}</span>
-                    <span className="font-mono-num text-[11px] opacity-80">{cnt}</span>
-                  </button>
-                ))}
-
-                <div className="px-1 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                  Types
-                </div>
-                {(
-                  [
-                    ['c:exam', 'Exam / Test', counts.exam, CAT_META.exam.color],
-                    ['c:hw', 'Homework', counts.hw, CAT_META.hw.color],
-                    ['c:oth', 'Other', counts.oth, CAT_META.oth.color],
-                  ] as const
-                ).map(([v, label, cnt, color]) => (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => {
-                      setViewFilter(v);
-                      setExpandedId(null);
-                    }}
-                    className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                      v === 'c:exam' && viewFilter === v
-                        ? 'border-[#111827] bg-[#FDE047] text-[#111827] font-extrabold'
-                        : viewFilter === v
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                        : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2">
-                      {v === 'c:exam' ? (
-                        <span className="rounded border border-[#111827] bg-[#FDE047] px-1.5 py-px text-[9px] font-black tracking-wide text-[#111827]">
-                          EXAM
-                        </span>
-                      ) : (
-                        <span
-                          className="h-2.5 w-2.5 rounded-full"
-                          style={{ backgroundColor: color }}
-                        />
-                      )}
-                      <span>{label}</span>
-                    </span>
-                    <span className="font-mono-num text-[11px] opacity-80">{cnt}</span>
-                  </button>
-                ))}
-              </aside>
-
-              <div className="sd-card space-y-4 p-4 sm:p-5 lg:col-span-9">
-                {/* Search, Filter, Group & Sort Controls */}
-                <div className="flex flex-wrap gap-2">
-                  <input
-                    type="text"
-                    value={searchQ}
-                    onChange={(e) => setSearchQ(e.target.value)}
-                    placeholder="Search tasks…"
-                    className="sd-input min-w-[140px] flex-1 py-1.5 text-xs"
-                  />
-                  <select
-                    aria-label="Filter by subject"
-                    value={subjFilter}
-                    onChange={(e) => setSubjFilter(e.target.value)}
-                    className="sd-input w-auto py-1.5 text-xs"
-                  >
-                    <option value="">All subjects</option>
-                    {workspace.subjects.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="Filter by priority"
-                    value={priFilter}
-                    onChange={(e) => setPriFilter(e.target.value)}
-                    className="sd-input w-auto py-1.5 text-xs"
-                  >
-                    <option value="">Any priority</option>
-                    <option value="3">High</option>
-                    <option value="2">Medium</option>
-                    <option value="1">Low</option>
-                    <option value="0">None</option>
-                  </select>
-                  <select
-                    aria-label="Filter by due date"
-                    value={dueFilter}
-                    onChange={(e) => setDueFilter(e.target.value)}
-                    className="sd-input w-auto py-1.5 text-xs"
-                  >
-                    <option value="">Any date</option>
-                    <option value="over">Overdue</option>
-                    <option value="today">Today</option>
-                    <option value="week">Next 7 days</option>
-                    <option value="none">No date</option>
-                  </select>
-                  <select
-                    aria-label="Group tasks"
-                    value={groupMode}
-                    onChange={(e) => setGroupMode(e.target.value as TodoGroupMode)}
-                    className="sd-input w-auto py-1.5 text-xs"
-                  >
-                    <option value="due">Group: due date</option>
-                    <option value="cat">Group: type</option>
-                    <option value="sub">Group: subject</option>
-                    <option value="pri">Group: priority</option>
-                    <option value="none">No grouping</option>
-                  </select>
-                  <select
-                    aria-label="Sort tasks"
-                    value={sortMode}
-                    onChange={(e) => setSortMode(e.target.value as TodoSortMode)}
-                    className="sd-input w-auto py-1.5 text-xs"
-                  >
-                    <option value="due">Sort: due date</option>
-                    <option value="pri">Sort: priority</option>
-                    <option value="new">Sort: newest</option>
-                    <option value="az">Sort: A to Z</option>
-                  </select>
-                </div>
-
-                {/* Task Groups & Items */}
-                {filteredTodos.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-[var(--mute)]">
-                    <CheckSquare className="mx-auto mb-2 h-7 w-7 text-[var(--ok)]" aria-hidden="true" />
-                    {workspace.todos.length === 0
-                      ? 'No tasks yet. Type one above and press Enter.'
-                      : 'Nothing matches these filters.'}
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {groupedTodos.map(([groupLabel, items]) => (
-                      <div key={groupLabel} className="space-y-1.5">
-                        {groupMode !== 'none' && viewFilter !== 'done' && (
-                          <div
-                            className={`text-xs font-bold uppercase tracking-wider ${
-                              groupLabel === 'Overdue' ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
-                            }`}
-                          >
-                            {groupLabel} · {items.length}
-                          </div>
-                        )}
-
-                        <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
-                          {items.map((td) => {
-                            const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
-                            const isExamItem = isExamOrTestTask(td);
-                            const cat = CAT_META[isExamItem ? 'exam' : td.category || 'oth'];
-                            const isTestWord = /\b(test|tests|quiz|quizzes)\b/i.test(td.title || '') && !/\b(exam|exams|mock|finals)\b/i.test(td.title || '');
-                            const examBadgeText = isTestWord ? 'TEST' : 'EXAM';
-                            const diff = td.dueDate ? dayDiff(todayStr, td.dueDate) : null;
-                            const isExpanded = expandedId === td.id;
-                            const isAddedToday = td.addedToday === todayStr;
-
-                            return (
-                              <div
-                                key={td.id}
-                                className={`p-3 transition-colors ${
-                                  isExamItem && !td.done
-                                    ? 'bg-[#FDE047]/15'
-                                    : ''
-                                }`}
-                              >
-                                <div className="flex items-start gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleDone(td)}
-                                    aria-label="Complete task"
-                                    style={{
-                                      borderColor: td.done
-                                        ? 'var(--ok)'
-                                        : isExamItem
-                                        ? '#111827'
-                                        : cat.color,
-                                      backgroundColor:
-                                        !td.done && isExamItem ? '#FDE047' : undefined,
-                                    }}
-                                    className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
-                                      td.done
-                                        ? 'bg-[var(--ok)] text-white'
-                                        : 'bg-transparent text-transparent'
-                                    }`}
-                                  >
-                                    {td.done && <Check className="h-3 w-3" aria-hidden="true" />}
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => setExpandedId(isExpanded ? null : td.id)}
-                                    className="min-w-0 flex-1 cursor-pointer text-left"
-                                  >
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      {isExamItem && (
-                                        <span
-                                          className={`font-mono-num inline-flex shrink-0 items-center gap-1 rounded border border-[#111827] bg-[#FDE047] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#111827] tabular-nums ${
-                                            td.done ? 'opacity-60' : ''
-                                          }`}
-                                        >
-                                          <span className="rounded bg-[#111827] px-1 py-px text-[9px] text-[#FDE047]">
-                                            {examBadgeText}
-                                          </span>
-                                          {td.dueDate && (
-                                            <span>{formatShortDate(td.dueDate)}</span>
-                                          )}
-                                        </span>
-                                      )}
-                                      <span
-                                        className={`text-sm font-semibold ${
-                                          td.done
-                                            ? 'line-through text-[var(--mute)]'
-                                            : isExamItem
-                                            ? 'font-bold text-[var(--ink)]'
-                                            : 'text-[var(--ink)]'
-                                        }`}
-                                      >
-                                        {td.title}
-                                      </span>
-                                    </div>
-                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mute)]">
-                                      {!isExamItem && (
-                                        <span style={{ color: cat.color }} className="font-semibold">
-                                          {cat.label}
-                                        </span>
-                                      )}
-                                      {subj && (
-                                        <span className="font-semibold" style={{ color: subj.color }}>
-                                          {subj.name}
-                                        </span>
-                                      )}
-                                      {diff !== null && (
-                                        <span
-                                          className={
-                                            diff < 0 && !td.done
-                                              ? 'font-bold text-[var(--bad)]'
-                                              : diff === 0
-                                              ? 'font-bold text-[var(--e3)]'
-                                              : ''
-                                          }
-                                        >
-                                          {diff < 0 && !td.done
-                                            ? `Overdue (${formatShortDate(td.dueDate)})`
-                                            : diff === 0
-                                            ? 'Today'
-                                            : diff === 1
-                                            ? 'Tomorrow'
-                                            : formatShortDate(td.dueDate)}
-                                        </span>
-                                      )}
-                                      {td.priority > 0 && (
-                                        <span
-                                          className="inline-flex items-center gap-0.5 font-semibold"
-                                          style={{
-                                            color:
-                                              td.priority === 3
-                                                ? 'var(--bad)'
-                                                : td.priority === 2
-                                                ? 'var(--e2)'
-                                                : 'var(--e3)',
-                                          }}
-                                        >
-                                          <Flag className="h-3 w-3" aria-hidden="true" />
-                                          {PRI_LABELS[td.priority]}
-                                        </span>
-                                      )}
-                                      {td.steps && td.steps.length > 0 && (
-                                        <span>
-                                          ☑ {td.steps.filter((s) => s.done).length}/
-                                          {td.steps.length}
-                                        </span>
-                                      )}
-                                      {td.repeat && <span>↻ {td.repeat}</span>}
-                                      {td.estMins && <span>⏱ {td.estMins}m</span>}
-                                      {td.tags?.map((tg) => (
-                                        <span key={tg}>#{tg}</span>
-                                      ))}
-                                    </div>
-                                  </button>
-
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleUpdateTask(td.id, { starred: !td.starred })
-                                      }
-                                      aria-label={td.starred ? 'Remove important' : 'Mark important'}
-                                      className={`sd-btn h-7 w-7 p-0 ${
-                                        td.starred ? 'text-[var(--e2)]' : 'text-[var(--mute)]'
-                                      }`}
-                                    >
-                                      <Star
-                                        className="h-3.5 w-3.5"
-                                        fill={td.starred ? 'currentColor' : 'none'}
-                                        aria-hidden="true"
-                                      />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleUpdateTask(td.id, {
-                                          addedToday: isAddedToday ? '' : todayStr,
-                                        })
-                                      }
-                                      className={`sd-btn h-7 px-2 text-[11px] whitespace-nowrap ${
-                                        isAddedToday ? 'border-[var(--e3)] text-[var(--e3)]' : ''
-                                      }`}
-                                    >
-                                      {isAddedToday ? '✓ Today' : '+ Today'}
-                                    </button>
-                                  </div>
-                                </div>
-
-                                {/* Expanded Task Detail Editor */}
-                                {isExpanded && (
-                                  <div className="mt-3 space-y-3 border-t border-[var(--line)] pt-3">
-                                    <input
-                                      type="text"
-                                      value={td.title}
-                                      onChange={(e) =>
-                                        handleUpdateTask(td.id, { title: e.target.value })
-                                      }
-                                      className="sd-input text-sm font-semibold"
-                                    />
-
-                                    <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Due
-                                        <input
-                                          type="date"
-                                          value={td.dueDate || ''}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, { dueDate: e.target.value })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        />
-                                      </label>
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Type
-                                        <select
-                                          value={td.category || 'oth'}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, {
-                                              category: e.target.value as TodoCategory,
-                                            })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        >
-                                          <option value="exam">Exam</option>
-                                          <option value="hw">Homework</option>
-                                          <option value="oth">Other</option>
-                                        </select>
-                                      </label>
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Subject
-                                        <select
-                                          value={td.subjectId || ''}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, {
-                                              subjectId: e.target.value || undefined,
-                                            })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        >
-                                          <option value="">No subject</option>
-                                          {workspace.subjects.map((s) => (
-                                            <option key={s.id} value={s.id}>
-                                              {s.name}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </label>
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Priority
-                                        <select
-                                          value={td.priority}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, {
-                                              priority: Number(e.target.value) as 0 | 1 | 2 | 3,
-                                            })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        >
-                                          <option value={0}>None</option>
-                                          <option value={1}>Low</option>
-                                          <option value={2}>Medium</option>
-                                          <option value={3}>High</option>
-                                        </select>
-                                      </label>
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Repeat
-                                        <select
-                                          value={td.repeat || ''}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, {
-                                              repeat: e.target.value as TodoTaskItem['repeat'],
-                                            })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        >
-                                          <option value="">Never</option>
-                                          <option value="daily">Daily</option>
-                                          <option value="weekdays">Weekdays</option>
-                                          <option value="weekly">Weekly</option>
-                                          <option value="monthly">Monthly</option>
-                                        </select>
-                                      </label>
-                                      <label className="text-[11px] font-semibold text-[var(--mute)]">
-                                        Minutes
-                                        <input
-                                          type="number"
-                                          min={0}
-                                          value={td.estMins || ''}
-                                          onChange={(e) =>
-                                            handleUpdateTask(td.id, {
-                                              estMins: Number(e.target.value) || undefined,
-                                            })
-                                          }
-                                          className="sd-input mt-1 py-1 text-xs"
-                                        />
-                                      </label>
-                                    </div>
-
-                                    {/* Subtasks / Steps */}
-                                    <div className="space-y-1.5">
-                                      {(td.steps || []).map((st, idx) => (
-                                        <div key={idx} className="flex items-center gap-2 text-xs">
-                                          <input
-                                            type="checkbox"
-                                            checked={st.done}
-                                            onChange={() => {
-                                              const nextSteps = (td.steps || []).map((x, i) =>
-                                                i === idx ? { ...x, done: !x.done } : x
-                                              );
-                                              handleUpdateTask(td.id, { steps: nextSteps });
-                                            }}
-                                            className="accent-[var(--ok)]"
-                                          />
-                                          <span
-                                            className={`flex-1 ${
-                                              st.done ? 'line-through text-[var(--mute)]' : ''
-                                            }`}
-                                          >
-                                            {st.text}
-                                          </span>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              const nextSteps = (td.steps || []).filter(
-                                                (_, i) => i !== idx
-                                              );
-                                              handleUpdateTask(td.id, { steps: nextSteps });
-                                            }}
-                                            aria-label="Remove step"
-                                            className="cursor-pointer text-[var(--mute)] hover:text-[var(--bad)]"
-                                          >
-                                            ✕
-                                          </button>
-                                        </div>
-                                      ))}
-                                      <div className="flex gap-2">
-                                        <input
-                                          type="text"
-                                          value={newStepText}
-                                          onChange={(e) => setNewStepText(e.target.value)}
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter' && newStepText.trim()) {
-                                              e.preventDefault();
-                                              handleUpdateTask(td.id, {
-                                                steps: [
-                                                  ...(td.steps || []),
-                                                  { text: newStepText.trim(), done: false },
-                                                ],
-                                              });
-                                              setNewStepText('');
-                                            }
-                                          }}
-                                          placeholder="+ Add a checklist step (Enter)"
-                                          className="sd-input flex-1 py-1 text-xs"
-                                        />
-                                      </div>
-                                    </div>
-
-                                    <textarea
-                                      rows={2}
-                                      value={td.note || ''}
-                                      onChange={(e) =>
-                                        handleUpdateTask(td.id, { note: e.target.value })
-                                      }
-                                      placeholder="Task notes…"
-                                      className="sd-input text-xs"
-                                    />
-
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <button
-                                        type="button"
-                                        onClick={() => onStartStudySession?.(subj?.name)}
-                                        className="sd-btn-pri px-3 py-1.5 text-xs"
-                                      >
-                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                                        <span>Start study session</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleUpdateTask(td.id, {
-                                            dueDate: addDaysIso(todayStr, 1),
-                                          })
-                                        }
-                                        className="sd-btn px-3 py-1.5 text-xs"
-                                      >
-                                        Tomorrow
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleUpdateTask(td.id, {
-                                            dueDate: addDaysIso(todayStr, 7 - dowMon0(todayStr)),
-                                          })
-                                        }
-                                        className="sd-btn px-3 py-1.5 text-xs"
-                                      >
-                                        Next week
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteTask(td.id)}
-                                        className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                        <span>Delete</span>
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {viewFilter === 'done' && counts.done > 0 && (
-                  <div className="flex justify-end pt-2">
-                    <button
-                      type="button"
-                      onClick={handleClearCompleted}
-                      className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-                    >
-                      Clear completed
-                    </button>
-                  </div>
-                )}
-              </div>
+                  <span className="max-w-[160px] truncate">{nextExamTask.title}</span>
+                </button>
+              )}
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
+              <div
+                className="h-full rounded-full bg-[var(--e3)] transition-[width] duration-300"
+                style={{
+                  width: `${
+                    doneTodayCount + leftTodayCount > 0
+                      ? Math.round((doneTodayCount / (doneTodayCount + leftTodayCount)) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
             </div>
           </div>
+        </div>
+
+        {/* Smart Add Form */}
+        <form onSubmit={handleAddSmartTodo} className="sd-card space-y-2 p-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={quickInput}
+              onChange={(e) => setQuickInput(e.target.value)}
+              placeholder="Add task (e.g. chem essay friday !! ~45m)"
+              className="sd-input min-w-[200px] flex-1 py-2 text-sm"
+            />
+            <select
+              aria-label="Group"
+              value={manualGroupId}
+              onChange={(e) => setManualGroupId(e.target.value)}
+              className="sd-input w-auto py-2 text-xs font-semibold"
+            >
+              <option value="auto">Group: Auto</option>
+              <option value="exam">Exam / Test (Yellow)</option>
+              {plannerGroups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="date"
+              value={manualDue}
+              onChange={(e) => setManualDue(e.target.value)}
+              aria-label="Due date"
+              className="sd-input w-auto py-2 text-xs"
+            />
+            <label
+              title="Also add directly to Calendar with matching group color"
+              className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-2 text-xs font-semibold text-[var(--ink)] whitespace-nowrap"
+            >
+              <input
+                type="checkbox"
+                checked={addToCalendar}
+                onChange={(e) => setAddToCalendar(e.target.checked)}
+                className="accent-[var(--e3)]"
+              />
+              <span>+ Calendar</span>
+            </label>
+            <button type="submit" className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap">
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add</span>
+            </button>
+          </div>
+
+          {quickInput.trim() && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)]">
+              <span>Preview:</span>
+              {previewGroupInfo.isExam ? (
+                <span className="rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[10px] font-black text-[#111827]">
+                  EXAM
+                </span>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-1.5 rounded border border-[var(--line)] px-2 py-0.5 font-semibold"
+                  style={{ color: previewGroupInfo.color }}
+                >
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: previewGroupInfo.color }}
+                  />
+                  {previewGroupInfo.name}
+                </span>
+              )}
+              {parsedPreview.subjectId && subjById.get(parsedPreview.subjectId) && (
+                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--ink)]">
+                  {subjById.get(parsedPreview.subjectId)!.name}
+                </span>
+              )}
+              {(manualDue || parsedPreview.dueDate) && (
+                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--e3)]">
+                  {formatShortDate(manualDue || parsedPreview.dueDate)}
+                </span>
+              )}
+              {parsedPreview.priority > 0 && (
+                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--bad)]">
+                  ⚑ {PRI_LABELS[parsedPreview.priority]}
+                </span>
+              )}
+            </div>
+          )}
+        </form>
+
+        {/* Compact Single-Row Filter Strip + Collapsible Filter Popover */}
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', 'All', counts.all],
+                  ['today', 'Today', counts.today],
+                  ['star', '★', counts.star],
+                  ['done', 'Done', counts.done],
+                ] as const
+              ).map(([v, label, cnt]) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => {
+                    setViewFilter(v);
+                    setExpandedId(null);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    viewFilter === v
+                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
+                      : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
+                  }`}
+                >
+                  {label}{' '}
+                  <span className="font-mono-num ml-0.5 text-[11px] opacity-75 tabular-nums">
+                    {cnt}
+                  </span>
+                </button>
+              ))}
+
+              <span className="mx-0.5 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
+
+              {/* Always-Yellow-Black Exam Filter */}
+              <button
+                type="button"
+                onClick={() => {
+                  setViewFilter(viewFilter === 'g:exam' ? 'all' : 'g:exam');
+                  setExpandedId(null);
+                }}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-extrabold transition-opacity whitespace-nowrap ${
+                  viewFilter === 'g:exam'
+                    ? 'border-[#111827] bg-[#FDE047] text-[#111827] ring-2 ring-[#111827]/30'
+                    : 'border-[#111827] bg-[#FDE047]/85 text-[#111827] hover:bg-[#FDE047]'
+                }`}
+              >
+                <span className="rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047]">
+                  EXAM
+                </span>
+                <span className="font-mono-num text-[11px] tabular-nums">
+                  {counts.byGroup.exam || 0}
+                </span>
+              </button>
+
+              {/* User Custom Groups (synced color dot) */}
+              {plannerGroups.map((g) => {
+                const active = viewFilter === `g:${g.id}`;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => {
+                      setViewFilter(active ? 'all' : `g:${g.id}`);
+                      setExpandedId(null);
+                    }}
+                    style={
+                      active
+                        ? {
+                            borderColor: g.color,
+                            backgroundColor: `color-mix(in srgb, ${g.color} 14%, var(--card))`,
+                            color: 'var(--ink)',
+                          }
+                        : undefined
+                    }
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      active
+                        ? ''
+                        : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
+                    }`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: g.color }}
+                    />
+                    <span>{g.name}</span>
+                    <span className="font-mono-num text-[11px] opacity-70 tabular-nums">
+                      {counts.byGroup[g.id] || 0}
+                    </span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setGroupsModalOpen(true)}
+                title="Create or recolor groups"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-dashed border-[var(--line)] px-2 py-1 text-xs font-semibold text-[var(--mute)] hover:border-[var(--ink)] hover:text-[var(--ink)]"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>Group</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowFiltersPanel((v) => !v)}
+              className={`sd-btn px-2.5 py-1 text-xs whitespace-nowrap ${
+                showFiltersPanel || activeFilterCount > 0
+                  ? 'border-[var(--e3)] text-[var(--e3)]'
+                  : ''
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Filter &amp; Sort</span>
+              {activeFilterCount > 0 && (
+                <span className="font-mono-num rounded bg-[var(--e3)] px-1 text-[10px] font-bold text-white tabular-nums">
+                  {activeFilterCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {showFiltersPanel && (
+            <div className="sd-card flex flex-wrap items-center gap-2 p-3">
+              <input
+                type="text"
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                placeholder="Search tasks…"
+                className="sd-input min-w-[140px] flex-1 py-1.5 text-xs"
+              />
+              <select
+                aria-label="Filter by subject"
+                value={subjFilter}
+                onChange={(e) => setSubjFilter(e.target.value)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value="">All subjects</option>
+                {workspace.subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by priority"
+                value={priFilter}
+                onChange={(e) => setPriFilter(e.target.value)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value="">Any priority</option>
+                <option value="3">High</option>
+                <option value="2">Medium</option>
+                <option value="1">Low</option>
+              </select>
+              <select
+                aria-label="Filter by due date"
+                value={dueFilter}
+                onChange={(e) => setDueFilter(e.target.value)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value="">Any date</option>
+                <option value="over">Overdue</option>
+                <option value="today">Today</option>
+                <option value="week">Next 7 days</option>
+                <option value="none">No date</option>
+              </select>
+              <select
+                aria-label="Group tasks"
+                value={groupMode}
+                onChange={(e) => setGroupMode(e.target.value as TodoGroupMode)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value="due">Group: due date</option>
+                <option value="cat">Group: group color</option>
+                <option value="sub">Group: subject</option>
+                <option value="pri">Group: priority</option>
+                <option value="none">No grouping</option>
+              </select>
+              <select
+                aria-label="Sort tasks"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as TodoSortMode)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value="due">Sort: due date</option>
+                <option value="pri">Sort: priority</option>
+                <option value="new">Sort: newest</option>
+                <option value="az">Sort: A to Z</option>
+              </select>
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQ('');
+                    setSubjFilter('');
+                    setPriFilter('');
+                    setDueFilter('');
+                  }}
+                  className="cursor-pointer text-xs font-semibold text-[var(--bad)] hover:underline"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Main Focused Task List */}
+        <div className="sd-card p-4 sm:p-5">
+          {filteredTodos.length === 0 ? (
+            <div className="py-12 text-center text-xs text-[var(--mute)]">
+              <CheckSquare className="mx-auto mb-2 h-7 w-7 text-[var(--ok)]" aria-hidden="true" />
+              {workspace.todos.length === 0
+                ? 'No tasks yet. Type one above and press Enter.'
+                : 'Nothing matches the selected view.'}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {groupedTodos.map(([groupLabel, items]) => (
+                <div key={groupLabel} className="space-y-1.5">
+                  {groupMode !== 'none' && viewFilter !== 'done' && (
+                    <div
+                      className={`text-xs font-bold uppercase tracking-wider ${
+                        groupLabel === 'Overdue' ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
+                      }`}
+                    >
+                      {groupLabel} · {items.length}
+                    </div>
+                  )}
+
+                  <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                    {items.map((td) => {
+                      const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
+                      const groupInfo = resolveTaskGroupInfo(td, plannerGroups, subj);
+                      const isExamItem = groupInfo.isExam;
+                      const isTestWord =
+                        /\b(test|tests|quiz|quizzes)\b/i.test(td.title || '') &&
+                        !/\b(exam|exams|mock|finals)\b/i.test(td.title || '');
+                      const examBadgeText = isTestWord ? 'TEST' : 'EXAM';
+                      const diff = td.dueDate ? dayDiff(todayStr, td.dueDate) : null;
+                      const isExpanded = expandedId === td.id;
+                      const linkedBlock = linkedBlockByTodoId.get(td.id);
+
+                      return (
+                        <div
+                          key={td.id}
+                          style={
+                            !isExamItem && !td.done
+                              ? {
+                                  backgroundColor: `color-mix(in srgb, ${groupInfo.color} 4%, transparent)`,
+                                }
+                              : undefined
+                          }
+                          className={`p-3 transition-colors ${
+                            isExamItem && !td.done ? 'bg-[#FDE047]/15' : ''
+                          }`}
+                        >
+                          <div className="flex items-start gap-3">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleDone(td)}
+                              aria-label="Complete task"
+                              style={{
+                                borderColor: td.done
+                                  ? 'var(--ok)'
+                                  : isExamItem
+                                  ? '#111827'
+                                  : groupInfo.color,
+                                backgroundColor: !td.done && isExamItem ? '#FDE047' : undefined,
+                              }}
+                              className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
+                                td.done ? 'bg-[var(--ok)] text-white' : 'bg-transparent text-transparent'
+                              }`}
+                            >
+                              {td.done && <Check className="h-3 w-3" aria-hidden="true" />}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setExpandedId(isExpanded ? null : td.id)}
+                              className="min-w-0 flex-1 cursor-pointer text-left"
+                            >
+                              <div className="flex flex-wrap items-center gap-2">
+                                {isExamItem ? (
+                                  <span
+                                    className={`font-mono-num inline-flex shrink-0 items-center gap-1 rounded border border-[#111827] bg-[#FDE047] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#111827] tabular-nums ${
+                                      td.done ? 'opacity-60' : ''
+                                    }`}
+                                  >
+                                    <span className="rounded bg-[#111827] px-1 py-px text-[9px] text-[#FDE047]">
+                                      {examBadgeText}
+                                    </span>
+                                    {td.dueDate && <span>{formatShortDate(td.dueDate)}</span>}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold"
+                                    style={{
+                                      borderColor: `color-mix(in srgb, ${groupInfo.color} 45%, var(--line))`,
+                                      backgroundColor: `color-mix(in srgb, ${groupInfo.color} 14%, var(--card))`,
+                                      color: 'var(--ink)',
+                                    }}
+                                  >
+                                    <span
+                                      className="h-2 w-2 rounded-full"
+                                      style={{ backgroundColor: groupInfo.color }}
+                                    />
+                                    <span>{groupInfo.name}</span>
+                                  </span>
+                                )}
+                                <span
+                                  className={`text-sm font-semibold ${
+                                    td.done
+                                      ? 'line-through text-[var(--mute)]'
+                                      : isExamItem
+                                      ? 'font-bold text-[var(--ink)]'
+                                      : 'text-[var(--ink)]'
+                                  }`}
+                                >
+                                  {td.title}
+                                </span>
+                              </div>
+
+                              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mute)]">
+                                {subj && (
+                                  <span className="font-semibold" style={{ color: subj.color }}>
+                                    {subj.name}
+                                  </span>
+                                )}
+                                {diff !== null && (
+                                  <span
+                                    className={
+                                      diff < 0 && !td.done
+                                        ? 'font-bold text-[var(--bad)]'
+                                        : diff === 0
+                                        ? 'font-bold text-[var(--e3)]'
+                                        : ''
+                                    }
+                                  >
+                                    {diff < 0 && !td.done
+                                      ? `Overdue (${formatShortDate(td.dueDate)})`
+                                      : diff === 0
+                                      ? 'Today'
+                                      : diff === 1
+                                      ? 'Tomorrow'
+                                      : formatShortDate(td.dueDate)}
+                                  </span>
+                                )}
+                                {td.priority > 0 && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 font-semibold"
+                                    style={{
+                                      color:
+                                        td.priority === 3
+                                          ? 'var(--bad)'
+                                          : td.priority === 2
+                                          ? 'var(--e2)'
+                                          : 'var(--e3)',
+                                    }}
+                                  >
+                                    <Flag className="h-3 w-3" aria-hidden="true" />
+                                    {PRI_LABELS[td.priority]}
+                                  </span>
+                                )}
+                                {td.steps && td.steps.length > 0 && (
+                                  <span className="font-mono-num tabular-nums">
+                                    ☑ {td.steps.filter((s) => s.done).length}/{td.steps.length}
+                                  </span>
+                                )}
+                                {td.repeat && <span>↻ {td.repeat}</span>}
+                                {td.estMins && (
+                                  <span className="font-mono-num tabular-nums">⏱ {td.estMins}m</span>
+                                )}
+                              </div>
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {linkedBlock ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenCalendar?.(linkedBlock.date)}
+                                  title="Open on Calendar"
+                                  className="sd-btn font-mono-num h-7 px-2 text-[11px] text-[var(--e3)] whitespace-nowrap tabular-nums"
+                                >
+                                  <CalendarDays className="h-3 w-3" aria-hidden="true" />
+                                  <span>
+                                    {formatShortDate(linkedBlock.date)} · {linkedBlock.startTime}
+                                  </span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => openScheduleModal(td)}
+                                  title="Schedule on Calendar"
+                                  className="sd-btn h-7 px-2 text-[11px] text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                                >
+                                  <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span className="hidden sm:inline">Calendar</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateTask(td.id, { starred: !td.starred })
+                                }
+                                aria-label={td.starred ? 'Remove important' : 'Mark important'}
+                                className={`sd-btn h-7 w-7 p-0 ${
+                                  td.starred ? 'text-[var(--e2)]' : 'text-[var(--mute)]'
+                                }`}
+                              >
+                                <Star
+                                  className="h-3.5 w-3.5"
+                                  fill={td.starred ? 'currentColor' : 'none'}
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Expanded Task Editor */}
+                          {isExpanded && (
+                            <div className="mt-3 space-y-3 border-t border-[var(--line)] pt-3">
+                              <input
+                                type="text"
+                                value={td.title}
+                                onChange={(e) =>
+                                  handleUpdateTask(td.id, { title: e.target.value })
+                                }
+                                className="sd-input text-sm font-semibold"
+                              />
+
+                              <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Due
+                                  <input
+                                    type="date"
+                                    value={td.dueDate || ''}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, { dueDate: e.target.value })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  />
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Group &amp; Color
+                                  <select
+                                    value={groupInfo.id}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, { category: e.target.value })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  >
+                                    <option value="exam">Exam / Test (Yellow)</option>
+                                    {plannerGroups.map((g) => (
+                                      <option key={g.id} value={g.id}>
+                                        {g.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Subject
+                                  <select
+                                    value={td.subjectId || ''}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, {
+                                        subjectId: e.target.value || undefined,
+                                      })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  >
+                                    <option value="">No subject</option>
+                                    {workspace.subjects.map((s) => (
+                                      <option key={s.id} value={s.id}>
+                                        {s.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Priority
+                                  <select
+                                    value={td.priority}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, {
+                                        priority: Number(e.target.value) as 0 | 1 | 2 | 3,
+                                      })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  >
+                                    <option value={0}>None</option>
+                                    <option value={1}>Low</option>
+                                    <option value={2}>Medium</option>
+                                    <option value={3}>High</option>
+                                  </select>
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Repeat
+                                  <select
+                                    value={td.repeat || ''}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, {
+                                        repeat: e.target.value as TodoTaskItem['repeat'],
+                                      })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  >
+                                    <option value="">Never</option>
+                                    <option value="daily">Daily</option>
+                                    <option value="weekdays">Weekdays</option>
+                                    <option value="weekly">Weekly</option>
+                                    <option value="monthly">Monthly</option>
+                                  </select>
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Minutes
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={td.estMins || ''}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, {
+                                        estMins: Number(e.target.value) || undefined,
+                                      })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  />
+                                </label>
+                              </div>
+
+                              {/* Checklist Steps */}
+                              <div className="space-y-1.5">
+                                {(td.steps || []).map((st, idx) => (
+                                  <div key={idx} className="flex items-center gap-2 text-xs">
+                                    <input
+                                      type="checkbox"
+                                      checked={st.done}
+                                      onChange={() => {
+                                        const nextSteps = (td.steps || []).map((x, i) =>
+                                          i === idx ? { ...x, done: !x.done } : x
+                                        );
+                                        handleUpdateTask(td.id, { steps: nextSteps });
+                                      }}
+                                      className="accent-[var(--ok)]"
+                                    />
+                                    <span
+                                      className={`flex-1 ${
+                                        st.done ? 'line-through text-[var(--mute)]' : ''
+                                      }`}
+                                    >
+                                      {st.text}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextSteps = (td.steps || []).filter(
+                                          (_, i) => i !== idx
+                                        );
+                                        handleUpdateTask(td.id, { steps: nextSteps });
+                                      }}
+                                      aria-label="Remove step"
+                                      className="cursor-pointer text-[var(--mute)] hover:text-[var(--bad)]"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                ))}
+                                <input
+                                  type="text"
+                                  value={newStepText}
+                                  onChange={(e) => setNewStepText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && newStepText.trim()) {
+                                      e.preventDefault();
+                                      handleUpdateTask(td.id, {
+                                        steps: [
+                                          ...(td.steps || []),
+                                          { text: newStepText.trim(), done: false },
+                                        ],
+                                      });
+                                      setNewStepText('');
+                                    }
+                                  }}
+                                  placeholder="+ Add a checklist step (Enter)"
+                                  className="sd-input py-1 text-xs"
+                                />
+                              </div>
+
+                              <textarea
+                                rows={2}
+                                value={td.note || ''}
+                                onChange={(e) =>
+                                  handleUpdateTask(td.id, { note: e.target.value })
+                                }
+                                placeholder="Task notes…"
+                                className="sd-input text-xs"
+                              />
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => onStartStudySession?.(subj?.name)}
+                                  className="sd-btn-pri px-3 py-1.5 text-xs"
+                                >
+                                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Start study session</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openScheduleModal(td)}
+                                  className="sd-btn px-3 py-1.5 text-xs"
+                                >
+                                  <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>
+                                    {linkedBlock ? 'Reschedule on Calendar' : 'Schedule on Calendar'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTask(td.id)}
+                                  className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Delete</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {viewFilter === 'done' && counts.done > 0 && (
+            <div className="flex justify-end pt-3">
+              <button
+                type="button"
+                onClick={handleClearCompleted}
+                className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
+              >
+                Clear completed
+              </button>
+            </div>
+          )}
+        </div>
       </div>
+
+      {/* Manage Groups & Synced Colors Modal */}
+      {groupsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setGroupsModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="sd-card flex max-h-[85dvh] w-full max-w-md flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-4">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                  Planner &amp; Calendar Groups
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--mute)]">
+                  Group colors sync directly between Planner and Calendar.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGroupsModalOpen(false)}
+                aria-label="Close"
+                className="sd-btn h-8 w-8 p-0"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+              {/* Locked Exam Group */}
+              <div className="flex items-center justify-between rounded-lg border border-[#111827] bg-[#FDE047] px-3 py-2 text-[#111827]">
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-[#111827] px-1.5 py-0.5 text-[10px] font-black text-[#FDE047]">
+                    EXAM
+                  </span>
+                  <span className="text-xs font-extrabold">Exam / Test</span>
+                </div>
+                <span className="text-[11px] font-bold opacity-80">Locked yellow &amp; black</span>
+              </div>
+
+              {/* Editable Custom Groups */}
+              <div className="space-y-2">
+                {plannerGroups.map((grp) => (
+                  <div
+                    key={grp.id}
+                    className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-2"
+                  >
+                    <input
+                      type="color"
+                      aria-label={`${grp.name} color`}
+                      value={grp.color}
+                      onChange={(e) => handleUpdateGroup(grp.id, { color: e.target.value })}
+                      className="h-7 w-7 shrink-0 cursor-pointer rounded border border-[var(--line)] bg-transparent p-0.5"
+                    />
+                    <input
+                      type="text"
+                      value={grp.name}
+                      onChange={(e) => handleUpdateGroup(grp.id, { name: e.target.value })}
+                      className="sd-input flex-1 py-1 text-xs font-semibold"
+                    />
+                    {plannerGroups.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteGroup(grp.id)}
+                        aria-label={`Delete ${grp.name}`}
+                        className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Add New Group */}
+              <form
+                onSubmit={handleCreateGroup}
+                className="space-y-2.5 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)]/60 p-3"
+              >
+                <div className="text-xs font-bold text-[var(--ink)]">Create new group</div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    aria-label="New group color"
+                    value={newGroupColor}
+                    onChange={(e) => setNewGroupColor(e.target.value)}
+                    className="h-8 w-8 shrink-0 cursor-pointer rounded border border-[var(--line)] bg-transparent p-0.5"
+                  />
+                  <input
+                    type="text"
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    placeholder="e.g. Lab Report, Essay, Reading"
+                    className="sd-input flex-1 py-1.5 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newGroupName.trim()}
+                    className="sd-btn-pri px-3 py-1.5 text-xs disabled:opacity-45"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {PLANNER_GROUP_SWATCHES.map((sw) => (
+                    <button
+                      key={sw}
+                      type="button"
+                      onClick={() => setNewGroupColor(sw)}
+                      aria-label={`Choose ${sw}`}
+                      style={{ backgroundColor: sw }}
+                      className={`h-5 w-5 cursor-pointer rounded-full border-2 transition-transform ${
+                        newGroupColor.toLowerCase() === sw.toLowerCase()
+                          ? 'scale-110 border-[var(--ink)]'
+                          : 'border-transparent'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Schedule Task to Calendar Modal */}
+      {scheduleTodo && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setScheduleTodo(null)}
+        >
+          <form
+            onSubmit={handleConfirmSchedule}
+            onClick={(e) => e.stopPropagation()}
+            className="sd-card w-full max-w-sm space-y-4 p-5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-[var(--ink)]">
+                  Schedule on Calendar
+                </h2>
+                <p className="mt-0.5 truncate text-xs text-[var(--mute)]">
+                  {scheduleTodo.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScheduleTodo(null)}
+                aria-label="Close"
+                className="sd-btn h-8 w-8 p-0"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <label className="col-span-2 text-xs font-semibold text-[var(--mute)]">
+                Date
+                <input
+                  type="date"
+                  required
+                  value={schedDate}
+                  onChange={(e) => setSchedDate(e.target.value)}
+                  className="sd-input mt-1 text-xs"
+                />
+              </label>
+              <label className="text-xs font-semibold text-[var(--mute)]">
+                Start
+                <input
+                  type="time"
+                  required
+                  value={schedTime}
+                  onChange={(e) => setSchedTime(e.target.value)}
+                  className="sd-input mt-1 text-xs"
+                />
+              </label>
+            </div>
+
+            <label className="block text-xs font-semibold text-[var(--mute)]">
+              Duration (minutes)
+              <select
+                value={schedMins}
+                onChange={(e) => setSchedMins(Number(e.target.value))}
+                className="sd-input mt-1 text-xs"
+              >
+                {[15, 25, 30, 45, 60, 90, 120].map((m) => (
+                  <option key={m} value={m}>
+                    {m} min
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="flex justify-end gap-2 border-t border-[var(--line)] pt-3">
+              <button
+                type="button"
+                onClick={() => setScheduleTodo(null)}
+                className="sd-btn px-3 py-1.5 text-xs"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="sd-btn-pri px-4 py-1.5 text-xs">
+                Save to Calendar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

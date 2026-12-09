@@ -32,7 +32,6 @@ const GRADING_MODEL_CANDIDATES = [
   'gemini-2.5-flash',
   'gemini-4-hydrogen',
 ] as const;
-let cachedWorkingModel: string | null = null;
 const cachedWorkingOpenAiModelByKey = new Map<string, string>();
 let genAiModulePromise: Promise<typeof import('@google/genai')> | null = null;
 
@@ -41,12 +40,6 @@ function loadGenAiModule(): Promise<typeof import('@google/genai')> {
     genAiModulePromise = import('@google/genai');
   }
   return genAiModulePromise;
-}
-
-async function getSiteAiClient(): Promise<GoogleGenAI | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || !apiKey.trim()) return null;
-  return createGeminiClient(apiKey);
 }
 
 async function gradeViaOpenAiCompatible(
@@ -155,8 +148,6 @@ async function generateGradingContent(
 ) {
   const baseList: string[] = params.byokConfig
     ? buildGeminiCandidateList(params.byokConfig)
-    : cachedWorkingModel
-    ? [cachedWorkingModel, ...GRADING_MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
     : [...GRADING_MODEL_CANDIDATES];
 
   const { ThinkingLevel } = await loadGenAiModule();
@@ -189,9 +180,6 @@ async function generateGradingContent(
       if (!response.text || !response.text.trim()) {
         throw new Error(`Empty response from ${model}`);
       }
-      if (!params.byokConfig) {
-        cachedWorkingModel = model;
-      }
       return { response, model };
     } catch (err) {
       lastErr = err;
@@ -209,6 +197,7 @@ export interface GradeOutcome {
   latencyMs: number;
   model?: string;
   usedByok?: boolean;
+  requiresByok?: boolean;
   reason?: string;
   error?: string;
 }
@@ -315,55 +304,15 @@ export async function gradeSingleAnswer(
     }
   }
 
-  // Website API is strictly used ONLY for Live Quiz marking when user has no personal API key
-  const ai = await getSiteAiClient();
-  if (!ai) {
-    return {
-      correct: smartSemanticFallbackCheck(trimmed, officialAnswer),
-      source: 'fallback',
-      latencyMs: Date.now() - started,
-      error: 'GEMINI_API_KEY not configured',
-    };
-  }
-
-  try {
-    const { Type } = await loadGenAiModule();
-    const { response, model } = await generateGradingContent(ai, {
-      contents: promptContent,
-      systemInstruction: GRADING_SYSTEM_INSTRUCTION,
-      maxOutputTokens: 160,
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          reason: { type: Type.STRING },
-          correct: { type: Type.BOOLEAN },
-        },
-        required: ['reason', 'correct'],
-      },
-    });
-
-    const rawText = (response.text || '').trim();
-    const parsed = parseGradeJson(rawText);
-
-    return {
-      correct: parsed.correct,
-      reason: parsed.reason,
-      source: 'ai',
-      latencyMs: Date.now() - started,
-      model,
-      usedByok: false,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('Gemini quiz grading fallback used:', msg);
-    return {
-      correct: smartSemanticFallbackCheck(trimmed, officialAnswer),
-      source: 'fallback',
-      latencyMs: Date.now() - started,
-      usedByok: false,
-      error: msg.slice(0, 220),
-    };
-  }
+  // AI grading strictly requires user's BYOK key — never falls back to site API key
+  return {
+    correct: smartSemanticFallbackCheck(trimmed, officialAnswer),
+    source: 'fallback',
+    latencyMs: Date.now() - started,
+    usedByok: false,
+    requiresByok: true,
+    error: 'Personal API key required for AI semantic grading.',
+  };
 }
 
 export interface BatchGradeItem {
@@ -447,9 +396,7 @@ export async function gradeBatchAnswers(
       }
     } else {
       const usingByok = Boolean(userAiConfig?.apiKey);
-      const ai = userAiConfig?.apiKey
-        ? createGeminiClient(userAiConfig.apiKey)
-        : await getSiteAiClient();
+      const ai = userAiConfig?.apiKey ? createGeminiClient(userAiConfig.apiKey) : null;
 
       if (!ai) {
         for (const item of needsAi) {
@@ -457,6 +404,7 @@ export async function gradeBatchAnswers(
             id: item.id,
             correct: smartSemanticFallbackCheck(item.studentAnswer, item.officialAnswer),
             source: 'fallback',
+            usedByok: false,
           });
         }
       } else {

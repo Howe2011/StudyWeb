@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import { Check, Sparkles, X } from 'lucide-react';
+import { normalizePlannerGroups, resolveTaskGroupInfo } from '../lib/plannerGroups';
 import { getUnifiedExamsForWorkspace } from '../lib/workspaceStore';
 import { WorkspaceData } from '../types';
 
@@ -61,6 +62,11 @@ export function DailyBriefingModal({
   const subjById = useMemo(
     () => new Map(workspace.subjects.map((s) => [s.id, s])),
     [workspace.subjects]
+  );
+
+  const plannerGroups = useMemo(
+    () => normalizePlannerGroups(workspace.plannerGroups),
+    [workspace.plannerGroups]
   );
 
   const todayExams = useMemo(() => {
@@ -191,7 +197,8 @@ export function DailyBriefingModal({
             <div className="space-y-1.5">
               {tasks.map(({ item: td, isOverdue }) => {
                 const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
-                const isExamTask = td.category === 'exam' || TEST_EXAM_RE.test(td.title);
+                const grp = resolveTaskGroupInfo(td, plannerGroups, subj);
+                const isExamTask = grp.isExam || TEST_EXAM_RE.test(td.title);
                 return (
                   <button
                     key={td.id}
@@ -202,12 +209,15 @@ export function DailyBriefingModal({
                     }`}
                   >
                     <span
+                      style={!td.done && !isOverdue && !isExamTask ? { borderColor: grp.color } : undefined}
                       className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 transition-all ${
                         td.done
                           ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
                           : isOverdue
                           ? 'border-[var(--bad)] group-hover:bg-[var(--bad)]/10'
-                          : 'border-[var(--line)] group-hover:border-[var(--e3)]'
+                          : isExamTask
+                          ? 'border-[#111827] bg-[#FDE047]'
+                          : 'border-[var(--line)]'
                       }`}
                     >
                       {td.done && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -228,8 +238,18 @@ export function DailyBriefingModal({
                           {td.title}
                         </span>
                       </div>
-                      {(isOverdue || subj) && (
+                      {(isOverdue || subj || !isExamTask) && (
                         <div className="font-mono-num mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--mute)] tabular-nums">
+                          {!isExamTask && (
+                            <span className="inline-flex items-center gap-1 font-semibold">
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ backgroundColor: grp.color }}
+                              />
+                              {grp.name}
+                            </span>
+                          )}
+                          {!isExamTask && (isOverdue || subj) && <span aria-hidden="true">·</span>}
                           {isOverdue && (
                             <span className="font-semibold text-[var(--bad)]">
                               Due {formatShortDate(td.dueDate)}

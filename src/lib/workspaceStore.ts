@@ -5,6 +5,10 @@ import {
   makeNoteId,
 } from './noteFormat';
 import {
+  DEFAULT_PLANNER_GROUPS,
+  normalizePlannerGroups,
+} from './plannerGroups';
+import {
   CalendarStudyBlock,
   CustomCountdownItem,
   DailyStudyTaskItem,
@@ -147,6 +151,7 @@ export function createEmptyWorkspace(): WorkspaceData {
     mcqFolders: [],
     sharedFlashcardRefs: [],
     todos: [],
+    plannerGroups: DEFAULT_PLANNER_GROUPS.map((g) => ({ ...g })),
     calendarBlocks: [],
     plannerPrefs: {
       ...DEFAULT_PLANNER_PREFS,
@@ -442,6 +447,7 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
           .filter((x) => Boolean(x.shareId && x.shareCode && x.scopeKey))
       : [],
     todos: Array.isArray(r.todos) ? r.todos : [],
+    plannerGroups: normalizePlannerGroups(r.plannerGroups),
     calendarBlocks: Array.isArray(r.calendarBlocks) ? r.calendarBlocks : [],
     plannerPrefs: {
       weekdayStart:
@@ -1677,6 +1683,16 @@ export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): W
         },
       ];
     }
+  }
+
+  if (Array.isArray(incoming.plannerGroups) && incoming.plannerGroups.length > 0) {
+    const mergedGroups = [...normalizePlannerGroups(next.plannerGroups)];
+    for (const grp of normalizePlannerGroups(incoming.plannerGroups)) {
+      if (!mergedGroups.some((g) => g.id === grp.id || g.name.toLowerCase() === grp.name.toLowerCase())) {
+        mergedGroups.push({ ...grp });
+      }
+    }
+    next.plannerGroups = mergedGroups;
   }
 
   for (const td of incoming.todos) {

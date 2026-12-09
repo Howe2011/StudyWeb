@@ -8,6 +8,7 @@ export type WorkspaceTab =
   | 'home'
   | 'subjects'
   | 'notes'
+  | 'practice'
   | 'flashcards'
   | 'mcq'
   | 'calendar'
@@ -264,6 +265,12 @@ export interface TodoStepItem {
   done: boolean;
 }
 
+export interface PlannerGroupItem {
+  id: string;
+  name: string;
+  color: string;
+}
+
 export interface TodoTaskItem {
   id: string;
   title: string;
@@ -272,7 +279,7 @@ export interface TodoTaskItem {
   priority: 0 | 1 | 2 | 3; // 0=None, 1=Low, 2=Normal, 3=High
   done: boolean;
   doneAt?: string;
-  category?: 'exam' | 'hw' | 'oth';
+  category?: string;
   starred?: boolean;
   addedToday?: string; // YYYY-MM-DD
   tags?: string[];
@@ -292,6 +299,8 @@ export interface CalendarStudyBlock {
   title: string;
   subjectId?: string;
   topicId?: string;
+  groupId?: string;
+  todoId?: string;
   kind: 'revision' | 'exam' | 'past-paper' | 'flashcards' | 'busy';
   done: boolean;
   manual?: boolean;
@@ -423,6 +432,7 @@ export interface WorkspaceData {
   mcqFolders?: McqFolderGroup[];
   sharedFlashcardRefs?: SharedFlashcardLink[];
   todos: TodoTaskItem[];
+  plannerGroups?: PlannerGroupItem[];
   calendarBlocks: CalendarStudyBlock[];
   plannerPrefs?: PlannerSchedulePrefs;
   studyMinutesLogged: number;

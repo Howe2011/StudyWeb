@@ -637,7 +637,7 @@ export function ProfileVaultView({
       saveByokConfig(null);
       setByokStatus({
         ok: true,
-        msg: 'API key removed. Live Quiz marking now uses the site key, and AI Note Autoformat is locked.',
+        msg: 'API key removed. AI features (Autoformat, Flashcards → MCQ, and AI Live Quiz grading) are paused until you import a key.',
       });
       return;
     }
@@ -759,9 +759,9 @@ export function ProfileVaultView({
                   </h2>
                 </div>
                 <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Bring your own API key (defaults to Google Gemini) to unlock token-efficient AI
-                  Note Autoformatting and use your own quota for Live Quiz marking. Without a
-                  personal key, the website&apos;s API is strictly used only for Live Quiz marking.
+                  Import your own API key (Google Gemini, Grok, or OpenAI-compatible) to unlock all AI
+                  features: Note Autoformatting, AI Flashcards → Multiple Choice, and semantic answer grading.
+                  The website API is not used for user AI requests.
                 </p>
               </div>
               <div className="font-mono-num text-xs font-semibold text-[var(--ink)]">
@@ -776,7 +776,7 @@ export function ProfileVaultView({
                     ({maskApiKey(savedByok.apiKey)})
                   </span>
                 ) : (
-                  <span className="text-[var(--mute)]">Not configured · Live Quiz uses site key</span>
+                  <span className="text-[var(--bad)]">API key required for AI features</span>
                 )}
               </div>
             </div>

@@ -61,13 +61,14 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   home: 'Home',
   subjects: 'Subjects',
   notes: 'Study Notes',
-  flashcards: 'Flashcards',
-  mcq: 'Quiz',
+  practice: 'Practice',
+  flashcards: 'Practice',
+  mcq: 'Practice',
   calendar: 'Calendar',
   planner: 'Planner',
   timer: 'Focus Timer',
   community: 'Community Share',
-  quiz: 'Live Quiz',
+  quiz: 'Practice',
   progress: 'Progress',
   vault: 'Account & Data',
   admin: 'Admin',
@@ -138,7 +139,8 @@ export function TopBar({
   }, [menuOpen]);
 
   const contextTitle =
-    (activeTab === 'notes' || activeTab === 'flashcards') && selectedSubjectName
+    (activeTab === 'notes' || activeTab === 'flashcards' || activeTab === 'practice') &&
+    selectedSubjectName
       ? `${TAB_LABELS[activeTab]} · ${selectedSubjectName}`
       : activeTab === 'planner'
       ? `${TAB_LABELS.planner} · ${PLANNER_SUBTAB_LABELS[plannerSubTab]}`

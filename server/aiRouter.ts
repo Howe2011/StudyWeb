@@ -1823,6 +1823,239 @@ export async function testUserApiKey(config: UserAiConfig): Promise<{ model: str
   throw new Error(extractReadableErrorMessage(lastErr, config));
 }
 
+export interface GeneratedMcqCardItem {
+  id?: string;
+  q: string;
+  a: string;
+  sectionName: string;
+  options: string[];
+}
+
+function buildFourMcqOptions(correctAnswer: string, distractors: string[], poolAnswers: string[]): string[] {
+  const cleanCorrect = correctAnswer.trim();
+  const seen = new Set<string>([cleanCorrect.toLowerCase()]);
+  const wrongs: string[] = [];
+
+  for (const d of [...distractors, ...poolAnswers]) {
+    const clean = String(d || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    wrongs.push(clean);
+    if (wrongs.length >= 3) break;
+  }
+
+  let padIdx = 1;
+  while (wrongs.length < 3) {
+    const fallback = `None of the above (${padIdx++})`;
+    if (!seen.has(fallback.toLowerCase())) {
+      seen.add(fallback.toLowerCase());
+      wrongs.push(fallback);
+    }
+  }
+
+  const combined = [cleanCorrect, ...wrongs.slice(0, 3)];
+  for (let i = combined.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [combined[i], combined[j]] = [combined[j], combined[i]];
+  }
+  return combined;
+}
+
+export async function generateMcqFromFlashcards(params: {
+  config: UserAiConfig;
+  deckTitle?: string;
+  subjectName?: string;
+  cards: Array<{ id?: string; q: string; a: string; sectionName?: string }>;
+}): Promise<{ items: GeneratedMcqCardItem[]; model: string }> {
+  const mismatch = detectKeyProviderMismatch(params.config);
+  if (mismatch) {
+    throw new Error(mismatch);
+  }
+
+  const cleanCards = params.cards
+    .map((c, idx) => ({
+      idx,
+      id: c.id,
+      q: String(c.q || '').trim(),
+      a: String(c.a || '').trim(),
+      sectionName: String(c.sectionName || params.deckTitle || 'General').trim() || 'General',
+    }))
+    .filter((c) => c.q && c.a)
+    .slice(0, 45);
+
+  if (cleanCards.length === 0) {
+    throw new Error('Add at least one valid flashcard with a question and answer first.');
+  }
+
+  const poolAnswers = cleanCards.map((c) => c.a);
+  const sysPrompt =
+    `You are an expert exam question writer for ${params.subjectName || 'academic study'}. ` +
+    'For each numbered flashcard (with Question and Correct Answer), write 3 plausible, concise, realistic wrong options (distractors) that fit the same subject, length, and format, without repeating the correct answer.';
+
+  const userLines = cleanCards
+    .map((c, i) => `${i}. Q: ${c.q}\n   Correct: ${c.a}`)
+    .join('\n');
+
+  const outMap = new Map<number, string[]>();
+  let usedModel = params.config.model || DEFAULT_GEMINI_FORMAT_MODEL;
+
+  if (params.config.provider === 'gemini') {
+    const ai = createGeminiClient(params.config.apiKey);
+    const candidates = buildGeminiCandidateList(params.config);
+    let lastErr: unknown = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      const tuning = getGeminiModelTuning(model);
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: `Deck: ${params.deckTitle || 'Study Deck'}\n\n${userLines}`,
+          config: {
+            systemInstruction: sysPrompt,
+            ...tuning,
+            abortSignal: AbortSignal.timeout(35000),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      index: { type: Type.INTEGER },
+                      distractors: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                    },
+                    required: ['index', 'distractors'],
+                  },
+                },
+              },
+              required: ['items'],
+            },
+          },
+        });
+        const text = extractGeminiResponseText(response);
+        const parsed = JSON.parse(text || '{}') as {
+          items?: Array<{ index?: number; distractors?: unknown[] }>;
+        };
+        if (Array.isArray(parsed.items)) {
+          for (const row of parsed.items) {
+            const idx = Number(row?.index);
+            if (Number.isInteger(idx) && Array.isArray(row?.distractors)) {
+              outMap.set(
+                idx,
+                row.distractors.map((d) => String(d || '').trim()).filter(Boolean)
+              );
+            }
+          }
+        }
+        usedModel = model;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (i < candidates.length - 1 && shouldFallbackToNextModel(err, params.config)) {
+          continue;
+        }
+        throw new Error(extractReadableErrorMessage(err, params.config));
+      }
+    }
+    if (lastErr) {
+      throw new Error(extractReadableErrorMessage(lastErr, params.config));
+    }
+  } else {
+    const isGrok = params.config.provider === 'grok';
+    const baseUrl = isGrok ? DEFAULT_GROK_BASE_URL : normalizeOpenAiBaseUrl(params.config.baseUrl);
+    const candidates = buildOpenAiCandidateList(params.config);
+    let lastErr: unknown = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      try {
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(35000),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.config.apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.3,
+            max_tokens: 4096,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content:
+                  `${sysPrompt}\nReturn ONLY strict JSON: {"items":[{"index":0,"distractors":["wrong1","wrong2","wrong3"]}]}.`,
+              },
+              {
+                role: 'user',
+                content: `Deck: ${params.deckTitle || 'Study Deck'}\n\n${userLines}`,
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status}: ${errText}`);
+        }
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const content = (data.choices?.[0]?.message?.content || '')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '');
+        const parsed = JSON.parse(content || '{}') as {
+          items?: Array<{ index?: number; distractors?: unknown[] }>;
+        };
+        if (Array.isArray(parsed.items)) {
+          for (const row of parsed.items) {
+            const idx = Number(row?.index);
+            if (Number.isInteger(idx) && Array.isArray(row?.distractors)) {
+              outMap.set(
+                idx,
+                row.distractors.map((d) => String(d || '').trim()).filter(Boolean)
+              );
+            }
+          }
+        }
+        usedModel = model;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (i < candidates.length - 1 && shouldFallbackToNextModel(err, params.config)) {
+          continue;
+        }
+        throw new Error(extractReadableErrorMessage(err, params.config));
+      }
+    }
+    if (lastErr) {
+      throw new Error(extractReadableErrorMessage(lastErr, params.config));
+    }
+  }
+
+  return {
+    model: usedModel,
+    items: cleanCards.map((c, idx) => ({
+      id: c.id,
+      q: c.q,
+      a: c.a,
+      sectionName: c.sectionName,
+      options: buildFourMcqOptions(c.a, outMap.get(idx) || [], poolAnswers),
+    })),
+  };
+}
+
 export function registerAiRoutes(app: Express): void {
   // Strictly requires user's own BYOK API key — NEVER uses site GEMINI_API_KEY
   app.post('/api/ai/test-key', async (req: Request, res: Response) => {
@@ -1840,7 +2073,37 @@ export function registerAiRoutes(app: Express): void {
     }
   });
 
-  // Strictly requires user's own BYOK API key — website API key is strictly reserved for Live Quiz marking
+  // Strictly requires user's own BYOK API key
+  app.post('/api/ai/flashcards-to-mcq', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        deckTitle?: string;
+        subjectName?: string;
+        cards?: Array<{ id?: string; q: string; a: string; sectionName?: string }>;
+        byok?: unknown;
+      };
+      const config = parseUserAiConfig(body.byok, req.headers);
+      if (!config) {
+        res.status(401).json({
+          error: 'Converting flashcards to Multiple Choice requires your own API key.',
+          requiresByok: true,
+        });
+        return;
+      }
+      const result = await generateMcqFromFlashcards({
+        config,
+        deckTitle: body.deckTitle,
+        subjectName: body.subjectName,
+        cards: Array.isArray(body.cards) ? body.cards : [],
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to convert flashcards to MCQ.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Strictly requires user's own BYOK API key
   app.post('/api/ai/autoformat', async (req: Request, res: Response) => {
     const body = (req.body || {}) as {
       rawText?: string;
@@ -1862,8 +2125,7 @@ export function registerAiRoutes(app: Express): void {
       const config = parseUserAiConfig(body.byok, req.headers);
       if (!config) {
         res.status(401).json({
-          error:
-            'AI Autoformatting requires your own API key. Add one in Account & Data (the website key is strictly reserved for Live Quiz marking).',
+          error: 'All AI features require your own API key. Import your personal key to continue.',
           requiresByok: true,
         });
         return;

@@ -3,11 +3,9 @@ import {
   BookOpen,
   CalendarDays,
   CheckSquare,
-  Gamepad2,
   Globe,
   Home,
   Layers,
-  ListChecks,
   PanelLeftClose,
   PanelLeftOpen,
   Timer,
@@ -34,13 +32,11 @@ const NAV_ITEMS: Array<{
   { id: 'home', label: 'Home', icon: Home },
   { id: 'subjects', label: 'Subjects', icon: BookMarked },
   { id: 'notes', label: 'Study Notes', icon: BookOpen },
-  { id: 'flashcards', label: 'Flashcards', icon: Layers },
-  { id: 'mcq', label: 'Quiz', icon: ListChecks },
+  { id: 'practice', label: 'Practice', icon: Layers },
   { id: 'calendar', label: 'Calendar', icon: CalendarDays },
   { id: 'planner', label: 'Planner', icon: CheckSquare },
   { id: 'timer', label: 'Timer', icon: Timer },
   { id: 'community', label: 'Community Share', icon: Globe },
-  { id: 'quiz', label: 'Live Quiz', icon: Gamepad2 },
   { id: 'progress', label: 'Progress', icon: TrendingUp },
 ];
 
@@ -112,7 +108,13 @@ export function Sidebar({
           <div className="space-y-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const isActive = activeTab === item.id;
+              const isActive =
+                item.id === 'practice'
+                  ? activeTab === 'practice' ||
+                    activeTab === 'flashcards' ||
+                    activeTab === 'mcq' ||
+                    activeTab === 'quiz'
+                  : activeTab === item.id;
               return (
                 <button
                   key={item.id}

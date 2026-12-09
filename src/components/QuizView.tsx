@@ -39,11 +39,15 @@ import {
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
-  buildMcqChoices,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
+import {
+  convertFlashcardsToMcqViaApi,
+  isByokRequiredError,
+  syncMcqToFlashcards,
+} from '../lib/practiceSync';
 import { makeId } from '../lib/workspaceStore';
 import {
   McqFolderGroup,
@@ -52,6 +56,7 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
+import { ByokQuickModal } from './ByokQuickModal';
 
 export interface QuizLaunchRequest {
   deckIds: string[];
@@ -84,6 +89,13 @@ export function QuizView({
   const [fcImportSearch, setFcImportSearch] = useState('');
   const [importingFcKey, setImportingFcKey] = useState<string | null>(null);
   const [convertingDeckId, setConvertingDeckId] = useState<string | null>(null);
+  const [byokModalOpen, setByokModalOpen] = useState(false);
+  const [pendingFcGroup, setPendingFcGroup] = useState<{
+    key: string;
+    subjectName: string;
+    sectionName: string;
+    cards: StudyFlashcard[];
+  } | null>(null);
 
   // Subject filtering & search (dedicated page per subject — no 'ALL' dump)
   const [activeSubjectFilter, setActiveSubjectFilter] = useState<string>(
@@ -857,13 +869,28 @@ export function QuizView({
         })),
       });
       if (savedMode !== backendMode) setBackendMode(savedMode);
+      let syncedCount = 0;
+      onUpdateWorkspace((prev) => {
+        const res = syncMcqToFlashcards(prev, {
+          subjectName: sub,
+          deckTitle: title,
+          cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
+        });
+        syncedCount = res.addedCount;
+        return res.workspace;
+      });
       await refreshDecks(savedMode);
       setShowCreator(false);
       setBuilderTitle('');
       setBuilderCards([]);
       setBuilderQ('');
       setBuilderOpts(['', '', '', '']);
-      setInfoMsg(`Saved "${newDeck.title}" (${newDeck.cardCount} questions).`);
+      setInfoActionTab('flashcards');
+      setInfoMsg(
+        `Saved "${newDeck.title}" (${newDeck.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Save failed.');
     } finally {
@@ -893,11 +920,26 @@ export function QuizView({
         cards: csvParsed.cards,
       });
       if (savedMode !== backendMode) setBackendMode(savedMode);
+      let syncedCount = 0;
+      onUpdateWorkspace((prev) => {
+        const res = syncMcqToFlashcards(prev, {
+          subjectName: sub,
+          deckTitle: title,
+          cards: csvParsed.cards.map((c) => ({ question: c.question, answer: c.answer })),
+        });
+        syncedCount = res.addedCount;
+        return res.workspace;
+      });
       await refreshDecks(savedMode);
       setShowCreator(false);
       setImportTitle('');
       setCsvText('');
-      setInfoMsg(`Saved "${newDeck.title}" (${newDeck.cardCount} questions).`);
+      setInfoActionTab('flashcards');
+      setInfoMsg(
+        `Saved "${newDeck.title}" (${newDeck.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Import failed.');
     } finally {
@@ -990,18 +1032,31 @@ export function QuizView({
       const delMode = await deleteMcqDeckApi(savedMode, oldId);
       if (delMode !== backendMode) setBackendMode(delMode);
 
-      // Preserve folder assignment if applicable
-      onUpdateWorkspace((prev) => ({
-        ...prev,
-        mcqFolders: (prev.mcqFolders || []).map((f) => ({
-          ...f,
-          deckIds: (f.deckIds || []).map((id) => (id === oldId ? newDeck.id : id)),
-        })),
-      }));
+      let syncedCount = 0;
+      // Preserve folder assignment and auto-sync new Q/A pairs to Flashcards
+      onUpdateWorkspace((prev) => {
+        const synced = syncMcqToFlashcards(prev, {
+          subjectName: targetSub,
+          deckTitle: title,
+          cards: validCards.map((c) => ({ question: c.question, answer: c.answer })),
+        });
+        syncedCount = synced.addedCount;
+        return {
+          ...synced.workspace,
+          mcqFolders: (synced.workspace.mcqFolders || []).map((f) => ({
+            ...f,
+            deckIds: (f.deckIds || []).map((id) => (id === oldId ? newDeck.id : id)),
+          })),
+        };
+      });
 
       await refreshDecks(delMode);
       setEditingDeckId(null);
-      setInfoMsg(`Saved updates to "${newDeck.title}" (${newDeck.cardCount} questions).`);
+      setInfoMsg(
+        `Saved updates to "${newDeck.title}" (${newDeck.cardCount} questions)${
+          syncedCount > 0 ? ` + synced ${syncedCount} new Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save changes.');
     } finally {
@@ -1149,7 +1204,7 @@ export function QuizView({
     }
   };
 
-  // Import a Flashcards deck -> MCQ Set with auto-generated 4-option distractors
+  // Import a Flashcards deck -> MCQ Set using user's BYOK AI key
   const handleImportFlashcardDeckToMcq = async (group: {
     key: string;
     subjectName: string;
@@ -1162,60 +1217,28 @@ export function QuizView({
     setErrorMsg(null);
     setInfoActionTab(null);
     try {
-      // Include all cards in the same subject as a distractor pool for richer options
-      const sameSubjCards = workspace.flashcards
-        .filter((c) => c.subjectId === valid[0].subjectId && c.q.trim() && c.a.trim())
-        .map((c) => ({
-          question: c.q.trim(),
-          answer: c.a.trim(),
-          section: (c.sectionName || 'General').trim() || 'General',
-        }));
-
-      const pool = sameSubjCards.length >= valid.length ? sameSubjCards : valid.map((c) => ({
-        question: c.q.trim(),
-        answer: c.a.trim(),
-        section: group.sectionName,
-      }));
-
-      const mcqCards = valid.map((c, idx) => {
-        const q = c.q.trim();
-        const a = c.a.trim();
-        const poolIdx = pool.findIndex((p) => p.question === q && p.answer === a);
-        const options =
-          poolIdx >= 0
-            ? buildMcqChoices(pool, poolIdx, `${group.key}:${idx}`)
-            : buildMcqChoices(
-                valid.map((v) => ({ question: v.q.trim(), answer: v.a.trim(), section: group.sectionName })),
-                idx,
-                `${group.key}:${idx}`
-              );
-        return {
-          question: q,
-          answer: a,
-          section: group.sectionName,
-          options: options.length >= 2 ? options : undefined,
-        };
-      });
-
       const targetSub = group.subjectName.trim() || effectiveSubjectFilter || 'General';
       ensureSubjectRegistered(targetSub);
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(
+      const { deck: newDeck, mode: savedMode, model } = await convertFlashcardsToMcqViaApi({
+        deckTitle: group.sectionName,
+        subjectName: targetSub,
+        cards: valid,
         backendMode,
-        group.sectionName,
-        {
-          subject: targetSub,
-          cards: mcqCards,
-        }
-      );
+      });
       if (savedMode !== backendMode) setBackendMode(savedMode);
       await refreshDecks(savedMode);
       setActiveSubjectFilter(targetSub);
       setShowImportFcModal(false);
       setInfoMsg(
-        `Created MCQ set "${newDeck.title}" (${newDeck.cardCount} questions) from Flashcards.`
+        `AI created MCQ set "${newDeck.title}" (${newDeck.cardCount} questions via ${model}) from Flashcards.`
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to import Flashcards deck.');
+      if (isByokRequiredError(err)) {
+        setPendingFcGroup(group);
+        setByokModalOpen(true);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to import Flashcards deck.');
+      }
     } finally {
       setImportingFcKey(null);
     }
@@ -3198,6 +3221,23 @@ D) Vacuole`}
           </div>
         </div>
       )}
+
+      <ByokQuickModal
+        open={byokModalOpen}
+        onClose={() => {
+          setByokModalOpen(false);
+          setPendingFcGroup(null);
+        }}
+        reason="Converting flashcards to a Multiple Choice Quiz uses your personal AI API key."
+        onSaved={() => {
+          const pending = pendingFcGroup;
+          setByokModalOpen(false);
+          setPendingFcGroup(null);
+          if (pending) {
+            void handleImportFlashcardDeckToMcq(pending);
+          }
+        }}
+      />
     </div>
   );
 }

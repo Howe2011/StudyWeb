@@ -1,0 +1,1046 @@
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Brain,
+  Check,
+  CheckCircle2,
+  Eye,
+  HelpCircle,
+  Lightbulb,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import {
+  AdaptiveMemoryRecord,
+  AdaptiveQueueItem,
+  AdaptiveStage,
+  buildAdaptiveWaveQueue,
+  gradeFreeRecallLocal,
+  gradeKeyPhraseAttempt,
+  loadAdaptiveMemoryMap,
+  makeAdaptiveItemKey,
+  PracticeItemInput,
+  reinsertWithMicroSpacing,
+  resetAdaptiveDeckProgress,
+  saveAdaptiveMemoryMap,
+  updateAdaptiveRecord,
+} from '../lib/adaptivePractice';
+import { useByokConfig } from '../lib/byokStore';
+import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
+import { renderRichInline } from '../lib/inlineRichText';
+import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
+
+interface ProgressivePracticePlayerProps {
+  title: string;
+  items: PracticeItemInput[];
+  onClose: () => void;
+  onSyncItemMastery?: (
+    item: PracticeItemInput,
+    result: { passed: boolean; mastered: boolean; stageAfter: AdaptiveStage }
+  ) => void;
+}
+
+type StudyFilterMode = 'adaptive' | 'due-only' | 'cram';
+
+interface AnswerFeedbackState {
+  correct: boolean;
+  usedHint: boolean;
+  selectedChoice?: string;
+  typedTexts?: string[];
+  headline: string;
+  detail: string;
+  aiReason?: string;
+  canOverride?: boolean;
+  wasOverrideApplied?: boolean;
+  nextAction: 'promote' | 'hold' | 'demote' | 'graduate';
+}
+
+function hintWordMask(text: string): string {
+  return text.replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+}
+
+const STAGE_LABEL: Record<AdaptiveStage, string> = {
+  1: 'Step 1 of 3 · Multiple Choice',
+  2: 'Step 2 of 3 · Complete Key Phrase',
+  3: 'Step 3 of 3 · Type Full Answer',
+  4: 'Mastered',
+};
+
+export function ProgressivePracticePlayer({
+  title,
+  items,
+  onClose,
+  onSyncItemMastery,
+}: ProgressivePracticePlayerProps) {
+  const byokConfig = useByokConfig();
+
+  const [filterMode, setFilterMode] = useState<StudyFilterMode>('adaptive');
+  const [memoryMap, setMemoryMap] = useState<Record<string, AdaptiveMemoryRecord>>(() =>
+    loadAdaptiveMemoryMap()
+  );
+  const [queue, setQueue] = useState<AdaptiveQueueItem[]>([]);
+  const [waveTotalItems, setWaveTotalItems] = useState<number>(0);
+  const [graduatedKeys, setGraduatedKeys] = useState<Set<string>>(new Set());
+  const [remainingAfterWave, setRemainingAfterWave] = useState<number>(0);
+  const [waveComplete, setWaveComplete] = useState<boolean>(false);
+
+  // Wave telemetry
+  const [totalAttempts, setTotalAttempts] = useState<number>(0);
+  const [correctAttempts, setCorrectAttempts] = useState<number>(0);
+  const [latenciesMs, setLatenciesMs] = useState<number[]>([]);
+  const [lapsedItemsMap, setLapsedItemsMap] = useState<Map<string, PracticeItemInput>>(new Map());
+
+  // Active question interaction state
+  const [mcqPicked, setMcqPicked] = useState<string | null>(null);
+  const [phraseInputs, setPhraseInputs] = useState<string[]>([]);
+  const [freeRecallText, setFreeRecallText] = useState<string>('');
+  const [hintRevealedCount, setHintRevealedCount] = useState<number>(0);
+  const [checkingAi, setCheckingAi] = useState<boolean>(false);
+  const [feedback, setFeedback] = useState<AnswerFeedbackState | null>(null);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  const cardStartTimeRef = useRef<number>(Date.now());
+  const phraseInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const freeRecallInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevDeckSigRef = useRef<string>('');
+
+  const startNewWave = useCallback(
+    (modeOverride?: StudyFilterMode, customItems?: PracticeItemInput[]) => {
+      const sourceItems = customItems || items;
+      const resolvedMode = modeOverride || filterMode;
+      const latestMap = loadAdaptiveMemoryMap();
+      setMemoryMap(latestMap);
+
+      const { waveQueue, remainingItemCount } = buildAdaptiveWaveQueue(sourceItems, {
+        mode: resolvedMode,
+        waveSize: 6,
+        memoryMap: latestMap,
+      });
+
+      setQueue(waveQueue);
+      setWaveTotalItems(waveQueue.length);
+      setGraduatedKeys(new Set());
+      setRemainingAfterWave(remainingItemCount);
+      setWaveComplete(waveQueue.length === 0);
+      setTotalAttempts(0);
+      setCorrectAttempts(0);
+      setLatenciesMs([]);
+      setLapsedItemsMap(new Map());
+      setMcqPicked(null);
+      setPhraseInputs([]);
+      setFreeRecallText('');
+      setHintRevealedCount(0);
+      setFeedback(null);
+      cardStartTimeRef.current = Date.now();
+    },
+    [items, filterMode]
+  );
+
+  // Initialize wave when deck items change
+  useEffect(() => {
+    const sig = `${title}::${items.map((i) => i.id).join(',')}`;
+    if (sig !== prevDeckSigRef.current) {
+      prevDeckSigRef.current = sig;
+      startNewWave(filterMode, items);
+    }
+  }, [title, items, filterMode, startNewWave]);
+
+  const currentEntry = queue[0] || null;
+
+  // Reset per-card inputs & focus whenever top card shifts
+  useEffect(() => {
+    if (!currentEntry) return;
+    cardStartTimeRef.current = Date.now();
+    setMcqPicked(null);
+    setHintRevealedCount(0);
+    setFreeRecallText('');
+    setFeedback(null);
+    setCheckingAi(false);
+
+    const blankCount = Math.max(1, currentEntry.keyPhraseChallenge.blanks.length);
+    setPhraseInputs(Array(blankCount).fill(''));
+
+    const timer = window.setTimeout(() => {
+      if (currentEntry.sessionStage === 2) {
+        phraseInputRefs.current[0]?.focus();
+      } else if (currentEntry.sessionStage === 3) {
+        freeRecallInputRef.current?.focus();
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [currentEntry?.key, currentEntry?.sessionStage, currentEntry?.attemptsInSession]);
+
+  // Overall deck stage breakdown synced cleanly with adaptive memoryMap
+  const deckStats = useMemo(() => {
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let s4 = 0;
+    for (const it of items) {
+      const k = makeAdaptiveItemKey(it.subjectName, it.section, it.question);
+      const rec = memoryMap[k];
+      const st: AdaptiveStage =
+        rec?.stage || (it.flashcardBox && it.flashcardBox >= 5 ? 4 : it.flashcardBox && it.flashcardBox >= 3 ? 2 : 1);
+      if (st === 1) s1 += 1;
+      else if (st === 2) s2 += 1;
+      else if (st === 3) s3 += 1;
+      else s4 += 1;
+    }
+    const total = Math.max(1, items.length);
+    const weightedScore = s2 * 0.35 + s3 * 0.7 + s4 * 1.0;
+    const masteryPct = Math.round((weightedScore / total) * 100);
+    return { s1, s2, s3, s4, masteryPct };
+  }, [items, memoryMap]);
+
+  const recordOutcomeAndShowFeedback = useCallback(
+    (params: {
+      correct: boolean;
+      usedHint: boolean;
+      selectedChoice?: string;
+      typedTexts?: string[];
+      aiReason?: string;
+      canOverride?: boolean;
+    }) => {
+      if (!currentEntry) return;
+      const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
+      setTotalAttempts((n) => n + 1);
+      if (params.correct) setCorrectAttempts((n) => n + 1);
+      setLatenciesMs((prev) => [...prev, elapsed]);
+
+      if (!params.correct) {
+        setLapsedItemsMap((prev) => {
+          const next = new Map(prev);
+          next.set(currentEntry.key, currentEntry.item);
+          return next;
+        });
+      }
+
+      const prevRec = memoryMap[currentEntry.key];
+      const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
+        correct: params.correct,
+        usedHint: params.usedHint,
+        stageTested: currentEntry.sessionStage,
+        latencyMs: elapsed,
+        flashcardBox: currentEntry.item.flashcardBox,
+      });
+
+      const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
+      setMemoryMap(nextMap);
+      saveAdaptiveMemoryMap(nextMap);
+
+      let nextAction: AnswerFeedbackState['nextAction'];
+      let headline = '';
+      let detail = '';
+
+      if (!params.correct) {
+        nextAction = 'demote';
+        const droppedStage = Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage;
+        headline = 'Not quite';
+        detail =
+          currentEntry.sessionStage > 1
+            ? `Stepping back to ${droppedStage === 1 ? 'Multiple Choice' : 'Key Phrase'} in 3 cards to rebuild recall.`
+            : 'Re-queued in 3 cards to reinforce recognition.';
+        onSyncItemMastery?.(currentEntry.item, {
+          passed: false,
+          mastered: false,
+          stageAfter: droppedStage,
+        });
+      } else if (params.usedHint) {
+        nextAction = 'hold';
+        headline = 'Correct with hint';
+        detail = "You'll see this again in 4 cards to confirm without hints.";
+        onSyncItemMastery?.(currentEntry.item, {
+          passed: true,
+          mastered: false,
+          stageAfter: currentEntry.sessionStage,
+        });
+      } else if (currentEntry.sessionStage >= 3) {
+        nextAction = 'graduate';
+        headline = 'Concept Mastered';
+        detail = 'Recalled freely from memory — scheduled for spaced long-term review.';
+        onSyncItemMastery?.(currentEntry.item, {
+          passed: true,
+          mastered: true,
+          stageAfter: 4,
+        });
+      } else {
+        nextAction = 'promote';
+        const nextStage = (currentEntry.sessionStage + 1) as AdaptiveStage;
+        headline =
+          nextStage === 2 ? 'Unlocked: Complete Key Phrase' : 'Unlocked: Type Full Answer';
+        detail = 'Returning in 4 cards at the harder recall level.';
+        onSyncItemMastery?.(currentEntry.item, {
+          passed: true,
+          mastered: false,
+          stageAfter: nextStage,
+        });
+      }
+
+      setFeedback({
+        correct: params.correct,
+        usedHint: params.usedHint,
+        selectedChoice: params.selectedChoice,
+        typedTexts: params.typedTexts,
+        headline,
+        detail,
+        aiReason: params.aiReason,
+        canOverride: params.canOverride,
+        nextAction,
+      });
+    },
+    [currentEntry, memoryMap, onSyncItemMastery]
+  );
+
+  const handleAdvanceNext = useCallback(() => {
+    if (!currentEntry || !feedback) return;
+    const rest = queue.slice(1);
+
+    if (feedback.nextAction === 'graduate') {
+      setGraduatedKeys((prev) => {
+        const next = new Set(prev);
+        next.add(currentEntry.key);
+        return next;
+      });
+      setQueue(rest);
+      if (rest.length === 0) {
+        setWaveComplete(true);
+      }
+      return;
+    }
+
+    const nextStage: AdaptiveStage =
+      feedback.nextAction === 'promote'
+        ? (Math.min(3, currentEntry.sessionStage + 1) as AdaptiveStage)
+        : feedback.nextAction === 'demote'
+        ? (Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage)
+        : currentEntry.sessionStage;
+
+    const updatedItem: AdaptiveQueueItem = {
+      ...currentEntry,
+      sessionStage: nextStage,
+      mcqChoices:
+        nextStage === 1
+          ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
+          : currentEntry.mcqChoices,
+      attemptsInSession: currentEntry.attemptsInSession + 1,
+      missedInSession: currentEntry.missedInSession || feedback.nextAction === 'demote',
+    };
+
+    const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
+    setQueue(nextQueue);
+  }, [currentEntry, feedback, queue]);
+
+  // Override false negative on Stage 2 / Stage 3
+  const handleOverrideAsCorrect = () => {
+    if (!currentEntry || !feedback || feedback.wasOverrideApplied) return;
+    const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
+    const prevRec = memoryMap[currentEntry.key];
+    const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
+      correct: true,
+      usedHint: feedback.usedHint,
+      stageTested: currentEntry.sessionStage,
+      latencyMs: elapsed,
+      flashcardBox: currentEntry.item.flashcardBox,
+    });
+    const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
+    setMemoryMap(nextMap);
+    saveAdaptiveMemoryMap(nextMap);
+    setCorrectAttempts((n) => n + 1);
+    setLapsedItemsMap((prev) => {
+      const next = new Map(prev);
+      next.delete(currentEntry.key);
+      return next;
+    });
+
+    const isGrad = !feedback.usedHint && currentEntry.sessionStage >= 3;
+    const nextAction: AnswerFeedbackState['nextAction'] = feedback.usedHint
+      ? 'hold'
+      : isGrad
+      ? 'graduate'
+      : 'promote';
+    const stageAfter: AdaptiveStage = feedback.usedHint
+      ? currentEntry.sessionStage
+      : isGrad
+      ? 4
+      : ((currentEntry.sessionStage + 1) as AdaptiveStage);
+
+    onSyncItemMastery?.(currentEntry.item, {
+      passed: true,
+      mastered: isGrad,
+      stageAfter,
+    });
+
+    setFeedback({
+      ...feedback,
+      correct: true,
+      wasOverrideApplied: true,
+      canOverride: false,
+      nextAction,
+      headline: isGrad
+        ? 'Marked Correct · Mastered'
+        : nextAction === 'promote'
+        ? `Marked Correct · Unlocked Step ${stageAfter}`
+        : 'Marked Correct',
+      detail: isGrad
+        ? 'Counted as recalled cleanly.'
+        : 'Advancing to the next recall stage in 4 cards.',
+    });
+  };
+
+  // Stage 1: Pick Multiple Choice option
+  const handlePickMcq = useCallback(
+    (choice: string) => {
+      if (!currentEntry || currentEntry.sessionStage !== 1 || feedback) return;
+      const isRight = isMcqSelectionCorrect(choice, currentEntry.item.answer);
+      setMcqPicked(choice);
+      recordOutcomeAndShowFeedback({
+        correct: isRight,
+        usedHint: false,
+        selectedChoice: choice,
+      });
+    },
+    [currentEntry, feedback, recordOutcomeAndShowFeedback]
+  );
+
+  // Stage 2: Submit Key-Phrase Completion
+  const handleSubmitKeyPhrase = (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!currentEntry || currentEntry.sessionStage !== 2 || feedback) return;
+    const filled = phraseInputs.map((v) => v.trim());
+    if (filled.every((v) => !v)) return;
+    const passed = gradeKeyPhraseAttempt(filled, currentEntry.keyPhraseChallenge);
+    recordOutcomeAndShowFeedback({
+      correct: passed,
+      usedHint: hintRevealedCount > 0,
+      typedTexts: filled,
+      canOverride: !passed,
+    });
+  };
+
+  // Stage 3: Submit Free Recall Full Answer
+  const handleSubmitFreeRecall = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!currentEntry || currentEntry.sessionStage !== 3 || feedback || checkingAi) return;
+    const val = freeRecallText.trim();
+    if (!val) return;
+
+    const localOk = gradeFreeRecallLocal(val, currentEntry.item.answer);
+    if (localOk) {
+      recordOutcomeAndShowFeedback({
+        correct: true,
+        usedHint: hintRevealedCount > 0,
+        typedTexts: [val],
+      });
+      return;
+    }
+
+    // If user imported personal BYOK API key and answer is multi-word, check semantic meaning with AI
+    if (byokConfig?.apiKey && val.length >= 4) {
+      setCheckingAi(true);
+      try {
+        const aiRes = await gradeAnswerViaVercelOrLocal(
+          currentEntry.item.question,
+          currentEntry.item.answer,
+          val
+        );
+        setCheckingAi(false);
+        recordOutcomeAndShowFeedback({
+          correct: aiRes.correct,
+          usedHint: hintRevealedCount > 0,
+          typedTexts: [val],
+          aiReason: aiRes.reason,
+          canOverride: !aiRes.correct,
+        });
+        return;
+      } catch {
+        setCheckingAi(false);
+      }
+    }
+
+    recordOutcomeAndShowFeedback({
+      correct: false,
+      usedHint: hintRevealedCount > 0,
+      typedTexts: [val],
+      canOverride: true,
+    });
+  };
+
+  // Show hint helper for Stage 2 & 3
+  const handleTriggerHint = () => {
+    if (!currentEntry || feedback) return;
+    const nextHintLevel = hintRevealedCount + 1;
+    setHintRevealedCount(nextHintLevel);
+
+    if (currentEntry.sessionStage === 2) {
+      const blanks = currentEntry.keyPhraseChallenge.blanks;
+      setPhraseInputs((prev) =>
+        blanks.map((expected, idx) => {
+          const cur = prev[idx] || '';
+          const revealLen = Math.min(expected.length, nextHintLevel * 2);
+          if (cur.length >= revealLen) return cur;
+          return expected.slice(0, revealLen);
+        })
+      );
+      phraseInputRefs.current[0]?.focus();
+    } else if (currentEntry.sessionStage === 3) {
+      freeRecallInputRef.current?.focus();
+    }
+  };
+
+  // Reveal answer ("I don't know") cleanly without guessing
+  const handleRevealGiveUp = () => {
+    if (!currentEntry || feedback) return;
+    recordOutcomeAndShowFeedback({
+      correct: false,
+      usedHint: false,
+      typedTexts: currentEntry.sessionStage === 3 ? [freeRecallText] : phraseInputs,
+      canOverride: false,
+    });
+  };
+
+  // Keyboard shortcuts: 1-4 for MCQ, Enter to advance after feedback
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (waveComplete || !currentEntry) return;
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (feedback) {
+        if (e.key === 'Enter' || (e.key === ' ' && !inInput)) {
+          e.preventDefault();
+          handleAdvanceNext();
+        }
+        return;
+      }
+
+      if (currentEntry.sessionStage === 1 && !inInput) {
+        const idx = ['1', '2', '3', '4'].indexOf(e.key);
+        if (idx >= 0 && currentEntry.mcqChoices[idx]) {
+          e.preventDefault();
+          handlePickMcq(currentEntry.mcqChoices[idx]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [waveComplete, currentEntry, feedback, handleAdvanceNext, handlePickMcq]);
+
+  const waveAccuracyPct = totalAttempts > 0 ? Math.round((correctAttempts / totalAttempts) * 100) : 100;
+  const avgSec =
+    latenciesMs.length > 0
+      ? (latenciesMs.reduce((s, x) => s + x, 0) / latenciesMs.length / 1000).toFixed(1)
+      : '0.0';
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg)] px-4 py-5 sm:px-6">
+      <div className="mx-auto max-w-3xl space-y-5">
+        {/* Top Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="sd-btn h-9 px-3 text-xs whitespace-nowrap"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Decks</span>
+            </button>
+            <div className="min-w-0">
+              <h2 className="truncate font-display text-base font-bold text-[var(--ink)] sm:text-lg">
+                {title}
+              </h2>
+              <p className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
+                {graduatedKeys.size}/{waveTotalItems} mastered this round · {deckStats.masteryPct}% deck mastery
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="sd-seg" role="group" aria-label="Study mode">
+              {(
+                [
+                  ['adaptive', 'Adaptive'],
+                  ['due-only', 'Due'],
+                  ['cram', 'Cram All'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={filterMode === id}
+                  onClick={() => {
+                    setFilterMode(id);
+                    startNewWave(id);
+                  }}
+                  className="sd-seg-btn px-2.5 py-1 text-[11px]"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {confirmReset ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetAdaptiveDeckProgress(items);
+                    setConfirmReset(false);
+                    startNewWave(filterMode);
+                  }}
+                  className="cursor-pointer rounded-lg bg-[var(--bad)] px-2.5 py-1 text-[11px] font-bold text-white"
+                >
+                  Reset Progress
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="sd-btn px-2 py-1 text-[11px]"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                title="Reset mastery levels for this deck"
+                className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Multi-Stage Progress Distribution Strip */}
+        <div className="space-y-1.5">
+          <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
+            <div
+              className="h-full bg-[var(--ok)] transition-[width] duration-300"
+              style={{
+                width: `${
+                  waveTotalItems > 0
+                    ? Math.round((graduatedKeys.size / waveTotalItems) * 100)
+                    : 100
+                }%`,
+              }}
+            />
+          </div>
+          <div className="font-mono-num flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--mute)] tabular-nums">
+            <span>
+              Deck stages: {deckStats.s1} MCQ · {deckStats.s2} Key Phrase · {deckStats.s3} Type ·{' '}
+              <strong className="text-[var(--ok)]">{deckStats.s4} Mastered</strong>
+            </span>
+            {!waveComplete && <span>{queue.length} steps left in round</span>}
+          </div>
+        </div>
+
+        {/* Wave Complete / Empty State */}
+        {waveComplete ? (
+          <div className="sd-card space-y-5 p-7 text-center">
+            <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
+            <div>
+              <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
+                {waveTotalItems === 0 ? 'Everything Caught Up' : 'Round Complete'}
+              </h3>
+              <p className="mt-1 text-xs text-[var(--mute)]">
+                {waveTotalItems === 0
+                  ? 'No concepts are due right now. Switch to Cram All to practice the whole deck anytime.'
+                  : 'All concepts in this round climbed to active free-recall mastery.'}
+              </p>
+            </div>
+
+            {waveTotalItems > 0 && (
+              <div className="mx-auto grid max-w-md grid-cols-3 gap-3">
+                <div className="rounded-xl bg-[var(--bg)] p-3">
+                  <div className="font-mono-num text-xl font-extrabold text-[var(--ok)] tabular-nums">
+                    {waveAccuracyPct}%
+                  </div>
+                  <div className="text-[11px] text-[var(--mute)]">Accuracy</div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg)] p-3">
+                  <div className="font-mono-num text-xl font-extrabold text-[var(--e3)] tabular-nums">
+                    {graduatedKeys.size}
+                  </div>
+                  <div className="text-[11px] text-[var(--mute)]">Mastered</div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg)] p-3">
+                  <div className="font-mono-num text-xl font-extrabold text-[var(--ink)] tabular-nums">
+                    {avgSec}s
+                  </div>
+                  <div className="text-[11px] text-[var(--mute)]">Avg Recall</div>
+                </div>
+              </div>
+            )}
+
+            {lapsedItemsMap.size > 0 && (
+              <div className="mx-auto max-w-lg rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5 text-left">
+                <div className="text-xs font-bold text-[var(--ink)]">
+                  Needs Extra Reinforcement ({lapsedItemsMap.size})
+                </div>
+                <ul className="mt-2 space-y-1.5 text-xs">
+                  {Array.from(lapsedItemsMap.values()).map((it) => (
+                    <li key={it.id} className="flex flex-col gap-0.5 border-t border-[var(--line)]/50 pt-1.5 first:border-t-0 first:pt-0">
+                      <span className="font-semibold text-[var(--ink)]">{it.question}</span>
+                      <span className="text-[var(--ok)]">{it.answer}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+              {remainingAfterWave > 0 && (
+                <button
+                  type="button"
+                  onClick={() => startNewWave(filterMode)}
+                  className="sd-btn-pri px-5 py-2.5 text-xs"
+                >
+                  <span>Next Round ({Math.min(6, remainingAfterWave)} concepts)</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => startNewWave('cram')}
+                className={remainingAfterWave > 0 ? 'sd-btn px-4 py-2.5 text-xs' : 'sd-btn-pri px-5 py-2.5 text-xs'}
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{waveTotalItems === 0 ? 'Practice All Cards' : 'New Practice Round'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="sd-btn px-4 py-2.5 text-xs"
+              >
+                Back to Decks
+              </button>
+            </div>
+          </div>
+        ) : currentEntry ? (
+          /* Active Question Stage Card */
+          <div className="sd-card space-y-6 p-6 sm:p-7">
+            {/* Quiet Typographic Stage Header (zero pill enclosures) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 text-xs">
+              <div className="flex items-center gap-2 font-semibold text-[var(--e3)]">
+                <Brain className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{STAGE_LABEL[currentEntry.sessionStage]}</span>
+              </div>
+              <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
+                <span>{currentEntry.item.section}</span>
+                {currentEntry.attemptsInSession > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>Try {currentEntry.attemptsInSession + 1}</span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Question Stem */}
+            <div>
+              <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                {renderRichInline(currentEntry.item.question)}
+              </h3>
+            </div>
+
+            {/* STAGE 1: MULTIPLE CHOICE (RECOGNITION) */}
+            {currentEntry.sessionStage === 1 && (
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {currentEntry.mcqChoices.map((choice, idx) => {
+                  const isPicked = mcqPicked === choice;
+                  const isRightOpt = isMcqSelectionCorrect(choice, currentEntry.item.answer);
+                  let cls =
+                    'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--e3)] text-[var(--ink)]';
+                  if (feedback) {
+                    if (isRightOpt) {
+                      cls =
+                        'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ink)]';
+                    } else if (isPicked && !isRightOpt) {
+                      cls =
+                        'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_12%,var(--card))] text-[var(--bad)]';
+                    } else {
+                      cls = 'border-[var(--line)] bg-[var(--bg)] opacity-55 text-[var(--mute)]';
+                    }
+                  }
+
+                  return (
+                    <button
+                      key={`${choice}-${idx}`}
+                      type="button"
+                      disabled={Boolean(feedback)}
+                      onClick={() => handlePickMcq(choice)}
+                      className={`flex min-h-[52px] cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-left text-sm font-medium transition-colors ${cls}`}
+                    >
+                      <span
+                        className={`font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
+                          feedback && isRightOpt
+                            ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                            : feedback && isPicked && !isRightOpt
+                            ? 'border-[var(--bad)] bg-[var(--bad)] text-white'
+                            : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
+                        }`}
+                      >
+                        {idx + 1}
+                      </span>
+                      <span className="flex-1 leading-snug">{renderRichInline(choice)}</span>
+                      {feedback && isRightOpt && (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                      )}
+                      {feedback && isPicked && !isRightOpt && (
+                        <XCircle className="h-4 w-4 shrink-0 text-[var(--bad)]" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* STAGE 2: COMPLETE KEY PHRASE (GIZMO CLOZE / SCAFFOLD) */}
+            {currentEntry.sessionStage === 2 && (
+              <form onSubmit={handleSubmitKeyPhrase} className="space-y-4">
+                {currentEntry.keyPhraseChallenge.mode === 'phrase-cloze' ? (
+                  <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4 text-base leading-loose text-[var(--ink)] sm:text-lg">
+                    {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
+                      if (!seg.isBlank) {
+                        return <span key={idx}>{seg.text}</span>;
+                      }
+                      const bIdx = seg.blankIndex ?? 0;
+                      const expected = seg.expected || seg.text;
+                      const val = phraseInputs[bIdx] || '';
+                      const chWidth = Math.min(28, Math.max(9, expected.length + 2));
+
+                      return (
+                        <span key={idx} className="inline-flex items-baseline align-baseline mx-1">
+                          <input
+                            ref={(el) => {
+                              phraseInputRefs.current[bIdx] = el;
+                            }}
+                            type="text"
+                            disabled={Boolean(feedback)}
+                            value={val}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setPhraseInputs((prev) => {
+                                const copy = [...prev];
+                                copy[bIdx] = nextVal;
+                                return copy;
+                              });
+                            }}
+                            placeholder={
+                              hintRevealedCount > 0
+                                ? `${expected.slice(0, hintRevealedCount * 2)}…`
+                                : 'key phrase'
+                            }
+                            style={{ width: `${chWidth}ch` }}
+                            className={`rounded-lg border px-2.5 py-0.5 text-sm font-bold outline-none transition-colors sm:text-base ${
+                              feedback
+                                ? feedback.correct
+                                  ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ok)]'
+                                  : 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] text-[var(--bad)]'
+                                : 'border-[var(--e3)] bg-[var(--card)] text-[var(--ink)] focus:ring-2 focus:ring-[var(--e3)]/35'
+                            }`}
+                          />
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  /* Single-word / Formula Scaffolded Completion */
+                  <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-num text-sm font-bold tracking-widest text-[var(--e3)] sm:text-base">
+                        {currentEntry.keyPhraseChallenge.scaffoldDisplay}
+                      </span>
+                      {currentEntry.keyPhraseChallenge.letterCount && (
+                        <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                          {currentEntry.keyPhraseChallenge.letterCount} characters
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      ref={(el) => {
+                        phraseInputRefs.current[0] = el;
+                      }}
+                      type="text"
+                      disabled={Boolean(feedback)}
+                      value={phraseInputs[0] || ''}
+                      onChange={(e) => setPhraseInputs([e.target.value])}
+                      placeholder="Complete the term or key phrase…"
+                      className="sd-input text-sm font-semibold"
+                    />
+                  </div>
+                )}
+
+                {!feedback && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTriggerHint}
+                        className="sd-btn px-3 py-2 text-xs"
+                      >
+                        <Lightbulb className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Hint</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRevealGiveUp}
+                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)]"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Show Answer</span>
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={phraseInputs.every((v) => !v.trim())}
+                      className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
+                    >
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Check Answer</span>
+                    </button>
+                  </div>
+                )}
+              </form>
+            )}
+
+            {/* STAGE 3: TYPE FULL ANSWER (FREE RECALL) */}
+            {currentEntry.sessionStage === 3 && (
+              <form onSubmit={(e) => void handleSubmitFreeRecall(e)} className="space-y-4">
+                <div className="space-y-2">
+                  <textarea
+                    ref={freeRecallInputRef}
+                    rows={2}
+                    disabled={Boolean(feedback) || checkingAi}
+                    value={freeRecallText}
+                    onChange={(e) => setFreeRecallText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSubmitFreeRecall();
+                      }
+                    }}
+                    placeholder="Type the answer from memory (Enter to check)…"
+                    className="sd-input text-sm font-medium leading-relaxed"
+                  />
+                  {hintRevealedCount > 0 && !feedback && (
+                    <p className="font-mono-num text-xs tracking-wide text-[var(--mute)]">
+                      Hint: {hintWordMask(currentEntry.item.answer)}
+                    </p>
+                  )}
+                </div>
+
+                {!feedback && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTriggerHint}
+                        className="sd-btn px-3 py-2 text-xs"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Hint</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRevealGiveUp}
+                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)]"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Show Answer</span>
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={!freeRecallText.trim() || checkingAi}
+                      className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
+                    >
+                      {checkingAi ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{checkingAi ? 'Checking…' : 'Check Answer'}</span>
+                    </button>
+                  </div>
+                )}
+              </form>
+            )}
+
+            {/* Answer Feedback Banner + Continue */}
+            {feedback && (
+              <div
+                role="status"
+                className={`space-y-3 rounded-xl border p-4 ${
+                  feedback.correct
+                    ? 'border-[var(--ok)]/50 bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))]'
+                    : 'border-[var(--bad)]/50 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))]'
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    {feedback.correct ? (
+                      <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--bad)]" aria-hidden="true" />
+                    )}
+                    <div>
+                      <div
+                        className={`font-display text-sm font-bold ${
+                          feedback.correct ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                        }`}
+                      >
+                        {feedback.headline}
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--mute)]">{feedback.detail}</p>
+                      {feedback.aiReason && (
+                        <p className="mt-1 text-xs font-medium text-[var(--ink)]">{feedback.aiReason}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {feedback.canOverride && !feedback.wasOverrideApplied && (
+                      <button
+                        type="button"
+                        onClick={handleOverrideAsCorrect}
+                        className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--ink)]"
+                      >
+                        I got it right
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      autoFocus
+                      onClick={handleAdvanceNext}
+                      className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
+                    >
+                      <span>Continue</span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                {(!feedback.correct || currentEntry.sessionStage >= 2) && (
+                  <div className="border-t border-[var(--line)]/60 pt-2.5 text-xs">
+                    <span className="font-semibold text-[var(--mute)]">Official Answer: </span>
+                    <span className="font-bold text-[var(--ink)]">
+                      {renderRichInline(currentEntry.item.answer)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

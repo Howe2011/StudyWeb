@@ -13,15 +13,14 @@ import { CommunityTypeFilter, CommunityView } from './components/CommunityView';
 import { CustomizeModal } from './components/CustomizeModal';
 import { DailyBriefingModal } from './components/DailyBriefingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FlashcardsView } from './components/FlashcardsView';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
 import { HomeDashboardView } from './components/HomeDashboardView';
-import { LiveQuizView } from './components/LiveQuizView';
 import { NotesStudioView } from './components/NotesStudioView';
 import { PlannerView } from './components/PlannerView';
+import { PracticeSubMode, PracticeView } from './components/PracticeView';
 import { ProfileVaultView, VaultSection } from './components/ProfileVaultView';
 import { ProgressView } from './components/ProgressView';
-import { QuizLaunchRequest, QuizView } from './components/QuizView';
+import type { QuizLaunchRequest } from './components/QuizView';
 import { ShareItemModal, ShareTargetConfig } from './components/ShareItemModal';
 import { Sidebar } from './components/Sidebar';
 import { SubjectsView } from './components/SubjectsView';
@@ -251,16 +250,26 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(() =>
     readInitialShareCode() ? 'community' : 'home'
   );
-  const [quizMounted, setQuizMounted] = useState<boolean>(() => {
+  const [practiceMounted, setPracticeMounted] = useState<boolean>(() => {
     try {
       return Boolean(sessionStorage.getItem('studydeck_live_quiz_session'));
     } catch {
       return false;
     }
   });
+  const [practiceMode, setPracticeMode] = useState<PracticeSubMode>('library');
+  const [practiceModeNonce, setPracticeModeNonce] = useState(0);
+  const [calendarFocusDate, setCalendarFocusDate] = useState<string | null>(null);
   const [pendingQuizLaunch, setPendingQuizLaunch] = useState<QuizLaunchRequest | null>(null);
   useEffect(() => {
-    if (activeTab === 'quiz' || activeTab === 'mcq') setQuizMounted(true);
+    if (
+      activeTab === 'practice' ||
+      activeTab === 'flashcards' ||
+      activeTab === 'mcq' ||
+      activeTab === 'quiz'
+    ) {
+      setPracticeMounted(true);
+    }
   }, [activeTab]);
   const [plannerSubTab, setPlannerSubTab] = useState<PlannerSubTab>('todo');
   const [vaultSection, setVaultSection] = useState<VaultSection>('account');
@@ -2247,6 +2256,7 @@ export default function App() {
         openQuickAdd?: boolean;
         communityTypeFilter?: CommunityTypeFilter;
         shareCode?: string;
+        dateIso?: string;
       }
     ) => {
       if (opts?.subjectId) {
@@ -2258,7 +2268,7 @@ export default function App() {
       }
       if (opts?.topicId) {
         setSelectedTopicId(opts.topicId);
-        if (tab === 'flashcards') {
+        if (tab === 'flashcards' || tab === 'practice') {
           setFlashcardTopicLaunch({
             topicId: opts.topicId,
             autoStart: Boolean(opts.startTopicFlashcards),
@@ -2275,6 +2285,7 @@ export default function App() {
 
       if (opts?.plannerTab) {
         if (opts.plannerTab === 'calendar') {
+          setCalendarFocusDate(opts?.dateIso || null);
           setActiveTab('calendar');
           return;
         }
@@ -2295,30 +2306,40 @@ export default function App() {
       if (tab === 'vault' && !opts?.vaultSection) {
         setVaultSection('account');
       }
+
+      if (tab === 'calendar') {
+        setCalendarFocusDate(opts?.dateIso || null);
+      }
+
+      if (tab === 'practice') {
+        setPracticeMode('library');
+        setPracticeModeNonce((n) => n + 1);
+        setActiveTab('practice');
+        return;
+      }
+      if (tab === 'flashcards') {
+        setPracticeMode('flashcards');
+        setPracticeModeNonce((n) => n + 1);
+        setActiveTab('practice');
+        return;
+      }
+      if (tab === 'mcq') {
+        setPracticeMode('library');
+        setPracticeModeNonce((n) => n + 1);
+        setActiveTab('practice');
+        return;
+      }
+      if (tab === 'quiz') {
+        setPracticeMode('live');
+        setPracticeModeNonce((n) => n + 1);
+        setActiveTab('practice');
+        return;
+      }
+
       setActiveTab(tab);
     },
     []
   );
-
-  useEffect(() => {
-    if (activeTab !== 'quiz') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (customizeOpen || importModalOpen || authModalOpen || Boolean(shareTarget)) return;
-      e.preventDefault();
-      setMobileSidebarOpen(false);
-      handleNavigate('notes');
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    activeTab,
-    customizeOpen,
-    importModalOpen,
-    authModalOpen,
-    shareTarget,
-    handleNavigate,
-  ]);
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
@@ -2386,7 +2407,7 @@ export default function App() {
         )}
 
         <main className="relative min-h-0 flex-1 overflow-hidden">
-          {activeTab !== 'quiz' && (
+          {activeTab !== 'practice' && (
           <ErrorBoundary
             key={activeTab}
             contextLabel={activeTab === 'vault' || activeTab === 'admin' ? 'Account & Data' : activeTab}
@@ -2459,38 +2480,12 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'flashcards' && (
-            <FlashcardsView
-              workspace={workspace}
-              selectedSubjectId={selectedSubjectId}
-              onSelectSubjectId={setSelectedSubjectId}
-              onUpdateWorkspace={updateWorkspace}
-              onOpenImport={() => setImportModalOpen(true)}
-              onShareDeck={handleShareDeck}
-              getExistingDeckShare={findExistingDeckShare}
-              onPublishDeckChanges={handlePublishDeckChanges}
-              launchTopicFilter={flashcardTopicLaunch}
-              onConsumeLaunchTopic={() => setFlashcardTopicLaunch(null)}
-              onNavigate={(tab) => handleNavigate(tab)}
-            />
-          )}
-
-          {activeTab === 'mcq' && (
-            <QuizView
-              workspace={workspace}
-              onUpdateWorkspace={updateWorkspace}
-              onLaunchToLiveQuiz={(launch) => {
-                setPendingQuizLaunch(launch);
-                setActiveTab('quiz');
-              }}
-              onNavigate={(tab) => handleNavigate(tab)}
-            />
-          )}
-
           {activeTab === 'calendar' && (
             <CalendarView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
+              focusDate={calendarFocusDate}
+              onOpenPlanner={() => handleNavigate('planner')}
               onStartSession={(subjectName) => {
                 setTimerSubject(subjectName || 'General Study');
                 if (!timerRunning) handleToggleTimer();
@@ -2503,6 +2498,7 @@ export default function App() {
             <PlannerView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
+              onOpenCalendar={(dateIso) => handleNavigate('calendar', { dateIso })}
               onStartStudySession={(subjectName) => {
                 if (subjectName) setTimerSubject(subjectName);
                 if (!timerRunning) handleToggleTimer();
@@ -2646,23 +2642,31 @@ export default function App() {
           </ErrorBoundary>
           )}
 
-          {quizMounted && (
-            <div className={activeTab === 'quiz' ? 'h-full w-full' : 'hidden'}>
+          {practiceMounted && (
+            <div className={activeTab === 'practice' ? 'h-full w-full' : 'hidden'}>
               <ErrorBoundary
-                contextLabel="quiz"
+                contextLabel="practice"
                 onReset={() => setActiveTab('home')}
               >
-                <LiveQuizView
-                  isActiveTab={activeTab === 'quiz'}
+                <PracticeView
+                  workspace={workspace}
+                  selectedSubjectId={selectedSubjectId}
+                  onSelectSubjectId={setSelectedSubjectId}
+                  onUpdateWorkspace={updateWorkspace}
+                  onOpenImport={() => setImportModalOpen(true)}
+                  onShareDeck={handleShareDeck}
+                  getExistingDeckShare={findExistingDeckShare}
+                  onPublishDeckChanges={handlePublishDeckChanges}
+                  launchTopicFilter={flashcardTopicLaunch}
+                  onConsumeLaunchTopic={() => setFlashcardTopicLaunch(null)}
                   deckSnapshot={deckSnapshot}
                   defaultNickname={accountDisplayName}
-                  workspace={workspace}
-                  onUpdateWorkspace={updateWorkspace}
-                  onRequestDecks={() => {
-                    // Workspace decks are live-reactive
-                  }}
-                  launchRequest={pendingQuizLaunch}
-                  onConsumeLaunchRequest={() => setPendingQuizLaunch(null)}
+                  initialMode={practiceMode}
+                  modeNonce={practiceModeNonce}
+                  isActiveTab={activeTab === 'practice'}
+                  pendingQuizLaunch={pendingQuizLaunch}
+                  onConsumeQuizLaunch={() => setPendingQuizLaunch(null)}
+                  onNavigate={(tab) => handleNavigate(tab)}
                 />
               </ErrorBoundary>
             </div>
