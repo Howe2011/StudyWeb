@@ -8,6 +8,8 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Download,
   Edit3,
@@ -42,7 +44,7 @@ import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
 import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
-import { convertFlashcardsToMcqViaApi, isByokRequiredError } from '../lib/practiceSync';
+import { convertFlashcardsToMcqViaApi, dedupeSimilarFlashcards, isByokRequiredError } from '../lib/practiceSync';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -52,7 +54,7 @@ import {
   WorkspaceTab,
 } from '../types';
 import { ByokQuickModal } from './ByokQuickModal';
-import { renderRichInline } from '../lib/inlineRichText';
+import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
 
@@ -132,7 +134,7 @@ function detectCardCategory(card: StudyFlashcard): CardCategory {
 }
 
 function hintOf(text: string): string {
-  return text.replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+  return stripInlineRichTags(text).replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
 }
 
 interface ClozePart {
@@ -141,6 +143,37 @@ interface ClozePart {
 }
 
 function buildClozeParts(answer: string): ClozePart[] | null {
+  // 1. Prioritize explicit bold (**term**) or highlighted (==term== / <mark>term</mark>) keywords
+  const richKeyRegex = /\*\*([^*\n]+?)\*\*|==([^=\n]+?)==|<mark(?:\s+style="[^"]*")?>([\s\S]*?)<\/mark>/gi;
+  const richMatches = Array.from(answer.matchAll(richKeyRegex));
+  if (richMatches.length > 0) {
+    const picked = richMatches
+      .map((m) => ({
+        start: m.index ?? 0,
+        end: (m.index ?? 0) + m[0].length,
+        clean: stripInlineRichTags((m[1] ?? m[2] ?? m[3] ?? '').trim()),
+      }))
+      .filter((m) => m.clean.length >= 2)
+      .slice(0, 3);
+
+    if (picked.length > 0) {
+      const out: ClozePart[] = [];
+      let cursor = 0;
+      for (const m of picked) {
+        if (m.start > cursor) {
+          out.push({ text: answer.slice(cursor, m.start), isBlank: false });
+        }
+        out.push({ text: m.clean, isBlank: true });
+        cursor = m.end;
+      }
+      if (cursor < answer.length) {
+        out.push({ text: answer.slice(cursor), isBlank: false });
+      }
+      return out.filter((p) => p.text.length > 0);
+    }
+  }
+
+  // 2. Fallback heuristic on longer answers without bold/highlight tags
   const parts = answer.split(/(\s+)/);
   const cand: Array<{ i: number; sc: number; core: string }> = [];
   let words = 0;
@@ -148,7 +181,8 @@ function buildClozeParts(answer: string): ClozePart[] | null {
   parts.forEach((p, i) => {
     if (!p.trim()) return;
     words += 1;
-    const core = p.replace(/^[("'‘“]+|[.,;:)"'’”!?]+$/g, '');
+    const plain = stripInlineRichTags(p);
+    const core = plain.replace(/^[("'‘“]+|[.,;:)"'’”!?]+$/g, '');
     if (!core) return;
     const lw = core.toLowerCase();
     let sc = 0;
@@ -159,7 +193,9 @@ function buildClozeParts(answer: string): ClozePart[] | null {
     if (sc > 0) cand.push({ i, sc, core });
   });
 
-  const caps = parts.filter((p) => /^[A-ZÀ-Ý]/.test(p.replace(/^[("'‘“]+/, ''))).length;
+  const caps = parts.filter((p) =>
+    /^[A-ZÀ-Ý]/.test(stripInlineRichTags(p).replace(/^[("'‘“]+/, ''))
+  ).length;
   if (words < 4 || cand.length === 0 || caps * 2 >= words) return null;
 
   const nums = cand.filter((x) => x.sc === 10).length;
@@ -173,7 +209,7 @@ function buildClozeParts(answer: string): ClozePart[] | null {
   );
 
   return parts.map((p, i) => ({
-    text: p,
+    text: pickedIndices.has(i) ? stripInlineRichTags(p) : p,
     isBlank: pickedIndices.has(i),
   }));
 }
@@ -317,8 +353,6 @@ export function FlashcardsView({
   const [mergeSelectedDeckKeys, setMergeSelectedDeckKeys] = useState<Set<string>>(new Set());
   const [mergeTargetSubjectId, setMergeTargetSubjectId] = useState<string>('');
   const [mergeTargetDeckName, setMergeTargetDeckName] = useState<string>('');
-  const [mergeRemoveSources, setMergeRemoveSources] = useState<boolean>(true);
-  const [mergeDedupe, setMergeDedupe] = useState<boolean>(true);
 
   const [copyModalOpen, setCopyModalOpen] = useState<boolean>(false);
   const [copySourceDeckKey, setCopySourceDeckKey] = useState<string>('');
@@ -436,6 +470,7 @@ export function FlashcardsView({
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const prevSubjectIdRef = useRef<string>(selectedSubjectId);
+  const skipNextAutoClearRef = useRef<boolean>(false);
   const prevResetSubjectRef = useRef<string>(selectedSubjectId);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -1081,26 +1116,31 @@ export function FlashcardsView({
     );
   }, [topicFilteredCards, subjById, topicById]);
 
-  // Auto-select sections cleanly when dedicated subject or optional note filter changes
+  // Start unselected by default and only prune decks that no longer exist
   useEffect(() => {
     const validKeys = new Set(sectionBuckets.map((b) => b.key));
     const subjectChanged = prevSubjectIdRef.current !== effectiveSubjectId;
     prevSubjectIdRef.current = effectiveSubjectId;
     setSelectedSections((prev) => {
-      if (subjectChanged) return sectionBuckets.map((b) => b.key);
-      const kept = prev.filter((k) => validKeys.has(k));
-      if (kept.length > 0) return kept;
-      return sectionBuckets.map((b) => b.key);
+      if (subjectChanged) {
+        if (skipNextAutoClearRef.current) {
+          skipNextAutoClearRef.current = false;
+          return prev.filter((k) => validKeys.has(k));
+        }
+        return [];
+      }
+      return prev.filter((k) => validKeys.has(k));
     });
   }, [sectionBuckets, effectiveSubjectId]);
 
   // Base pool of cards matching selected decks + filters
   const basePool = useMemo(() => {
     const selSet = new Set(selectedSections);
+    if (selSet.size === 0) return [];
     return topicFilteredCards.filter((c) => {
       const secName = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
       const key = `${c.subjectId}:::${secName}`;
-      if (selSet.size > 0 && !selSet.has(key)) return false;
+      if (!selSet.has(key)) return false;
       if (optStarredOnly && !c.flagged) return false;
       if (optWeakOnly && c.box > 2) return false;
       if (selectedCategories.length > 0 && !selectedCategories.includes(detectCardCategory(c))) {
@@ -1119,10 +1159,11 @@ export function FlashcardsView({
       cause: 0,
       term: 0,
     };
+    if (selSet.size === 0) return counts;
     topicFilteredCards.forEach((c) => {
       const secName = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
       const key = `${c.subjectId}:::${secName}`;
-      if (selSet.size > 0 && !selSet.has(key)) return;
+      if (!selSet.has(key)) return;
       counts[detectCardCategory(c)] += 1;
     });
     return counts;
@@ -1220,6 +1261,9 @@ export function FlashcardsView({
       )
     );
     if (keys.length > 0) {
+      if (topicSubjId && topicSubjId !== effectiveSubjectId) {
+        skipNextAutoClearRef.current = true;
+      }
       setSelectedSections(keys);
     }
     if (launchTopicFilter.autoStart && matching.length > 0) {
@@ -1265,6 +1309,9 @@ export function FlashcardsView({
     const nameSet = new Set(rawNames);
 
     if (rawNames.length > 0) {
+      if (externalDeckLaunch.subjectId && externalDeckLaunch.subjectId !== effectiveSubjectId) {
+        skipNextAutoClearRef.current = true;
+      }
       setSelectedSections(rawNames.map((n) => `${targetSubjId}:::${n}`));
       if (rawNames.length === 1) {
         setManageSectionFilter(rawNames[0]);
@@ -2072,8 +2119,6 @@ export function FlashcardsView({
     setMergeTargetDeckName(
       firstBucket ? `${firstBucket.sectionName} (Merged)` : 'Merged Deck'
     );
-    setMergeRemoveSources(true);
-    setMergeDedupe(true);
     setMergeModalOpen(true);
   };
 
@@ -2087,43 +2132,19 @@ export function FlashcardsView({
     if (sourceCards.length === 0) return;
 
     const sourceCardIdSet = new Set(sourceCards.map((c) => c.id));
-    const now = Date.now();
-    const seenQa = new Set<string>();
-    const filteredSourceCards: StudyFlashcard[] = [];
-    for (const c of sourceCards) {
-      const qaKey = `${c.q.trim().toLowerCase()}:::${c.a.trim().toLowerCase()}`;
-      if (mergeDedupe && seenQa.has(qaKey)) continue;
-      seenQa.add(qaKey);
-      filteredSourceCards.push(c);
-    }
+    const { kept: filteredSourceCards, skippedCount } = dedupeSimilarFlashcards(sourceCards);
+    const keepIds = new Set(filteredSourceCards.map((c) => c.id));
 
     onUpdateWorkspace((prev) => {
-      let nextFlashcards: StudyFlashcard[];
-      if (mergeRemoveSources) {
-        const keepIds = new Set(filteredSourceCards.map((c) => c.id));
-        nextFlashcards = prev.flashcards
-          .filter((c) => !sourceCardIdSet.has(c.id) || keepIds.has(c.id))
-          .map((c) =>
-            keepIds.has(c.id)
-              ? { ...c, subjectId: mergeTargetSubjectId, sectionName: targetSec }
-              : c
-          );
-      } else {
-        const clones: StudyFlashcard[] = filteredSourceCards.map((c) => ({
-          ...c,
-          id: makeId('fc'),
-          subjectId: mergeTargetSubjectId,
-          sectionName: targetSec,
-          box: 1,
-          dueAt: now,
-          flagged: false,
-          createdAt: new Date().toISOString(),
-        }));
-        nextFlashcards = [...prev.flashcards, ...clones];
-      }
+      const nextFlashcards = prev.flashcards
+        .filter((c) => !sourceCardIdSet.has(c.id) || keepIds.has(c.id))
+        .map((c) =>
+          keepIds.has(c.id)
+            ? { ...c, subjectId: mergeTargetSubjectId, sectionName: targetSec }
+            : c
+        );
 
-      let nextDeckGroups = (prev.deckGroups || []).map((g) => {
-        if (!mergeRemoveSources) return g;
+      const nextDeckGroups = (prev.deckGroups || []).map((g) => {
         const removedNames = new Set(
           chosenBuckets
             .filter((b) => b.subjectId === g.subjectId)
@@ -2134,21 +2155,19 @@ export function FlashcardsView({
         return { ...g, sectionNames: updatedNames };
       });
 
-      if (mergeRemoveSources) {
-        const targetGroup = nextDeckGroups.find((g) => g.subjectId === mergeTargetSubjectId);
-        if (targetGroup) {
-          if (!targetGroup.sectionNames.includes(targetSec)) {
-            targetGroup.sectionNames.push(targetSec);
-          }
-        } else {
-          nextDeckGroups.push({
-            id: makeId('grp'),
-            name: targetSec,
-            subjectId: mergeTargetSubjectId,
-            sectionNames: [targetSec],
-            createdAt: new Date().toISOString(),
-          });
+      const targetGroup = nextDeckGroups.find((g) => g.subjectId === mergeTargetSubjectId);
+      if (targetGroup) {
+        if (!targetGroup.sectionNames.includes(targetSec)) {
+          targetGroup.sectionNames.push(targetSec);
         }
+      } else {
+        nextDeckGroups.push({
+          id: makeId('grp'),
+          name: targetSec,
+          subjectId: mergeTargetSubjectId,
+          sectionNames: [targetSec],
+          createdAt: new Date().toISOString(),
+        });
       }
 
       return {
@@ -2161,18 +2180,18 @@ export function FlashcardsView({
 
     const newKey = `${mergeTargetSubjectId}::${targetSec}`;
     setSelectedSections((prev) => {
-      const cleaned = mergeRemoveSources
-        ? prev.filter((k) => !mergeSelectedDeckKeys.has(k))
-        : prev;
+      const cleaned = prev.filter((k) => !mergeSelectedDeckKeys.has(k));
       return cleaned.includes(newKey) ? cleaned : [...cleaned, newKey];
     });
     setMergeModalOpen(false);
+    const dedupeMsg =
+      skippedCount > 0 ? ` · ${skippedCount} duplicate/similar skipped` : '';
     setMoveFeedback(
-      `${mergeRemoveSources ? 'Merged' : 'Combined copies from'} ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} cards).`
+      `Merged ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} unique cards${dedupeMsg}).`
     );
     setDeckPublishNotice({
       ok: true,
-      text: `${mergeRemoveSources ? 'Merged' : 'Copied'} ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} cards).`,
+      text: `Merged ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} unique cards${dedupeMsg}).`,
     });
     window.setTimeout(() => setDeckPublishNotice(null), 5000);
   };
@@ -2994,7 +3013,9 @@ export function FlashcardsView({
                           onClick={() => launchSession(effectiveReadyPool)}
                           className="sd-btn-pri px-5 py-2 text-sm whitespace-nowrap"
                         >
-                          {sessionStartCount > 0
+                          {selectedSections.length === 0
+                            ? 'Select decks'
+                            : sessionStartCount > 0
                             ? `Study · ${sessionStartCount}`
                             : 'Nothing due'}
                         </button>
@@ -3054,6 +3075,33 @@ export function FlashcardsView({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {activeSubjectDeckGroups.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedSetupFolders(
+                                    new Set([
+                                      ...activeSubjectDeckGroups.map((f) => f.id),
+                                      `unfoldered:${effectiveSubjectId}`,
+                                    ])
+                                  )
+                                }
+                                className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                              >
+                                <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                                <span>Expand all</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setExpandedSetupFolders(new Set())}
+                                className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                              >
+                                <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                                <span>Collapse all</span>
+                              </button>
+                            </>
+                          )}
                           {!embedded && (
                             <button
                               type="button"
@@ -3922,7 +3970,7 @@ export function FlashcardsView({
 
                   {clozeParts ? (
                     <div className="my-auto py-3 text-center">
-                      <p className="mb-2 text-sm text-[var(--mute)]">{currentCard.q}</p>
+                      <p className="mb-2 text-sm text-[var(--mute)]">{renderRichInline(currentCard.q)}</p>
                       <div className="font-display text-lg font-semibold leading-relaxed text-[var(--ink)] sm:text-xl">
                         {clozeParts.map((part, idx) =>
                           part.isBlank ? (
@@ -3936,7 +3984,7 @@ export function FlashcardsView({
                               {showHint ? part.text[0] : '\u00a0'}
                             </span>
                           ) : (
-                            <span key={idx}>{part.text}</span>
+                            <span key={idx}>{renderRichInline(part.text)}</span>
                           )
                         )}
                       </div>
@@ -3990,7 +4038,7 @@ export function FlashcardsView({
                               {part.text}
                             </mark>
                           ) : (
-                            <span key={idx}>{part.text}</span>
+                            <span key={idx}>{renderRichInline(part.text)}</span>
                           )
                         )}
                       </div>
@@ -5823,25 +5871,8 @@ export function FlashcardsView({
                 </label>
               </div>
 
-              <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <label className="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
-                  <input
-                    type="checkbox"
-                    checked={mergeRemoveSources}
-                    onChange={(e) => setMergeRemoveSources(e.target.checked)}
-                    className="h-4 w-4 rounded accent-[var(--e3)]"
-                  />
-                  <span>Replace source decks (uncheck to copy cards and keep originals)</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
-                  <input
-                    type="checkbox"
-                    checked={mergeDedupe}
-                    onChange={(e) => setMergeDedupe(e.target.checked)}
-                    className="h-4 w-4 rounded accent-[var(--e3)]"
-                  />
-                  <span>Skip exact duplicate Question/Answer cards</span>
-                </label>
+              <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs text-[var(--mute)]">
+                Only unique new facts are kept — identical cards or differently-worded versions of the same fact are automatically deduplicated into one copy.
               </div>
             </div>
 

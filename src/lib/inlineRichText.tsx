@@ -334,6 +334,7 @@ export function stripInlineRichTags(text: string): string {
     .replace(/~~([^~\n]+)~~/g, '$1')
     .replace(/<\/?(?:u|del|s|sub|sup|kbd)>/gi, '')
     .replace(/\[([^\]\n]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
     .replace(/\*\*([^*\n]+)\*\*/g, '$1')
     .replace(/\*([^*\n]+)\*/g, '$1')
     .trim();

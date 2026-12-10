@@ -32,7 +32,7 @@ import {
 } from '../lib/adaptivePractice';
 import { useByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
-import { renderRichInline } from '../lib/inlineRichText';
+import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
 import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
 
 interface ProgressivePracticePlayerProps {
@@ -63,7 +63,7 @@ interface AnswerFeedbackState {
 }
 
 function hintWordMask(text: string): string {
-  return text.replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+  return stripInlineRichTags(text).replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
 }
 
 const STAGE_LABEL: Record<AdaptiveStage, string> = {
@@ -90,6 +90,7 @@ export function ProgressivePracticePlayer({
   const [queue, setQueue] = useState<AdaptiveQueueItem[]>([]);
   const [waveTotalItems, setWaveTotalItems] = useState<number>(0);
   const [graduatedKeys, setGraduatedKeys] = useState<Set<string>>(new Set());
+  const [leveledUpKeys, setLeveledUpKeys] = useState<Set<string>>(new Set());
   const [remainingAfterWave, setRemainingAfterWave] = useState<number>(0);
   const [waveComplete, setWaveComplete] = useState<boolean>(false);
 
@@ -122,13 +123,14 @@ export function ProgressivePracticePlayer({
 
       const { waveQueue, remainingItemCount } = buildAdaptiveWaveQueue(sourceItems, {
         mode: resolvedMode,
-        waveSize: 6,
+        waveSize: 12,
         memoryMap: latestMap,
       });
 
       setQueue(waveQueue);
       setWaveTotalItems(waveQueue.length);
       setGraduatedKeys(new Set());
+      setLeveledUpKeys(new Set());
       setRemainingAfterWave(remainingItemCount);
       setWaveComplete(waveQueue.length === 0);
       setTotalAttempts(0);
@@ -276,8 +278,10 @@ export function ProgressivePracticePlayer({
         nextAction = 'promote';
         const nextStage = (currentEntry.sessionStage + 1) as AdaptiveStage;
         headline =
-          nextStage === 2 ? 'Unlocked: Complete Key Phrase' : 'Unlocked: Type Full Answer';
-        detail = 'Returning in 4 cards at the harder recall level.';
+          nextStage === 2
+            ? 'Leveled Up · Next Session: Key Phrase'
+            : 'Leveled Up · Next Session: Type Full Answer';
+        detail = 'Progress saved across sessions — this concept advances in your next session.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
@@ -304,12 +308,19 @@ export function ProgressivePracticePlayer({
     if (!currentEntry || !feedback) return;
     const rest = queue.slice(1);
 
-    if (feedback.nextAction === 'graduate') {
-      setGraduatedKeys((prev) => {
+    if (feedback.nextAction === 'graduate' || feedback.nextAction === 'promote') {
+      setLeveledUpKeys((prev) => {
         const next = new Set(prev);
         next.add(currentEntry.key);
         return next;
       });
+      if (feedback.nextAction === 'graduate') {
+        setGraduatedKeys((prev) => {
+          const next = new Set(prev);
+          next.add(currentEntry.key);
+          return next;
+        });
+      }
       setQueue(rest);
       if (rest.length === 0) {
         setWaveComplete(true);
@@ -318,9 +329,7 @@ export function ProgressivePracticePlayer({
     }
 
     const nextStage: AdaptiveStage =
-      feedback.nextAction === 'promote'
-        ? (Math.min(3, currentEntry.sessionStage + 1) as AdaptiveStage)
-        : feedback.nextAction === 'demote'
+      feedback.nextAction === 'demote'
         ? (Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage)
         : currentEntry.sessionStage;
 
@@ -388,11 +397,11 @@ export function ProgressivePracticePlayer({
       headline: isGrad
         ? 'Marked Correct · Mastered'
         : nextAction === 'promote'
-        ? `Marked Correct · Unlocked Step ${stageAfter}`
+        ? `Marked Correct · Saved Step ${stageAfter}`
         : 'Marked Correct',
       detail: isGrad
         ? 'Counted as recalled cleanly.'
-        : 'Advancing to the next recall stage in 4 cards.',
+        : 'Saved for your next practice session at the harder recall level.',
     });
   };
 
@@ -560,7 +569,7 @@ export function ProgressivePracticePlayer({
                 {title}
               </h2>
               <p className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
-                {graduatedKeys.size}/{waveTotalItems} mastered this round · {deckStats.masteryPct}% deck mastery
+                {leveledUpKeys.size}/{waveTotalItems} completed this session · {deckStats.masteryPct}% deck mastery
               </p>
             </div>
           </div>
@@ -631,7 +640,7 @@ export function ProgressivePracticePlayer({
               style={{
                 width: `${
                   waveTotalItems > 0
-                    ? Math.round((graduatedKeys.size / waveTotalItems) * 100)
+                    ? Math.round((leveledUpKeys.size / waveTotalItems) * 100)
                     : 100
                 }%`,
               }}
@@ -642,7 +651,7 @@ export function ProgressivePracticePlayer({
               Deck stages: {deckStats.s1} MCQ · {deckStats.s2} Key Phrase · {deckStats.s3} Type ·{' '}
               <strong className="text-[var(--ok)]">{deckStats.s4} Mastered</strong>
             </span>
-            {!waveComplete && <span>{queue.length} steps left in round</span>}
+            {!waveComplete && <span>{queue.length} left in session</span>}
           </div>
         </div>
 
@@ -652,12 +661,12 @@ export function ProgressivePracticePlayer({
             <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
             <div>
               <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
-                {waveTotalItems === 0 ? 'Everything Caught Up' : 'Round Complete'}
+                {waveTotalItems === 0 ? 'Everything Caught Up' : 'Session Complete'}
               </h3>
               <p className="mt-1 text-xs text-[var(--mute)]">
                 {waveTotalItems === 0
-                  ? 'No concepts are due right now. Switch to Cram All to practice the whole deck anytime.'
-                  : 'All concepts in this round climbed to active free-recall mastery.'}
+                  ? 'No concepts are due right now. Start a Cram All session anytime to advance stages.'
+                  : 'Your stage progress is saved — your next session will challenge these concepts at their new harder level.'}
               </p>
             </div>
 
@@ -671,9 +680,11 @@ export function ProgressivePracticePlayer({
                 </div>
                 <div className="rounded-xl bg-[var(--bg)] p-3">
                   <div className="font-mono-num text-xl font-extrabold text-[var(--e3)] tabular-nums">
-                    {graduatedKeys.size}
+                    {leveledUpKeys.size}
                   </div>
-                  <div className="text-[11px] text-[var(--mute)]">Mastered</div>
+                  <div className="text-[11px] text-[var(--mute)]">
+                    Leveled Up{graduatedKeys.size > 0 ? ` (${graduatedKeys.size} mastered)` : ''}
+                  </div>
                 </div>
                 <div className="rounded-xl bg-[var(--bg)] p-3">
                   <div className="font-mono-num text-xl font-extrabold text-[var(--ink)] tabular-nums">
@@ -692,8 +703,8 @@ export function ProgressivePracticePlayer({
                 <ul className="mt-2 space-y-1.5 text-xs">
                   {Array.from(lapsedItemsMap.values()).map((it) => (
                     <li key={it.id} className="flex flex-col gap-0.5 border-t border-[var(--line)]/50 pt-1.5 first:border-t-0 first:pt-0">
-                      <span className="font-semibold text-[var(--ink)]">{it.question}</span>
-                      <span className="text-[var(--ok)]">{it.answer}</span>
+                      <span className="font-semibold text-[var(--ink)]">{renderRichInline(it.question)}</span>
+                      <span className="text-[var(--ok)]">{renderRichInline(it.answer)}</span>
                     </li>
                   ))}
                 </ul>
@@ -707,7 +718,7 @@ export function ProgressivePracticePlayer({
                   onClick={() => startNewWave(filterMode)}
                   className="sd-btn-pri px-5 py-2.5 text-xs"
                 >
-                  <span>Next Round ({Math.min(6, remainingAfterWave)} concepts)</span>
+                  <span>Continue Unseen ({Math.min(12, remainingAfterWave)} cards)</span>
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}
@@ -717,7 +728,7 @@ export function ProgressivePracticePlayer({
                 className={remainingAfterWave > 0 ? 'sd-btn px-4 py-2.5 text-xs' : 'sd-btn-pri px-5 py-2.5 text-xs'}
               >
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{waveTotalItems === 0 ? 'Practice All Cards' : 'New Practice Round'}</span>
+                <span>{waveTotalItems === 0 ? 'Practice All Cards' : 'Start Next Stage Session'}</span>
               </button>
               <button
                 type="button"
@@ -842,7 +853,7 @@ export function ProgressivePracticePlayer({
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4 text-base leading-loose text-[var(--ink)] sm:text-lg">
                     {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
                       if (!seg.isBlank) {
-                        return <span key={idx}>{seg.text}</span>;
+                        return <span key={idx}>{renderRichInline(seg.text)}</span>;
                       }
                       const bIdx = seg.blankIndex ?? 0;
                       const expected = seg.expected || seg.text;

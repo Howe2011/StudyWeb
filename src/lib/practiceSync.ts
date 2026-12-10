@@ -1,5 +1,7 @@
 import { getByokConfig } from './byokStore';
+import { stripInlineRichTags } from './inlineRichText';
 import { McqBackendMode, persistMcqDeckApi } from './mcqDeckApi';
+import { normalizeForFastCheck, smartSemanticFallbackCheck, stemToken } from './quizGrader';
 import { makeId } from './workspaceStore';
 import { QuizDeckSummary, StudyFlashcard, StudySubject, WorkspaceData } from '../types';
 
@@ -195,3 +197,166 @@ export async function convertFlashcardsToMcqViaApi(params: {
     model: data.model || byok.provider,
   };
 }
+
+const MERGE_STOP_WORDS = new Set([
+  'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'is', 'are',
+  'was', 'were', 'be', 'being', 'been', 'it', 'its', 'with', 'from', 'that', 'this', 'these',
+  'those', 'as', 'into', 'which', 'who', 'whom', 'whose', 'what', 'when', 'where', 'why',
+  'how', 'does', 'do', 'did', 'can', 'could', 'would', 'will', 'should', 'may', 'might',
+  'called', 'known', 'means', 'refers', 'explain', 'define', 'describe', 'name', 'state',
+  'identify', 'give', 'tell', 'one', 'main', 'most', 'used', 'using', 'between', 'during',
+]);
+
+function factTokens(text: string): string[] {
+  const norm = normalizeForFastCheck(stripInlineRichTags(text));
+  if (!norm) return [];
+  return norm
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !MERGE_STOP_WORDS.has(w))
+    .map((w) => (/^\d+$/.test(w) ? w : stemToken(w)));
+}
+
+function tokenDiceSimilarity(aTokens: string[], bTokens: string[]): number {
+  if (!aTokens.length || !bTokens.length) return 0;
+  const setA = new Set(aTokens);
+  const setB = new Set(bTokens);
+  let shared = 0;
+  for (const t of setA) {
+    if (setB.has(t)) shared += 1;
+  }
+  return (2 * shared) / (setA.size + setB.size);
+}
+
+/**
+ * Checks whether two study cards represent essentially the same fact
+ * (exact duplicate OR the same fact phrased slightly differently).
+ */
+export function areCardsSimilarFact(
+  cardA: { question: string; answer: string },
+  cardB: { question: string; answer: string }
+): boolean {
+  const qa = normalizeForFastCheck(cardA.question);
+  const qb = normalizeForFastCheck(cardB.question);
+  const aa = normalizeForFastCheck(cardA.answer);
+  const ab = normalizeForFastCheck(cardB.answer);
+
+  if (!qa || !qb) return false;
+  if (qa === qb) return true;
+
+  // Never collapse cards whose explicit numbers/years conflict (e.g. 1919 vs 1923)
+  const numsA = new Set(
+    `${qa} ${aa}`.match(/\b\d+\b/g) || []
+  );
+  const numsB = new Set(
+    `${qb} ${ab}`.match(/\b\d+\b/g) || []
+  );
+  if (numsA.size > 0 && numsB.size > 0) {
+    const hasSharedNum = Array.from(numsA).some((n) => numsB.has(n));
+    if (!hasSharedNum) return false;
+  }
+
+  const sameAnswer =
+    (aa && ab && aa === ab) ||
+    smartSemanticFallbackCheck(cardA.answer, cardB.answer) ||
+    smartSemanticFallbackCheck(cardB.answer, cardA.answer);
+
+  const qToksA = factTokens(cardA.question);
+  const qToksB = factTokens(cardB.question);
+  const qSim = tokenDiceSimilarity(qToksA, qToksB);
+
+  if (sameAnswer) {
+    if (
+      qSim >= 0.5 ||
+      smartSemanticFallbackCheck(cardA.question, cardB.question) ||
+      smartSemanticFallbackCheck(cardB.question, cardA.question)
+    ) {
+      return true;
+    }
+  }
+
+  // Fallback for rephrased Q+A pairs with matching answers and heavy concept overlap
+  const combinedA = factTokens(`${cardA.question} ${cardA.answer}`);
+  const combinedB = factTokens(`${cardB.question} ${cardB.answer}`);
+  const setA = new Set(combinedA);
+  const setB = new Set(combinedB);
+  let shared = 0;
+  for (const t of setA) {
+    if (setB.has(t)) shared += 1;
+  }
+  const combinedSim = tokenDiceSimilarity(combinedA, combinedB);
+  if (shared >= 3 && combinedSim >= 0.72 && (sameAnswer || tokenDiceSimilarity(factTokens(cardA.answer), factTokens(cardB.answer)) >= 0.6)) {
+    return true;
+  }
+
+  return false;
+}
+
+function cardRichnessScore(card: { question: string; answer: string; options?: string[] }): number {
+  let score = 0;
+  if (Array.isArray(card.options) && card.options.length >= 2) score += 20;
+  if (/\*\*|==|<mark/i.test(`${card.question} ${card.answer}`)) score += 8;
+  score += Math.min(6, Math.floor(card.answer.length / 15));
+  return score;
+}
+
+/**
+ * Keeps only unique-fact cards from a list, keeping the richer representation
+ * whenever exact or similarly-worded same-fact cards appear.
+ */
+export function dedupeSimilarCards<
+  T extends { question: string; answer: string; options?: string[] }
+>(items: T[]): { kept: T[]; skippedCount: number } {
+  const kept: T[] = [];
+  let skippedCount = 0;
+
+  for (const candidate of items) {
+    if (!String(candidate.question || '').trim() || !String(candidate.answer || '').trim()) {
+      continue;
+    }
+    const matchIdx = kept.findIndex((existing) => areCardsSimilarFact(existing, candidate));
+    if (matchIdx === -1) {
+      kept.push(candidate);
+    } else {
+      skippedCount += 1;
+      if (cardRichnessScore(candidate) > cardRichnessScore(kept[matchIdx])) {
+        kept[matchIdx] = candidate;
+      }
+    }
+  }
+
+  return { kept, skippedCount };
+}
+
+/**
+ * Convenience wrapper for StudyFlashcard records ({ q, a }).
+ */
+export function dedupeSimilarFlashcards<T extends { q: string; a: string }>(
+  cards: T[]
+): { kept: T[]; skippedCount: number } {
+  const kept: T[] = [];
+  let skippedCount = 0;
+
+  for (const candidate of cards) {
+    const q = String(candidate.q || '').trim();
+    const a = String(candidate.a || '').trim();
+    if (!q || !a) continue;
+
+    const matchIdx = kept.findIndex((existing) =>
+      areCardsSimilarFact({ question: existing.q, answer: existing.a }, { question: q, answer: a })
+    );
+    if (matchIdx === -1) {
+      kept.push(candidate);
+    } else {
+      skippedCount += 1;
+      if (
+        cardRichnessScore({ question: q, answer: a }) >
+        cardRichnessScore({ question: kept[matchIdx].q, answer: kept[matchIdx].a })
+      ) {
+        kept[matchIdx] = candidate;
+      }
+    }
+  }
+
+  return { kept, skippedCount };
+}
+

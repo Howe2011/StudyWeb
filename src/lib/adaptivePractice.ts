@@ -1,3 +1,4 @@
+import { stripInlineRichTags } from './inlineRichText';
 import { buildMcqChoices, cryptoShuffle } from './quizMcq';
 import { smartSemanticFallbackCheck, stemToken } from './quizGrader';
 
@@ -227,35 +228,12 @@ export function resolveCurrentStage(
  */
 export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge {
   const answer = String(answerRaw || '').trim();
-  const cleanForWords = answer.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim() || answer;
-  const tokens = answer.split(/(\s+)/);
-
-  const wordTokens: Array<{ tokenIdx: number; raw: string; core: string; score: number }> = [];
-  let realWordCount = 0;
-
-  tokens.forEach((tok, idx) => {
-    if (!tok.trim()) return;
-    realWordCount += 1;
-    const core = tok.replace(/^["'‘“(]+|[.,;:!?"'’”)]+$/g, '');
-    if (!core || core.length < 2) return;
-    const lw = core.toLowerCase();
-    let score = 0;
-    if (/\d/.test(core)) {
-      score = 12; // Numbers, formulas, years are crisp anchor facts
-    } else if (/^[A-ZÀ-Ý][a-zà-ÿ0-9-]+$/.test(core) && realWordCount > 1) {
-      score = 8; // Proper nouns / named terms
-    } else if (/^[A-Z0-9]{2,}$/.test(core)) {
-      score = 9; // Acronyms (ATP, DNA, USSR)
-    } else if (!COMMON_FILLER.has(lw)) {
-      score = 3 + Math.min(7, core.length * 0.75);
-    }
-    if (score > 0) {
-      wordTokens.push({ tokenIdx: idx, raw: tok, core, score });
-    }
-  });
+  const plainAnswer = stripInlineRichTags(answer).replace(/\s+/g, ' ').trim() || answer;
+  const cleanForWords = plainAnswer.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim() || plainAnswer;
 
   // Short 1-word answers (or crisp 2-char formulas): use first-letter length scaffold like Gizmo
-  if (realWordCount <= 1 || cleanForWords.split(/\s+/).length <= 1) {
+  const plainWordList = cleanForWords.split(/\s+/).filter(Boolean);
+  if (plainWordList.length <= 1) {
     const core = cleanForWords.replace(/^["'‘“(]+|[.,;:!?"'’”)]+$/g, '');
     const first = core[0] || '';
     let scaffold = '';
@@ -270,13 +248,93 @@ export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge
     }
     return {
       mode: 'word-scaffold',
-      segments: [{ text: scaffold, isBlank: true, blankIndex: 0, expected: core || answer }],
-      blanks: [core || answer],
+      segments: [{ text: scaffold, isBlank: true, blankIndex: 0, expected: core || plainAnswer }],
+      blanks: [core || plainAnswer],
       scaffoldDisplay: scaffold,
       letterCount: core.length,
       firstLetter: first,
     };
   }
+
+  // Prefer author-highlighted **bold** or ==marked== spans as the exact fill-in-the-blank targets
+  const explicitMatches: Array<{ start: number; end: number; inner: string }> = [];
+  const markerRe = /(\*\*([^*\n]+)\*\*|==([^=\n]+)==|<mark(?:\s+style="[^"]*")?>([\s\S]*?)<\/mark>)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = markerRe.exec(answer)) !== null) {
+    const rawInner = (m[2] ?? m[3] ?? m[4] ?? '').trim();
+    const cleanInner = stripInlineRichTags(rawInner).replace(/^["'‘“(]+|[.,;:!?"'’”)]+$/g, '').trim();
+    if (cleanInner.length >= 2) {
+      explicitMatches.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        inner: cleanInner,
+      });
+    }
+  }
+
+  // Use explicit bold/highlight blanks when they leave surrounding context words visible
+  if (explicitMatches.length > 0) {
+    const explicitWordSum = explicitMatches.reduce(
+      (sum, sp) => sum + sp.inner.split(/\s+/).filter(Boolean).length,
+      0
+    );
+    if (explicitWordSum < plainWordList.length) {
+      const pickedExplicit = explicitMatches.slice(0, 2);
+      const segments: ClozeSegment[] = [];
+      const blanks: string[] = [];
+      let cursor = 0;
+      pickedExplicit.forEach((sp, blankIndex) => {
+        if (sp.start > cursor) {
+          segments.push({ text: answer.slice(cursor, sp.start), isBlank: false });
+        }
+        segments.push({
+          text: sp.inner,
+          isBlank: true,
+          blankIndex,
+          expected: sp.inner,
+        });
+        blanks.push(sp.inner);
+        cursor = sp.end;
+      });
+      if (cursor < answer.length) {
+        segments.push({ text: answer.slice(cursor), isBlank: false });
+      }
+      return {
+        mode: 'phrase-cloze',
+        segments,
+        blanks,
+      };
+    }
+  }
+
+  const tokens = answer.split(/(\s+)/);
+  const wordTokens: Array<{ tokenIdx: number; raw: string; core: string; score: number }> = [];
+  let realWordCount = 0;
+
+  tokens.forEach((tok, idx) => {
+    if (!tok.trim()) return;
+    realWordCount += 1;
+    const strippedTok = stripInlineRichTags(tok);
+    const core = strippedTok.replace(/^["'‘“(]+|[.,;:!?"'’”)]+$/g, '');
+    if (!core || core.length < 2) return;
+    const lw = core.toLowerCase();
+    let score = 0;
+    if (/\d/.test(core)) {
+      score = 12; // Numbers, formulas, years are crisp anchor facts
+    } else if (/^[A-ZÀ-Ý][a-zà-ÿ0-9-]+$/.test(core) && realWordCount > 1) {
+      score = 8; // Proper nouns / named terms
+    } else if (/^[A-Z0-9]{2,}$/.test(core)) {
+      score = 9; // Acronyms (ATP, DNA, USSR)
+    } else if (!COMMON_FILLER.has(lw)) {
+      score = 3 + Math.min(7, core.length * 0.75);
+    }
+    if (/\*\*|==|<mark/i.test(tok)) {
+      score += 6;
+    }
+    if (score > 0) {
+      wordTokens.push({ tokenIdx: idx, raw: tok, core, score });
+    }
+  });
 
   // Multi-word (2..3 words): blank the highest-scoring core word or short noun phrase
   if (realWordCount <= 3) {
@@ -287,19 +345,20 @@ export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge
     if (!best) {
       return {
         mode: 'word-scaffold',
-        segments: [{ text: answer, isBlank: true, blankIndex: 0, expected: answer }],
-        blanks: [answer],
-        scaffoldDisplay: `${answer[0] || ''}${' _'.repeat(Math.min(8, answer.length - 1))}`,
-        letterCount: answer.length,
-        firstLetter: answer[0] || '',
+        segments: [{ text: plainAnswer, isBlank: true, blankIndex: 0, expected: plainAnswer }],
+        blanks: [plainAnswer],
+        scaffoldDisplay: `${plainAnswer[0] || ''}${' _'.repeat(Math.min(8, plainAnswer.length - 1))}`,
+        letterCount: plainAnswer.length,
+        firstLetter: plainAnswer[0] || '',
       };
     }
 
     const segments: ClozeSegment[] = [];
     tokens.forEach((tok, idx) => {
       if (idx === best.tokenIdx) {
-        const leadingPunct = tok.match(/^["'‘“(]+/)?.[0] || '';
-        const trailingPunct = tok.match(/[.,;:!?"'’”)]+$/)?.[0] || '';
+        const plainTok = stripInlineRichTags(tok);
+        const leadingPunct = plainTok.match(/^["'‘“(]+/)?.[0] || '';
+        const trailingPunct = plainTok.match(/[.,;:!?"'’”)]+$/)?.[0] || '';
         if (leadingPunct) segments.push({ text: leadingPunct, isBlank: false });
         segments.push({ text: best.core, isBlank: true, blankIndex: 0, expected: best.core });
         if (trailingPunct) segments.push({ text: trailingPunct, isBlank: false });
@@ -464,7 +523,7 @@ export function buildAdaptiveWaveQueue(
 } {
   const now = Date.now();
   const memoryMap = options.memoryMap || loadAdaptiveMemoryMap();
-  const waveSize = options.waveSize ?? 8;
+  const waveSize = options.waveSize ?? 12;
 
   let stage1 = 0;
   let stage2 = 0;

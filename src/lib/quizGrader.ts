@@ -1,3 +1,5 @@
+import { stripInlineRichTags } from './inlineRichText';
+
 const STOP_WORDS = new Set([
   'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'is',
   'are', 'was', 'were', 'be', 'being', 'been', 'it', 'its', 'with', 'from', 'that',
@@ -231,7 +233,7 @@ export function stemToken(raw: string): string {
 }
 
 export function normalizeForFastCheck(raw: string): string {
-  let cleaned = String(raw || '')
+  let cleaned = stripInlineRichTags(String(raw || ''))
     .toLowerCase()
     .replace(/['’`]/g, '')
     .replace(/(\d),(?=\d{3}\b)/g, '$1')

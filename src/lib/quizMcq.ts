@@ -18,37 +18,51 @@ export interface QuizParseResult {
 }
 
 export const SAMPLE_MCQ_TEXT = `Section: Cell Biology
-Q: Which organelle is the main site of ATP synthesis via aerobic respiration?
+Q: Which organelle is the main site of **ATP synthesis** via **aerobic respiration**?
 A) Golgi apparatus
-B) Mitochondrion *
+B) **Mitochondrion** *
 C) Lysosome
 D) Smooth endoplasmic reticulum
 
-Q: What type of transport moves water molecules across a partially permeable membrane from high to low water potential?
+Q: What type of transport moves **water molecules** across a **partially permeable membrane** from high to low water potential?
 A) Active transport
 B) Exocytosis
-C) Osmosis
+C) **Osmosis** (passive water diffusion)
 D) Phagocytosis
 Answer: C
 
 Section: Weimar Germany
-Q: Which currency replaced the worthless mark in November 1923?
+Q: Which currency replaced the worthless mark in **November 1923**?
 A) Reichsmark
-B) Rentenmark [correct]
+B) **Rentenmark** [correct]
 C) Goldmark
 D) Euro
 
-Q: In which year did Kaiser Wilhelm II abdicate?
+Q: In which year did **Kaiser Wilhelm II** abdicate?
 A) 1914
 B) 1917
-C) 1918 *
+C) **1918** *
 D) 1923`;
 
+export const BOLD_MCQ_TEMPLATE = `Section: Topic Name
+Q: What is the **key concept** tested by this question?
+A) **Exact bold keyword** *
+B) Distractor one
+C) Distractor two
+D) Distractor three
+
+Q: Which **2nd example** highlights keywords in the question and uses Answer line?
+A) Plain distractor
+B) **Highlighted key phrase** in the answer
+C) Another distractor
+D) Last distractor
+Answer: B`;
+
 export const SAMPLE_MCQ_CSV = `Question,A,B,C,D,Correct,Section
-"Which gas makes up roughly 78% of Earth's atmosphere?","Oxygen","Nitrogen","Carbon Dioxide","Argon","B","Chemistry"
-"What is the SI unit of electrical resistance?","Volt","Ampere","Ohm","Watt","C","Physics"
-"Which article allowed the Weimar President to rule by decree?","Article 21","Article 48","Article 79","Article 231","B","History"
-"What is the powerhouse organelle of eukaryotic cells?","Ribosome","Mitochondrion","Nucleolus","Vacuole","B","Biology"`;
+"Which gas makes up roughly **78%** of Earth's atmosphere?","Oxygen","**Nitrogen**","Carbon Dioxide","Argon","B","Chemistry"
+"What is the SI unit of **electrical resistance**?","Volt","Ampere","**Ohm**","Watt","C","Physics"
+"Which article allowed the Weimar President to **rule by decree**?","Article 21","**Article 48**","Article 79","Article 231","B","History"
+"What is the powerhouse organelle of **eukaryotic cells**?","Ribosome","**Mitochondrion**","Nucleolus","Vacuole","B","Biology"`;
 
 /**
  * RFC-4180 CSV parser handling quotes, escaped quotes (""), and multi-line fields.
@@ -127,8 +141,8 @@ function stripCorrectMarker(text: string): { cleanText: string; markedCorrect: b
   let marked = false;
 
   const patterns = [
-    /^\*\s*/,
-    /\s*\*$/,
+    /^\*(?!\*)\s*/,
+    /\s*(?<!\*)\*$/,
     /^\[x\]\s*/i,
     /^✓\s*/,
     /\s*✓$/,
@@ -257,9 +271,9 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       continue;
     }
 
-    // Option line: "A) foo", "A. bar", "(B) baz", "- [x] qux", "* C) foo"
+    // Option line: "A) foo", "A. bar", "(B) baz", "- [x] qux", "* C) foo" (never match **bold**)
     const optMatch = line.match(
-      /^(?:(\*|✓|\[x\]|\[ \])\s*)?(?:\(([A-F])\)|([A-F])[.):])\s+(.+)$/i
+      /^(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\(([A-F])\)|([A-F])[.):])\s+(.+)$/i
     );
     if (optMatch && currentQuestion) {
       const prefixMarked = Boolean(optMatch[1] && optMatch[1] !== '[ ]');

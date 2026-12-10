@@ -7,6 +7,8 @@ import {
   CheckSquare,
   Flag,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   SlidersHorizontal,
@@ -242,7 +244,25 @@ export function PlannerView({
   const [manualGroupId, setManualGroupId] = useState<string>('auto');
   const [addToCalendar, setAddToCalendar] = useState(false);
 
-  // Compact filters & view state
+  // Collapsible sidebar & filter state
+  const [plannerSidebarCollapsed, setPlannerSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('studydeck_planner_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const togglePlannerSidebar = () => {
+    setPlannerSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('studydeck_planner_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
   const [viewFilter, setViewFilter] = useState<TodoViewFilter>('all');
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [searchQ, setSearchQ] = useState('');
@@ -585,11 +605,15 @@ export function PlannerView({
   const counts = useMemo(() => {
     const allOpen = workspace.todos.filter((t) => !t.done);
     const byGroup: Record<string, number> = { exam: 0 };
+    const bySubject: Record<string, number> = {};
     for (const g of plannerGroups) byGroup[g.id] = 0;
 
     for (const t of allOpen) {
       const info = resolveTaskGroupInfo(t, plannerGroups);
       byGroup[info.id] = (byGroup[info.id] || 0) + 1;
+      if (t.subjectId) {
+        bySubject[t.subjectId] = (bySubject[t.subjectId] || 0) + 1;
+      }
     }
 
     return {
@@ -598,6 +622,7 @@ export function PlannerView({
       today: allOpen.filter((t) => t.addedToday === todayStr || t.dueDate === todayStr).length,
       done: workspace.todos.filter((t) => t.done).length,
       byGroup,
+      bySubject,
     };
   }, [workspace.todos, plannerGroups, todayStr]);
 
@@ -724,16 +749,30 @@ export function PlannerView({
     return resolveTaskGroupInfo({ category: parsedPreview.category, title: parsedPreview.title }, plannerGroups);
   }, [manualGroupId, parsedPreview, plannerGroups]);
 
+  const activeViewLabel = useMemo(() => {
+    if (viewFilter === 'today') return 'Today';
+    if (viewFilter === 'star') return 'Important';
+    if (viewFilter === 'done') return 'Completed';
+    if (viewFilter === 'g:exam') return 'Exam / Test';
+    if (viewFilter.startsWith('g:')) {
+      const gid = viewFilter.slice(2);
+      return plannerGroups.find((g) => g.id === gid)?.name || 'Group';
+    }
+    return 'All Open Tasks';
+  }, [viewFilter, plannerGroups]);
+
+  const activeSubjectObj = subjFilter ? subjById.get(subjFilter) : undefined;
+
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
-      <div className="mx-auto max-w-5xl space-y-4 px-4 py-5 sm:px-6">
+      <div className="mx-auto max-w-6xl space-y-4 px-4 py-5 sm:px-6">
         {/* Clean Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3.5">
           <div className="flex flex-wrap items-baseline gap-3">
             <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)]">
               Planner
             </h1>
-            <span className="font-mono-num text-xs font-medium text-[var(--mute)] tabular-nums">
+            <span className="font-mono-num text-[13px] font-medium text-[var(--mute)] tabular-nums">
               {counts.all} open · {counts.done} done
               {overdueCount > 0 ? ` · ${overdueCount} overdue` : ''}
             </span>
@@ -744,7 +783,7 @@ export function PlannerView({
               <button
                 type="button"
                 onClick={handleUndo}
-                className="sd-btn px-3 py-1.5 text-xs text-[var(--e3)]"
+                className="sd-btn px-3 py-1.5 text-[13px] text-[var(--e3)]"
               >
                 <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Undo</span>
@@ -753,7 +792,7 @@ export function PlannerView({
             <button
               type="button"
               onClick={() => setGroupsModalOpen(true)}
-              className="sd-btn px-3 py-1.5 text-xs"
+              className="sd-btn px-3 py-1.5 text-[13px]"
             >
               <Palette className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Groups &amp; Colors</span>
@@ -762,7 +801,7 @@ export function PlannerView({
               <button
                 type="button"
                 onClick={() => onOpenCalendar()}
-                className="sd-btn px-3 py-1.5 text-xs font-semibold"
+                className="sd-btn px-3 py-1.5 text-[13px] font-semibold"
               >
                 <CalendarDays className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
                 <span>Calendar</span>
@@ -772,561 +811,772 @@ export function PlannerView({
           </div>
         </div>
 
-        {/* Compact Today Progress Strip */}
-        <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="min-w-0 flex-1 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--mute)]">
-              <span className="font-bold text-[var(--ink)]">Today</span>
-              <span className="font-mono-num tabular-nums">
-                {doneTodayCount} done · {leftTodayCount} remaining
-              </span>
-              {nextExamTask && (
-                <button
-                  type="button"
-                  onClick={() => onOpenCalendar?.(nextExamTask.dueDate)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-bold text-[#111827]"
-                >
-                  <span className="font-mono-num rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047] tabular-nums">
-                    EXAM · {formatShortDate(nextExamTask.dueDate)}
-                  </span>
-                  <span className="max-w-[160px] truncate">{nextExamTask.title}</span>
-                </button>
-              )}
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
-              <div
-                className="h-full rounded-full bg-[var(--e3)] transition-[width] duration-300"
-                style={{
-                  width: `${
-                    doneTodayCount + leftTodayCount > 0
-                      ? Math.round((doneTodayCount / (doneTodayCount + leftTodayCount)) * 100)
-                      : 0
-                  }%`,
-                }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Smart Add Form */}
-        <form onSubmit={handleAddSmartTodo} className="sd-card space-y-2 p-3.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={quickInput}
-              onChange={(e) => setQuickInput(e.target.value)}
-              placeholder="Add task (e.g. chem essay friday !! ~45m)"
-              className="sd-input min-w-[200px] flex-1 py-2 text-sm"
-            />
-            <select
-              aria-label="Group"
-              value={manualGroupId}
-              onChange={(e) => setManualGroupId(e.target.value)}
-              className="sd-input w-auto py-2 text-xs font-semibold"
+        <div
+          className={`grid items-start gap-5 ${
+            plannerSidebarCollapsed ? 'lg:grid-cols-[54px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+          }`}
+        >
+          {/* Collapsible Planner Sidebar */}
+          <aside className="sd-card overflow-hidden p-3">
+            <div
+              className={`flex items-center ${
+                plannerSidebarCollapsed ? 'justify-center' : 'justify-between px-1.5'
+              } mb-2`}
             >
-              <option value="auto">Group: Auto</option>
-              <option value="exam">Exam / Test (Yellow)</option>
-              {plannerGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="date"
-              value={manualDue}
-              onChange={(e) => setManualDue(e.target.value)}
-              aria-label="Due date"
-              className="sd-input w-auto py-2 text-xs"
-            />
-            <label
-              title="Also add directly to Calendar with matching group color"
-              className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-2 text-xs font-semibold text-[var(--ink)] whitespace-nowrap"
-            >
-              <input
-                type="checkbox"
-                checked={addToCalendar}
-                onChange={(e) => setAddToCalendar(e.target.checked)}
-                className="accent-[var(--e3)]"
-              />
-              <span>+ Calendar</span>
-            </label>
-            <button type="submit" className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap">
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add</span>
-            </button>
-          </div>
-
-          {quickInput.trim() && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)]">
-              <span>Preview:</span>
-              {previewGroupInfo.isExam ? (
-                <span className="rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[10px] font-black text-[#111827]">
-                  EXAM
-                </span>
-              ) : (
-                <span
-                  className="inline-flex items-center gap-1.5 rounded border border-[var(--line)] px-2 py-0.5 font-semibold"
-                  style={{ color: previewGroupInfo.color }}
-                >
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: previewGroupInfo.color }}
-                  />
-                  {previewGroupInfo.name}
+              {!plannerSidebarCollapsed && (
+                <span className="text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                  Views
                 </span>
               )}
-              {parsedPreview.subjectId && subjById.get(parsedPreview.subjectId) && (
-                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--ink)]">
-                  {subjById.get(parsedPreview.subjectId)!.name}
-                </span>
-              )}
-              {(manualDue || parsedPreview.dueDate) && (
-                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--e3)]">
-                  {formatShortDate(manualDue || parsedPreview.dueDate)}
-                </span>
-              )}
-              {parsedPreview.priority > 0 && (
-                <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--bad)]">
-                  ⚑ {PRI_LABELS[parsedPreview.priority]}
-                </span>
-              )}
-            </div>
-          )}
-        </form>
-
-        {/* Compact Single-Row Filter Strip + Collapsible Filter Popover */}
-        <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  ['all', 'All', counts.all],
-                  ['today', 'Today', counts.today],
-                  ['star', '★', counts.star],
-                  ['done', 'Done', counts.done],
-                ] as const
-              ).map(([v, label, cnt]) => (
-                <button
-                  key={v}
-                  type="button"
-                  onClick={() => {
-                    setViewFilter(v);
-                    setExpandedId(null);
-                  }}
-                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    viewFilter === v
-                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
-                      : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
-                  }`}
-                >
-                  {label}{' '}
-                  <span className="font-mono-num ml-0.5 text-[11px] opacity-75 tabular-nums">
-                    {cnt}
-                  </span>
-                </button>
-              ))}
-
-              <span className="mx-0.5 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
-
-              {/* Always-Yellow-Black Exam Filter */}
               <button
                 type="button"
-                onClick={() => {
-                  setViewFilter(viewFilter === 'g:exam' ? 'all' : 'g:exam');
-                  setExpandedId(null);
-                }}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-extrabold transition-opacity whitespace-nowrap ${
-                  viewFilter === 'g:exam'
-                    ? 'border-[#111827] bg-[#FDE047] text-[#111827] ring-2 ring-[#111827]/30'
-                    : 'border-[#111827] bg-[#FDE047]/85 text-[#111827] hover:bg-[#FDE047]'
-                }`}
+                onClick={togglePlannerSidebar}
+                aria-label={plannerSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                title={plannerSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="cursor-pointer rounded-lg p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
               >
-                <span className="rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047]">
-                  EXAM
-                </span>
-                <span className="font-mono-num text-[11px] tabular-nums">
-                  {counts.byGroup.exam || 0}
-                </span>
+                {plannerSidebarCollapsed ? (
+                  <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+                )}
               </button>
+            </div>
 
-              {/* User Custom Groups (synced color dot) */}
-              {plannerGroups.map((g) => {
-                const active = viewFilter === `g:${g.id}`;
-                return (
+            {plannerSidebarCollapsed ? (
+              <div className="flex flex-col items-center gap-1.5">
+                {(
+                  [
+                    ['all', 'All', 'All Open'],
+                    ['today', 'Today', 'Today'],
+                    ['star', '★', 'Important'],
+                    ['done', '✓', 'Done'],
+                  ] as const
+                ).map(([v, glyph, title]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    title={title}
+                    onClick={() => {
+                      setViewFilter(v);
+                      setExpandedId(null);
+                    }}
+                    className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-xs font-bold transition-colors ${
+                      viewFilter === v
+                        ? 'bg-[var(--ink)] text-[var(--bg)]'
+                        : 'text-[var(--ink)] hover:bg-[var(--bg)]'
+                    }`}
+                  >
+                    {glyph}
+                  </button>
+                ))}
+                <span className="my-1 h-px w-6 bg-[var(--line)]" aria-hidden="true" />
+                <button
+                  type="button"
+                  title="Exam / Test"
+                  onClick={() => {
+                    setViewFilter(viewFilter === 'g:exam' ? 'all' : 'g:exam');
+                    setExpandedId(null);
+                  }}
+                  className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[#111827] bg-[#FDE047] text-[10px] font-black text-[#111827] ${
+                    viewFilter === 'g:exam' ? 'ring-2 ring-[var(--e3)]' : ''
+                  }`}
+                >
+                  EX
+                </button>
+                {plannerGroups.map((g) => (
                   <button
                     key={g.id}
                     type="button"
+                    title={g.name}
                     onClick={() => {
-                      setViewFilter(active ? 'all' : `g:${g.id}`);
+                      setViewFilter(viewFilter === `g:${g.id}` ? 'all' : `g:${g.id}`);
                       setExpandedId(null);
                     }}
-                    style={
-                      active
-                        ? {
-                            borderColor: g.color,
-                            backgroundColor: `color-mix(in srgb, ${g.color} 14%, var(--card))`,
-                            color: 'var(--ink)',
-                          }
-                        : undefined
-                    }
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      active
-                        ? ''
-                        : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--bg)]'
+                    className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                      viewFilter === `g:${g.id}`
+                        ? 'border-[var(--ink)] bg-[var(--bg)]'
+                        : 'border-transparent hover:bg-[var(--bg)]'
                     }`}
                   >
                     <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full"
+                      className="h-3 w-3 rounded-full"
                       style={{ backgroundColor: g.color }}
                     />
-                    <span>{g.name}</span>
-                    <span className="font-mono-num text-[11px] opacity-70 tabular-nums">
-                      {counts.byGroup[g.id] || 0}
-                    </span>
                   </button>
-                );
-              })}
-
-              <button
-                type="button"
-                onClick={() => setGroupsModalOpen(true)}
-                title="Create or recolor groups"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-dashed border-[var(--line)] px-2 py-1 text-xs font-semibold text-[var(--mute)] hover:border-[var(--ink)] hover:text-[var(--ink)]"
-              >
-                <Plus className="h-3 w-3" aria-hidden="true" />
-                <span>Group</span>
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowFiltersPanel((v) => !v)}
-              className={`sd-btn px-2.5 py-1 text-xs whitespace-nowrap ${
-                showFiltersPanel || activeFilterCount > 0
-                  ? 'border-[var(--e3)] text-[var(--e3)]'
-                  : ''
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Filter &amp; Sort</span>
-              {activeFilterCount > 0 && (
-                <span className="font-mono-num rounded bg-[var(--e3)] px-1 text-[10px] font-bold text-white tabular-nums">
-                  {activeFilterCount}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {showFiltersPanel && (
-            <div className="sd-card flex flex-wrap items-center gap-2 p-3">
-              <input
-                type="text"
-                value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
-                placeholder="Search tasks…"
-                className="sd-input min-w-[140px] flex-1 py-1.5 text-xs"
-              />
-              <select
-                aria-label="Filter by subject"
-                value={subjFilter}
-                onChange={(e) => setSubjFilter(e.target.value)}
-                className="sd-input w-auto py-1.5 text-xs"
-              >
-                <option value="">All subjects</option>
-                {workspace.subjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
                 ))}
-              </select>
-              <select
-                aria-label="Filter by priority"
-                value={priFilter}
-                onChange={(e) => setPriFilter(e.target.value)}
-                className="sd-input w-auto py-1.5 text-xs"
-              >
-                <option value="">Any priority</option>
-                <option value="3">High</option>
-                <option value="2">Medium</option>
-                <option value="1">Low</option>
-              </select>
-              <select
-                aria-label="Filter by due date"
-                value={dueFilter}
-                onChange={(e) => setDueFilter(e.target.value)}
-                className="sd-input w-auto py-1.5 text-xs"
-              >
-                <option value="">Any date</option>
-                <option value="over">Overdue</option>
-                <option value="today">Today</option>
-                <option value="week">Next 7 days</option>
-                <option value="none">No date</option>
-              </select>
-              <select
-                aria-label="Group tasks"
-                value={groupMode}
-                onChange={(e) => setGroupMode(e.target.value as TodoGroupMode)}
-                className="sd-input w-auto py-1.5 text-xs"
-              >
-                <option value="due">Group: due date</option>
-                <option value="cat">Group: group color</option>
-                <option value="sub">Group: subject</option>
-                <option value="pri">Group: priority</option>
-                <option value="none">No grouping</option>
-              </select>
-              <select
-                aria-label="Sort tasks"
-                value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as TodoSortMode)}
-                className="sd-input w-auto py-1.5 text-xs"
-              >
-                <option value="due">Sort: due date</option>
-                <option value="pri">Sort: priority</option>
-                <option value="new">Sort: newest</option>
-                <option value="az">Sort: A to Z</option>
-              </select>
-              {activeFilterCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQ('');
-                    setSubjFilter('');
-                    setPriFilter('');
-                    setDueFilter('');
-                  }}
-                  className="cursor-pointer text-xs font-semibold text-[var(--bad)] hover:underline"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {/* Views */}
+                <nav className="space-y-1" aria-label="Planner views">
+                  {(
+                    [
+                      ['all', 'All Open', counts.all],
+                      ['today', 'Today', counts.today],
+                      ['star', 'Important ★', counts.star],
+                      ['done', 'Completed', counts.done],
+                    ] as const
+                  ).map(([v, label, cnt]) => {
+                    const active = viewFilter === v;
+                    return (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => {
+                          setViewFilter(v);
+                          setExpandedId(null);
+                        }}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] transition-colors ${
+                          active
+                            ? 'bg-[var(--ink)] font-bold text-[var(--bg)]'
+                            : 'font-medium text-[var(--ink)] hover:bg-[var(--bg)]'
+                        }`}
+                      >
+                        <span className="truncate">{label}</span>
+                        <span
+                          className={`font-mono-num text-xs tabular-nums ${
+                            active ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
+                          }`}
+                        >
+                          {cnt}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </nav>
 
-        {/* Main Focused Task List */}
-        <div className="sd-card p-4 sm:p-5">
-          {filteredTodos.length === 0 ? (
-            <div className="py-12 text-center text-xs text-[var(--mute)]">
-              <CheckSquare className="mx-auto mb-2 h-7 w-7 text-[var(--ok)]" aria-hidden="true" />
-              {workspace.todos.length === 0
-                ? 'No tasks yet. Type one above and press Enter.'
-                : 'Nothing matches the selected view.'}
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {groupedTodos.map(([groupLabel, items]) => (
-                <div key={groupLabel} className="space-y-1.5">
-                  {groupMode !== 'none' && viewFilter !== 'done' && (
-                    <div
-                      className={`text-xs font-bold uppercase tracking-wider ${
-                        groupLabel === 'Overdue' ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
+                {/* Groups & Synced Colors */}
+                <div className="border-t border-[var(--line)] pt-3">
+                  <div className="mb-2 flex items-center justify-between px-1.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                      Groups
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setGroupsModalOpen(true)}
+                      title="Manage groups & colors"
+                      className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                    >
+                      + Edit
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    {/* Always-Yellow-Black Exam Filter */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewFilter(viewFilter === 'g:exam' ? 'all' : 'g:exam');
+                        setExpandedId(null);
+                      }}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[13px] font-extrabold transition-all ${
+                        viewFilter === 'g:exam'
+                          ? 'border-[#111827] bg-[#FDE047] text-[#111827] ring-2 ring-[#111827]/25'
+                          : 'border-[#111827]/70 bg-[#FDE047]/85 text-[#111827] hover:bg-[#FDE047]'
                       }`}
                     >
-                      {groupLabel} · {items.length}
-                    </div>
-                  )}
+                      <span className="flex items-center gap-2 truncate">
+                        <span className="rounded bg-[#111827] px-1.5 py-0.5 text-[10px] font-black text-[#FDE047]">
+                          EXAM
+                        </span>
+                        <span className="truncate">Exams &amp; Tests</span>
+                      </span>
+                      <span className="font-mono-num text-xs tabular-nums">
+                        {counts.byGroup.exam || 0}
+                      </span>
+                    </button>
 
-                  <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
-                    {items.map((td) => {
-                      const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
-                      const groupInfo = resolveTaskGroupInfo(td, plannerGroups, subj);
-                      const isExamItem = groupInfo.isExam;
-                      const isTestWord =
-                        /\b(test|tests|quiz|quizzes)\b/i.test(td.title || '') &&
-                        !/\b(exam|exams|mock|finals)\b/i.test(td.title || '');
-                      const examBadgeText = isTestWord ? 'TEST' : 'EXAM';
-                      const diff = td.dueDate ? dayDiff(todayStr, td.dueDate) : null;
-                      const isExpanded = expandedId === td.id;
-                      const linkedBlock = linkedBlockByTodoId.get(td.id);
-
+                    {plannerGroups.map((g) => {
+                      const active = viewFilter === `g:${g.id}`;
                       return (
-                        <div
-                          key={td.id}
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => {
+                            setViewFilter(active ? 'all' : `g:${g.id}`);
+                            setExpandedId(null);
+                          }}
                           style={
-                            !isExamItem && !td.done
+                            active
                               ? {
-                                  backgroundColor: `color-mix(in srgb, ${groupInfo.color} 4%, transparent)`,
+                                  backgroundColor: `color-mix(in srgb, ${g.color} 15%, var(--bg))`,
+                                  borderColor: g.color,
                                 }
                               : undefined
                           }
-                          className={`p-3 transition-colors ${
-                            isExamItem && !td.done ? 'bg-[#FDE047]/15' : ''
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[13px] transition-colors ${
+                            active
+                              ? 'font-bold text-[var(--ink)]'
+                              : 'border-transparent font-medium text-[var(--ink)] hover:bg-[var(--bg)]'
                           }`}
                         >
-                          <div className="flex items-start gap-3">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleDone(td)}
-                              aria-label="Complete task"
-                              style={{
-                                borderColor: td.done
-                                  ? 'var(--ok)'
-                                  : isExamItem
-                                  ? '#111827'
-                                  : groupInfo.color,
-                                backgroundColor: !td.done && isExamItem ? '#FDE047' : undefined,
-                              }}
-                              className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
-                                td.done ? 'bg-[var(--ok)] text-white' : 'bg-transparent text-transparent'
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="h-3 w-3 shrink-0 rounded-full"
+                              style={{ backgroundColor: g.color }}
+                            />
+                            <span className="truncate">{g.name}</span>
+                          </span>
+                          <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                            {counts.byGroup[g.id] || 0}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Subjects */}
+                {workspace.subjects.length > 0 && (
+                  <div className="border-t border-[var(--line)] pt-3">
+                    <div className="mb-2 flex items-center justify-between px-1.5">
+                      <span className="text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                        Subjects
+                      </span>
+                      {subjFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setSubjFilter('')}
+                          className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => setSubjFilter('')}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                          !subjFilter
+                            ? 'bg-[var(--bg)] font-bold text-[var(--ink)]'
+                            : 'font-medium text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        <span>All Subjects</span>
+                      </button>
+                      {workspace.subjects.map((s) => {
+                        const active = subjFilter === s.id;
+                        const openCnt = counts.bySubject[s.id] || 0;
+                        return (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              setSubjFilter(active ? '' : s.id);
+                              if (!active && viewFilter === 'done') setViewFilter('all');
+                            }}
+                            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                              active
+                                ? 'bg-[var(--ink)] font-bold text-[var(--bg)]'
+                                : 'font-medium text-[var(--ink)] hover:bg-[var(--bg)]'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: s.color }}
+                              />
+                              <span className="truncate">{s.name}</span>
+                            </span>
+                            <span
+                              className={`font-mono-num text-xs tabular-nums ${
+                                active ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
                               }`}
                             >
-                              {td.done && <Check className="h-3 w-3" aria-hidden="true" />}
-                            </button>
+                              {openCnt}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
 
-                            <button
-                              type="button"
-                              onClick={() => setExpandedId(isExpanded ? null : td.id)}
-                              className="min-w-0 flex-1 cursor-pointer text-left"
+          {/* Main Focused Workspace */}
+          <div className="min-w-0 space-y-4">
+            {/* Compact Today Progress Strip */}
+            <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2.5 text-[13px] text-[var(--mute)]">
+                  <span className="font-bold text-[var(--ink)]">Today</span>
+                  <span className="font-mono-num tabular-nums">
+                    {doneTodayCount} done · {leftTodayCount} remaining
+                  </span>
+                  {nextExamTask && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenCalendar?.(nextExamTask.dueDate)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#111827] bg-[#FDE047] px-2.5 py-0.5 text-xs font-bold text-[#111827]"
+                    >
+                      <span className="font-mono-num rounded bg-[#111827] px-1.5 py-px text-[10px] font-black text-[#FDE047] tabular-nums">
+                        EXAM · {formatShortDate(nextExamTask.dueDate)}
+                      </span>
+                      <span className="max-w-[180px] truncate">{nextExamTask.title}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--e3)] transition-[width] duration-300"
+                    style={{
+                      width: `${
+                        doneTodayCount + leftTodayCount > 0
+                          ? Math.round((doneTodayCount / (doneTodayCount + leftTodayCount)) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Smart Add Form */}
+            <form onSubmit={handleAddSmartTodo} className="sd-card space-y-2.5 p-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  value={quickInput}
+                  onChange={(e) => setQuickInput(e.target.value)}
+                  placeholder="Add task (e.g. chem essay friday !! ~45m)"
+                  className="sd-input min-w-[210px] flex-1 py-2.5 text-[15px]"
+                />
+                <select
+                  aria-label="Group"
+                  value={manualGroupId}
+                  onChange={(e) => setManualGroupId(e.target.value)}
+                  className="sd-input w-auto py-2.5 text-[13px] font-semibold"
+                >
+                  <option value="auto">Group: Auto</option>
+                  <option value="exam">Exam / Test (Yellow)</option>
+                  {plannerGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="date"
+                  value={manualDue}
+                  onChange={(e) => setManualDue(e.target.value)}
+                  aria-label="Due date"
+                  className="sd-input w-auto py-2.5 text-[13px]"
+                />
+                <label
+                  title="Also add directly to Calendar with matching group color"
+                  className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[13px] font-semibold text-[var(--ink)] whitespace-nowrap"
+                >
+                  <input
+                    type="checkbox"
+                    checked={addToCalendar}
+                    onChange={(e) => setAddToCalendar(e.target.checked)}
+                    className="accent-[var(--e3)]"
+                  />
+                  <span>+ Calendar</span>
+                </label>
+                <button type="submit" className="sd-btn-pri px-4 py-2.5 text-[13px] whitespace-nowrap">
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Add</span>
+                </button>
+              </div>
+
+              {quickInput.trim() && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--mute)]">
+                  <span>Preview:</span>
+                  {previewGroupInfo.isExam ? (
+                    <span className="rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-black text-[#111827]">
+                      EXAM
+                    </span>
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded border border-[var(--line)] px-2 py-0.5 font-semibold"
+                      style={{ color: previewGroupInfo.color }}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: previewGroupInfo.color }}
+                      />
+                      {previewGroupInfo.name}
+                    </span>
+                  )}
+                  {parsedPreview.subjectId && subjById.get(parsedPreview.subjectId) && (
+                    <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--ink)]">
+                      {subjById.get(parsedPreview.subjectId)!.name}
+                    </span>
+                  )}
+                  {(manualDue || parsedPreview.dueDate) && (
+                    <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--e3)]">
+                      {formatShortDate(manualDue || parsedPreview.dueDate)}
+                    </span>
+                  )}
+                  {parsedPreview.priority > 0 && (
+                    <span className="rounded border border-[var(--line)] px-2 py-0.5 font-semibold text-[var(--bad)]">
+                      ⚑ {PRI_LABELS[parsedPreview.priority]}
+                    </span>
+                  )}
+                </div>
+              )}
+            </form>
+
+            {/* Slim Active View Header + Collapsible Filter & Sort */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                    {activeViewLabel}
+                  </h2>
+                  {activeSubjectObj && (
+                    <button
+                      type="button"
+                      onClick={() => setSubjFilter('')}
+                      title="Clear subject filter"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--bad)]"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: activeSubjectObj.color }}
+                      />
+                      <span>{activeSubjectObj.name}</span>
+                      <X className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
+                    </button>
+                  )}
+                  <span className="font-mono-num text-[13px] font-medium text-[var(--mute)] tabular-nums">
+                    {filteredTodos.length} task{filteredTodos.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFiltersPanel((v) => !v)}
+                  className={`sd-btn px-3 py-1.5 text-[13px] whitespace-nowrap ${
+                    showFiltersPanel || activeFilterCount > 0
+                      ? 'border-[var(--e3)] text-[var(--e3)]'
+                      : ''
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Filter &amp; Sort</span>
+                  {activeFilterCount > 0 && (
+                    <span className="font-mono-num rounded bg-[var(--e3)] px-1.5 text-[11px] font-bold text-white tabular-nums">
+                      {activeFilterCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {showFiltersPanel && (
+                <div className="sd-card flex flex-wrap items-center gap-2.5 p-3.5">
+                  <input
+                    type="text"
+                    value={searchQ}
+                    onChange={(e) => setSearchQ(e.target.value)}
+                    placeholder="Search tasks…"
+                    className="sd-input min-w-[160px] flex-1 py-2 text-[13px]"
+                  />
+                  <select
+                    aria-label="Filter by subject"
+                    value={subjFilter}
+                    onChange={(e) => setSubjFilter(e.target.value)}
+                    className="sd-input w-auto py-2 text-[13px]"
+                  >
+                    <option value="">All subjects</option>
+                    {workspace.subjects.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter by priority"
+                    value={priFilter}
+                    onChange={(e) => setPriFilter(e.target.value)}
+                    className="sd-input w-auto py-2 text-[13px]"
+                  >
+                    <option value="">Any priority</option>
+                    <option value="3">High</option>
+                    <option value="2">Medium</option>
+                    <option value="1">Low</option>
+                  </select>
+                  <select
+                    aria-label="Filter by due date"
+                    value={dueFilter}
+                    onChange={(e) => setDueFilter(e.target.value)}
+                    className="sd-input w-auto py-2 text-[13px]"
+                  >
+                    <option value="">Any date</option>
+                    <option value="over">Overdue</option>
+                    <option value="today">Today</option>
+                    <option value="week">Next 7 days</option>
+                    <option value="none">No date</option>
+                  </select>
+                  <select
+                    aria-label="Group tasks"
+                    value={groupMode}
+                    onChange={(e) => setGroupMode(e.target.value as TodoGroupMode)}
+                    className="sd-input w-auto py-2 text-[13px]"
+                  >
+                    <option value="due">Group: due date</option>
+                    <option value="cat">Group: group color</option>
+                    <option value="sub">Group: subject</option>
+                    <option value="pri">Group: priority</option>
+                    <option value="none">No grouping</option>
+                  </select>
+                  <select
+                    aria-label="Sort tasks"
+                    value={sortMode}
+                    onChange={(e) => setSortMode(e.target.value as TodoSortMode)}
+                    className="sd-input w-auto py-2 text-[13px]"
+                  >
+                    <option value="due">Sort: due date</option>
+                    <option value="pri">Sort: priority</option>
+                    <option value="new">Sort: newest</option>
+                    <option value="az">Sort: A to Z</option>
+                  </select>
+                  {activeFilterCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQ('');
+                        setSubjFilter('');
+                        setPriFilter('');
+                        setDueFilter('');
+                      }}
+                      className="cursor-pointer text-[13px] font-semibold text-[var(--bad)] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Main Focused Task List */}
+            <div className="sd-card p-4 sm:p-5">
+              {filteredTodos.length === 0 ? (
+                <div className="py-14 text-center text-sm text-[var(--mute)]">
+                  <CheckSquare className="mx-auto mb-2.5 h-8 w-8 text-[var(--ok)]" aria-hidden="true" />
+                  {workspace.todos.length === 0
+                    ? 'No tasks yet. Type one above and press Enter.'
+                    : 'Nothing matches the selected view.'}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {groupedTodos.map(([groupLabel, items]) => (
+                    <div key={groupLabel} className="space-y-2">
+                      {groupMode !== 'none' && viewFilter !== 'done' && (
+                        <div
+                          className={`text-[13px] font-bold uppercase tracking-wider ${
+                            groupLabel === 'Overdue' ? 'text-[var(--bad)]' : 'text-[var(--mute)]'
+                          }`}
+                        >
+                          {groupLabel} · {items.length}
+                        </div>
+                      )}
+
+                      <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                        {items.map((td) => {
+                          const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
+                          const groupInfo = resolveTaskGroupInfo(td, plannerGroups, subj);
+                          const isExamItem = groupInfo.isExam;
+                          const isTestWord =
+                            /\b(test|tests|quiz|quizzes)\b/i.test(td.title || '') &&
+                            !/\b(exam|exams|mock|finals)\b/i.test(td.title || '');
+                          const examBadgeText = isTestWord ? 'TEST' : 'EXAM';
+                          const diff = td.dueDate ? dayDiff(todayStr, td.dueDate) : null;
+                          const isExpanded = expandedId === td.id;
+                          const linkedBlock = linkedBlockByTodoId.get(td.id);
+
+                          return (
+                            <div
+                              key={td.id}
+                              style={
+                                !isExamItem && !td.done
+                                  ? {
+                                      backgroundColor: `color-mix(in srgb, ${groupInfo.color} 4%, transparent)`,
+                                    }
+                                  : undefined
+                              }
+                              className={`p-3.5 sm:p-4 transition-colors ${
+                                isExamItem && !td.done ? 'bg-[#FDE047]/15' : ''
+                              }`}
                             >
-                              <div className="flex flex-wrap items-center gap-2">
-                                {isExamItem ? (
-                                  <span
-                                    className={`font-mono-num inline-flex shrink-0 items-center gap-1 rounded border border-[#111827] bg-[#FDE047] px-1.5 py-0.5 text-[10px] font-black tracking-wide text-[#111827] tabular-nums ${
-                                      td.done ? 'opacity-60' : ''
-                                    }`}
-                                  >
-                                    <span className="rounded bg-[#111827] px-1 py-px text-[9px] text-[#FDE047]">
-                                      {examBadgeText}
-                                    </span>
-                                    {td.dueDate && <span>{formatShortDate(td.dueDate)}</span>}
-                                  </span>
-                                ) : (
-                                  <span
-                                    className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold"
-                                    style={{
-                                      borderColor: `color-mix(in srgb, ${groupInfo.color} 45%, var(--line))`,
-                                      backgroundColor: `color-mix(in srgb, ${groupInfo.color} 14%, var(--card))`,
-                                      color: 'var(--ink)',
-                                    }}
-                                  >
-                                    <span
-                                      className="h-2 w-2 rounded-full"
-                                      style={{ backgroundColor: groupInfo.color }}
-                                    />
-                                    <span>{groupInfo.name}</span>
-                                  </span>
-                                )}
-                                <span
-                                  className={`text-sm font-semibold ${
-                                    td.done
-                                      ? 'line-through text-[var(--mute)]'
+                              <div className="flex items-start gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDone(td)}
+                                  aria-label="Complete task"
+                                  style={{
+                                    borderColor: td.done
+                                      ? 'var(--ok)'
                                       : isExamItem
-                                      ? 'font-bold text-[var(--ink)]'
-                                      : 'text-[var(--ink)]'
+                                      ? '#111827'
+                                      : groupInfo.color,
+                                    backgroundColor: !td.done && isExamItem ? '#FDE047' : undefined,
+                                  }}
+                                  className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
+                                    td.done ? 'bg-[var(--ok)] text-white' : 'bg-transparent text-transparent'
                                   }`}
                                 >
-                                  {td.title}
-                                </span>
-                              </div>
+                                  {td.done && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                                </button>
 
-                              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mute)]">
-                                {subj && (
-                                  <span className="font-semibold" style={{ color: subj.color }}>
-                                    {subj.name}
-                                  </span>
-                                )}
-                                {diff !== null && (
-                                  <span
-                                    className={
-                                      diff < 0 && !td.done
-                                        ? 'font-bold text-[var(--bad)]'
-                                        : diff === 0
-                                        ? 'font-bold text-[var(--e3)]'
-                                        : ''
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedId(isExpanded ? null : td.id)}
+                                  className="min-w-0 flex-1 cursor-pointer text-left"
+                                >
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {isExamItem ? (
+                                      <span
+                                        className={`font-mono-num inline-flex shrink-0 items-center gap-1 rounded border border-[#111827] bg-[#FDE047] px-2 py-0.5 text-[11px] font-black tracking-wide text-[#111827] tabular-nums ${
+                                          td.done ? 'opacity-60' : ''
+                                        }`}
+                                      >
+                                        <span className="rounded bg-[#111827] px-1 py-px text-[10px] text-[#FDE047]">
+                                          {examBadgeText}
+                                        </span>
+                                        {td.dueDate && <span>{formatShortDate(td.dueDate)}</span>}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-bold"
+                                        style={{
+                                          borderColor: `color-mix(in srgb, ${groupInfo.color} 45%, var(--line))`,
+                                          backgroundColor: `color-mix(in srgb, ${groupInfo.color} 14%, var(--card))`,
+                                          color: 'var(--ink)',
+                                        }}
+                                      >
+                                        <span
+                                          className="h-2 w-2 rounded-full"
+                                          style={{ backgroundColor: groupInfo.color }}
+                                        />
+                                        <span>{groupInfo.name}</span>
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`text-[15.5px] sm:text-base font-semibold leading-snug ${
+                                        td.done
+                                          ? 'line-through text-[var(--mute)]'
+                                          : isExamItem
+                                          ? 'font-bold text-[var(--ink)]'
+                                          : 'text-[var(--ink)]'
+                                      }`}
+                                    >
+                                      {td.title}
+                                    </span>
+                                  </div>
+
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-xs sm:text-[13px] text-[var(--mute)]">
+                                    {subj && (
+                                      <span className="font-semibold" style={{ color: subj.color }}>
+                                        {subj.name}
+                                      </span>
+                                    )}
+                                    {diff !== null && (
+                                      <span
+                                        className={
+                                          diff < 0 && !td.done
+                                            ? 'font-bold text-[var(--bad)]'
+                                            : diff === 0
+                                            ? 'font-bold text-[var(--e3)]'
+                                            : ''
+                                        }
+                                      >
+                                        {diff < 0 && !td.done
+                                          ? `Overdue (${formatShortDate(td.dueDate)})`
+                                          : diff === 0
+                                          ? 'Today'
+                                          : diff === 1
+                                          ? 'Tomorrow'
+                                          : formatShortDate(td.dueDate)}
+                                      </span>
+                                    )}
+                                    {td.priority > 0 && (
+                                      <span
+                                        className="inline-flex items-center gap-0.5 font-semibold"
+                                        style={{
+                                          color:
+                                            td.priority === 3
+                                              ? 'var(--bad)'
+                                              : td.priority === 2
+                                              ? 'var(--e2)'
+                                              : 'var(--e3)',
+                                        }}
+                                      >
+                                        <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                                        {PRI_LABELS[td.priority]}
+                                      </span>
+                                    )}
+                                    {td.steps && td.steps.length > 0 && (
+                                      <span className="font-mono-num tabular-nums">
+                                        ☑ {td.steps.filter((s) => s.done).length}/{td.steps.length}
+                                      </span>
+                                    )}
+                                    {td.repeat && <span>↻ {td.repeat}</span>}
+                                    {td.estMins && (
+                                      <span className="font-mono-num tabular-nums">⏱ {td.estMins}m</span>
+                                    )}
+                                  </div>
+                                </button>
+
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {linkedBlock ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenCalendar?.(linkedBlock.date)}
+                                      title="Open on Calendar"
+                                      className="sd-btn font-mono-num h-8 px-2.5 text-xs text-[var(--e3)] whitespace-nowrap tabular-nums"
+                                    >
+                                      <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>
+                                        {formatShortDate(linkedBlock.date)} · {linkedBlock.startTime}
+                                      </span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => openScheduleModal(td)}
+                                      title="Schedule on Calendar"
+                                      className="sd-btn h-8 px-2.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                                    >
+                                      <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span className="hidden sm:inline">Calendar</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdateTask(td.id, { starred: !td.starred })
                                     }
+                                    aria-label={td.starred ? 'Remove important' : 'Mark important'}
+                                    className={`sd-btn h-8 w-8 p-0 ${
+                                      td.starred ? 'text-[var(--e2)]' : 'text-[var(--mute)]'
+                                    }`}
                                   >
-                                    {diff < 0 && !td.done
-                                      ? `Overdue (${formatShortDate(td.dueDate)})`
-                                      : diff === 0
-                                      ? 'Today'
-                                      : diff === 1
-                                      ? 'Tomorrow'
-                                      : formatShortDate(td.dueDate)}
-                                  </span>
-                                )}
-                                {td.priority > 0 && (
-                                  <span
-                                    className="inline-flex items-center gap-0.5 font-semibold"
-                                    style={{
-                                      color:
-                                        td.priority === 3
-                                          ? 'var(--bad)'
-                                          : td.priority === 2
-                                          ? 'var(--e2)'
-                                          : 'var(--e3)',
-                                    }}
-                                  >
-                                    <Flag className="h-3 w-3" aria-hidden="true" />
-                                    {PRI_LABELS[td.priority]}
-                                  </span>
-                                )}
-                                {td.steps && td.steps.length > 0 && (
-                                  <span className="font-mono-num tabular-nums">
-                                    ☑ {td.steps.filter((s) => s.done).length}/{td.steps.length}
-                                  </span>
-                                )}
-                                {td.repeat && <span>↻ {td.repeat}</span>}
-                                {td.estMins && (
-                                  <span className="font-mono-num tabular-nums">⏱ {td.estMins}m</span>
-                                )}
+                                    <Star
+                                      className="h-4 w-4"
+                                      fill={td.starred ? 'currentColor' : 'none'}
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </div>
                               </div>
-                            </button>
 
-                            <div className="flex shrink-0 items-center gap-1">
-                              {linkedBlock ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenCalendar?.(linkedBlock.date)}
-                                  title="Open on Calendar"
-                                  className="sd-btn font-mono-num h-7 px-2 text-[11px] text-[var(--e3)] whitespace-nowrap tabular-nums"
-                                >
-                                  <CalendarDays className="h-3 w-3" aria-hidden="true" />
-                                  <span>
-                                    {formatShortDate(linkedBlock.date)} · {linkedBlock.startTime}
-                                  </span>
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => openScheduleModal(td)}
-                                  title="Schedule on Calendar"
-                                  className="sd-btn h-7 px-2 text-[11px] text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
-                                >
-                                  <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span className="hidden sm:inline">Calendar</span>
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateTask(td.id, { starred: !td.starred })
-                                }
-                                aria-label={td.starred ? 'Remove important' : 'Mark important'}
-                                className={`sd-btn h-7 w-7 p-0 ${
-                                  td.starred ? 'text-[var(--e2)]' : 'text-[var(--mute)]'
-                                }`}
-                              >
-                                <Star
-                                  className="h-3.5 w-3.5"
-                                  fill={td.starred ? 'currentColor' : 'none'}
-                                  aria-hidden="true"
-                                />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Expanded Task Editor */}
-                          {isExpanded && (
-                            <div className="mt-3 space-y-3 border-t border-[var(--line)] pt-3">
-                              <input
-                                type="text"
-                                value={td.title}
-                                onChange={(e) =>
-                                  handleUpdateTask(td.id, { title: e.target.value })
-                                }
-                                className="sd-input text-sm font-semibold"
-                              />
+                              {/* Expanded Task Editor */}
+                              {isExpanded && (
+                                <div className="mt-3.5 space-y-3 border-t border-[var(--line)] pt-3.5">
+                                  <input
+                                    type="text"
+                                    value={td.title}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, { title: e.target.value })
+                                    }
+                                    className="sd-input text-[15px] font-semibold"
+                                  />
 
                               <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
                                 <label className="text-[11px] font-semibold text-[var(--mute)]">
@@ -1495,56 +1745,58 @@ export function PlannerView({
                                 className="sd-input text-xs"
                               />
 
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => onStartStudySession?.(subj?.name)}
-                                  className="sd-btn-pri px-3 py-1.5 text-xs"
-                                >
-                                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>Start study session</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openScheduleModal(td)}
-                                  className="sd-btn px-3 py-1.5 text-xs"
-                                >
-                                  <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>
-                                    {linkedBlock ? 'Reschedule on Calendar' : 'Schedule on Calendar'}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteTask(td.id)}
-                                  className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>Delete</span>
-                                </button>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => onStartStudySession?.(subj?.name)}
+                                    className="sd-btn-pri px-3 py-1.5 text-[13px]"
+                                  >
+                                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Start study session</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openScheduleModal(td)}
+                                    className="sd-btn px-3 py-1.5 text-[13px]"
+                                  >
+                                    <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>
+                                      {linkedBlock ? 'Reschedule on Calendar' : 'Schedule on Calendar'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTask(td.id)}
+                                    className="sd-btn px-3 py-1.5 text-[13px] text-[var(--bad)]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Delete</span>
+                                  </button>
+                                </div>
                               </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              )}
 
-          {viewFilter === 'done' && counts.done > 0 && (
-            <div className="flex justify-end pt-3">
-              <button
-                type="button"
-                onClick={handleClearCompleted}
-                className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-              >
-                Clear completed
-              </button>
+              {viewFilter === 'done' && counts.done > 0 && (
+                <div className="flex justify-end pt-3">
+                  <button
+                    type="button"
+                    onClick={handleClearCompleted}
+                    className="sd-btn px-3 py-1.5 text-[13px] text-[var(--bad)]"
+                  >
+                    Clear completed
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+          </div>
         </div>
       </div>
 

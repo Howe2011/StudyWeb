@@ -5,12 +5,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Copy,
   Database,
   FileSpreadsheet,
   Folder,
   FolderOpen,
+  FolderPlus,
   Gamepad2,
   HelpCircle,
   KeyRound,
@@ -65,11 +68,12 @@ import {
   persistMcqDeckApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
-import { syncMcqToFlashcards } from '../lib/practiceSync';
+import { dedupeSimilarCards, dedupeSimilarFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
 import { applyFlashcardReview } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
 import {
+  BOLD_MCQ_TEMPLATE,
   type BrawlPlayMode,
   isMcqSelectionCorrect,
   parseQuizInputText,
@@ -301,8 +305,11 @@ export function LiveQuizView({
   const [showMcqMergeBar, setShowMcqMergeBar] = useState(false);
   const [mergeMcqTitle, setMergeMcqTitle] = useState('');
   const [mergeMcqSubject, setMergeMcqSubject] = useState('General');
-  const [mergeMcqDeleteOriginals, setMergeMcqDeleteOriginals] = useState(false);
   const [mergingMcq, setMergingMcq] = useState(false);
+  const [autoConvertToFlashcards, setAutoConvertToFlashcards] = useState(true);
+  const [templateCopied, setTemplateCopied] = useState(false);
+  const [showCreateLiveFolder, setShowCreateLiveFolder] = useState(false);
+  const [newLiveFolderName, setNewLiveFolderName] = useState('');
   const [confirmBulkDeleteMcq, setConfirmBulkDeleteMcq] = useState(false);
   const [bulkMoveMcqSubject, setBulkMoveMcqSubject] = useState('');
   const [movingMcqBusy, setMovingMcqBusy] = useState(false);
@@ -311,6 +318,8 @@ export function LiveQuizView({
   const [renameMcqSubjectDraft, setRenameMcqSubjectDraft] = useState('');
   const [movingMcqDeckId, setMovingMcqDeckId] = useState<string | null>(null);
   const [moveMcqSubjectDraft, setMoveMcqSubjectDraft] = useState('');
+  const prevSyncedSubjRef = useRef<string>('');
+  const skipEmbeddedClearRef = useRef<boolean>(false);
 
   // Join setup state
   const [joinCode, setJoinCode] = useState('');
@@ -1335,7 +1344,10 @@ export function LiveQuizView({
       if (sections.length < 2) return;
       const targetAnchor = sections[0];
       const targetName = targetNameRaw.trim() || `${targetAnchor.secName} (Merged)`;
-      const cardIdsToMerge = new Set(sections.flatMap((s) => s.cards.map((c) => c.id)));
+      const sourceCards = sections.flatMap((s) => s.cards);
+      const cardIdsToMerge = new Set(sourceCards.map((c) => c.id));
+      const { kept: dedupedCards, skippedCount } = dedupeSimilarFlashcards(sourceCards);
+      const keepIds = new Set(dedupedCards.map((c) => c.id));
       const oldNamesBySubj = new Map<string, Set<string>>();
       sections.forEach((s) => {
         const set = oldNamesBySubj.get(s.subjId) || new Set<string>();
@@ -1345,18 +1357,20 @@ export function LiveQuizView({
 
       onUpdateWorkspace((prev) => ({
         ...prev,
-        flashcards: prev.flashcards.map((fc) =>
-          cardIdsToMerge.has(fc.id)
-            ? {
-                ...fc,
-                subjectId: targetAnchor.subjId,
-                ...(targetAnchor.topicId ? { topicId: targetAnchor.topicId } : { topicId: undefined }),
-                sectionName: targetName,
-              }
-            : fc
-        ),
+        flashcards: prev.flashcards
+          .filter((fc) => !cardIdsToMerge.has(fc.id) || keepIds.has(fc.id))
+          .map((fc) =>
+            keepIds.has(fc.id)
+              ? {
+                  ...fc,
+                  subjectId: targetAnchor.subjId,
+                  ...(targetAnchor.topicId ? { topicId: targetAnchor.topicId } : { topicId: undefined }),
+                  sectionName: targetName,
+                }
+              : fc
+          ),
         deckGroups: (() => {
-          let nextGroups = (prev.deckGroups || []).map((g) => {
+          const nextGroups = (prev.deckGroups || []).map((g) => {
             const oldSet = oldNamesBySubj.get(g.subjectId);
             if (!oldSet) return g;
             const filtered = g.sectionNames.filter((n) => !oldSet.has(n));
@@ -1385,7 +1399,11 @@ export function LiveQuizView({
       setShowFlashcardMergeBar(false);
       setMergeFlashcardTargetName('');
       setEditingSecId(null);
-      setInfoMsg(`Merged ${sections.length} flashcard decks (${cardIdsToMerge.size} cards) into "${targetName}".`);
+      setInfoMsg(
+        `Merged ${sections.length} flashcard decks (${keepIds.size} unique cards${
+          skippedCount > 0 ? `, ${skippedCount} similar/duplicate skipped` : ''
+        }) into "${targetName}".`
+      );
     },
     [onUpdateWorkspace, allSectionLookup]
   );
@@ -1535,17 +1553,31 @@ export function LiveQuizView({
   // Sync active subject from PracticeView when not in an active room
   useEffect(() => {
     if (!embedded || room) return;
+    const key = `${activeSubjectId || ''}::${activeSubjectName || ''}`;
+    const changed = prevSyncedSubjRef.current !== '' && prevSyncedSubjRef.current !== key;
+    prevSyncedSubjRef.current = key;
     if (activeSubjectId) {
       setActiveFlashcardSubjectId(activeSubjectId);
     }
     if (activeSubjectName) {
       setActiveMcqSubjectFilter(activeSubjectName);
     }
+    if (changed) {
+      if (skipEmbeddedClearRef.current) {
+        skipEmbeddedClearRef.current = false;
+      } else {
+        setSelectedMcqDeckIds([]);
+        setSelectedCurrentSecIds([]);
+      }
+    }
   }, [embedded, room, activeSubjectId, activeSubjectName]);
 
   // Listen for launch requests from Decks Hub / Flashcards / QuizView
   useEffect(() => {
     if (!launchRequest) return;
+    if (embedded) {
+      skipEmbeddedClearRef.current = true;
+    }
     setSubTab(
       embedded
         ? 'flashcards'
@@ -1733,6 +1765,197 @@ export function LiveQuizView({
     selectedCurrentSecIds,
   ]);
 
+  const embeddedActiveWsSubjectId = useMemo(() => {
+    const cleanLower = embeddedActiveSubjectName.trim().toLowerCase();
+    const matched = workspace?.subjects.find((s) => s.name.trim().toLowerCase() === cleanLower);
+    return matched?.id || activeFlashcardSubjectId || '';
+  }, [workspace?.subjects, embeddedActiveSubjectName, activeFlashcardSubjectId]);
+
+  const embeddedFolderBundles = useMemo(() => {
+    const cleanLower = embeddedActiveSubjectName.trim().toLowerCase();
+    const fcFolders = (workspace?.deckGroups || []).filter(
+      (g) => g.subjectId === embeddedActiveWsSubjectId
+    );
+    const mcqFolders = (workspace?.mcqFolders || []).filter(
+      (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === cleanLower
+    );
+
+    const assignedKeys = new Set<string>();
+    const bundles: Array<{
+      id: string;
+      name: string;
+      source: 'fc' | 'mcq';
+      decks: typeof embeddedUnifiedDecks;
+    }> = [];
+
+    for (const g of fcFolders) {
+      const secSet = new Set(g.sectionNames.map((n) => n.trim().toLowerCase()));
+      const matchingMcqFolder = mcqFolders.find(
+        (mf) => mf.name.trim().toLowerCase() === g.name.trim().toLowerCase()
+      );
+      const mcqIdSet = new Set(matchingMcqFolder?.deckIds || []);
+      const members = embeddedUnifiedDecks.filter(
+        (d) => secSet.has(d.title.trim().toLowerCase()) || (d.mcqDeck && mcqIdSet.has(d.mcqDeck.id))
+      );
+      members.forEach((m) => assignedKeys.add(m.key));
+      bundles.push({
+        id: g.id,
+        name: g.name,
+        source: 'fc',
+        decks: members,
+      });
+    }
+
+    const fcFolderNames = new Set(fcFolders.map((g) => g.name.trim().toLowerCase()));
+    for (const mf of mcqFolders) {
+      if (fcFolderNames.has(mf.name.trim().toLowerCase())) continue;
+      const idSet = new Set(mf.deckIds || []);
+      const members = embeddedUnifiedDecks.filter(
+        (d) => !assignedKeys.has(d.key) && d.mcqDeck && idSet.has(d.mcqDeck.id)
+      );
+      members.forEach((m) => assignedKeys.add(m.key));
+      bundles.push({
+        id: mf.id,
+        name: mf.name,
+        source: 'mcq',
+        decks: members,
+      });
+    }
+
+    const unfoldered = embeddedUnifiedDecks.filter((d) => !assignedKeys.has(d.key));
+    return { folders: bundles, unfoldered };
+  }, [
+    embeddedActiveSubjectName,
+    embeddedActiveWsSubjectId,
+    workspace?.deckGroups,
+    workspace?.mcqFolders,
+    embeddedUnifiedDecks,
+  ]);
+
+  const embeddedAllFolderKeys = useMemo(() => {
+    const keys = embeddedFolderBundles.folders.map((f) => `emb:${f.id}`);
+    if (embeddedFolderBundles.folders.length > 0 && embeddedFolderBundles.unfoldered.length > 0) {
+      keys.push('emb_other');
+    }
+    return keys;
+  }, [embeddedFolderBundles]);
+
+  const handleCreateLiveFolder = useCallback(
+    (nameRaw: string, subjectNameOverride?: string) => {
+      const clean = nameRaw.trim();
+      if (!clean || !onUpdateWorkspace) return;
+      const subjName = (subjectNameOverride || embeddedActiveSubjectName || 'General').trim() || 'General';
+      const subjLower = subjName.toLowerCase();
+      const createdId = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      onUpdateWorkspace((prev) => {
+        const matchedSubj = prev.subjects.find((s) => s.name.trim().toLowerCase() === subjLower);
+        const existingFc = matchedSubj
+          ? (prev.deckGroups || []).some(
+              (g) => g.subjectId === matchedSubj.id && g.name.trim().toLowerCase() === clean.toLowerCase()
+            )
+          : false;
+        const existingMcq = (prev.mcqFolders || []).some(
+          (f) =>
+            ((f.subject || 'General').trim() || 'General').toLowerCase() === subjLower &&
+            f.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        return {
+          ...prev,
+          ...(matchedSubj && !existingFc
+            ? {
+                deckGroups: [
+                  ...(prev.deckGroups || []),
+                  {
+                    id: createdId,
+                    name: clean,
+                    subjectId: matchedSubj.id,
+                    sectionNames: [],
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              }
+            : {}),
+          ...(!existingMcq
+            ? {
+                mcqFolders: [
+                  ...(prev.mcqFolders || []),
+                  {
+                    id: matchedSubj ? `mf_${createdId}` : createdId,
+                    name: clean,
+                    subject: subjName,
+                    deckIds: [],
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              }
+            : {}),
+        };
+      });
+      setExpandedQuizFolders((prev) => {
+        const next = new Set(prev);
+        next.add(`emb:${createdId}`);
+        next.add(`mcq_f:${createdId}`);
+        next.add(`mcq_f:mf_${createdId}`);
+        return next;
+      });
+      setNewLiveFolderName('');
+      setShowCreateLiveFolder(false);
+      setInfoMsg(`Created folder "${clean}" in ${subjName}.`);
+    },
+    [onUpdateWorkspace, embeddedActiveSubjectName]
+  );
+
+  const handleAssignLiveDeckFolder = useCallback(
+    (
+      params: { subjectName: string; title: string; mcqDeckId?: string },
+      targetFolderId: string
+    ) => {
+      if (!onUpdateWorkspace) return;
+      const subjLower = (params.subjectName || 'General').trim().toLowerCase();
+      onUpdateWorkspace((prev) => {
+        const matchedSubj = prev.subjects.find((s) => s.name.trim().toLowerCase() === subjLower);
+        const targetFcFolder = matchedSubj
+          ? (prev.deckGroups || []).find((g) => g.id === targetFolderId)
+          : undefined;
+        const targetMcqFolder = (prev.mcqFolders || []).find((f) => f.id === targetFolderId);
+        const targetNameLower = (targetFcFolder?.name || targetMcqFolder?.name || '').trim().toLowerCase();
+
+        const nextDeckGroups = matchedSubj
+          ? (prev.deckGroups || []).map((g) => {
+              if (g.subjectId !== matchedSubj.id) return g;
+              const cleaned = g.sectionNames.filter(
+                (n) => n.trim().toLowerCase() !== params.title.trim().toLowerCase()
+              );
+              if (targetFolderId && (g.id === targetFolderId || (targetNameLower && g.name.trim().toLowerCase() === targetNameLower))) {
+                return { ...g, sectionNames: [...cleaned, params.title] };
+              }
+              return { ...g, sectionNames: cleaned };
+            })
+          : prev.deckGroups;
+
+        const nextMcqFolders = params.mcqDeckId
+          ? (prev.mcqFolders || []).map((f) => {
+              if (((f.subject || 'General').trim() || 'General').toLowerCase() !== subjLower) {
+                return f;
+              }
+              const cleaned = (f.deckIds || []).filter((id) => id !== params.mcqDeckId);
+              if (targetFolderId && (f.id === targetFolderId || (targetNameLower && f.name.trim().toLowerCase() === targetNameLower))) {
+                return { ...f, deckIds: [...cleaned, params.mcqDeckId!] };
+              }
+              return { ...f, deckIds: cleaned };
+            })
+          : prev.mcqFolders;
+
+        return {
+          ...prev,
+          ...(nextDeckGroups !== prev.deckGroups ? { deckGroups: nextDeckGroups } : {}),
+          ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
+        };
+      });
+    },
+    [onUpdateWorkspace]
+  );
+
   const embeddedSelectedQuestionCount = useMemo(() => {
     const mcqTotal = decks
       .filter((d) => selectedMcqDeckIds.includes(d.id))
@@ -1841,7 +2064,7 @@ export function LiveQuizView({
       });
       await fetchDecks(savedMode);
       let syncedCount = 0;
-      if (onUpdateWorkspace) {
+      if (autoConvertToFlashcards && onUpdateWorkspace) {
         onUpdateWorkspace((prev) => {
           const synced = syncMcqToFlashcards(prev, {
             subjectName: chosenSubject,
@@ -1936,7 +2159,7 @@ export function LiveQuizView({
       });
       await fetchDecks(savedMode);
       let syncedCount = 0;
-      if (onUpdateWorkspace) {
+      if (autoConvertToFlashcards && onUpdateWorkspace) {
         onUpdateWorkspace((prev) => {
           const synced = syncMcqToFlashcards(prev, {
             subjectName: chosenSubject,
@@ -2239,15 +2462,14 @@ export function LiveQuizView({
         setErrorMsg('Selected sets have no questions to merge.');
         return;
       }
+      const { kept: uniqueCards, skippedCount } = dedupeSimilarCards(combined);
       const { deck: created, mode: savedMode } = await persistQuizDeck(targetTitle, {
         subject: targetSubject,
-        cards: combined,
+        cards: uniqueCards,
       });
       let latestMode = savedMode;
-      if (mergeMcqDeleteOriginals) {
-        for (const id of selectedMcqDeckIds) {
-          latestMode = await deleteDeckSilently(id, latestMode);
-        }
+      for (const id of selectedMcqDeckIds) {
+        latestMode = await deleteDeckSilently(id, latestMode);
       }
       await fetchDecks(latestMode);
       setSelectedDeckId(created.id);
@@ -2255,7 +2477,11 @@ export function LiveQuizView({
       setSelectedMcqDeckIds([]);
       setShowMcqMergeBar(false);
       setMergeMcqTitle('');
-      setInfoMsg(`Merged into "${created.title}" under ${created.subject || targetSubject} (${created.cardCount} questions).`);
+      setInfoMsg(
+        `Merged into "${created.title}" under ${created.subject || targetSubject} (${created.cardCount} unique questions${
+          skippedCount > 0 ? `, ${skippedCount} similar/duplicate skipped` : ''
+        }).`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to merge MCQ sets.');
     } finally {
@@ -4862,6 +5088,42 @@ export function LiveQuizView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {onUpdateWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateLiveFolder((v) => !v)}
+                      className="sd-btn px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>+ Folder</span>
+                    </button>
+                  )}
+                  {embeddedAllFolderKeys.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedQuizFolders((prev) => {
+                            const next = new Set(prev);
+                            embeddedAllFolderKeys.forEach((k) => next.add(k));
+                            return next;
+                          })
+                        }
+                        className="sd-btn px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                      >
+                        <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                        <span>Expand all</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedQuizFolders(new Set())}
+                        className="sd-btn px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                      >
+                        <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                        <span>Collapse all</span>
+                      </button>
+                    </>
+                  )}
                   {onOpenDecks && (
                     <button
                       type="button"
@@ -4873,6 +5135,42 @@ export function LiveQuizView({
                   )}
                 </div>
               </div>
+
+              {showCreateLiveFolder && onUpdateWorkspace && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/40 bg-[var(--bg)] p-3">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newLiveFolderName}
+                    onChange={(e) => setNewLiveFolderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateLiveFolder(newLiveFolderName);
+                      } else if (e.key === 'Escape') {
+                        setShowCreateLiveFolder(false);
+                      }
+                    }}
+                    placeholder={`New folder in ${embeddedActiveSubjectName}…`}
+                    className="sd-input min-w-[200px] flex-1 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newLiveFolderName.trim()}
+                    onClick={() => handleCreateLiveFolder(newLiveFolderName)}
+                    className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                  >
+                    Create Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateLiveFolder(false)}
+                    className="sd-btn px-2.5 py-1.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-mono-num text-[var(--mute)] tabular-nums">
@@ -4928,7 +5226,7 @@ export function LiveQuizView({
                 </div>
               </div>
 
-              {embeddedUnifiedDecks.length === 0 ? (
+              {embeddedUnifiedDecks.length === 0 && embeddedFolderBundles.folders.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-xs text-[var(--mute)]">
                   No MCQ or Flashcards decks in <strong>{embeddedActiveSubjectName}</strong> yet.
                   {onOpenDecks && (
@@ -4940,8 +5238,55 @@ export function LiveQuizView({
                   )}
                 </div>
               ) : (
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  {embeddedUnifiedDecks.map((item) => {
+                (() => {
+                  const toggleEmbeddedDeck = (item: (typeof embeddedUnifiedDecks)[number]) => {
+                    if (item.selected) {
+                      if (item.mcqDeck) {
+                        setSelectedMcqDeckIds((prev) =>
+                          prev.filter((id) => id !== item.mcqDeck!.id)
+                        );
+                      }
+                      if (item.fcSec) {
+                        setSelectedCurrentSecIds((prev) =>
+                          prev.filter((id) => id !== item.fcSec!.secId)
+                        );
+                      }
+                    } else if (item.mcqDeck) {
+                      setSelectedMcqDeckIds((prev) =>
+                        Array.from(new Set([...prev, item.mcqDeck!.id]))
+                      );
+                    } else if (item.fcSec) {
+                      setSelectedCurrentSecIds((prev) =>
+                        Array.from(new Set([...prev, item.fcSec!.secId]))
+                      );
+                    }
+                  };
+
+                  const toggleEmbeddedDeckList = (
+                    list: typeof embeddedUnifiedDecks,
+                    selectAll: boolean
+                  ) => {
+                    const mcqIds = list.filter((d) => d.mcqDeck).map((d) => d.mcqDeck!.id);
+                    const fcOnlyIds = list
+                      .filter((d) => !d.mcqDeck && d.fcSec)
+                      .map((d) => d.fcSec!.secId);
+                    const allFcIds = list.filter((d) => d.fcSec).map((d) => d.fcSec!.secId);
+
+                    if (selectAll) {
+                      setSelectedMcqDeckIds((prev) => Array.from(new Set([...prev, ...mcqIds])));
+                      setSelectedCurrentSecIds((prev) => Array.from(new Set([...prev, ...fcOnlyIds])));
+                    } else {
+                      const mcqSet = new Set(mcqIds);
+                      const fcSet = new Set(allFcIds);
+                      setSelectedMcqDeckIds((prev) => prev.filter((id) => !mcqSet.has(id)));
+                      setSelectedCurrentSecIds((prev) => prev.filter((id) => !fcSet.has(id)));
+                    }
+                  };
+
+                  const renderEmbeddedDeckTile = (
+                    item: (typeof embeddedUnifiedDecks)[number],
+                    currentFolderId: string
+                  ) => {
                     const countLabel = item.mcqDeck
                       ? `${item.mcqDeck.cardCount} Qs`
                       : `${item.matchingFcCount}${
@@ -4954,58 +5299,202 @@ export function LiveQuizView({
                       : 'Flashcards (auto-MCQ)';
 
                     return (
-                      <label
+                      <div
                         key={item.key}
-                        className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border p-3 text-xs transition-colors ${
+                        className={`flex flex-col justify-between gap-2 rounded-xl border p-3 text-xs transition-colors ${
                           item.selected
                             ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
                             : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
                         }`}
                       >
-                        <span className="flex min-w-0 items-start gap-2.5">
-                          <input
-                            type="checkbox"
-                            checked={item.selected}
-                            className="mt-0.5"
-                            onChange={() => {
-                              if (item.selected) {
-                                if (item.mcqDeck) {
-                                  setSelectedMcqDeckIds((prev) =>
-                                    prev.filter((id) => id !== item.mcqDeck!.id)
-                                  );
-                                }
-                                if (item.fcSec) {
-                                  setSelectedCurrentSecIds((prev) =>
-                                    prev.filter((id) => id !== item.fcSec!.secId)
-                                  );
-                                }
-                              } else if (item.mcqDeck) {
-                                setSelectedMcqDeckIds((prev) =>
-                                  Array.from(new Set([...prev, item.mcqDeck!.id]))
-                                );
-                              } else if (item.fcSec) {
-                                setSelectedCurrentSecIds((prev) =>
-                                  Array.from(new Set([...prev, item.fcSec!.secId]))
-                                );
-                              }
-                            }}
-                          />
-                          <span className="min-w-0">
-                            <span className="block truncate font-bold text-[var(--ink)]">
-                              {item.title}
-                            </span>
-                            <span className="mt-0.5 block text-[11px] text-[var(--mute)]">
-                              {sourceLabel}
+                        <label className="flex cursor-pointer items-start justify-between gap-2.5">
+                          <span className="flex min-w-0 items-start gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={item.selected}
+                              className="mt-0.5"
+                              onChange={() => toggleEmbeddedDeck(item)}
+                            />
+                            <span className="min-w-0">
+                              <span className="block truncate font-bold text-[var(--ink)]">
+                                {item.title}
+                              </span>
+                              <span className="mt-0.5 block text-[11px] text-[var(--mute)]">
+                                {sourceLabel}
+                              </span>
                             </span>
                           </span>
-                        </span>
-                        <span className="font-mono-num shrink-0 font-semibold text-[var(--mute)] tabular-nums">
-                          {countLabel}
-                        </span>
-                      </label>
+                          <span className="font-mono-num shrink-0 font-semibold text-[var(--mute)] tabular-nums">
+                            {countLabel}
+                          </span>
+                        </label>
+                        {onUpdateWorkspace && embeddedFolderBundles.folders.length > 0 && (
+                          <div className="flex justify-end border-t border-[var(--line)]/50 pt-1.5">
+                            <select
+                              aria-label={`Move ${item.title} to folder`}
+                              value={currentFolderId}
+                              onChange={(e) =>
+                                handleAssignLiveDeckFolder(
+                                  {
+                                    subjectName: embeddedActiveSubjectName,
+                                    title: item.title,
+                                    mcqDeckId: item.mcqDeck?.id,
+                                  },
+                                  e.target.value
+                                )
+                              }
+                              className="rounded border border-[var(--line)] bg-[var(--card)] px-1.5 py-0.5 text-[11px] text-[var(--mute)] outline-none hover:text-[var(--ink)]"
+                            >
+                              <option value="">Other Decks (No Folder)</option>
+                              {embeddedFolderBundles.folders.map((f) => (
+                                <option key={f.id} value={f.id}>
+                                  Folder: {f.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
                     );
-                  })}
-                </div>
+                  };
+
+                  return (
+                    <div className="space-y-3">
+                      {embeddedFolderBundles.folders.map((folder) => {
+                        const fKey = `emb:${folder.id}`;
+                        const isOpen = expandedQuizFolders.has(fKey);
+                        const selectedCnt = folder.decks.filter((d) => d.selected).length;
+                        const allSelected =
+                          folder.decks.length > 0 && selectedCnt === folder.decks.length;
+                        const totalQs = folder.decks.reduce(
+                          (sum, d) => sum + (d.mcqDeck ? d.mcqDeck.cardCount : d.matchingFcCount),
+                          0
+                        );
+
+                        return (
+                          <div
+                            key={folder.id}
+                            className={`overflow-hidden rounded-xl border transition-colors ${
+                              allSelected
+                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_5%,var(--bg))]'
+                                : 'border-[var(--line)] bg-[var(--bg)]'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                              <button
+                                type="button"
+                                onClick={() => toggleQuizFolder(fKey)}
+                                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                ) : (
+                                  <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                )}
+                                {isOpen ? (
+                                  <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                                ) : (
+                                  <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                                )}
+                                <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                  {folder.name}
+                                </span>
+                                <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)] tabular-nums">
+                                  {folder.decks.length} deck{folder.decks.length === 1 ? '' : 's'} · {totalQs} Qs
+                                </span>
+                              </button>
+
+                              {folder.decks.length > 0 && (
+                                <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--e3)]">
+                                  <input
+                                    type="checkbox"
+                                    checked={allSelected}
+                                    onChange={() => toggleEmbeddedDeckList(folder.decks, !allSelected)}
+                                  />
+                                  <span className="whitespace-nowrap">
+                                    {allSelected
+                                      ? 'Folder Selected'
+                                      : selectedCnt > 0
+                                      ? `${selectedCnt}/${folder.decks.length}`
+                                      : 'Select Folder'}
+                                  </span>
+                                </label>
+                              )}
+                            </div>
+
+                            {isOpen && (
+                              <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                {folder.decks.length === 0 ? (
+                                  <div className="py-3 text-center text-xs text-[var(--mute)]">
+                                    Empty folder — move a deck here using its folder selector.
+                                  </div>
+                                ) : (
+                                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                    {folder.decks.map((item) => renderEmbeddedDeckTile(item, folder.id))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {embeddedFolderBundles.unfoldered.length > 0 &&
+                        (embeddedFolderBundles.folders.length > 0 ? (
+                          <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                              <button
+                                type="button"
+                                onClick={() => toggleQuizFolder('emb_other')}
+                                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                              >
+                                {expandedQuizFolders.has('emb_other') ? (
+                                  <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                ) : (
+                                  <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                )}
+                                <Layers className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                  Other Decks ({embeddedFolderBundles.unfoldered.length})
+                                </span>
+                              </button>
+                              <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--e3)]">
+                                <input
+                                  type="checkbox"
+                                  checked={embeddedFolderBundles.unfoldered.every((d) => d.selected)}
+                                  onChange={() => {
+                                    const allSel = embeddedFolderBundles.unfoldered.every(
+                                      (d) => d.selected
+                                    );
+                                    toggleEmbeddedDeckList(
+                                      embeddedFolderBundles.unfoldered,
+                                      !allSel
+                                    );
+                                  }}
+                                />
+                                <span>Select All</span>
+                              </label>
+                            </div>
+                            {expandedQuizFolders.has('emb_other') && (
+                              <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                  {embeddedFolderBundles.unfoldered.map((item) =>
+                                    renderEmbeddedDeckTile(item, '')
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                            {embeddedFolderBundles.unfoldered.map((item) =>
+                              renderEmbeddedDeckTile(item, '')
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  );
+                })()
               )}
             </div>
 
@@ -5591,6 +6080,16 @@ export function LiveQuizView({
                             </div>
                           )}
 
+                          <label className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs font-medium text-[var(--ink)]">
+                            <span>Auto-convert MCQ questions into Flashcards</span>
+                            <input
+                              type="checkbox"
+                              checked={autoConvertToFlashcards}
+                              onChange={(e) => setAutoConvertToFlashcards(e.target.checked)}
+                            />
+                            <span className="sd-sw-track" aria-hidden="true" />
+                          </label>
+
                           <div className="flex justify-end">
                             <button
                               type="submit"
@@ -5619,6 +6118,32 @@ export function LiveQuizView({
                             >
                               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Upload .csv / .txt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!importTitle.trim()) setImportTitle('Bold Keyword MCQ Pack');
+                                setCsvText(BOLD_MCQ_TEMPLATE);
+                              }}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                              <span>Bold Template</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (navigator.clipboard) {
+                                  void navigator.clipboard.writeText(BOLD_MCQ_TEMPLATE).then(() => {
+                                    setTemplateCopied(true);
+                                    window.setTimeout(() => setTemplateCopied(false), 2000);
+                                  });
+                                }
+                              }}
+                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                            >
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{templateCopied ? 'Copied!' : 'Copy Template'}</span>
                             </button>
                             <button
                               type="button"
@@ -5667,13 +6192,13 @@ export function LiveQuizView({
                             <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3 text-[11px] sm:grid-cols-2">
                               <div>
                                 <div className="font-bold text-[var(--ink)]">
-                                  1. Pasted MCQ Text Block Format
+                                  1. Bold-Keyword MCQ Text Block Format
                                 </div>
                                 <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
 {`Section: Biology
-Q: Which organelle produces ATP?
+Q: Which organelle synthesises **ATP**?
 A) Ribosome
-B) Mitochondrion *
+B) **Mitochondrion** *
 C) Lysosome
 D) Vacuole`}
                                 </pre>
@@ -5684,7 +6209,7 @@ D) Vacuole`}
                                 </div>
                                 <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
 {`Question,A,B,C,D,Correct,Section
-"Gas ~78% of air?","O2","N2","CO2","Ar",B,Chem`}
+"Gas ~78% of air?","O2","**Nitrogen**","CO2","Ar",B,Chem`}
                                 </pre>
                               </div>
                             </div>
@@ -5715,13 +6240,13 @@ D) Vacuole`}
                           </div>
 
                           <label className="block text-xs font-semibold text-[var(--mute)]">
-                            Paste MCQ Text or CSV *
+                            Paste MCQ Text or CSV (wrap key terms in **bold**) *
                             <textarea
                               rows={6}
                               value={csvText}
                               onChange={(e) => setCsvText(e.target.value)}
                               placeholder={
-                                'Section: History\nQ: When was the Armistice signed?\nA) 11 November 1918 *\nB) 28 June 1919\nC) 4 August 1914\nD) 9 November 1918'
+                                'Section: History\nQ: When was the **Armistice** signed?\nA) **11 November 1918** *\nB) 28 June 1919\nC) 4 August 1914\nD) 9 November 1918'
                               }
                               className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
                             />
@@ -5743,6 +6268,16 @@ D) Vacuole`}
                               </div>
                             </div>
                           )}
+
+                          <label className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs font-medium text-[var(--ink)]">
+                            <span>Auto-convert imported MCQs into Flashcards</span>
+                            <input
+                              type="checkbox"
+                              checked={autoConvertToFlashcards}
+                              onChange={(e) => setAutoConvertToFlashcards(e.target.checked)}
+                            />
+                            <span className="sd-sw-track" aria-hidden="true" />
+                          </label>
 
                           <div className="flex justify-end">
                             <button
@@ -5863,14 +6398,9 @@ D) Vacuole`}
                             onCreateSubject={ensureMcqSubjectRegistered}
                             compact
                           />
-                          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--mute)]">
-                            <input
-                              type="checkbox"
-                              checked={mergeMcqDeleteOriginals}
-                              onChange={(e) => setMergeMcqDeleteOriginals(e.target.checked)}
-                            />
-                            <span>Remove original sets after merge</span>
-                          </label>
+                          <span className="text-[11px] text-[var(--mute)]">
+                            Keeps only unique facts (deduplicates identical &amp; similarly-worded questions)
+                          </span>
                           <button
                             type="button"
                             disabled={mergingMcq}
@@ -5993,6 +6523,246 @@ D) Vacuole`}
                             groupIds.length > 0 &&
                             groupIds.every((id) => selectedMcqDeckIds.includes(id));
                           const isRenamingGroup = renamingMcqSubject === group.subject;
+                          const subjLower = group.subject.trim().toLowerCase();
+                          const subjectMcqFolders = (workspace?.mcqFolders || []).filter(
+                            (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === subjLower
+                          );
+                          const assignedMcqDeckIds = new Set<string>();
+                          const mcqFolderBundles = subjectMcqFolders.map((f) => {
+                            const idSet = new Set(f.deckIds || []);
+                            const members = group.decks.filter((d) => idSet.has(d.id));
+                            members.forEach((m) => assignedMcqDeckIds.add(m.id));
+                            return { folder: f, decks: members };
+                          });
+                          const unfolderedMcqDecks = group.decks.filter(
+                            (d) => !assignedMcqDeckIds.has(d.id)
+                          );
+                          const mcqFolderKeys = [
+                            ...mcqFolderBundles.map((b) => `mcq_f:${b.folder.id}`),
+                            ...(mcqFolderBundles.length > 0 && unfolderedMcqDecks.length > 0
+                              ? [`mcq_other:${subjLower}`]
+                              : []),
+                          ];
+
+                          const renderMcqDeckCard = (deck: QuizDeckSummary, currentFolderId: string) => {
+                            const isMassChecked = selectedMcqDeckIds.includes(deck.id);
+                            const isFocused =
+                              selectedMcqDeckIds.length === 0 && selectedDeckId === deck.id;
+                            const isRenaming = renamingMcqDeckId === deck.id;
+                            const isEditing = editingMcqDeckId === deck.id;
+                            const isMoving = movingMcqDeckId === deck.id;
+
+                            return (
+                              <div
+                                key={deck.id}
+                                className={`flex flex-col justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
+                                  isEditing
+                                    ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_9%,var(--card))]'
+                                    : isMassChecked || isFocused
+                                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
+                                    : 'border-[var(--line)] bg-[var(--card)]'
+                                }`}
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={isMassChecked}
+                                    aria-label={`Select ${deck.title}`}
+                                    className="mt-1 cursor-pointer"
+                                    onChange={() =>
+                                      setSelectedMcqDeckIds((prev) =>
+                                        isMassChecked
+                                          ? prev.filter((id) => id !== deck.id)
+                                          : [...prev, deck.id]
+                                      )
+                                    }
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    {isRenaming ? (
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="text"
+                                          autoFocus
+                                          value={renameMcqTitleDraft}
+                                          onChange={(e) => setRenameMcqTitleDraft(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              void handleRenameMcqDeck(deck, renameMcqTitleDraft);
+                                            } else if (e.key === 'Escape') {
+                                              setRenamingMcqDeckId(null);
+                                            }
+                                          }}
+                                          className="sd-input py-1 text-xs"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleRenameMcqDeck(deck, renameMcqTitleDraft)
+                                          }
+                                          className="sd-btn-pri p-1"
+                                        >
+                                          <Check className="h-3 w-3" aria-hidden="true" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setRenamingMcqDeckId(null)}
+                                          className="sd-btn p-1"
+                                        >
+                                          <X className="h-3 w-3" aria-hidden="true" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedMcqDeckIds([]);
+                                          setSelectedDeckId(deck.id);
+                                          setSelectedSections(deck.sections.map((s) => s.name));
+                                        }}
+                                        className="w-full cursor-pointer text-left"
+                                      >
+                                        <div className="truncate font-display text-sm font-bold text-[var(--ink)]">
+                                          {deck.title}
+                                        </div>
+                                        <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
+                                          {deck.cardCount} Qs · {deck.sections.length} section
+                                          {deck.sections.length === 1 ? '' : 's'}
+                                        </div>
+                                      </button>
+                                    )}
+
+                                    <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--mute)]">
+                                      {deck.sections.slice(0, 4).map((s) => (
+                                        <span key={s.name} className="font-mono-num">
+                                          {s.name} ({s.count})
+                                        </span>
+                                      ))}
+                                    </div>
+
+                                    {isMoving && (
+                                      <div className="mt-2 flex items-center gap-1">
+                                        <LiveSubjectSelect
+                                          value={moveMcqSubjectDraft || 'General'}
+                                          onChange={setMoveMcqSubjectDraft}
+                                          subjects={mcqSubjectSuggestions}
+                                          onCreateSubject={ensureMcqSubjectRegistered}
+                                          compact
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={movingMcqBusy}
+                                          onClick={() =>
+                                            void handleMoveMcqDecksToSubject(
+                                              [deck.id],
+                                              moveMcqSubjectDraft
+                                            )
+                                          }
+                                          className="sd-btn-pri p-1"
+                                          title="Move to subject"
+                                        >
+                                          <Check className="h-3 w-3" aria-hidden="true" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setMovingMcqDeckId(null)}
+                                          className="sd-btn p-1"
+                                          title="Cancel"
+                                        >
+                                          <X className="h-3 w-3" aria-hidden="true" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--line)]/60 pt-2 text-xs">
+                                  {onUpdateWorkspace && subjectMcqFolders.length > 0 ? (
+                                    <select
+                                      aria-label={`Folder for ${deck.title}`}
+                                      value={currentFolderId}
+                                      onChange={(e) =>
+                                        handleAssignLiveDeckFolder(
+                                          {
+                                            subjectName: group.subject,
+                                            title: deck.title,
+                                            mcqDeckId: deck.id,
+                                          },
+                                          e.target.value
+                                        )
+                                      }
+                                      className="max-w-[130px] rounded border border-[var(--line)] bg-[var(--bg)] px-1.5 py-0.5 text-[11px] text-[var(--mute)] outline-none hover:text-[var(--ink)]"
+                                    >
+                                      <option value="">No Folder</option>
+                                      {subjectMcqFolders.map((f) => (
+                                        <option key={f.id} value={f.id}>
+                                          {f.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <span />
+                                  )}
+                                  <div className="flex flex-wrap items-center justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setMovingMcqDeckId(isMoving ? null : deck.id);
+                                        setMoveMcqSubjectDraft(deck.subject || 'General');
+                                        setRenamingMcqDeckId(null);
+                                      }}
+                                      className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
+                                      title="Move to another subject"
+                                    >
+                                      <Folder className="h-3 w-3" aria-hidden="true" />
+                                      <span>Move</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRenamingMcqDeckId(deck.id);
+                                        setRenameMcqTitleDraft(deck.title);
+                                        setMovingMcqDeckId(null);
+                                      }}
+                                      className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
+                                      title="Rename set"
+                                    >
+                                      <Pencil className="h-3 w-3" aria-hidden="true" />
+                                      <span>Rename</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        isEditing
+                                          ? setEditingMcqDeckId(null)
+                                          : void handleOpenEditMcqDeck(deck)
+                                      }
+                                      className={`sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0 ${
+                                        isEditing ? 'border-[var(--e2)] text-[var(--e2)]' : ''
+                                      }`}
+                                    >
+                                      <ListChecks className="h-3 w-3" aria-hidden="true" />
+                                      <span>{isEditing ? 'Close' : 'Edit Qs'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (confirmDeleteDeckId === deck.id) {
+                                          void handleDeleteDeck(deck.id);
+                                        } else {
+                                          setConfirmDeleteDeckId(deck.id);
+                                        }
+                                      }}
+                                      className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap shrink-0"
+                                    >
+                                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                      {confirmDeleteDeckId === deck.id && <span>Confirm</span>}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          };
 
                           return (
                             <section className="space-y-3">
@@ -6054,7 +6824,49 @@ D) Vacuole`}
                                 )}
 
                                 {!isRenamingGroup && (
-                                  <div className="flex flex-wrap items-center gap-3">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {onUpdateWorkspace && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowCreateLiveFolder((v) => !v)}
+                                        className="sd-btn px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                      >
+                                        <FolderPlus className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                                        <span>+ Folder</span>
+                                      </button>
+                                    )}
+                                    {mcqFolderKeys.length > 0 && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedQuizFolders((prev) => {
+                                              const next = new Set(prev);
+                                              mcqFolderKeys.forEach((k) => next.add(k));
+                                              return next;
+                                            })
+                                          }
+                                          className="sd-btn px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                        >
+                                          <ChevronsUpDown className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
+                                          <span>Expand all</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedQuizFolders((prev) => {
+                                              const next = new Set(prev);
+                                              mcqFolderKeys.forEach((k) => next.delete(k));
+                                              return next;
+                                            })
+                                          }
+                                          className="sd-btn px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                        >
+                                          <ChevronsDownUp className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
+                                          <span>Collapse all</span>
+                                        </button>
+                                      </>
+                                    )}
                                     {group.subject !== 'General' && (
                                       <button
                                         type="button"
@@ -6095,203 +6907,176 @@ D) Vacuole`}
                                 )}
                               </div>
 
-                              {group.decks.length === 0 ? (
+                              {showCreateLiveFolder && onUpdateWorkspace && (
+                                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/40 bg-[var(--bg)] p-3">
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={newLiveFolderName}
+                                    onChange={(e) => setNewLiveFolderName(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        handleCreateLiveFolder(newLiveFolderName, group.subject);
+                                      } else if (e.key === 'Escape') {
+                                        setShowCreateLiveFolder(false);
+                                      }
+                                    }}
+                                    placeholder={`New folder in ${group.subject}…`}
+                                    className="sd-input min-w-[200px] flex-1 py-1.5 text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!newLiveFolderName.trim()}
+                                    onClick={() =>
+                                      handleCreateLiveFolder(newLiveFolderName, group.subject)
+                                    }
+                                    className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    Create Folder
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowCreateLiveFolder(false)}
+                                    className="sd-btn px-2.5 py-1.5 text-xs"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
+
+                              {group.decks.length === 0 && mcqFolderBundles.length === 0 ? (
                                 <div className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-xs text-[var(--mute)]">
                                   No Multiple Choice sets in <strong>{group.subject}</strong> yet. Select sets from another subject and click &quot;Move&quot; or create a new set.
                                 </div>
                               ) : (
-                                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3">
-                                  {group.decks.map((deck) => {
-                                    const isMassChecked = selectedMcqDeckIds.includes(deck.id);
-                                    const isFocused =
-                                      selectedMcqDeckIds.length === 0 && selectedDeckId === deck.id;
-                                    const isRenaming = renamingMcqDeckId === deck.id;
-                                    const isEditing = editingMcqDeckId === deck.id;
-                                    const isMoving = movingMcqDeckId === deck.id;
+                                <div className="space-y-3">
+                                  {mcqFolderBundles.map(({ folder, decks: folderDecks }) => {
+                                    const fKey = `mcq_f:${folder.id}`;
+                                    const isOpen = expandedQuizFolders.has(fKey);
+                                    const fIds = folderDecks.map((d) => d.id);
+                                    const selectedInFolder = fIds.filter((id) =>
+                                      selectedMcqDeckIds.includes(id)
+                                    ).length;
+                                    const allFolderSel =
+                                      fIds.length > 0 && selectedInFolder === fIds.length;
+                                    const folderQs = folderDecks.reduce(
+                                      (sum, d) => sum + d.cardCount,
+                                      0
+                                    );
 
                                     return (
                                       <div
-                                        key={deck.id}
-                                        className={`flex flex-col justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
-                                          isEditing
-                                            ? 'border-[var(--e2)] bg-[color-mix(in_srgb,var(--e2)_9%,var(--card))]'
-                                            : isMassChecked || isFocused
-                                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
-                                            : 'border-[var(--line)] bg-[var(--card)]'
+                                        key={folder.id}
+                                        className={`overflow-hidden rounded-xl border transition-colors ${
+                                          allFolderSel
+                                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_5%,var(--bg))]'
+                                            : 'border-[var(--line)] bg-[var(--bg)]'
                                         }`}
                                       >
-                                        <div className="flex items-start gap-2.5">
-                                          <input
-                                            type="checkbox"
-                                            checked={isMassChecked}
-                                            aria-label={`Select ${deck.title}`}
-                                            className="mt-1 cursor-pointer"
-                                            onChange={() =>
-                                              setSelectedMcqDeckIds((prev) =>
-                                                isMassChecked
-                                                  ? prev.filter((id) => id !== deck.id)
-                                                  : [...prev, deck.id]
-                                              )
-                                            }
-                                          />
-                                          <div className="min-w-0 flex-1">
-                                            {isRenaming ? (
-                                              <div className="flex items-center gap-1">
-                                                <input
-                                                  type="text"
-                                                  autoFocus
-                                                  value={renameMcqTitleDraft}
-                                                  onChange={(e) => setRenameMcqTitleDraft(e.target.value)}
-                                                  onKeyDown={(e) => {
-                                                    if (e.key === 'Enter') {
-                                                      e.preventDefault();
-                                                      void handleRenameMcqDeck(deck, renameMcqTitleDraft);
-                                                    } else if (e.key === 'Escape') {
-                                                      setRenamingMcqDeckId(null);
-                                                    }
-                                                  }}
-                                                  className="sd-input py-1 text-xs"
-                                                />
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void handleRenameMcqDeck(deck, renameMcqTitleDraft)
-                                                  }
-                                                  className="sd-btn-pri p-1"
-                                                >
-                                                  <Check className="h-3 w-3" aria-hidden="true" />
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => setRenamingMcqDeckId(null)}
-                                                  className="sd-btn p-1"
-                                                >
-                                                  <X className="h-3 w-3" aria-hidden="true" />
-                                                </button>
+                                        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleQuizFolder(fKey)}
+                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                          >
+                                            {isOpen ? (
+                                              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                            ) : (
+                                              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                            )}
+                                            {isOpen ? (
+                                              <FolderOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                                            ) : (
+                                              <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+                                            )}
+                                            <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                              {folder.name}
+                                            </span>
+                                            <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)] tabular-nums">
+                                              {folderDecks.length} set
+                                              {folderDecks.length === 1 ? '' : 's'} · {folderQs} Qs
+                                            </span>
+                                          </button>
+                                          {fIds.length > 0 && (
+                                            <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--e3)]">
+                                              <input
+                                                type="checkbox"
+                                                checked={allFolderSel}
+                                                onChange={() =>
+                                                  setSelectedMcqDeckIds((prev) =>
+                                                    allFolderSel
+                                                      ? prev.filter((id) => !fIds.includes(id))
+                                                      : Array.from(new Set([...prev, ...fIds]))
+                                                  )
+                                                }
+                                              />
+                                              <span className="whitespace-nowrap">
+                                                {allFolderSel
+                                                  ? 'Folder Selected'
+                                                  : selectedInFolder > 0
+                                                  ? `${selectedInFolder}/${fIds.length}`
+                                                  : 'Select Folder'}
+                                              </span>
+                                            </label>
+                                          )}
+                                        </div>
+                                        {isOpen && (
+                                          <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                            {folderDecks.length === 0 ? (
+                                              <div className="py-3 text-center text-xs text-[var(--mute)]">
+                                                Empty folder — assign an MCQ set here using its folder selector.
                                               </div>
                                             ) : (
-                                              <button
-                                                type="button"
-                                                onClick={() => {
-                                                  setSelectedMcqDeckIds([]);
-                                                  setSelectedDeckId(deck.id);
-                                                  setSelectedSections(deck.sections.map((s) => s.name));
-                                                }}
-                                                className="w-full cursor-pointer text-left"
-                                              >
-                                                <div className="truncate font-display text-sm font-bold text-[var(--ink)]">
-                                                  {deck.title}
-                                                </div>
-                                                <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
-                                                  {deck.cardCount} Qs · {deck.sections.length} section
-                                                  {deck.sections.length === 1 ? '' : 's'}
-                                                </div>
-                                              </button>
-                                            )}
-
-                                            <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--mute)]">
-                                              {deck.sections.slice(0, 4).map((s) => (
-                                                <span key={s.name} className="font-mono-num">
-                                                  {s.name} ({s.count})
-                                                </span>
-                                              ))}
-                                            </div>
-
-                                            {isMoving && (
-                                              <div className="mt-2 flex items-center gap-1">
-                                                <LiveSubjectSelect
-                                                  value={moveMcqSubjectDraft || 'General'}
-                                                  onChange={setMoveMcqSubjectDraft}
-                                                  subjects={mcqSubjectSuggestions}
-                                                  onCreateSubject={ensureMcqSubjectRegistered}
-                                                  compact
-                                                />
-                                                <button
-                                                  type="button"
-                                                  disabled={movingMcqBusy}
-                                                  onClick={() =>
-                                                    void handleMoveMcqDecksToSubject(
-                                                      [deck.id],
-                                                      moveMcqSubjectDraft
-                                                    )
-                                                  }
-                                                  className="sd-btn-pri p-1"
-                                                  title="Move to subject"
-                                                >
-                                                  <Check className="h-3 w-3" aria-hidden="true" />
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => setMovingMcqDeckId(null)}
-                                                  className="sd-btn p-1"
-                                                  title="Cancel"
-                                                >
-                                                  <X className="h-3 w-3" aria-hidden="true" />
-                                                </button>
+                                              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3">
+                                                {folderDecks.map((deck) =>
+                                                  renderMcqDeckCard(deck, folder.id)
+                                                )}
                                               </div>
                                             )}
                                           </div>
-                                        </div>
-
-                                        <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--line)]/60 pt-2 text-xs">
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setMovingMcqDeckId(isMoving ? null : deck.id);
-                                              setMoveMcqSubjectDraft(deck.subject || 'General');
-                                              setRenamingMcqDeckId(null);
-                                            }}
-                                            className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
-                                            title="Move to another subject"
-                                          >
-                                            <Folder className="h-3 w-3" aria-hidden="true" />
-                                            <span>Move</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setRenamingMcqDeckId(deck.id);
-                                              setRenameMcqTitleDraft(deck.title);
-                                              setMovingMcqDeckId(null);
-                                            }}
-                                            className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0"
-                                            title="Rename set"
-                                          >
-                                            <Pencil className="h-3 w-3" aria-hidden="true" />
-                                            <span>Rename</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              isEditing
-                                                ? setEditingMcqDeckId(null)
-                                                : void handleOpenEditMcqDeck(deck)
-                                            }
-                                            className={`sd-btn px-2 py-1 text-[11px] whitespace-nowrap shrink-0 ${
-                                              isEditing ? 'border-[var(--e2)] text-[var(--e2)]' : ''
-                                            }`}
-                                          >
-                                            <ListChecks className="h-3 w-3" aria-hidden="true" />
-                                            <span>{isEditing ? 'Close' : 'Edit Qs'}</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (confirmDeleteDeckId === deck.id) {
-                                                void handleDeleteDeck(deck.id);
-                                              } else {
-                                                setConfirmDeleteDeckId(deck.id);
-                                              }
-                                            }}
-                                            className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap shrink-0"
-                                          >
-                                            <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                            {confirmDeleteDeckId === deck.id && <span>Confirm</span>}
-                                          </button>
-                                        </div>
+                                        )}
                                       </div>
                                     );
                                   })}
+
+                                  {unfolderedMcqDecks.length > 0 &&
+                                    (mcqFolderBundles.length > 0 ? (
+                                      <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleQuizFolder(`mcq_other:${subjLower}`)}
+                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                          >
+                                            {expandedQuizFolders.has(`mcq_other:${subjLower}`) ? (
+                                              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                            ) : (
+                                              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                            )}
+                                            <Layers className="h-4 w-4 shrink-0 text-[var(--mute)]" />
+                                            <span className="truncate text-xs font-bold text-[var(--ink)]">
+                                              Other MCQ Sets ({unfolderedMcqDecks.length})
+                                            </span>
+                                          </button>
+                                        </div>
+                                        {expandedQuizFolders.has(`mcq_other:${subjLower}`) && (
+                                          <div className="border-t border-[var(--line)] bg-[var(--card)] p-3">
+                                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3">
+                                              {unfolderedMcqDecks.map((deck) =>
+                                                renderMcqDeckCard(deck, '')
+                                              )}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3">
+                                        {unfolderedMcqDecks.map((deck) =>
+                                          renderMcqDeckCard(deck, '')
+                                        )}
+                                      </div>
+                                    ))}
                                 </div>
                               )}
                             </section>

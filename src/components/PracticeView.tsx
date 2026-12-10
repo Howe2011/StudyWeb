@@ -7,6 +7,9 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
   Edit3,
   FileSpreadsheet,
   Folder,
@@ -50,10 +53,17 @@ import {
 } from '../lib/mcqDeckApi';
 import {
   convertFlashcardsToMcqViaApi,
+  dedupeSimilarCards,
+  dedupeSimilarFlashcards,
   isByokRequiredError,
   syncMcqToFlashcards,
 } from '../lib/practiceSync';
-import { parseQuizInputText, SAMPLE_MCQ_CSV, SAMPLE_MCQ_TEXT } from '../lib/quizMcq';
+import {
+  BOLD_MCQ_TEMPLATE,
+  parseQuizInputText,
+  SAMPLE_MCQ_CSV,
+  SAMPLE_MCQ_TEXT,
+} from '../lib/quizMcq';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -551,6 +561,8 @@ export function PracticeView({
   const [importSubject, setImportSubject] = useState('General');
   const [importFolderId, setImportFolderId] = useState('');
   const [csvText, setCsvText] = useState('');
+  const [autoConvertToFlashcards, setAutoConvertToFlashcards] = useState(true);
+  const [templateCopied, setTemplateCopied] = useState(false);
   const csvFileRef = useRef<HTMLInputElement | null>(null);
 
   const csvParsed = useMemo(() => {
@@ -1000,7 +1012,8 @@ export function PracticeView({
     subjectName: string,
     folderId: string,
     cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
-    rawText?: string
+    rawText?: string,
+    shouldConvertToFlashcards = true
   ) => {
     const cleanTitle = title.trim();
     const cleanSubject = subjectName.trim() || 'General';
@@ -1017,28 +1030,54 @@ export function PracticeView({
     let syncedCount = 0;
     let resolvedSubjId = '';
     onUpdateWorkspace((prev) => {
-      const synced = syncMcqToFlashcards(prev, {
-        subjectName: cleanSubject,
-        deckTitle: cleanTitle,
-        cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
-      });
-      syncedCount = synced.addedCount;
-      resolvedSubjId = synced.subjectId;
-      let nextDeckGroups = synced.workspace.deckGroups || [];
-      if (folderId) {
-        nextDeckGroups = nextDeckGroups.map((g) => {
-          if (g.id === folderId && g.subjectId === resolvedSubjId) {
-            const exists = g.sectionNames.some(
-              (n) => n.trim().toLowerCase() === cleanTitle.toLowerCase()
-            );
-            return exists ? g : { ...g, sectionNames: [...g.sectionNames, cleanTitle] };
-          }
-          return g;
+      if (shouldConvertToFlashcards) {
+        const synced = syncMcqToFlashcards(prev, {
+          subjectName: cleanSubject,
+          deckTitle: cleanTitle,
+          cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
         });
+        syncedCount = synced.addedCount;
+        resolvedSubjId = synced.subjectId;
+        let nextDeckGroups = synced.workspace.deckGroups || [];
+        if (folderId) {
+          nextDeckGroups = nextDeckGroups.map((g) => {
+            if (g.id === folderId && g.subjectId === resolvedSubjId) {
+              const exists = g.sectionNames.some(
+                (n) => n.trim().toLowerCase() === cleanTitle.toLowerCase()
+              );
+              return exists ? g : { ...g, sectionNames: [...g.sectionNames, cleanTitle] };
+            }
+            return g;
+          });
+        }
+        return {
+          ...synced.workspace,
+          deckGroups: nextDeckGroups,
+        };
       }
+
+      // Saved as MCQ only: associate with matching folder if selected
+      const existingSubj = prev.subjects.find(
+        (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+      );
+      resolvedSubjId = existingSubj?.id || '';
+      const nextMcqFolders = folderId
+        ? (prev.mcqFolders || []).map((f) =>
+            f.id === folderId
+              ? { ...f, deckIds: Array.from(new Set([...(f.deckIds || []), newDeck.id])) }
+              : f
+          )
+        : prev.mcqFolders;
+      const nextMcqSubjects =
+        cleanSubject !== 'General' &&
+        !(prev.mcqSubjects || []).some((s) => s.toLowerCase() === cleanSubject.toLowerCase())
+          ? [...(prev.mcqSubjects || []), cleanSubject]
+          : prev.mcqSubjects;
       return {
-        ...synced.workspace,
-        deckGroups: nextDeckGroups,
+        ...prev,
+        ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
+        ...(nextMcqSubjects !== prev.mcqSubjects ? { mcqSubjects: nextMcqSubjects } : {}),
+        updatedAt: new Date().toISOString(),
       };
     });
 
@@ -1046,9 +1085,11 @@ export function PracticeView({
     await refreshMcqDecks(savedMode);
     setMcqRefreshNonce((n) => n + 1);
     setInfoMsg(
-      `Saved MCQ Quiz "${newDeck.title}" (${newDeck.cardCount} Qs) and automatically created ${syncedCount} Flashcard${
-        syncedCount === 1 ? '' : 's'
-      }!`
+      shouldConvertToFlashcards
+        ? `Saved MCQ Quiz "${newDeck.title}" (${newDeck.cardCount} Qs) and created ${syncedCount} Flashcard${
+            syncedCount === 1 ? '' : 's'
+          }!`
+        : `Saved MCQ Quiz "${newDeck.title}" (${newDeck.cardCount} Qs, MCQ only).`
     );
   };
 
@@ -1086,7 +1127,9 @@ export function PracticeView({
           answer: c.answer,
           section: c.section,
           options: c.options,
-        }))
+        })),
+        undefined,
+        autoConvertToFlashcards
       );
       setShowMcqCreator(false);
       setBuilderTitle('');
@@ -1197,7 +1240,8 @@ export function PracticeView({
         importSubject,
         importFolderId,
         csvParsed.cards,
-        csvText
+        csvText,
+        autoConvertToFlashcards
       );
       setShowMcqCreator(false);
       setImportTitle('');
@@ -1567,22 +1611,20 @@ export function PracticeView({
         .map((d) => d.mcqDeck)
         .filter(Boolean) as QuizDeckSummary[];
 
-      // Combine any MCQ decks into one MCQ set
+      let totalSkippedSimilar = 0;
+
+      // Combine any MCQ decks into one MCQ set (keep 1 copy of identical or same-fact cards)
       if (sourceMcqs.length > 0) {
-        const mergedCards: Array<{
+        const rawMcqCards: Array<{
           question: string;
           answer: string;
           section: string;
           options?: string[];
         }> = [];
-        const seenQ = new Set<string>();
         for (const md of sourceMcqs) {
           const loaded = await loadMcqDeckCardsApi(backendMode, md.id);
           for (const c of loaded) {
-            const k = c.question.trim().toLowerCase();
-            if (!k || seenQ.has(k)) continue;
-            seenQ.add(k);
-            mergedCards.push({
+            rawMcqCards.push({
               question: c.question,
               answer: c.answer,
               section: targetTitle,
@@ -1590,11 +1632,14 @@ export function PracticeView({
             });
           }
         }
+        const dedupedMcq = dedupeSimilarCards(rawMcqCards);
+        totalSkippedSimilar = Math.max(totalSkippedSimilar, dedupedMcq.skippedCount);
+
         let nextMode = backendMode;
-        if (mergedCards.length > 0) {
+        if (dedupedMcq.kept.length > 0) {
           const res = await persistMcqDeckApi(nextMode, targetTitle, {
             subject: activeSubject.name,
-            cards: mergedCards,
+            cards: dedupedMcq.kept,
           });
           nextMode = res.mode;
         }
@@ -1606,21 +1651,22 @@ export function PracticeView({
         setMcqRefreshNonce((n) => n + 1);
       }
 
-      // Combine flashcards (deduping identical questions)
+      // Combine flashcards (keep 1 copy of identical or differently-worded same-fact cards)
       onUpdateWorkspace((prev) => {
-        const seenQ = new Set<string>();
-        const nextCards: StudyFlashcard[] = [];
+        const selectedCards: StudyFlashcard[] = [];
+        const untouchedCards: StudyFlashcard[] = [];
         for (const c of prev.flashcards) {
           const secLower = ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
           if (c.subjectId === targetSubjId && sourceTitleSet.has(secLower)) {
-            const qKey = c.q.trim().toLowerCase();
-            if (seenQ.has(qKey)) continue;
-            seenQ.add(qKey);
-            nextCards.push({ ...c, sectionName: targetTitle });
+            selectedCards.push(c);
           } else {
-            nextCards.push(c);
+            untouchedCards.push(c);
           }
         }
+        const dedupedFc = dedupeSimilarFlashcards(selectedCards);
+        totalSkippedSimilar = Math.max(totalSkippedSimilar, dedupedFc.skippedCount);
+        const mergedFc = dedupedFc.kept.map((c) => ({ ...c, sectionName: targetTitle }));
+
         const nextGroups = (prev.deckGroups || []).map((g) => {
           if (g.subjectId !== targetSubjId) return g;
           const hadMatch = g.sectionNames.some((n) => sourceTitleSet.has(n.trim().toLowerCase()));
@@ -1630,7 +1676,7 @@ export function PracticeView({
         });
         return {
           ...prev,
-          flashcards: nextCards,
+          flashcards: [...mergedFc, ...untouchedCards],
           deckGroups: nextGroups,
           updatedAt: new Date().toISOString(),
         };
@@ -1639,7 +1685,13 @@ export function PracticeView({
       setSelectedDeckKeys(new Set());
       setShowMergeModal(false);
       setMergeTitleDraft('');
-      setInfoMsg(`Merged ${selectedDeckEntries.length} decks into "${targetTitle}".`);
+      setInfoMsg(
+        `Merged ${selectedDeckEntries.length} decks into "${targetTitle}"${
+          totalSkippedSimilar > 0
+            ? ` · kept unique facts (${totalSkippedSimilar} duplicate/similar skipped)`
+            : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not merge decks.');
     } finally {
@@ -2317,6 +2369,32 @@ export function PracticeView({
                       <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
                       <span>+ Folder</span>
                     </button>
+                    {subjectFolderBundles.folders.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setCollapsedFolders(new Set())}
+                          title="Expand all folders"
+                          className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Expand all</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedFolders(
+                              new Set(subjectFolderBundles.folders.map((f) => f.id))
+                            )
+                          }
+                          title="Collapse all folders"
+                          className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Collapse all</span>
+                        </button>
+                      </>
+                    )}
                     {unifiedSubjectDecks.length > 0 && (
                       <button
                         type="button"
@@ -2981,6 +3059,23 @@ export function PracticeView({
                     </div>
                   )}
 
+                  <label className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--ink)]">
+                        Automatically convert into Flashcards
+                      </div>
+                      <div className="text-[11px] text-[var(--mute)]">
+                        Creates Q&amp;A flashcards for every question in this quiz
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoConvertToFlashcards}
+                      onChange={(e) => setAutoConvertToFlashcards(e.target.checked)}
+                    />
+                    <span className="sd-sw-track" />
+                  </label>
+
                   <div className="flex justify-end gap-2 border-t border-[var(--line)] pt-3">
                     <button
                       type="button"
@@ -2995,7 +3090,13 @@ export function PracticeView({
                       className="sd-btn-pri px-4 py-1.5 text-xs"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{savingMcq ? 'Saving…' : 'Save Quiz & Create Flashcards'}</span>
+                      <span>
+                        {savingMcq
+                          ? 'Saving…'
+                          : autoConvertToFlashcards
+                          ? 'Save Quiz & Create Flashcards'
+                          : 'Save MCQ Quiz'}
+                      </span>
                     </button>
                   </div>
                 </form>
@@ -3143,47 +3244,74 @@ export function PracticeView({
                     </label>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--mute)]">
-                      Mark correct option with <code className="font-mono-num">*</code> or{' '}
-                      <code className="font-mono-num">Answer: B</code>, or upload CSV.
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCsvText(SAMPLE_MCQ_TEXT);
-                          if (!importTitle.trim()) setImportTitle('Sample MCQ Pack');
-                        }}
-                        className="sd-btn px-2 py-1 text-[11px]"
-                      >
-                        Sample Text
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCsvText(SAMPLE_MCQ_CSV);
-                          if (!importTitle.trim()) setImportTitle('Sample CSV Pack');
-                        }}
-                        className="sd-btn px-2 py-1 text-[11px]"
-                      >
-                        Sample CSV
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => csvFileRef.current?.click()}
-                        className="sd-btn px-2.5 py-1 text-[11px]"
-                      >
-                        <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Upload CSV</span>
-                      </button>
-                      <input
-                        ref={csvFileRef}
-                        type="file"
-                        accept=".csv,.txt,text/csv,text/plain"
-                        className="hidden"
-                        onChange={(e) => void handleCsvUpload(e)}
-                      />
+                  <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--mute)]">
+                        Wrap key terms in{' '}
+                        <code className="font-mono-num font-bold text-[var(--ink)]">**bold**</code>{' '}
+                        so Flashcards &amp; Fill-in-the-Blanks highlight them automatically. Mark answers with{' '}
+                        <code className="font-mono-num">*</code> or{' '}
+                        <code className="font-mono-num">Answer: B</code>.
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCsvText(BOLD_MCQ_TEMPLATE);
+                            if (!importTitle.trim()) setImportTitle('Bold Keyword MCQ');
+                          }}
+                          className="sd-btn px-2 py-1 text-[11px] font-semibold text-[var(--e3)]"
+                        >
+                          Bold Template
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(BOLD_MCQ_TEMPLATE);
+                            setTemplateCopied(true);
+                            window.setTimeout(() => setTemplateCopied(false), 2000);
+                          }}
+                          className="sd-btn px-2 py-1 text-[11px]"
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          <span>{templateCopied ? 'Copied!' : 'Copy Template'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCsvText(SAMPLE_MCQ_TEXT);
+                            if (!importTitle.trim()) setImportTitle('Sample MCQ Pack');
+                          }}
+                          className="sd-btn px-2 py-1 text-[11px]"
+                        >
+                          Sample Text
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCsvText(SAMPLE_MCQ_CSV);
+                            if (!importTitle.trim()) setImportTitle('Sample CSV Pack');
+                          }}
+                          className="sd-btn px-2 py-1 text-[11px]"
+                        >
+                          Sample CSV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => csvFileRef.current?.click()}
+                          className="sd-btn px-2.5 py-1 text-[11px]"
+                        >
+                          <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Upload CSV</span>
+                        </button>
+                        <input
+                          ref={csvFileRef}
+                          type="file"
+                          accept=".csv,.txt,text/csv,text/plain"
+                          className="hidden"
+                          onChange={(e) => void handleCsvUpload(e)}
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -3191,15 +3319,34 @@ export function PracticeView({
                     rows={7}
                     value={csvText}
                     onChange={(e) => setCsvText(e.target.value)}
-                    placeholder={`Q: What is the powerhouse of the cell?\nA) Nucleus\nB) Mitochondria *\nC) Ribosome\nD) Vacuole`}
+                    placeholder={`Section: Biology\nQ: What is the powerhouse of the cell?\nA) Nucleus\nB) **Mitochondria** *\nC) Ribosome\nD) Vacuole`}
                     className="sd-input font-mono-num text-xs leading-relaxed"
                   />
+
+                  <label className="sd-sw rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--ink)]">
+                        Automatically convert into Flashcards
+                      </div>
+                      <div className="text-[11px] text-[var(--mute)]">
+                        Turn off to save only the Multiple Choice Quiz deck
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoConvertToFlashcards}
+                      onChange={(e) => setAutoConvertToFlashcards(e.target.checked)}
+                    />
+                    <span className="sd-sw-track" />
+                  </label>
 
                   <div className="flex items-center justify-between border-t border-[var(--line)] pt-3">
                     <span className="font-mono-num text-xs font-semibold text-[var(--e3)] tabular-nums">
                       Detected: {csvParsed.cards.length} MCQ question
-                      {csvParsed.cards.length === 1 ? '' : 's'} → {csvParsed.cards.length} flashcard
                       {csvParsed.cards.length === 1 ? '' : 's'}
+                      {autoConvertToFlashcards
+                        ? ` → ${csvParsed.cards.length} flashcard${csvParsed.cards.length === 1 ? '' : 's'}`
+                        : ' (MCQ only)'}
                     </span>
                     <div className="flex gap-2">
                       <button
@@ -3215,7 +3362,13 @@ export function PracticeView({
                         className="sd-btn-pri px-4 py-1.5 text-xs"
                       >
                         <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{savingMcq ? 'Importing…' : 'Save Quiz & Create Flashcards'}</span>
+                        <span>
+                          {savingMcq
+                            ? 'Importing…'
+                            : autoConvertToFlashcards
+                            ? 'Save Quiz & Create Flashcards'
+                            : 'Save MCQ Quiz'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -3692,6 +3845,9 @@ export function PracticeView({
               </button>
             </div>
             <form onSubmit={(e) => void handleMergeSelectedDecks(e)} className="space-y-3">
+              <p className="text-xs text-[var(--mute)]">
+                Combines only unique facts into one deck. Exact duplicates and reworded cards covering the same fact keep one copy.
+              </p>
               <label className="block text-xs font-semibold text-[var(--mute)]">
                 Merged Deck Name *
                 <input
