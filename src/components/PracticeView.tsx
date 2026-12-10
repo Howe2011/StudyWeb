@@ -10,8 +10,10 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
+  Download,
   Edit3,
   FileSpreadsheet,
+  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -58,6 +60,15 @@ import {
   isByokRequiredError,
   syncMcqToFlashcards,
 } from '../lib/practiceSync';
+import {
+  ExportableDeckPayload,
+  formatDecksAsBoldMcqText,
+  formatDecksAsFlashcardsCsv,
+  formatDecksAsJsonPack,
+  formatDecksAsMcqCsv,
+  sanitizeFileSlug,
+  triggerTextDownload,
+} from '../lib/practiceExport';
 import {
   BOLD_MCQ_TEMPLATE,
   parseQuizInputText,
@@ -172,6 +183,7 @@ export function PracticeView({
   });
   const [localQuizLaunch, setLocalQuizLaunch] = useState<QuizLaunchRequest | null>(null);
   const [mcqRefreshNonce, setMcqRefreshNonce] = useState(0);
+  const [liveResetNonce, setLiveResetNonce] = useState(0);
 
   const [fcExternalLaunch, setFcExternalLaunch] = useState<{
     subjectId: string;
@@ -188,19 +200,27 @@ export function PracticeView({
   useEffect(() => {
     if (modeNonce !== lastModeNonceRef.current) {
       lastModeNonceRef.current = modeNonce;
+      setProgressiveSession(null);
       setMode(initialMode);
-      if (initialMode === 'live') setLiveMounted(true);
+      if (initialMode === 'live') {
+        setLiveMounted(true);
+        if (!pendingQuizLaunch) {
+          setLiveResetNonce((n) => n + 1);
+        }
+      }
     }
-  }, [initialMode, modeNonce]);
+  }, [initialMode, modeNonce, pendingQuizLaunch]);
 
   useEffect(() => {
     if (launchTopicFilter?.topicId) {
+      setProgressiveSession(null);
       setMode('flashcards');
     }
   }, [launchTopicFilter]);
 
   useEffect(() => {
     if (pendingQuizLaunch) {
+      setProgressiveSession(null);
       setLiveMounted(true);
       setMode('live');
     }
@@ -251,6 +271,14 @@ export function PracticeView({
   const [byokReason, setByokReason] = useState<string | undefined>(undefined);
   const [convertingDeckKey, setConvertingDeckKey] = useState<string | null>(null);
   const [pendingConvertEntry, setPendingConvertEntry] = useState<UnifiedDeckEntry | null>(null);
+
+  // Export modal state
+  const [exportModalState, setExportModalState] = useState<{
+    label: string;
+    payloads: ExportableDeckPayload[];
+    loading: boolean;
+    copied: boolean;
+  } | null>(null);
 
   // Progressive Adaptive Practice Session (Gizmo-style: MCQ -> Key Phrase -> Type Answer)
   const [progressiveSession, setProgressiveSession] = useState<{
@@ -1699,6 +1727,45 @@ export function PracticeView({
     }
   };
 
+  const openExportModal = useCallback(
+    async (entries: UnifiedDeckEntry[], label: string) => {
+      if (!entries.length) return;
+      const folderByDeckKey = new Map<string, string>();
+      subjectFolderBundles.folders.forEach((f) => {
+        f.decks.forEach((d) => folderByDeckKey.set(d.key, f.name));
+      });
+      setExportModalState({ label, payloads: [], loading: true, copied: false });
+      try {
+        const payloads: ExportableDeckPayload[] = await Promise.all(
+          entries.map(async (entry) => {
+            const mcqCards = entry.mcqDeck
+              ? await loadMcqDeckCardsApi(backendMode, entry.mcqDeck.id)
+              : [];
+            return {
+              title: entry.title,
+              subjectName: entry.subjectName,
+              folderName: folderByDeckKey.get(entry.key),
+              mcqCards: mcqCards.map((c) => ({
+                question: c.question,
+                answer: c.answer,
+                section: c.section || entry.title,
+                options: c.options,
+              })),
+              flashcards: entry.flashcards,
+            };
+          })
+        );
+        setExportModalState((prev) =>
+          prev && prev.label === label ? { ...prev, payloads, loading: false } : prev
+        );
+      } catch (err) {
+        setExportModalState(null);
+        setErrorMsg(err instanceof Error ? err.message : 'Could not prepare deck export.');
+      }
+    },
+    [backendMode, subjectFolderBundles.folders]
+  );
+
   // Overall stats
   const totalDeckCount = useMemo(() => {
     let sum = 0;
@@ -1894,6 +1961,14 @@ export function PracticeView({
                 className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
               >
                 <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExportModal([entry], entry.title)}
+                title="Export deck"
+                className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--e3)] group-hover:opacity-100 focus:opacity-100"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -2396,21 +2471,39 @@ export function PracticeView({
                       </>
                     )}
                     {unifiedSubjectDecks.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (selectedDeckKeys.size === unifiedSubjectDecks.length) {
-                            setSelectedDeckKeys(new Set());
-                          } else {
-                            setSelectedDeckKeys(new Set(unifiedSubjectDecks.map((d) => d.key)));
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openExportModal(
+                              unifiedSubjectDecks,
+                              activeSubject?.name || 'Subject Decks'
+                            )
                           }
-                        }}
-                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                      >
-                        <span>
-                          {selectedDeckKeys.size === unifiedSubjectDecks.length ? 'Clear' : 'Select all'}
-                        </span>
-                      </button>
+                          title="Export all decks in this subject"
+                          className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <Download className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                          <span>Export</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (selectedDeckKeys.size === unifiedSubjectDecks.length) {
+                              setSelectedDeckKeys(new Set());
+                            } else {
+                              setSelectedDeckKeys(new Set(unifiedSubjectDecks.map((d) => d.key)));
+                            }
+                          }}
+                          className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <span>
+                            {selectedDeckKeys.size === unifiedSubjectDecks.length
+                              ? 'Clear'
+                              : 'Select all'}
+                          </span>
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -2470,6 +2563,21 @@ export function PracticeView({
                           <span>Merge ({selectedDeckEntries.length})</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExportModal(
+                            selectedDeckEntries,
+                            selectedDeckEntries.length === 1
+                              ? selectedDeckEntries[0].title
+                              : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`
+                          )
+                        }
+                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>Export ({selectedDeckEntries.length})</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => setSelectedDeckKeys(new Set())}
@@ -2669,6 +2777,16 @@ export function PracticeView({
                                   <span>Live</span>
                                 </button>
                               )}
+                              {folder.decks.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openExportModal(folder.decks, folder.name)}
+                                  title="Export Folder Decks"
+                                  className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
+                                >
+                                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2802,9 +2920,13 @@ export function PracticeView({
             }}
             embedded
             onNavigate={(tab) => {
-              if (tab === 'mcq') setMode('library');
-              else if (tab === 'quiz') {
+              if (tab === 'mcq') {
+                setProgressiveSession(null);
+                setMode('library');
+              } else if (tab === 'quiz') {
+                setProgressiveSession(null);
                 setLiveMounted(true);
+                setLiveResetNonce((n) => n + 1);
                 setMode('live');
               } else {
                 onNavigate(tab);
@@ -2821,6 +2943,7 @@ export function PracticeView({
             isActiveTab={Boolean(isActiveTab && mode === 'live')}
             embedded
             externalRefreshNonce={mcqRefreshNonce}
+            resetSubTabNonce={liveResetNonce}
             deckSnapshot={deckSnapshot}
             defaultNickname={defaultNickname}
             workspace={workspace}
@@ -2828,7 +2951,10 @@ export function PracticeView({
             activeSubjectId={activeSubject?.id}
             activeSubjectName={activeSubject?.name}
             onSelectSubjectId={onSelectSubjectId}
-            onOpenDecks={() => setMode('library')}
+            onOpenDecks={() => {
+              setProgressiveSession(null);
+              setMode('library');
+            }}
             onRequestDecks={() => {
               void refreshMcqDecks();
             }}
@@ -3899,6 +4025,190 @@ export function PracticeView({
           }
         }}
       />
+
+      {/* Export Decks Modal */}
+      {exportModalState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Export Decks"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExportModalState(null);
+          }}
+        >
+          <div className="sd-card w-full max-w-md space-y-4 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="truncate font-display text-base font-bold text-[var(--ink)]">
+                  Export · {exportModalState.label}
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--mute)]">
+                  Download ready-to-reimport Multiple Choice quizzes, Flashcards, or deck JSON packs.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportModalState(null)}
+                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+                aria-label="Close export modal"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {exportModalState.loading ? (
+              <div className="flex items-center justify-center py-8 text-xs text-[var(--mute)]">
+                <RefreshCw className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+                Preparing deck contents…
+              </div>
+            ) : (
+              (() => {
+                const { payloads, label, copied } = exportModalState;
+                const slug = sanitizeFileSlug(label, 'practice-decks');
+                const dateStr = new Date().toISOString().slice(0, 10);
+                const totalMcqs = payloads.reduce((s, d) => s + d.mcqCards.length, 0);
+                const totalFcs = payloads.reduce((s, d) => s + d.flashcards.length, 0);
+                const hasItems = totalMcqs > 0 || totalFcs > 0;
+
+                return (
+                  <div className="space-y-3">
+                    <div className="font-mono-num flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-xs text-[var(--mute)] tabular-nums">
+                      <span className="font-semibold text-[var(--ink)]">
+                        {payloads.length} deck{payloads.length === 1 ? '' : 's'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{totalMcqs} MCQ questions</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{totalFcs} Flashcards</span>
+                    </div>
+
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        disabled={!hasItems}
+                        onClick={() => {
+                          const txt = formatDecksAsBoldMcqText(payloads);
+                          triggerTextDownload(
+                            `${slug}-mcq-${dateStr}.txt`,
+                            txt,
+                            'text/plain;charset=utf-8'
+                          );
+                          setInfoMsg(`Exported "${label}" as MCQ Text (.txt).`);
+                          setExportModalState(null);
+                        }}
+                        className="sd-btn-pri flex items-center justify-start gap-2 px-3 py-2.5 text-left text-xs disabled:opacity-50"
+                      >
+                        <FileText className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="font-bold">MCQ Study Text (.txt)</div>
+                          <div className="text-[10px] opacity-80">Preserves **bold** keywords</div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!hasItems}
+                        onClick={() => {
+                          const csv = formatDecksAsMcqCsv(payloads);
+                          triggerTextDownload(
+                            `${slug}-mcq-${dateStr}.csv`,
+                            csv,
+                            'text/csv;charset=utf-8'
+                          );
+                          setInfoMsg(`Exported "${label}" as MCQ Quiz CSV.`);
+                          setExportModalState(null);
+                        }}
+                        className="sd-btn flex items-center justify-start gap-2 px-3 py-2.5 text-left text-xs disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                        <div>
+                          <div className="font-bold text-[var(--ink)]">MCQ Quiz (.csv)</div>
+                          <div className="text-[10px] text-[var(--mute)]">A/B/C/D columns</div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!hasItems}
+                        onClick={() => {
+                          const csv = formatDecksAsFlashcardsCsv(payloads);
+                          triggerTextDownload(
+                            `${slug}-flashcards-${dateStr}.csv`,
+                            csv,
+                            'text/csv;charset=utf-8'
+                          );
+                          setInfoMsg(`Exported "${label}" as Flashcards CSV.`);
+                          setExportModalState(null);
+                        }}
+                        className="sd-btn flex items-center justify-start gap-2 px-3 py-2.5 text-left text-xs disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                        <div>
+                          <div className="font-bold text-[var(--ink)]">Flashcards (.csv)</div>
+                          <div className="text-[10px] text-[var(--mute)]">Quizlet / Anki ready</div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!hasItems}
+                        onClick={() => {
+                          const json = formatDecksAsJsonPack(payloads);
+                          triggerTextDownload(
+                            `${slug}-pack-${dateStr}.json`,
+                            json,
+                            'application/json'
+                          );
+                          setInfoMsg(`Exported "${label}" as JSON Deck Pack.`);
+                          setExportModalState(null);
+                        }}
+                        className="sd-btn flex items-center justify-start gap-2 px-3 py-2.5 text-left text-xs disabled:opacity-50"
+                      >
+                        <Download className="h-4 w-4 shrink-0 text-[var(--e2)]" aria-hidden="true" />
+                        <div>
+                          <div className="font-bold text-[var(--ink)]">Deck Pack (.json)</div>
+                          <div className="text-[10px] text-[var(--mute)]">Full MCQ + Cards data</div>
+                        </div>
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between border-t border-[var(--line)] pt-3">
+                      <button
+                        type="button"
+                        disabled={!hasItems}
+                        onClick={() => {
+                          const txt = formatDecksAsBoldMcqText(payloads);
+                          void navigator.clipboard?.writeText(txt).then(() => {
+                            setExportModalState((prev) =>
+                              prev ? { ...prev, copied: true } : prev
+                            );
+                          });
+                        }}
+                        className="sd-btn px-3 py-1.5 text-xs disabled:opacity-50"
+                      >
+                        {copied ? (
+                          <Check className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>{copied ? 'Copied MCQ Text' : 'Copy MCQ Text'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExportModalState(null)}
+                        className="sd-btn px-3 py-1.5 text-xs"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

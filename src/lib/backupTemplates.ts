@@ -1,4 +1,6 @@
 import { makeNoteId } from './noteFormat';
+import { normalizePlannerGroups } from './plannerGroups';
+import { BOLD_MCQ_TEMPLATE } from './quizMcq';
 import { createEmptyWorkspace, makeId } from './workspaceStore';
 import { WorkspaceData } from '../types';
 
@@ -203,6 +205,9 @@ export function getWorkspaceJsonTemplate(): string {
         done: false,
       },
     ],
+    dailyStudyTasks: undefined,
+    plannerGroups: normalizePlannerGroups(undefined),
+    mcqSubjects: ['Biology (Template Example)', 'History (Template Example)'],
     dailyGoalMinutes: 60,
     scratchpad: 'Template note: edit any section in this JSON file and import via Restore JSON Backup.',
   };
@@ -277,5 +282,13 @@ export function downloadNotesMarkdownTemplate(): void {
     'studyweb-notes-template.md',
     getNotesMarkdownTemplate(),
     'text/markdown;charset=utf-8'
+  );
+}
+
+export function downloadBoldMcqTemplate(): void {
+  triggerDownload(
+    'studyweb-mcq-template.txt',
+    BOLD_MCQ_TEMPLATE,
+    'text/plain;charset=utf-8'
   );
 }

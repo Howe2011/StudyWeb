@@ -121,6 +121,7 @@ interface LiveQuizViewProps {
   onOpenDecks?: () => void;
   launchRequest?: QuizLaunchRequest | null;
   onConsumeLaunchRequest?: () => void;
+  resetSubTabNonce?: number;
 }
 
 type QuizSubTab = 'flashcards' | 'multiple-choice' | 'join';
@@ -215,6 +216,7 @@ export function LiveQuizView({
   onOpenDecks,
   launchRequest,
   onConsumeLaunchRequest,
+  resetSubTabNonce = 0,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
   const [byokModalOpen, setByokModalOpen] = useState(false);
@@ -1571,6 +1573,12 @@ export function LiveQuizView({
       }
     }
   }, [embedded, room, activeSubjectId, activeSubjectName]);
+
+  useEffect(() => {
+    if (resetSubTabNonce > 0 && !room && !launchRequest) {
+      setSubTab('flashcards');
+    }
+  }, [resetSubTabNonce, room, launchRequest]);
 
   // Listen for launch requests from Decks Hub / Flashcards / QuizView
   useEffect(() => {

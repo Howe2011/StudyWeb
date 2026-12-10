@@ -6,8 +6,13 @@ import {
   parseTextIntoStructuredNote,
 } from './noteFormat';
 import { isNoteImagePoint } from './imageUtils';
+import { AdaptiveMemoryRecord } from './adaptivePractice';
 import { normalizeStudySymbols } from './noteSymbols';
-import { convertLegacyEntriesToWorkspace, normalizeWorkspace } from './workspaceStore';
+import {
+  convertLegacyEntriesToWorkspace,
+  createEmptyWorkspace,
+  normalizeWorkspace,
+} from './workspaceStore';
 import { StructuredNoteData, TimelineEventItem, WorkspaceData } from '../types';
 import {
   convertOmmlElementToLatex,
@@ -47,11 +52,26 @@ export interface SmartImportPreview {
   originalHtml?: string;
 }
 
+export interface BackupMcqDeckRecord {
+  id?: string;
+  title: string;
+  subject: string;
+  createdAt?: string;
+  cards: Array<{
+    question: string;
+    answer: string;
+    section?: string;
+    options?: string[];
+  }>;
+}
+
 export interface BackupImportCounts {
   subjects: number;
   topics: number;
   notes: number;
   flashcards: number;
+  mcqDecks: number;
+  mcqCards: number;
   timelines: number;
   timelineTopics: number;
   planner: number;
@@ -61,6 +81,8 @@ export interface BackupImportCounts {
 export interface ParsedBackupBundle {
   formatLabel: string;
   workspace: WorkspaceData;
+  mcqDecks: BackupMcqDeckRecord[];
+  adaptivePractice?: Record<string, AdaptiveMemoryRecord>;
   counts: BackupImportCounts;
 }
 
@@ -1334,13 +1356,105 @@ export function parseBackupJsonToWorkspace(rawJson: string): ParsedBackupBundle 
 
     let formatLabel = 'StudyWeb Backup (.json)';
     let parsedWs: WorkspaceData | null = null;
+    const mcqDecks: BackupMcqDeckRecord[] = [];
+    let adaptivePractice: Record<string, AdaptiveMemoryRecord> | undefined;
 
-    if ((obj.app === 'studydeck' || obj.app === 'studyweb') && obj.v === 2 && obj.workspace) {
+    const extractMcqDecks = (rawList: unknown) => {
+      if (!Array.isArray(rawList)) return;
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const title = String(rec.title || '').trim();
+        const subject = String(rec.subject || rec.subjectName || 'General').trim() || 'General';
+        const rawCards = Array.isArray(rec.cards)
+          ? rec.cards
+          : Array.isArray(rec.mcqCards)
+          ? rec.mcqCards
+          : [];
+        const cards = rawCards
+          .map((c) => {
+            if (!c || typeof c !== 'object') return null;
+            const cr = c as Record<string, unknown>;
+            const question = String(cr.question || '').trim();
+            const answer = String(cr.answer || '').trim();
+            if (!question || !answer) return null;
+            const opts = Array.isArray(cr.options)
+              ? cr.options.map((o) => String(o || '').trim()).filter(Boolean)
+              : undefined;
+            return {
+              question,
+              answer,
+              section: String(cr.section || title || 'General').trim() || 'General',
+              ...(opts && opts.length >= 2 ? { options: opts } : {}),
+            };
+          })
+          .filter((c): c is NonNullable<typeof c> => Boolean(c));
+        if (title && cards.length > 0) {
+          mcqDecks.push({
+            id: typeof rec.id === 'string' ? rec.id : undefined,
+            title,
+            subject,
+            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : undefined,
+            cards,
+          });
+        }
+      }
+    };
+
+    if (obj.app === 'studyweb' && obj.kind === 'deck-pack' && Array.isArray(obj.decks)) {
+      formatLabel = 'StudyWeb Deck Pack (.json)';
+      const empty = createEmptyWorkspace();
+      const subjSet = new Set<string>();
+      extractMcqDecks(obj.decks);
+      for (const rawDeck of obj.decks as Array<Record<string, unknown>>) {
+        const subjectName = String(rawDeck.subjectName || rawDeck.subject || 'General').trim() || 'General';
+        subjSet.add(subjectName);
+        const subjId = `subj_pack_${subjectName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+        if (!empty.subjects.some((s) => s.id === subjId)) {
+          empty.subjects.push({
+            id: subjId,
+            name: subjectName,
+            examBoard: 'General',
+            color: '#2F5F8A',
+            examDate: '',
+            weight: 1,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        const deckTitle = String(rawDeck.title || 'Imported Deck').trim() || 'Imported Deck';
+        const fcs = Array.isArray(rawDeck.flashcards) ? rawDeck.flashcards : [];
+        for (const fc of fcs) {
+          if (!fc || typeof fc !== 'object') continue;
+          const fr = fc as Record<string, unknown>;
+          const q = String(fr.q || fr.question || '').trim();
+          const a = String(fr.a || fr.answer || '').trim();
+          if (!q || !a) continue;
+          empty.flashcards.push({
+            id: `fc_${Math.random().toString(36).slice(2, 9)}`,
+            subjectId: subjId,
+            sectionName: String(fr.sectionName || deckTitle).trim() || deckTitle,
+            q,
+            a,
+            box: 1,
+            dueAt: Date.now(),
+            flagged: false,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+      empty.mcqSubjects = Array.from(subjSet);
+      parsedWs = empty;
+    } else if ((obj.app === 'studydeck' || obj.app === 'studyweb') && obj.v === 2 && obj.workspace) {
       formatLabel = 'StudyWeb v2 Full Backup';
       parsedWs = normalizeWorkspace(obj.workspace);
+      extractMcqDecks(obj.mcqDecks);
+      if (obj.adaptivePractice && typeof obj.adaptivePractice === 'object' && !Array.isArray(obj.adaptivePractice)) {
+        adaptivePractice = obj.adaptivePractice as Record<string, AdaptiveMemoryRecord>;
+      }
     } else if (obj.version === 2 && Array.isArray(obj.subjects)) {
       formatLabel = 'StudyWeb Workspace Backup';
       parsedWs = normalizeWorkspace(obj);
+      extractMcqDecks(obj.mcqDecks);
     } else {
       const rev: Record<string, string> = {};
       const pln: Record<string, string> = {};
@@ -1394,15 +1508,20 @@ export function parseBackupJsonToWorkspace(rawJson: string): ParsedBackupBundle 
       (acc, t) => acc + (t.timelineEvents?.length || 0),
       0
     );
+    const mcqCardsCount = mcqDecks.reduce((sum, d) => sum + d.cards.length, 0);
 
     return {
       formatLabel,
       workspace: parsedWs,
+      mcqDecks,
+      ...(adaptivePractice ? { adaptivePractice } : {}),
       counts: {
         subjects: parsedWs.subjects.length,
         topics: parsedWs.topics.length,
         notes: notesCount,
         flashcards: parsedWs.flashcards.length,
+        mcqDecks: mcqDecks.length,
+        mcqCards: mcqCardsCount,
         timelines: timelinesCount,
         timelineTopics,
         planner: parsedWs.todos.length + parsedWs.calendarBlocks.length,

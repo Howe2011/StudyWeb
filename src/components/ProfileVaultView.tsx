@@ -28,10 +28,16 @@ import {
 import { AdminPanel } from './AdminPanel';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
+  downloadBoldMcqTemplate,
   downloadFlashcardsCsvTemplate,
   downloadNotesMarkdownTemplate,
   downloadWorkspaceBackupTemplate,
 } from '../lib/backupTemplates';
+import {
+  AdaptiveMemoryRecord,
+  loadAdaptiveMemoryMap,
+  saveAdaptiveMemoryMap,
+} from '../lib/adaptivePractice';
 import {
   ByokProvider,
   DEFAULT_GEMINI_FORMAT_MODEL,
@@ -43,12 +49,30 @@ import {
   useByokConfig,
 } from '../lib/byokStore';
 import { getDeviceInfo, setCustomDeviceName } from '../lib/device';
+import { CloudQuizCard } from '../lib/liveQuizCloud';
+import {
+  fetchMcqDecksApi,
+  loadMcqDeckCardsApi,
+  McqBackendMode,
+  persistMcqDeckApi,
+} from '../lib/mcqDeckApi';
 import { isNoteEmpty, structuredNoteToHtml } from '../lib/noteFormat';
-import { BackupImportCounts, parseBackupJsonToWorkspace } from '../lib/smartImporter';
+import {
+  formatMcqBankAsBoldText,
+  formatMcqBankAsCsv,
+  formatWorkspaceScheduleCsv,
+  structuredNoteToMarkdown,
+} from '../lib/practiceExport';
+import {
+  BackupImportCounts,
+  BackupMcqDeckRecord,
+  parseBackupJsonToWorkspace,
+} from '../lib/smartImporter';
 import { BOOTSTRAP_ADMIN_EMAIL } from '../lib/syncService';
 import { createEmptyWorkspace } from '../lib/workspaceStore';
 import {
   DecryptedProfile,
+  QuizDeckSummary,
   UserAccountDoc,
   UserActivityDoc,
   UserDeviceDoc,
@@ -57,7 +81,13 @@ import {
 
 export type VaultSection = 'account' | 'data' | 'admin';
 
-export type BackupCategory = 'notes' | 'flashcards' | 'timelines' | 'planner' | 'subjects';
+export type BackupCategory =
+  | 'subjects'
+  | 'notes'
+  | 'flashcards'
+  | 'quizzes'
+  | 'timelines'
+  | 'planner';
 
 interface ProfileVaultViewProps {
   workspace: WorkspaceData;
@@ -98,11 +128,20 @@ const ALL_CATEGORIES: {
   label: string;
   desc: string;
 }[] = [
-  { id: 'subjects', label: 'Subjects & Topics', desc: 'Subjects, exam dates, and topic list' },
+  { id: 'subjects', label: 'Subjects & Topics', desc: 'Subjects, exam dates, and topic hierarchy' },
   { id: 'notes', label: 'Structured Notes', desc: 'Summaries, sections, key terms & worked examples' },
-  { id: 'flashcards', label: 'Flashcards', desc: 'Cards & spaced-repetition progress' },
+  { id: 'flashcards', label: 'Flashcards', desc: 'Decks, cards, folders & spaced-repetition progress' },
+  {
+    id: 'quizzes',
+    label: 'MCQ Quizzes & Practice',
+    desc: 'Multiple-choice decks, folders & progressive recall mastery',
+  },
   { id: 'timelines', label: 'Timelines', desc: 'History timeline milestones & eras' },
-  { id: 'planner', label: 'Planner & To-Do', desc: 'Weekly calendar blocks, to-do tasks & logged minutes' },
+  {
+    id: 'planner',
+    label: 'Planner, Groups & Calendar',
+    desc: 'Custom planner groups, calendar blocks, to-do tasks & study logs',
+  },
 ];
 
 function downloadBlob(filename: string, content: string, mime: string) {
@@ -149,7 +188,7 @@ function filterWorkspaceByCategories(
   cats: Record<BackupCategory, boolean>
 ): WorkspaceData {
   const next = createEmptyWorkspace();
-  if (cats.subjects || cats.notes || cats.timelines || cats.flashcards) {
+  if (cats.subjects || cats.notes || cats.timelines || cats.flashcards || cats.quizzes) {
     next.subjects = [...ws.subjects];
   }
   if (cats.notes || cats.timelines || cats.subjects) {
@@ -157,7 +196,14 @@ function filterWorkspaceByCategories(
       ...t,
       notes: cats.notes
         ? t.notes
-        : { summary: '', sections: [], keyTerms: [], examTip: '', workedExample: '', updatedAt: t.notes.updatedAt },
+        : {
+            summary: '',
+            sections: [],
+            keyTerms: [],
+            examTip: '',
+            workedExample: '',
+            updatedAt: t.notes.updatedAt,
+          },
       timelineEvents: cats.timelines ? t.timelineEvents : undefined,
     }));
   }
@@ -166,9 +212,15 @@ function filterWorkspaceByCategories(
     if (ws.deckGroups) next.deckGroups = [...ws.deckGroups];
     if (ws.sharedFlashcardRefs) next.sharedFlashcardRefs = [...ws.sharedFlashcardRefs];
   }
+  if (cats.quizzes) {
+    if (ws.mcqSubjects) next.mcqSubjects = [...ws.mcqSubjects];
+    if (ws.mcqFolders) next.mcqFolders = [...ws.mcqFolders];
+    if (ws.deckGroups && !next.deckGroups?.length) next.deckGroups = [...ws.deckGroups];
+  }
   if (cats.planner) {
     next.todos = [...ws.todos];
     next.calendarBlocks = [...ws.calendarBlocks];
+    if (ws.plannerGroups) next.plannerGroups = [...ws.plannerGroups];
     next.studyMinutesLogged = ws.studyMinutesLogged;
     next.studyStreakDays = ws.studyStreakDays;
     next.lastStudyDate = ws.lastStudyDate;
@@ -255,10 +307,14 @@ export function ProfileVaultView({
     subjects: true,
     notes: true,
     flashcards: true,
+    quizzes: true,
     timelines: true,
     planner: true,
   });
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>([]);
+  const [mcqBackendMode, setMcqBackendMode] = useState<McqBackendMode>('server');
 
   const [importSourceTab, setImportSourceTab] = useState<'file' | 'text'>('file');
   const [importTextRaw, setImportTextRaw] = useState('');
@@ -266,6 +322,8 @@ export function ProfileVaultView({
     fileName: string;
     formatLabel: string;
     workspace: WorkspaceData;
+    mcqDecks: BackupMcqDeckRecord[];
+    adaptivePractice?: Record<string, AdaptiveMemoryRecord>;
     available: Record<BackupCategory, boolean>;
     counts: BackupImportCounts;
   } | null>(null);
@@ -273,6 +331,7 @@ export function ProfileVaultView({
     subjects: true,
     notes: true,
     flashcards: true,
+    quizzes: true,
     timelines: true,
     planner: true,
   });
@@ -308,6 +367,22 @@ export function ProfileVaultView({
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchMcqDecksApi('server')
+      .then(({ decks, mode }) => {
+        if (!active) return;
+        setMcqDecks(decks);
+        setMcqBackendMode(mode);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [section]);
 
   useEffect(() => {
     if (profile && typeof profile === 'object') {
@@ -351,6 +426,7 @@ export function ProfileVaultView({
       0
     );
     const masteredCards = flashcards.filter((c) => Number(c?.box) >= 4).length;
+    const totalMcqQuestions = mcqDecks.reduce((acc, d) => acc + (d.cardCount || 0), 0);
 
     return {
       subjects: subjects.length,
@@ -358,12 +434,14 @@ export function ProfileVaultView({
       noteDocs,
       flashcards: flashcards.length,
       masteredCards,
+      mcqDecks: mcqDecks.length,
+      totalMcqQuestions,
       timelineTopics,
       timelineEventsCount,
       todos: todos.length,
       calendarBlocks: calendarBlocks.length,
     };
-  }, [workspace]);
+  }, [workspace, mcqDecks]);
 
   const handleProfileSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -414,47 +492,95 @@ export function ProfileVaultView({
     await onDeviceRenamed();
   };
 
-  const buildBackupJson = () => {
+  const loadFullMcqBanks = async (): Promise<
+    Array<{ id: string; title: string; subject: string; createdAt: string; cards: CloudQuizCard[] }>
+  > => {
+    const { decks: latestDecks, mode } = await fetchMcqDecksApi(mcqBackendMode);
+    setMcqDecks(latestDecks);
+    setMcqBackendMode(mode);
+    return Promise.all(
+      latestDecks.map(async (d) => ({
+        id: d.id,
+        title: d.title,
+        subject: d.subject || 'General',
+        createdAt: d.createdAt,
+        cards: await loadMcqDeckCardsApi(mode, d.id),
+      }))
+    );
+  };
+
+  const buildBackupJson = async () => {
     const filtered = filterWorkspaceByCategories(workspace, exportCats);
-    const payload = {
+    const fullMcqs = exportCats.quizzes ? await loadFullMcqBanks() : [];
+    const adaptiveMap = exportCats.quizzes ? loadAdaptiveMemoryMap() : {};
+    const adaptiveKeys = Object.keys(adaptiveMap).length;
+
+    const payload: Record<string, unknown> = {
       app: 'studyweb',
       v: 2,
       exported: new Date().toISOString(),
       workspace: filtered,
+      ...(exportCats.quizzes && fullMcqs.length > 0 ? { mcqDecks: fullMcqs } : {}),
+      ...(exportCats.quizzes && adaptiveKeys > 0 ? { adaptivePractice: adaptiveMap } : {}),
     };
+
     const itemCount =
       filtered.subjects.length +
       filtered.topics.length +
       filtered.flashcards.length +
       filtered.todos.length +
-      filtered.calendarBlocks.length;
+      filtered.calendarBlocks.length +
+      fullMcqs.length +
+      (adaptiveKeys > 0 ? 1 : 0);
+
     return {
       json: JSON.stringify(payload, null, 2),
       itemCount,
+      mcqCount: fullMcqs.length,
     };
   };
 
-  const handleDownloadJson = () => {
-    const { json, itemCount } = buildBackupJson();
-    if (!itemCount) {
-      setExportStatus('No saved items matched your selected categories.');
-      return;
+  const handleDownloadJson = async () => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const { json, itemCount, mcqCount } = await buildBackupJson();
+      if (!itemCount) {
+        setExportStatus('No saved items matched your selected categories.');
+        return;
+      }
+      downloadBlob(
+        `studyweb-backup-${new Date().toISOString().slice(0, 10)}.json`,
+        json,
+        'application/json'
+      );
+      setExportStatus(
+        `Downloaded JSON backup (${itemCount} study records${
+          mcqCount > 0 ? `, including ${mcqCount} MCQ quiz deck${mcqCount === 1 ? '' : 's'}` : ''
+        }).`
+      );
+    } finally {
+      setExportBusy(false);
     }
-    downloadBlob(`studyweb-backup-${new Date().toISOString().slice(0, 10)}.json`, json, 'application/json');
-    setExportStatus(`Downloaded JSON backup (${itemCount} study records).`);
   };
 
   const handleCopyJson = async () => {
-    const { json, itemCount } = buildBackupJson();
-    if (!itemCount) {
-      setExportStatus('No saved items matched your selected categories.');
-      return;
-    }
+    if (exportBusy) return;
+    setExportBusy(true);
     try {
-      await navigator.clipboard.writeText(json);
-      setExportStatus(`Copied JSON backup (${itemCount} records) to clipboard.`);
-    } catch {
-      setExportStatus('Clipboard blocked — use Download JSON instead.');
+      const { json, itemCount } = await buildBackupJson();
+      if (!itemCount) {
+        setExportStatus('No saved items matched your selected categories.');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(json);
+        setExportStatus(`Copied JSON backup (${itemCount} records) to clipboard.`);
+      } catch {
+        setExportStatus('Clipboard blocked — use Download JSON instead.');
+      }
+    } finally {
+      setExportBusy(false);
     }
   };
 
@@ -480,6 +606,54 @@ export function ProfileVaultView({
     setExportStatus(`Exported ${workspace.flashcards.length} flashcard(s) as CSV.`);
   };
 
+  const handleDownloadMcqTxt = async () => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const banks = await loadFullMcqBanks();
+      const nonEmpty = banks.filter((b) => b.cards.length > 0);
+      if (!nonEmpty.length) {
+        setExportStatus('No Multiple Choice quizzes saved yet.');
+        return;
+      }
+      const txt = formatMcqBankAsBoldText(nonEmpty);
+      const qCount = nonEmpty.reduce((s, b) => s + b.cards.length, 0);
+      downloadBlob(
+        `studyweb-mcq-quizzes-${new Date().toISOString().slice(0, 10)}.txt`,
+        txt,
+        'text/plain;charset=utf-8'
+      );
+      setExportStatus(
+        `Exported ${nonEmpty.length} MCQ deck(s) (${qCount} questions) as Bold-Keyword Text.`
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleDownloadMcqCsv = async () => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const banks = await loadFullMcqBanks();
+      const nonEmpty = banks.filter((b) => b.cards.length > 0);
+      if (!nonEmpty.length) {
+        setExportStatus('No Multiple Choice quizzes saved yet.');
+        return;
+      }
+      const csv = formatMcqBankAsCsv(nonEmpty);
+      const qCount = nonEmpty.reduce((s, b) => s + b.cards.length, 0);
+      downloadBlob(
+        `studyweb-mcq-quizzes-${new Date().toISOString().slice(0, 10)}.csv`,
+        csv,
+        'text/csv;charset=utf-8'
+      );
+      setExportStatus(`Exported ${nonEmpty.length} MCQ deck(s) (${qCount} questions) as CSV.`);
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
   const handleDownloadNotesHtml = () => {
     const populated = workspace.topics.filter((t) => !isNoteEmpty(t.notes));
     if (populated.length === 0) {
@@ -499,6 +673,24 @@ export function ProfileVaultView({
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>StudyWeb Notes</title><style>body{font-family:system-ui,sans-serif;max-width:820px;margin:32px auto;padding:0 20px;line-height:1.55}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px}blockquote{border-left:3px solid #2F5F8A;padding-left:12px;color:#333}</style></head><body>${body}</body></html>`;
     downloadBlob(`studyweb-notes-${new Date().toISOString().slice(0, 10)}.html`, html, 'text/html');
     setExportStatus(`Exported ${populated.length} note document(s) as HTML.`);
+  };
+
+  const handleDownloadNotesMarkdown = () => {
+    const populated = workspace.topics.filter((t) => !isNoteEmpty(t.notes));
+    if (populated.length === 0) {
+      setExportStatus('No structured notes saved yet.');
+      return;
+    }
+    const subjMap = new Map(workspace.subjects.map((s) => [s.id, s.name]));
+    const md = populated
+      .map((t) => structuredNoteToMarkdown(t.name, subjMap.get(t.subjectId) || 'Subject', t.notes))
+      .join('\n\n---\n\n');
+    downloadBlob(
+      `studyweb-notes-${new Date().toISOString().slice(0, 10)}.md`,
+      md,
+      'text/markdown;charset=utf-8'
+    );
+    setExportStatus(`Exported ${populated.length} note document(s) as Markdown.`);
   };
 
   const handleDownloadTodosCsv = () => {
@@ -524,6 +716,24 @@ export function ProfileVaultView({
     setExportStatus(`Exported ${workspace.todos.length} to-do task(s) as CSV.`);
   };
 
+  const handleDownloadScheduleCsv = () => {
+    if (
+      workspace.todos.length === 0 &&
+      workspace.calendarBlocks.length === 0 &&
+      workspace.subjects.every((s) => !s.examDate)
+    ) {
+      setExportStatus('No schedule items, exams, or to-dos saved yet.');
+      return;
+    }
+    const csv = formatWorkspaceScheduleCsv(workspace);
+    downloadBlob(
+      `studyweb-schedule-${new Date().toISOString().slice(0, 10)}.csv`,
+      csv,
+      'text/csv;charset=utf-8'
+    );
+    setExportStatus('Exported full planner, exams & calendar schedule as CSV.');
+  };
+
   const parseRawBackupJson = (raw: string, sourceLabel: string) => {
     const trimmed = raw.trim();
     if (!trimmed) {
@@ -537,7 +747,7 @@ export function ProfileVaultView({
       setParsedBackup(null);
       setImportStatus({
         ok: false,
-        msg: 'Unrecognized or invalid JSON format. Use a StudyWeb JSON backup, or use Smart Import for Word / Markdown / CSV.',
+        msg: 'Unrecognized or invalid JSON format. Use a StudyWeb JSON backup / Deck Pack, or use Smart Import for Word / Markdown / CSV.',
       });
       return;
     }
@@ -547,6 +757,9 @@ export function ProfileVaultView({
       subjects: bundle.counts.subjects > 0 || bundle.counts.topics > 0,
       notes: bundle.counts.notes > 0,
       flashcards: bundle.counts.flashcards > 0,
+      quizzes:
+        bundle.counts.mcqDecks > 0 ||
+        Boolean(bundle.adaptivePractice && Object.keys(bundle.adaptivePractice).length > 0),
       timelines: bundle.counts.timelines > 0,
       planner: bundle.counts.planner > 0 || bundle.counts.studyLogs > 0,
     };
@@ -555,6 +768,8 @@ export function ProfileVaultView({
       fileName: sourceLabel,
       formatLabel: bundle.formatLabel,
       workspace: parsedWs,
+      mcqDecks: bundle.mcqDecks,
+      adaptivePractice: bundle.adaptivePractice,
       available,
       counts: bundle.counts,
     });
@@ -581,17 +796,23 @@ export function ProfileVaultView({
           subjects: true,
           notes: true,
           flashcards: true,
+          quizzes: true,
           timelines: true,
           planner: true,
         }
       : importCats;
     const filtered = filterWorkspaceByCategories(parsedBackup.workspace, catsToUse);
+    const restoreMcqDecks = catsToUse.quizzes ? parsedBackup.mcqDecks : [];
+    const restoreAdaptive = catsToUse.quizzes ? parsedBackup.adaptivePractice : undefined;
+
     const hasAny =
       filtered.subjects.length > 0 ||
       filtered.topics.length > 0 ||
       filtered.flashcards.length > 0 ||
       filtered.todos.length > 0 ||
       filtered.calendarBlocks.length > 0 ||
+      restoreMcqDecks.length > 0 ||
+      Boolean(restoreAdaptive && Object.keys(restoreAdaptive).length > 0) ||
       (filtered.studyLog?.length || 0) > 0 ||
       (filtered.paperScores?.length || 0) > 0;
     if (!hasAny) {
@@ -603,12 +824,54 @@ export function ProfileVaultView({
     setImportStatus(null);
     try {
       await onImportWorkspaceData(filtered, importMode);
+
+      let importedMcqCount = 0;
+      if (restoreMcqDecks.length > 0) {
+        const existingSignatures = new Set(
+          mcqDecks.map(
+            (d) =>
+              `${(d.subject || 'General').trim().toLowerCase()}::${d.title.trim().toLowerCase()}`
+          )
+        );
+        let currentMode = mcqBackendMode;
+        for (const md of restoreMcqDecks) {
+          const sig = `${(md.subject || 'General').trim().toLowerCase()}::${md.title
+            .trim()
+            .toLowerCase()}`;
+          if (importMode === 'merge' && existingSignatures.has(sig)) continue;
+          const res = await persistMcqDeckApi(currentMode, md.title, {
+            subject: md.subject,
+            cards: md.cards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              section: c.section || md.title,
+              ...(c.options?.length ? { options: c.options } : {}),
+            })),
+          });
+          currentMode = res.mode;
+          importedMcqCount++;
+        }
+        const refreshed = await fetchMcqDecksApi(currentMode);
+        setMcqDecks(refreshed.decks);
+        setMcqBackendMode(refreshed.mode);
+      }
+
+      if (restoreAdaptive && Object.keys(restoreAdaptive).length > 0) {
+        if (importMode === 'replace') {
+          saveAdaptiveMemoryMap(restoreAdaptive);
+        } else {
+          const mergedAdaptive = { ...loadAdaptiveMemoryMap(), ...restoreAdaptive };
+          saveAdaptiveMemoryMap(mergedAdaptive);
+        }
+      }
+
       const { counts } = parsedBackup;
       const summaryParts: string[] = [];
       if (counts.subjects > 0) summaryParts.push(`${counts.subjects} subjects`);
       if (counts.topics > 0) summaryParts.push(`${counts.topics} topics`);
       if (counts.notes > 0) summaryParts.push(`${counts.notes} notes`);
       if (counts.flashcards > 0) summaryParts.push(`${counts.flashcards} flashcards`);
+      if (importedMcqCount > 0) summaryParts.push(`${importedMcqCount} MCQ quizzes`);
       if (counts.timelines > 0) summaryParts.push(`${counts.timelines} timeline nodes`);
       if (counts.planner > 0) summaryParts.push(`${counts.planner} planner items`);
       if (counts.studyLogs > 0) summaryParts.push(`${counts.studyLogs} study logs`);
@@ -1129,7 +1392,7 @@ export function ProfileVaultView({
                 </button>
               </div>
 
-              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
                   <div className="text-xs font-semibold text-[var(--mute)]">Subjects</div>
                   <div className="font-mono-num mt-1 text-xl font-bold text-[var(--ink)]">
@@ -1153,6 +1416,15 @@ export function ProfileVaultView({
                   </div>
                   <div className="mt-0.5 text-[11px] text-[var(--mute)]">
                     {summary.masteredCards} mastered
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+                  <div className="text-xs font-semibold text-[var(--mute)]">MCQ Quizzes</div>
+                  <div className="font-mono-num mt-1 text-xl font-bold text-[var(--ink)]">
+                    {summary.mcqDecks}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                    {summary.totalMcqQuestions} questions
                   </div>
                 </div>
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
@@ -1192,6 +1464,7 @@ export function ProfileVaultView({
                             subjects: true,
                             notes: true,
                             flashcards: true,
+                            quizzes: true,
                             timelines: true,
                             planner: true,
                           })
@@ -1208,6 +1481,7 @@ export function ProfileVaultView({
                             subjects: false,
                             notes: false,
                             flashcards: false,
+                            quizzes: false,
                             timelines: false,
                             planner: false,
                           })
@@ -1219,7 +1493,7 @@ export function ProfileVaultView({
                     </div>
                   </div>
                   <p className="mt-1 text-xs text-[var(--mute)]">
-                    Download a full StudyWeb backup or readable CSV / HTML study files.
+                    Download a complete StudyWeb backup (including MCQ quizzes &amp; planner groups) or readable study files.
                   </p>
 
                   <div className="mt-4 space-y-2">
@@ -1249,48 +1523,86 @@ export function ProfileVaultView({
                   <div className="flex flex-wrap gap-2.5">
                     <button
                       type="button"
-                      onClick={handleDownloadJson}
-                      className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
+                      disabled={exportBusy}
+                      onClick={() => void handleDownloadJson()}
+                      className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap disabled:opacity-50"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Download JSON backup</span>
+                      <span>{exportBusy ? 'Preparing…' : 'Download JSON backup'}</span>
                     </button>
                     <button
                       type="button"
+                      disabled={exportBusy}
                       onClick={() => void handleCopyJson()}
-                      className="sd-btn px-3.5 py-2 text-xs whitespace-nowrap"
+                      className="sd-btn px-3.5 py-2 text-xs whitespace-nowrap disabled:opacity-50"
                     >
                       <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Copy JSON</span>
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-xs font-semibold text-[var(--mute)]">Readable files:</span>
-                    <button
-                      type="button"
-                      onClick={handleDownloadFlashcardsCsv}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                      <span>Flashcards (.csv)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadNotesHtml}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <FileText className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                      <span>Notes (.html)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadTodosCsv}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                      <span>To-Do (.csv)</span>
-                    </button>
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-xs font-semibold text-[var(--mute)]">Readable files:</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={exportBusy}
+                        onClick={() => void handleDownloadMcqTxt()}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>MCQ Quizzes (.txt)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportBusy}
+                        onClick={() => void handleDownloadMcqCsv()}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>MCQ Quizzes (.csv)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadFlashcardsCsv}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
+                        <span>Flashcards (.csv)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadNotesMarkdown}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>Notes (.md)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadNotesHtml}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                        <span>Notes (.html)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadTodosCsv}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>To-Do (.csv)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadScheduleCsv}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Schedule (.csv)</span>
+                      </button>
+                    </div>
                   </div>
 
                   {exportStatus && (
@@ -1399,6 +1711,14 @@ export function ProfileVaultView({
                         <FileText className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
                         <span>Notes Template (.md)</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={downloadBoldMcqTemplate}
+                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>MCQ Template (.txt)</span>
+                      </button>
                     </div>
                   </div>
 
@@ -1413,6 +1733,7 @@ export function ProfileVaultView({
                           {parsedBackup.counts.planner} planner · {parsedBackup.counts.studyLogs} logs
                           {parsedBackup.counts.notes > 0 ? ` · ${parsedBackup.counts.notes} notes` : ''}
                           {parsedBackup.counts.flashcards > 0 ? ` · ${parsedBackup.counts.flashcards} cards` : ''}
+                          {parsedBackup.counts.mcqDecks > 0 ? ` · ${parsedBackup.counts.mcqDecks} quizzes` : ''}
                         </span>
                       </div>
 
@@ -1425,6 +1746,8 @@ export function ProfileVaultView({
                               ? `${parsedBackup.counts.notes} notes`
                               : c.id === 'flashcards'
                               ? `${parsedBackup.counts.flashcards} cards`
+                              : c.id === 'quizzes'
+                              ? `${parsedBackup.counts.mcqDecks} quizzes, ${parsedBackup.counts.mcqCards} Qs`
                               : c.id === 'timelines'
                               ? `${parsedBackup.counts.timelines} nodes`
                               : `${parsedBackup.counts.planner} planner items, ${parsedBackup.counts.studyLogs} study logs`;
