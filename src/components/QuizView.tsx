@@ -60,8 +60,11 @@ import { ByokQuickModal } from './ByokQuickModal';
 
 export interface QuizLaunchRequest {
   deckIds: string[];
+  flashcardSectionNames?: string[];
+  subjectId?: string;
   subject?: string;
   gameMode?: 'classic' | 'monster-brawl';
+  sourceMode?: 'custom' | 'flashcards';
   nonce: number;
 }
 

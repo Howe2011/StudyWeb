@@ -6,7 +6,9 @@ import {
   Check,
   CheckCircle2,
   Eye,
+  Gamepad2,
   HelpCircle,
+  Layers,
   Lightbulb,
   Loader2,
   RotateCcw,
@@ -37,6 +39,8 @@ interface ProgressivePracticePlayerProps {
   title: string;
   items: PracticeItemInput[];
   onClose: () => void;
+  onOpenFlashcards?: (itemsToStudy: PracticeItemInput[]) => void;
+  onOpenLiveArena?: () => void;
   onSyncItemMastery?: (
     item: PracticeItemInput,
     result: { passed: boolean; mastered: boolean; stageAfter: AdaptiveStage }
@@ -73,6 +77,8 @@ export function ProgressivePracticePlayer({
   title,
   items,
   onClose,
+  onOpenFlashcards,
+  onOpenLiveArena,
   onSyncItemMastery,
 }: ProgressivePracticePlayerProps) {
   const byokConfig = useByokConfig();
@@ -720,6 +726,34 @@ export function ProgressivePracticePlayer({
               >
                 Back to Decks
               </button>
+              {onOpenFlashcards && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenFlashcards(
+                      lapsedItemsMap.size > 0 ? Array.from(lapsedItemsMap.values()) : items
+                    )
+                  }
+                  className="sd-btn px-4 py-2.5 text-xs"
+                >
+                  <Layers className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                  <span>
+                    {lapsedItemsMap.size > 0
+                      ? `Flashcards (${lapsedItemsMap.size} missed)`
+                      : 'Study as Flashcards'}
+                  </span>
+                </button>
+              )}
+              {onOpenLiveArena && (
+                <button
+                  type="button"
+                  onClick={onOpenLiveArena}
+                  className="sd-btn px-4 py-2.5 text-xs"
+                >
+                  <Gamepad2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                  <span>Live Arena</span>
+                </button>
+              )}
             </div>
           </div>
         ) : currentEntry ? (

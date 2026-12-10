@@ -111,6 +111,10 @@ interface LiveQuizViewProps {
   onRequestDecks: () => void;
   workspace?: WorkspaceData;
   onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
+  activeSubjectId?: string;
+  activeSubjectName?: string;
+  onSelectSubjectId?: (id: string) => void;
+  onOpenDecks?: () => void;
   launchRequest?: QuizLaunchRequest | null;
   onConsumeLaunchRequest?: () => void;
 }
@@ -201,6 +205,10 @@ export function LiveQuizView({
   onRequestDecks,
   workspace,
   onUpdateWorkspace,
+  activeSubjectId,
+  activeSubjectName,
+  onSelectSubjectId,
+  onOpenDecks,
   launchRequest,
   onConsumeLaunchRequest,
 }: LiveQuizViewProps) {
@@ -241,32 +249,6 @@ export function LiveQuizView({
   const [expandedQuizFolders, setExpandedQuizFolders] = useState<Set<string>>(() => new Set());
   const [activeFlashcardSubjectId, setActiveFlashcardSubjectId] = useState<string>('');
   const seenSecIdsRef = useRef<Set<string>>(new Set());
-
-  // Listen for launch requests from QuizView
-  useEffect(() => {
-    if (!launchRequest) return;
-    setSubTab('multiple-choice');
-    setMcqSource('custom');
-    if (launchRequest.gameMode) {
-      setGameMode(launchRequest.gameMode);
-    }
-    if (launchRequest.subject) {
-      setActiveMcqSubjectFilter(launchRequest.subject);
-    }
-    if (launchRequest.deckIds.length === 1) {
-      const singleId = launchRequest.deckIds[0];
-      setSelectedDeckId(singleId);
-      setSelectedMcqDeckIds([]);
-      const found = decks.find((d) => d.id === singleId);
-      if (found) {
-        setSelectedSections(found.sections.map((s) => s.name));
-      }
-    } else if (launchRequest.deckIds.length > 1) {
-      setSelectedMcqDeckIds(launchRequest.deckIds);
-      setSelectedDeckId(launchRequest.deckIds[0]);
-    }
-    onConsumeLaunchRequest?.();
-  }, [launchRequest, decks, onConsumeLaunchRequest]);
 
   // Flashcard workspace management state
   const [renamingSecId, setRenamingSecId] = useState<string | null>(null);
@@ -1550,6 +1532,226 @@ export function LiveQuizView({
     return decks.filter((d) => idSet.has(d.id)).reduce((sum, d) => sum + d.cardCount, 0);
   }, [selectedMcqDeckIds, decks, selectedSectionCardCount]);
 
+  // Sync active subject from PracticeView when not in an active room
+  useEffect(() => {
+    if (!embedded || room) return;
+    if (activeSubjectId) {
+      setActiveFlashcardSubjectId(activeSubjectId);
+    }
+    if (activeSubjectName) {
+      setActiveMcqSubjectFilter(activeSubjectName);
+    }
+  }, [embedded, room, activeSubjectId, activeSubjectName]);
+
+  // Listen for launch requests from Decks Hub / Flashcards / QuizView
+  useEffect(() => {
+    if (!launchRequest) return;
+    setSubTab(
+      embedded
+        ? 'flashcards'
+        : launchRequest.sourceMode === 'flashcards'
+        ? 'flashcards'
+        : 'multiple-choice'
+    );
+    if (!embedded) {
+      setMcqSource(launchRequest.sourceMode === 'flashcards' ? 'flashcards' : 'custom');
+    }
+    if (launchRequest.gameMode) {
+      setGameMode(launchRequest.gameMode);
+    }
+    const targetSubjName = launchRequest.subject?.trim();
+    if (targetSubjName) {
+      setActiveMcqSubjectFilter(targetSubjName);
+    }
+    if (launchRequest.subjectId) {
+      setActiveFlashcardSubjectId(launchRequest.subjectId);
+    } else if (targetSubjName) {
+      const byName = snapshotSubjectGroups.find(
+        (g) => g.subjName.trim().toLowerCase() === targetSubjName.toLowerCase()
+      );
+      if (byName) setActiveFlashcardSubjectId(byName.subjId);
+    }
+
+    if (launchRequest.deckIds.length === 1) {
+      const singleId = launchRequest.deckIds[0];
+      setSelectedDeckId(singleId);
+      setSelectedMcqDeckIds(embedded ? [singleId] : []);
+      const found = decks.find((d) => d.id === singleId);
+      if (found) {
+        setSelectedSections(found.sections.map((s) => s.name));
+      }
+    } else if (launchRequest.deckIds.length > 1) {
+      setSelectedMcqDeckIds(launchRequest.deckIds);
+      setSelectedDeckId(launchRequest.deckIds[0]);
+    } else if (embedded) {
+      setSelectedMcqDeckIds([]);
+    }
+
+    if (launchRequest.flashcardSectionNames && launchRequest.flashcardSectionNames.length > 0) {
+      const wanted = new Set(
+        launchRequest.flashcardSectionNames.map((n) => n.trim().toLowerCase()).filter(Boolean)
+      );
+      const mcqTitles = new Set(
+        launchRequest.deckIds
+          .map((id) => decks.find((d) => d.id === id)?.title.trim().toLowerCase())
+          .filter((t): t is string => Boolean(t))
+      );
+      const targetGroup =
+        (launchRequest.subjectId
+          ? snapshotSubjectGroups.find((g) => g.subjId === launchRequest.subjectId)
+          : undefined) ||
+        (targetSubjName
+          ? snapshotSubjectGroups.find(
+              (g) => g.subjName.trim().toLowerCase() === targetSubjName.toLowerCase()
+            )
+          : undefined);
+      const candidateSections = targetGroup
+        ? targetGroup.sections
+        : snapshotSubjectGroups.flatMap((g) => g.sections);
+      const matchedSecIds = candidateSections
+        .filter((s) => {
+          const secLower = s.secName.trim().toLowerCase();
+          if (embedded && mcqTitles.has(secLower)) return false;
+          return wanted.has(secLower);
+        })
+        .map((s) => s.secId);
+      setSelectedCurrentSecIds(matchedSecIds);
+    } else if (embedded && launchRequest.deckIds.length > 0) {
+      setSelectedCurrentSecIds([]);
+    }
+
+    onConsumeLaunchRequest?.();
+  }, [launchRequest, decks, snapshotSubjectGroups, embedded, onConsumeLaunchRequest]);
+
+  const embeddedSubjectList = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    (workspace?.subjects || []).forEach((s) => {
+      const clean = s.name.trim();
+      if (clean) map.set(clean.toLowerCase(), { id: s.id, name: clean });
+    });
+    snapshotSubjectGroups.forEach((g) => {
+      const clean = g.subjName.trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), { id: g.subjId, name: clean });
+      }
+    });
+    mcqSubjectGroups.forEach((g) => {
+      const clean = g.subject.trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), { id: `mcq_${clean}`, name: clean });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [workspace?.subjects, snapshotSubjectGroups, mcqSubjectGroups]);
+
+  const embeddedActiveSubjectName = useMemo(() => {
+    if (activeMcqSubjectFilter) return activeMcqSubjectFilter;
+    if (activeSubjectName) return activeSubjectName;
+    const fcGroup = snapshotSubjectGroups.find((g) => g.subjId === effectiveFlashcardSubjectId);
+    if (fcGroup) return fcGroup.subjName;
+    return embeddedSubjectList[0]?.name || 'General';
+  }, [
+    activeMcqSubjectFilter,
+    activeSubjectName,
+    snapshotSubjectGroups,
+    effectiveFlashcardSubjectId,
+    embeddedSubjectList,
+  ]);
+
+  const embeddedUnifiedDecks = useMemo(() => {
+    const cleanSubjLower = embeddedActiveSubjectName.trim().toLowerCase();
+    const subjMcqs = decks.filter(
+      (d) => ((d.subject || 'General').trim() || 'General').toLowerCase() === cleanSubjLower
+    );
+    const fcGroup =
+      snapshotSubjectGroups.find(
+        (g) =>
+          g.subjName.trim().toLowerCase() === cleanSubjLower ||
+          (activeFlashcardSubjectId && g.subjId === activeFlashcardSubjectId)
+      ) || null;
+    const fcSections = fcGroup?.sections || [];
+
+    const byTitle = new Map<
+      string,
+      {
+        key: string;
+        title: string;
+        mcqDeck: QuizDeckSummary | null;
+        fcSec: SnapshotSectionGroup | null;
+      }
+    >();
+
+    for (const d of subjMcqs) {
+      const norm = d.title.trim().toLowerCase();
+      byTitle.set(norm, {
+        key: `mcq_${d.id}`,
+        title: d.title,
+        mcqDeck: d,
+        fcSec: null,
+      });
+    }
+    for (const sec of fcSections) {
+      const norm = sec.secName.trim().toLowerCase();
+      const existing = byTitle.get(norm);
+      if (existing) {
+        existing.fcSec = sec;
+      } else {
+        byTitle.set(norm, {
+          key: `fc_${sec.secId}`,
+          title: sec.secName,
+          mcqDeck: null,
+          fcSec: sec,
+        });
+      }
+    }
+
+    return Array.from(byTitle.values())
+      .map((item) => {
+        const matchingFcCount = item.fcSec
+          ? item.fcSec.cards.filter(cardMatchesFilter).length
+          : 0;
+        const totalFcCount = item.fcSec ? item.fcSec.cards.length : 0;
+        const selected = item.mcqDeck
+          ? selectedMcqDeckIds.includes(item.mcqDeck.id) ||
+            Boolean(item.fcSec && selectedCurrentSecIds.includes(item.fcSec.secId))
+          : Boolean(item.fcSec && selectedCurrentSecIds.includes(item.fcSec.secId));
+        return {
+          ...item,
+          matchingFcCount,
+          totalFcCount,
+          selected,
+        };
+      })
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [
+    embeddedActiveSubjectName,
+    decks,
+    snapshotSubjectGroups,
+    activeFlashcardSubjectId,
+    cardMatchesFilter,
+    selectedMcqDeckIds,
+    selectedCurrentSecIds,
+  ]);
+
+  const embeddedSelectedQuestionCount = useMemo(() => {
+    const mcqTotal = decks
+      .filter((d) => selectedMcqDeckIds.includes(d.id))
+      .reduce((sum, d) => sum + d.cardCount, 0);
+    return mcqTotal + selectedCurrentCards.length;
+  }, [decks, selectedMcqDeckIds, selectedCurrentCards.length]);
+
+  const embeddedWeakCount = useMemo(() => {
+    const cleanSubjLower = embeddedActiveSubjectName.trim().toLowerCase();
+    const fcGroup = snapshotSubjectGroups.find(
+      (g) => g.subjName.trim().toLowerCase() === cleanSubjLower
+    );
+    if (!fcGroup) return 0;
+    return fcGroup.sections.reduce(
+      (sum, s) => sum + s.cards.filter((c) => c.box <= 2).length,
+      0
+    );
+  }, [embeddedActiveSubjectName, snapshotSubjectGroups]);
+
   const handleCsvFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -2090,9 +2292,9 @@ export function LiveQuizView({
       return;
     }
 
-    const useFlashcardsSource = subTab === 'flashcards' || mcqSource === 'flashcards';
+    const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
     const effectiveFormat: QuizQuestionFormat =
-      subTab === 'multiple-choice' ? 'mcq' : questionFormat;
+      !embedded && subTab === 'multiple-choice' ? 'mcq' : questionFormat;
 
     let deckIdToUse = selectedDeck?.id || '';
     let deckTitleToUse = selectedDeck?.title || '';
@@ -2105,7 +2307,77 @@ export function LiveQuizView({
       cardId?: string;
     }> | null = null;
 
-    if (useFlashcardsSource) {
+    if (embedded) {
+      if (selectedMcqDeckIds.length === 0 && selectedCurrentCards.length === 0) {
+        setErrorMsg('Select at least one deck to start a match.');
+        return;
+      }
+      if (selectedMcqDeckIds.length === 1 && selectedCurrentCards.length === 0) {
+        const targetDeck = decks.find((d) => d.id === selectedMcqDeckIds[0]);
+        if (!targetDeck) {
+          setErrorMsg('Selected MCQ deck could not be found.');
+          return;
+        }
+        deckIdToUse = targetDeck.id;
+        deckTitleToUse = currentQuizTitle.trim() || targetDeck.title;
+        sectionsToUse = targetDeck.sections.map((s) => s.name);
+      } else {
+        const combined: Array<{
+          question: string;
+          answer: string;
+          section: string;
+          options?: string[];
+          cardId?: string;
+        }> = [];
+        const seenQuestions = new Set<string>();
+        const chosenMcqs = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+        try {
+          for (const d of chosenMcqs) {
+            const dCards = await loadDeckCards(d.id);
+            dCards.forEach((c) => {
+              const qKey = c.question.trim().toLowerCase();
+              if (!qKey || seenQuestions.has(qKey)) return;
+              seenQuestions.add(qKey);
+              combined.push({
+                question: c.question,
+                answer: c.answer,
+                section: c.section || d.title,
+                ...(c.options?.length ? { options: c.options } : {}),
+              });
+            });
+          }
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : 'Could not load selected MCQ sets.');
+          return;
+        }
+        const fcBuilt =
+          selectedCurrentCards.length > 0
+            ? buildQuizCardsFromFlashcards(selectedCurrentCards)
+            : [];
+        fcBuilt.forEach((c) => {
+          const qKey = c.question.trim().toLowerCase();
+          if (!qKey || seenQuestions.has(qKey)) return;
+          seenQuestions.add(qKey);
+          combined.push(c);
+        });
+        if (!combined.length) {
+          setErrorMsg('No matching questions found in the selected decks.');
+          return;
+        }
+        inlineCards = shuffleCards(combined);
+        const titles = [
+          ...chosenMcqs.map((d) => d.title),
+          ...Array.from(new Set(fcBuilt.map((c) => c.section))),
+        ];
+        deckTitleToUse =
+          currentQuizTitle.trim() ||
+          (titles.length > 0
+            ? titles.slice(0, 2).join(' + ') + (titles.length > 2 ? ` +${titles.length - 2}` : '')
+            : `${embeddedActiveSubjectName} Live Match`);
+        deckIdToUse = `live_${Date.now().toString(36)}`;
+        sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
+      }
+    } else if (useFlashcardsSource) {
       if (!selectedCurrentCards.length) {
         setErrorMsg('Select at least one flashcard deck with matching cards to play.');
         return;
@@ -4434,42 +4706,65 @@ export function LiveQuizView({
               )}
             </div>
             <h1 className="font-display mt-1 text-2xl font-extrabold tracking-tight text-[var(--ink)]">
-              {embedded ? 'Live Quiz & Monster Brawl' : 'Live Quiz'}
+              {embedded ? 'Live Arena' : 'Live Quiz'}
             </h1>
             <p className="mt-1 max-w-2xl text-xs text-[var(--mute)]">
-              Launch from Flashcards or Multiple Choice sets, invite friends with a 4-letter code, and auto-master cards as you play.
+              {embedded
+                ? 'Pick any MCQ or Flashcards deck from your active subject, choose Classic Quiz or Monster Brawl, and invite friends with a 4-letter code.'
+                : 'Launch from Flashcards or Multiple Choice sets, invite friends with a 4-letter code, and auto-master cards as you play.'}
             </p>
           </div>
 
-          <div className="sd-seg shrink-0 flex flex-wrap gap-1">
-            <button
-              type="button"
-              aria-pressed={subTab === 'flashcards'}
-              onClick={() => setSubTab('flashcards')}
-              className="sd-seg-btn whitespace-nowrap shrink-0"
-            >
-              Flashcards
-            </button>
-            <button
-              type="button"
-              aria-pressed={subTab === 'multiple-choice'}
-              onClick={() => {
-                setSubTab('multiple-choice');
-                setQuestionFormat('mcq');
-              }}
-              className="sd-seg-btn whitespace-nowrap shrink-0"
-            >
-              Multiple Choice
-            </button>
-            <button
-              type="button"
-              aria-pressed={subTab === 'join'}
-              onClick={() => setSubTab('join')}
-              className="sd-seg-btn whitespace-nowrap shrink-0"
-            >
-              Join Code
-            </button>
-          </div>
+          {embedded ? (
+            <div className="sd-seg shrink-0 flex flex-wrap gap-1">
+              <button
+                type="button"
+                aria-pressed={subTab !== 'join'}
+                onClick={() => setSubTab('flashcards')}
+                className="sd-seg-btn whitespace-nowrap shrink-0"
+              >
+                Host Match
+              </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'join'}
+                onClick={() => setSubTab('join')}
+                className="sd-seg-btn whitespace-nowrap shrink-0"
+              >
+                Join Room
+              </button>
+            </div>
+          ) : (
+            <div className="sd-seg shrink-0 flex flex-wrap gap-1">
+              <button
+                type="button"
+                aria-pressed={subTab === 'flashcards'}
+                onClick={() => setSubTab('flashcards')}
+                className="sd-seg-btn whitespace-nowrap shrink-0"
+              >
+                Flashcards
+              </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'multiple-choice'}
+                onClick={() => {
+                  setSubTab('multiple-choice');
+                  setQuestionFormat('mcq');
+                }}
+                className="sd-seg-btn whitespace-nowrap shrink-0"
+              >
+                Multiple Choice
+              </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'join'}
+                onClick={() => setSubTab('join')}
+                className="sd-seg-btn whitespace-nowrap shrink-0"
+              >
+                Join Code
+              </button>
+            </div>
+          )}
         </div>
 
         {errorMsg && (
@@ -4506,8 +4801,290 @@ export function LiveQuizView({
           </div>
         )}
 
+        {/* EMBEDDED UNIFIED HOST MATCH VIEW */}
+        {embedded && subTab !== 'join' && (
+          <form onSubmit={(e) => void handleCreateRoom(e)} className="space-y-5">
+            <div className="sd-card space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Active subject"
+                    value={embeddedActiveSubjectName}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setActiveMcqSubjectFilter(nextName);
+                      const wsMatch = workspace?.subjects.find(
+                        (s) => s.name.trim().toLowerCase() === nextName.trim().toLowerCase()
+                      );
+                      if (wsMatch) {
+                        setActiveFlashcardSubjectId(wsMatch.id);
+                        onSelectSubjectId?.(wsMatch.id);
+                      } else {
+                        const fcMatch = snapshotSubjectGroups.find(
+                          (g) => g.subjName.trim().toLowerCase() === nextName.trim().toLowerCase()
+                        );
+                        setActiveFlashcardSubjectId(fcMatch?.subjId || '');
+                      }
+                      setSelectedMcqDeckIds([]);
+                      setSelectedCurrentSecIds([]);
+                    }}
+                    className="sd-input w-auto max-w-[220px] py-1.5 text-xs font-bold"
+                  >
+                    {embeddedSubjectList.map((s) => (
+                      <option key={s.id} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'due', label: 'Due' },
+                        { id: 'flagged', label: 'Flagged' },
+                        { id: 'weak', label: 'Weak' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setFlashcardFilter(opt.id)}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          flashcardFilter === opt.id
+                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
+                            : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenDecks && (
+                    <button
+                      type="button"
+                      onClick={onOpenDecks}
+                      className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                    >
+                      <span>Manage in Decks →</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                  <strong className="text-[var(--ink)]">{embeddedSelectedQuestionCount}</strong> Qs selected
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {embeddedWeakCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fcIds = embeddedUnifiedDecks
+                          .filter((d) => d.fcSec && d.fcSec.cards.some((c) => c.box <= 2 || c.due || c.flagged))
+                          .map((d) => d.fcSec!.secId);
+                        setSelectedMcqDeckIds([]);
+                        setSelectedCurrentSecIds(fcIds);
+                        setFlashcardFilter('weak');
+                      }}
+                      className="cursor-pointer font-semibold text-[var(--e2)] hover:underline whitespace-nowrap"
+                    >
+                      Pull Weak ({embeddedWeakCount})
+                    </button>
+                  )}
+                  {embeddedUnifiedDecks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const mcqIds = embeddedUnifiedDecks
+                          .filter((d) => d.mcqDeck)
+                          .map((d) => d.mcqDeck!.id);
+                        const fcOnlyIds = embeddedUnifiedDecks
+                          .filter((d) => !d.mcqDeck && d.fcSec)
+                          .map((d) => d.fcSec!.secId);
+                        setSelectedMcqDeckIds(mcqIds);
+                        setSelectedCurrentSecIds(fcOnlyIds);
+                      }}
+                      className="cursor-pointer font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
+                    >
+                      Select All
+                    </button>
+                  )}
+                  {(selectedMcqDeckIds.length > 0 || selectedCurrentSecIds.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMcqDeckIds([]);
+                        setSelectedCurrentSecIds([]);
+                      }}
+                      className="cursor-pointer font-semibold text-[var(--mute)] hover:underline whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {embeddedUnifiedDecks.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-6 text-center text-xs text-[var(--mute)]">
+                  No MCQ or Flashcards decks in <strong>{embeddedActiveSubjectName}</strong> yet.
+                  {onOpenDecks && (
+                    <div className="mt-3">
+                      <button type="button" onClick={onOpenDecks} className="sd-btn-pri px-4 py-1.5 text-xs">
+                        Create a Deck in Decks Hub
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {embeddedUnifiedDecks.map((item) => {
+                    const countLabel = item.mcqDeck
+                      ? `${item.mcqDeck.cardCount} Qs`
+                      : `${item.matchingFcCount}${
+                          flashcardFilter !== 'all' ? `/${item.totalFcCount}` : ''
+                        } cards`;
+                    const sourceLabel = item.mcqDeck
+                      ? item.fcSec
+                        ? 'MCQ + Flashcards'
+                        : 'MCQ Quiz'
+                      : 'Flashcards (auto-MCQ)';
+
+                    return (
+                      <label
+                        key={item.key}
+                        className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border p-3 text-xs transition-colors ${
+                          item.selected
+                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
+                            : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-start gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={item.selected}
+                            className="mt-0.5"
+                            onChange={() => {
+                              if (item.selected) {
+                                if (item.mcqDeck) {
+                                  setSelectedMcqDeckIds((prev) =>
+                                    prev.filter((id) => id !== item.mcqDeck!.id)
+                                  );
+                                }
+                                if (item.fcSec) {
+                                  setSelectedCurrentSecIds((prev) =>
+                                    prev.filter((id) => id !== item.fcSec!.secId)
+                                  );
+                                }
+                              } else if (item.mcqDeck) {
+                                setSelectedMcqDeckIds((prev) =>
+                                  Array.from(new Set([...prev, item.mcqDeck!.id]))
+                                );
+                              } else if (item.fcSec) {
+                                setSelectedCurrentSecIds((prev) =>
+                                  Array.from(new Set([...prev, item.fcSec!.secId]))
+                                );
+                              }
+                            }}
+                          />
+                          <span className="min-w-0">
+                            <span className="block truncate font-bold text-[var(--ink)]">
+                              {item.title}
+                            </span>
+                            <span className="mt-0.5 block text-[11px] text-[var(--mute)]">
+                              {sourceLabel}
+                            </span>
+                          </span>
+                        </span>
+                        <span className="font-mono-num shrink-0 font-semibold text-[var(--mute)] tabular-nums">
+                          {countLabel}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="sd-card space-y-5 p-5">
+              {renderGameModeSettings(true)}
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="block text-xs font-semibold text-[var(--mute)]">
+                  Lobby Title (Optional)
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={currentQuizTitle}
+                    onChange={(e) => setCurrentQuizTitle(e.target.value)}
+                    placeholder={`${embeddedActiveSubjectName} Live Match`}
+                    className="sd-input mt-1 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-[var(--mute)]">
+                  Your Host Nickname *
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={hostNickname}
+                    onChange={(e) => setHostNickname(e.target.value)}
+                    placeholder="Enter nickname"
+                    className="sd-input mt-1 text-sm"
+                  />
+                </label>
+
+                <div>
+                  <div className="text-xs font-semibold text-[var(--mute)]">Round Timer</div>
+                  <div className="mt-1 grid grid-cols-3 gap-2">
+                    {([15, 20, 30] as const).map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setTimerSeconds(sec)}
+                        className={`font-mono-num cursor-pointer rounded-lg border py-2 text-sm font-bold transition-colors ${
+                          timerSeconds === sec
+                            ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                            : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
+                <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                  {embeddedSelectedQuestionCount} question{embeddedSelectedQuestionCount === 1 ? '' : 's'} ready · Always shuffled
+                </span>
+                <button
+                  type="submit"
+                  disabled={embeddedSelectedQuestionCount === 0}
+                  className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
+                >
+                  {gameMode === 'monster-brawl' ? (
+                    <Swords className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>
+                    {gameMode === 'monster-brawl'
+                      ? `Launch Monster Brawl (${embeddedSelectedQuestionCount} Qs)`
+                      : `Create Lobby (${embeddedSelectedQuestionCount} Qs)`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
         {/* TAB 1: FLASHCARDS */}
-        {subTab === 'flashcards' && (
+        {!embedded && subTab === 'flashcards' && (
           <form onSubmit={(e) => void handleCreateRoom(e)} className="sd-card space-y-5 p-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -4635,7 +5212,7 @@ export function LiveQuizView({
         )}
 
         {/* TAB 2: MULTIPLE CHOICE */}
-        {subTab === 'multiple-choice' && (
+        {!embedded && subTab === 'multiple-choice' && (
           <div className="space-y-5">
             {/* Source Switcher: Custom MCQ Sets vs Auto-MCQ from Flashcards */}
             <div className="sd-card flex flex-wrap items-center justify-between gap-3 p-4">

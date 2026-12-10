@@ -4,6 +4,7 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Edit3,
@@ -12,6 +13,7 @@ import {
   FolderOpen,
   FolderPlus,
   Gamepad2,
+  GitMerge,
   GripVertical,
   KeyRound,
   Layers,
@@ -20,10 +22,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   X,
@@ -162,6 +166,7 @@ export function PracticeView({
   const [fcExternalLaunch, setFcExternalLaunch] = useState<{
     subjectId: string;
     deckName?: string;
+    deckNames?: string[];
     screen?: 'setup' | 'play' | 'manage';
     manageSubTab?: 'browse' | 'add';
     algo?: 'smart' | 'cram';
@@ -241,11 +246,12 @@ export function PracticeView({
   const [progressiveSession, setProgressiveSession] = useState<{
     title: string;
     items: PracticeItemInput[];
+    entries: UnifiedDeckEntry[];
   } | null>(null);
   const [loadingProgressiveKey, setLoadingProgressiveKey] = useState<string | null>(null);
   const [adaptiveMemoryTick, setAdaptiveMemoryTick] = useState(0);
 
-  // Library navigation, sidebar & search
+  // Library navigation, sidebar, selection & search
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('studydeck_practice_sidebar_collapsed') === '1';
@@ -255,6 +261,10 @@ export function PracticeView({
   });
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
+  const [selectedDeckKeys, setSelectedDeckKeys] = useState<Set<string>>(new Set());
+  const [showMergeModal, setShowMergeModal] = useState(false);
+  const [mergeTitleDraft, setMergeTitleDraft] = useState('');
+  const [mergingDecks, setMergingDecks] = useState(false);
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -319,6 +329,10 @@ export function PracticeView({
       onSelectSubjectId(activeSubject.id);
     }
   }, [activeSubject, selectedSubjectId, onSelectSubjectId]);
+
+  useEffect(() => {
+    setSelectedDeckKeys(new Set());
+  }, [activeSubject?.id]);
 
   const ensureWorkspaceSubjectId = useCallback(
     (subjNameRaw: string): string => {
@@ -505,9 +519,9 @@ export function PracticeView({
   const [renamingEntryKey, setRenamingEntryKey] = useState<string | null>(null);
   const [renameEntryDraft, setRenameEntryDraft] = useState('');
 
-  // Create / Paste MCQ Quiz Modal (Auto-converts to Flashcards!)
+  // Unified Create Deck Modal (MCQ Quiz OR Flashcards OR Paste/CSV)
   const [showMcqCreator, setShowMcqCreator] = useState(false);
-  const [creatorTab, setCreatorTab] = useState<'builder' | 'paste'>('builder');
+  const [creatorTab, setCreatorTab] = useState<'builder' | 'flashcards' | 'paste'>('builder');
   const [savingMcq, setSavingMcq] = useState(false);
   const [builderTitle, setBuilderTitle] = useState('');
   const [builderSubject, setBuilderSubject] = useState('General');
@@ -524,6 +538,14 @@ export function PracticeView({
       options: [string, string, string, string];
     }>
   >([]);
+
+  // Flashcard creation tab inside + New Deck modal
+  const [fcDeckTitle, setFcDeckTitle] = useState('');
+  const [fcDeckSubject, setFcDeckSubject] = useState('General');
+  const [fcDeckFolderId, setFcDeckFolderId] = useState('');
+  const [fcSingleQ, setFcSingleQ] = useState('');
+  const [fcSingleA, setFcSingleA] = useState('');
+  const [fcBatchLines, setFcBatchLines] = useState('');
 
   const [importTitle, setImportTitle] = useState('');
   const [importSubject, setImportSubject] = useState('General');
@@ -1078,11 +1100,89 @@ export function PracticeView({
     }
   };
 
+  const handleSaveFlashcardDeck = (e: FormEvent) => {
+    e.preventDefault();
+    const title = fcDeckTitle.trim() || 'Core Deck';
+    const subjId = ensureWorkspaceSubjectId(fcDeckSubject || activeSubject?.name || 'General');
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const parsedCards: Array<{ q: string; a: string }> = [];
+
+    if (fcSingleQ.trim() && fcSingleA.trim()) {
+      parsedCards.push({ q: fcSingleQ.trim(), a: fcSingleA.trim() });
+    }
+    if (fcBatchLines.trim()) {
+      const lines = fcBatchLines
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        let parts: string[] = [];
+        if (line.includes('\t')) parts = line.split('\t');
+        else if (line.includes('::')) parts = line.split('::');
+        else if (line.includes('|')) parts = line.split('|');
+        else if (line.includes('→')) parts = line.split('→');
+        else if (line.includes(' - ')) parts = line.split(' - ');
+        if (parts.length >= 2) {
+          const q = parts[0].trim();
+          const a = parts.slice(1).join(' ').trim();
+          if (q && a) parsedCards.push({ q, a });
+        }
+      }
+    }
+
+    if (!parsedCards.length) {
+      setErrorMsg('Enter at least one Question & Answer or paste lines separated by |, ::, or Tab.');
+      return;
+    }
+
+    onUpdateWorkspace((prev) => {
+      const newCards: StudyFlashcard[] = parsedCards.map((c, idx) => ({
+        id: makeId(`fc_${idx}`),
+        subjectId: subjId,
+        topicId: '',
+        sectionName: title,
+        q: c.q,
+        a: c.a,
+        box: 1,
+        dueAt: now,
+        flagged: false,
+        createdAt: nowIso,
+      }));
+      const nextDeckGroups = fcDeckFolderId
+        ? (prev.deckGroups || []).map((g) => {
+            if (g.id === fcDeckFolderId && g.subjectId === subjId) {
+              const exists = g.sectionNames.some(
+                (n) => n.trim().toLowerCase() === title.toLowerCase()
+              );
+              return exists ? g : { ...g, sectionNames: [...g.sectionNames, title] };
+            }
+            return g;
+          })
+        : prev.deckGroups;
+      return {
+        ...prev,
+        flashcards: [...prev.flashcards, ...newCards],
+        deckGroups: nextDeckGroups,
+        updatedAt: nowIso,
+      };
+    });
+
+    onSelectSubjectId(subjId);
+    setShowMcqCreator(false);
+    setFcDeckTitle('');
+    setFcSingleQ('');
+    setFcSingleA('');
+    setFcBatchLines('');
+    setErrorMsg(null);
+    setInfoMsg(`Added ${parsedCards.length} flashcard${parsedCards.length === 1 ? '' : 's'} to "${title}".`);
+  };
+
   const handleSavePaste = async (e: FormEvent) => {
     e.preventDefault();
     const title = importTitle.trim();
     if (!title) {
-      setErrorMsg('Enter a Quiz Deck Name.');
+      setErrorMsg('Enter a Deck Title.');
       return;
     }
     if (!csvParsed.cards.length) {
@@ -1307,6 +1407,7 @@ export function PracticeView({
       setProgressiveSession({
         title: sessionTitle,
         items: collected,
+        entries,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not open practice session.');
@@ -1346,27 +1447,16 @@ export function PracticeView({
     [onUpdateWorkspace]
   );
 
-  const handleStudyFlashcardsEntry = (entry: UnifiedDeckEntry) => {
-    const subjId = entry.subjectId;
+  const handleStudyFlashcardsEntries = (entries: UnifiedDeckEntry[]) => {
+    if (!entries.length) return;
+    const subjId = entries[0].subjectId;
+    const names = entries.map((e) => e.title);
     setProgressiveSession(null);
     setFcExternalLaunch({
       subjectId: subjId,
-      deckName: entry.title,
+      deckName: names.length === 1 ? names[0] : undefined,
+      deckNames: names,
       screen: 'play',
-      nonce: Date.now(),
-    });
-    setMode('flashcards');
-  };
-
-  const handleOpenAddFlashcards = () => {
-    const subjId = activeSubject?.isRegisteredSubject
-      ? activeSubject.id
-      : ensureWorkspaceSubjectId(activeSubject?.name || 'General');
-    setProgressiveSession(null);
-    setFcExternalLaunch({
-      subjectId: subjId,
-      screen: 'manage',
-      manageSubTab: 'add',
       nonce: Date.now(),
     });
     setMode('flashcards');
@@ -1390,26 +1480,171 @@ export function PracticeView({
   const handleLaunchLive = (
     deckIds: string[],
     gameMode: 'classic' | 'monster-brawl',
-    subjectName?: string
+    subjectName?: string,
+    flashcardSectionNames?: string[],
+    subjectId?: string,
+    sourceMode?: 'custom' | 'flashcards'
   ) => {
     setLocalQuizLaunch({
       deckIds,
+      flashcardSectionNames,
+      subjectId,
       gameMode,
       subject: subjectName,
+      sourceMode,
       nonce: Date.now(),
     });
     setLiveMounted(true);
+    setProgressiveSession(null);
     setMode('live');
   };
 
-  const openMcqCreatorModal = () => {
+  const handleLaunchLiveForEntries = (
+    entries: UnifiedDeckEntry[],
+    gameMode: 'classic' | 'monster-brawl' = 'classic'
+  ) => {
+    if (!entries.length) return;
+    const mcqIds = entries.map((e) => e.mcqDeck?.id).filter(Boolean) as string[];
+    const fcNames = entries
+      .filter((e) => e.flashcards.length > 0)
+      .map((e) => e.title);
+    const subjName = entries[0].subjectName || activeSubject?.name;
+    const subjId = entries[0].subjectId || activeSubject?.id;
+    handleLaunchLive(
+      mcqIds,
+      gameMode,
+      subjName,
+      fcNames,
+      subjId,
+      mcqIds.length > 0 && mcqIds.length === entries.length ? 'custom' : 'flashcards'
+    );
+  };
+
+  const openMcqCreatorModal = (defaultTab: 'builder' | 'flashcards' | 'paste' = 'builder') => {
     const cleanSubj = activeSubject?.name || workspace.subjects[0]?.name || 'General';
     setBuilderSubject(cleanSubj);
     setImportSubject(cleanSubj);
+    setFcDeckSubject(cleanSubj);
     setBuilderFolderId('');
     setImportFolderId('');
+    setFcDeckFolderId('');
+    setCreatorTab(defaultTab);
     setErrorMsg(null);
     setShowMcqCreator(true);
+  };
+
+  const selectedDeckEntries = useMemo(
+    () => unifiedSubjectDecks.filter((d) => selectedDeckKeys.has(d.key)),
+    [unifiedSubjectDecks, selectedDeckKeys]
+  );
+
+  const toggleSelectDeckKey = (key: string) => {
+    setSelectedDeckKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleMergeSelectedDecks = async (e: FormEvent) => {
+    e.preventDefault();
+    if (selectedDeckEntries.length < 2 || !activeSubject || mergingDecks) return;
+    const targetTitle = mergeTitleDraft.trim();
+    if (!targetTitle) {
+      setErrorMsg('Enter a name for the merged deck.');
+      return;
+    }
+
+    setMergingDecks(true);
+    setErrorMsg(null);
+    try {
+      const targetSubjId = activeSubject.isRegisteredSubject
+        ? activeSubject.id
+        : ensureWorkspaceSubjectId(activeSubject.name);
+      const sourceTitleSet = new Set(selectedDeckEntries.map((d) => d.title.toLowerCase()));
+      const sourceMcqs = selectedDeckEntries
+        .map((d) => d.mcqDeck)
+        .filter(Boolean) as QuizDeckSummary[];
+
+      // Combine any MCQ decks into one MCQ set
+      if (sourceMcqs.length > 0) {
+        const mergedCards: Array<{
+          question: string;
+          answer: string;
+          section: string;
+          options?: string[];
+        }> = [];
+        const seenQ = new Set<string>();
+        for (const md of sourceMcqs) {
+          const loaded = await loadMcqDeckCardsApi(backendMode, md.id);
+          for (const c of loaded) {
+            const k = c.question.trim().toLowerCase();
+            if (!k || seenQ.has(k)) continue;
+            seenQ.add(k);
+            mergedCards.push({
+              question: c.question,
+              answer: c.answer,
+              section: targetTitle,
+              ...(c.options?.length ? { options: c.options } : {}),
+            });
+          }
+        }
+        let nextMode = backendMode;
+        if (mergedCards.length > 0) {
+          const res = await persistMcqDeckApi(nextMode, targetTitle, {
+            subject: activeSubject.name,
+            cards: mergedCards,
+          });
+          nextMode = res.mode;
+        }
+        for (const md of sourceMcqs) {
+          nextMode = await deleteMcqDeckApi(nextMode, md.id);
+        }
+        if (nextMode !== backendMode) setBackendMode(nextMode);
+        await refreshMcqDecks(nextMode);
+        setMcqRefreshNonce((n) => n + 1);
+      }
+
+      // Combine flashcards (deduping identical questions)
+      onUpdateWorkspace((prev) => {
+        const seenQ = new Set<string>();
+        const nextCards: StudyFlashcard[] = [];
+        for (const c of prev.flashcards) {
+          const secLower = ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
+          if (c.subjectId === targetSubjId && sourceTitleSet.has(secLower)) {
+            const qKey = c.q.trim().toLowerCase();
+            if (seenQ.has(qKey)) continue;
+            seenQ.add(qKey);
+            nextCards.push({ ...c, sectionName: targetTitle });
+          } else {
+            nextCards.push(c);
+          }
+        }
+        const nextGroups = (prev.deckGroups || []).map((g) => {
+          if (g.subjectId !== targetSubjId) return g;
+          const hadMatch = g.sectionNames.some((n) => sourceTitleSet.has(n.trim().toLowerCase()));
+          const cleaned = g.sectionNames.filter((n) => !sourceTitleSet.has(n.trim().toLowerCase()));
+          if (hadMatch) cleaned.push(targetTitle);
+          return { ...g, sectionNames: Array.from(new Set(cleaned)) };
+        });
+        return {
+          ...prev,
+          flashcards: nextCards,
+          deckGroups: nextGroups,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+
+      setSelectedDeckKeys(new Set());
+      setShowMergeModal(false);
+      setMergeTitleDraft('');
+      setInfoMsg(`Merged ${selectedDeckEntries.length} decks into "${targetTitle}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not merge decks.');
+    } finally {
+      setMergingDecks(false);
+    }
   };
 
   // Overall stats
@@ -1432,11 +1667,43 @@ export function PracticeView({
     return loadAdaptiveMemoryMap();
   }, [adaptiveMemoryTick]);
 
-  // Render Unified Deck Card (clean, simple, integrated MCQ + Flashcards)
+  // Subject quick-study stats
+  const activeSubjectSummary = useMemo(() => {
+    let totalItems = 0;
+    let totalDue = 0;
+    let totalMastered = 0;
+    const dueOrWeakEntries: UnifiedDeckEntry[] = [];
+    for (const entry of unifiedSubjectDecks) {
+      const count = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
+      totalItems += count;
+      totalDue += entry.dueCount;
+      let m = 0;
+      for (const fc of entry.flashcards) {
+        const k = makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q);
+        const rec = adaptiveMapSnapshot[k];
+        if (rec ? rec.stage >= 4 : fc.box >= 4) m += 1;
+      }
+      totalMastered += m;
+      if (entry.dueCount > 0 || m < count) {
+        dueOrWeakEntries.push(entry);
+      }
+    }
+    const pct = totalItems > 0 ? Math.round((totalMastered / totalItems) * 100) : 0;
+    return {
+      totalItems,
+      totalDue,
+      totalMastered,
+      pct,
+      dueOrWeakEntries: dueOrWeakEntries.length > 0 ? dueOrWeakEntries : unifiedSubjectDecks,
+    };
+  }, [unifiedSubjectDecks, adaptiveMapSnapshot]);
+
+  // Render Unified Deck Card (clean, simple, integrated MCQ + Flashcards + Live)
   const renderDeckCard = (entry: UnifiedDeckEntry, currentFolderId: string | null) => {
     const isConverting = convertingDeckKey === entry.key;
     const isLaunching = loadingProgressiveKey === entry.key;
     const isDragging = dragPayload?.type === 'deck' && dragPayload.entry.key === entry.key;
+    const isSelected = selectedDeckKeys.has(entry.key);
 
     const itemCount = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
     let adaptiveMastered = 0;
@@ -1497,24 +1764,44 @@ export function PracticeView({
           setDragPayload(null);
           setDropTargetKey(null);
         }}
-        className={`group flex flex-col justify-between rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 transition-all hover:border-[var(--mute)] ${
-          isDragging ? 'scale-[0.98] opacity-40' : ''
-        }`}
+        className={`group flex flex-col justify-between rounded-xl border p-4 transition-all ${
+          isSelected
+            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))]'
+            : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+        } ${isDragging ? 'scale-[0.98] opacity-40' : ''}`}
       >
         <div>
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              <GripVertical
-                className="mt-0.5 h-4 w-4 shrink-0 cursor-grab text-[var(--mute)]/45 transition-colors group-hover:text-[var(--mute)] active:cursor-grabbing"
-                aria-hidden="true"
-              />
+              <button
+                type="button"
+                onClick={() => toggleSelectDeckKey(entry.key)}
+                aria-label={isSelected ? `Deselect ${entry.title}` : `Select ${entry.title}`}
+                className={`mt-0.5 shrink-0 cursor-pointer transition-colors ${
+                  isSelected
+                    ? 'text-[var(--e3)]'
+                    : 'text-[var(--mute)]/45 hover:text-[var(--ink)] group-hover:text-[var(--mute)]'
+                }`}
+              >
+                {isSelected ? (
+                  <CheckSquare className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Square className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
               <div className="min-w-0 flex-1">
-                <h3
-                  className="truncate font-display text-sm font-bold text-[var(--ink)]"
-                  title={entry.title}
-                >
-                  {entry.title}
-                </h3>
+                <div className="flex items-center gap-1">
+                  <GripVertical
+                    className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--mute)]/40 group-hover:text-[var(--mute)] active:cursor-grabbing"
+                    aria-hidden="true"
+                  />
+                  <h3
+                    className="truncate font-display text-sm font-bold text-[var(--ink)]"
+                    title={entry.title}
+                  >
+                    {entry.title}
+                  </h3>
+                </div>
                 <div className="font-mono-num mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--mute)] tabular-nums">
                   <span>
                     <strong className="font-semibold text-[var(--ink)]">{itemCount}</strong>{' '}
@@ -1523,7 +1810,7 @@ export function PracticeView({
                   {entry.mcqDeck && entry.flashcards.length > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="text-[var(--e3)] font-medium">MCQ + Cards</span>
+                      <span className="font-medium text-[var(--e3)]">MCQ + Cards</span>
                     </>
                   )}
                   {itemCount > 0 && (
@@ -1611,7 +1898,7 @@ export function PracticeView({
           )}
         </div>
 
-        {/* Simplified Action Buttons Row */}
+        {/* Clean Integrated Action Row */}
         <div className="mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--line)]/70 pt-3">
           <button
             type="button"
@@ -1631,41 +1918,41 @@ export function PracticeView({
           {entry.flashcards.length > 0 && (
             <button
               type="button"
-              onClick={() => handleStudyFlashcardsEntry(entry)}
-              title="Quick Flip Cards"
+              onClick={() => handleStudyFlashcardsEntries([entry])}
+              title="Study as Flashcards"
               className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
             >
               <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-              <span>Flip</span>
+              <span>Flashcards</span>
             </button>
           )}
 
-          {entry.mcqDeck ? (
+          {itemCount > 0 && (
             <button
               type="button"
-              onClick={() =>
-                handleLaunchLive([entry.mcqDeck!.id], 'classic', entry.subjectName)
-              }
-              title="Play Live Quiz or Monster Brawl"
+              onClick={() => handleLaunchLiveForEntries([entry], 'classic')}
+              title="Play in Live Arena"
               className="sd-btn px-2.5 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
             >
               <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Live</span>
             </button>
-          ) : (
+          )}
+
+          {!entry.mcqDeck && entry.flashcards.length > 0 && (
             <button
               type="button"
               disabled={isConverting}
               onClick={() => void handleConvertFlashcardsToMcq(entry)}
               title="Generate 4-option Multiple Choice questions using your API key"
-              className="sd-btn px-2.5 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap disabled:opacity-50"
+              aria-label={`Convert ${entry.title} to MCQ with AI`}
+              className="sd-btn h-8 w-8 p-0 text-[var(--e2)] disabled:opacity-50"
             >
               {isConverting ? (
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>{isConverting ? 'AI…' : 'AI → MCQ'}</span>
             </button>
           )}
         </div>
@@ -1701,7 +1988,7 @@ export function PracticeView({
                 }}
                 className="sd-seg-btn whitespace-nowrap"
               >
-                <FolderOpen className="inline h-3.5 w-3.5 mr-1 -mt-0.5" aria-hidden="true" />
+                <FolderOpen className="mr-1 -mt-0.5 inline h-3.5 w-3.5" aria-hidden="true" />
                 Decks
               </button>
               <button
@@ -1715,8 +2002,8 @@ export function PracticeView({
                 }}
                 className="sd-seg-btn whitespace-nowrap"
               >
-                <Layers className="inline h-3.5 w-3.5 mr-1 -mt-0.5" aria-hidden="true" />
-                Flip Cards
+                <Layers className="mr-1 -mt-0.5 inline h-3.5 w-3.5" aria-hidden="true" />
+                Flashcards
               </button>
               <button
                 type="button"
@@ -1730,18 +2017,27 @@ export function PracticeView({
                 }}
                 className="sd-seg-btn whitespace-nowrap"
               >
-                <Gamepad2 className="inline h-3.5 w-3.5 mr-1 -mt-0.5" aria-hidden="true" />
+                <Gamepad2 className="mr-1 -mt-0.5 inline h-3.5 w-3.5" aria-hidden="true" />
                 Live Arena
               </button>
             </div>
 
             <button
               type="button"
-              onClick={openMcqCreatorModal}
+              onClick={() => openMcqCreatorModal('builder')}
               className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>New MCQ Deck</span>
+              <span>New Deck</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenImport}
+              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Import</span>
             </button>
 
             <button
@@ -1782,6 +2078,8 @@ export function PracticeView({
           title={progressiveSession.title}
           items={progressiveSession.items}
           onClose={() => setProgressiveSession(null)}
+          onOpenFlashcards={() => handleStudyFlashcardsEntries(progressiveSession.entries)}
+          onOpenLiveArena={() => handleLaunchLiveForEntries(progressiveSession.entries, 'classic')}
           onSyncItemMastery={handleSyncAdaptiveItemMastery}
         />
       ) : mode === 'library' && (
@@ -2019,24 +2317,134 @@ export function PracticeView({
                       <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
                       <span>+ Folder</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleOpenAddFlashcards}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <Layers className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
-                      <span>+ Flashcards</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onOpenImport}
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                    >
-                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Import</span>
-                    </button>
+                    {unifiedSubjectDecks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedDeckKeys.size === unifiedSubjectDecks.length) {
+                            setSelectedDeckKeys(new Set());
+                          } else {
+                            setSelectedDeckKeys(new Set(unifiedSubjectDecks.map((d) => d.key)));
+                          }
+                        }}
+                        className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <span>
+                          {selectedDeckKeys.size === unifiedSubjectDecks.length ? 'Clear' : 'Select all'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
+
+                {/* Useful Subject Study Strip OR Contextual Batch Action Bar */}
+                {selectedDeckEntries.length > 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--e3)]/45 bg-[color-mix(in_srgb,var(--e3)_7%,var(--card))] px-4 py-3">
+                    <div className="font-mono-num text-xs font-semibold text-[var(--ink)] tabular-nums">
+                      {selectedDeckEntries.length} deck{selectedDeckEntries.length === 1 ? '' : 's'} selected
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingProgressiveKey === '__batch__'}
+                        onClick={() =>
+                          void handleStartProgressivePractice(
+                            selectedDeckEntries,
+                            selectedDeckEntries.length === 1
+                              ? selectedDeckEntries[0].title
+                              : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`,
+                            '__batch__'
+                          )
+                        }
+                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <Brain className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Practice Selected</span>
+                      </button>
+                      {selectedDeckEntries.some((d) => d.flashcards.length > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => handleStudyFlashcardsEntries(selectedDeckEntries)}
+                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Flashcards</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleLaunchLiveForEntries(selectedDeckEntries, 'classic')}
+                        className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                      >
+                        <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Live Arena</span>
+                      </button>
+                      {selectedDeckEntries.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMergeTitleDraft(`${selectedDeckEntries[0].title} (Merged)`);
+                            setShowMergeModal(true);
+                          }}
+                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <GitMerge className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                          <span>Merge ({selectedDeckEntries.length})</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDeckKeys(new Set())}
+                        className="sd-btn px-2.5 py-1.5 text-xs"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                ) : unifiedSubjectDecks.length > 0 && activeSubjectSummary.totalItems > 0 ? (
+                  <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div className="font-mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--mute)] tabular-nums">
+                      <span className="font-semibold text-[var(--ink)]">
+                        {activeSubjectSummary.pct}% mastered
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{activeSubjectSummary.totalDue} due</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{activeSubjectSummary.totalItems} items</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingProgressiveKey === '__subject__'}
+                        onClick={() =>
+                          void handleStartProgressivePractice(
+                            activeSubjectSummary.dueOrWeakEntries,
+                            `${activeSubject?.name || 'Subject'} Review`,
+                            '__subject__'
+                          )
+                        }
+                        className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
+                      >
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {activeSubjectSummary.totalDue > 0
+                            ? `Practice Due (${activeSubjectSummary.totalDue})`
+                            : 'Practice Subject'}
+                        </span>
+                      </button>
+                      {workspace.flashcards.some((c) => c.subjectId === activeSubject?.id) && (
+                        <button
+                          type="button"
+                          onClick={() => handleStudyFlashcardsEntries(unifiedSubjectDecks.filter((d) => d.flashcards.length > 0))}
+                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Flashcards</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : null}
 
                 {/* Empty state if subject has no decks */}
                 {unifiedSubjectDecks.length === 0 && subjectFolderBundles.folders.length === 0 ? (
@@ -2051,19 +2459,19 @@ export function PracticeView({
                     <div className="mt-5 flex flex-wrap justify-center gap-2.5">
                       <button
                         type="button"
-                        onClick={openMcqCreatorModal}
+                        onClick={() => openMcqCreatorModal('builder')}
                         className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
                       >
                         <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Create / Paste MCQ Quiz</span>
+                        <span>New MCQ Quiz</span>
                       </button>
                       <button
                         type="button"
-                        onClick={handleOpenAddFlashcards}
+                        onClick={() => openMcqCreatorModal('flashcards')}
                         className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Add Flashcards</span>
+                        <span>New Flashcards</span>
                       </button>
                     </div>
                   </div>
@@ -2272,7 +2680,7 @@ export function PracticeView({
         </div>
       )}
 
-      {/* Mode 2: Flashcard Study & Manage Studio */}
+      {/* Mode 2: Flashcards Studio (Synced with Decks & Live Arena) */}
       {mode === 'flashcards' && (
         <div className="min-h-0 flex-1 overflow-hidden">
           <FlashcardsView
@@ -2292,6 +2700,28 @@ export function PracticeView({
               void refreshMcqDecks();
               setMcqRefreshNonce((n) => n + 1);
             }}
+            onLaunchProgressive={(sectionNames, label) => {
+              const matching = unifiedSubjectDecks.filter((d) =>
+                sectionNames.includes(d.title)
+              );
+              const targets = matching.length > 0 ? matching : unifiedSubjectDecks;
+              setMode('library');
+              void handleStartProgressivePractice(targets, label || 'Practice', '__fc_bridge__');
+            }}
+            onLaunchLiveArena={(sectionNames, subjectName, subjectId) => {
+              const matching = unifiedSubjectDecks.filter((d) =>
+                sectionNames.includes(d.title)
+              );
+              const mcqIds = matching.map((d) => d.mcqDeck?.id).filter(Boolean) as string[];
+              handleLaunchLive(
+                mcqIds,
+                'classic',
+                subjectName || activeSubject?.name,
+                sectionNames,
+                subjectId || activeSubject?.id,
+                mcqIds.length > 0 && mcqIds.length === matching.length ? 'custom' : 'flashcards'
+              );
+            }}
             embedded
             onNavigate={(tab) => {
               if (tab === 'mcq') setMode('library');
@@ -2306,7 +2736,7 @@ export function PracticeView({
         </div>
       )}
 
-      {/* Mode 3: Live Quiz & Monster Brawl (kept mounted once opened) */}
+      {/* Mode 3: Live Arena (Synced with Decks & Flashcards) */}
       {liveMounted && (
         <div className={mode === 'live' ? 'min-h-0 flex-1 overflow-hidden' : 'hidden'}>
           <LiveQuizView
@@ -2317,6 +2747,10 @@ export function PracticeView({
             defaultNickname={defaultNickname}
             workspace={workspace}
             onUpdateWorkspace={onUpdateWorkspace}
+            activeSubjectId={activeSubject?.id}
+            activeSubjectName={activeSubject?.name}
+            onSelectSubjectId={onSelectSubjectId}
+            onOpenDecks={() => setMode('library')}
             onRequestDecks={() => {
               void refreshMcqDecks();
             }}
@@ -2326,13 +2760,13 @@ export function PracticeView({
         </div>
       )}
 
-      {/* Modal: Create / Paste MCQ Quiz (auto-converts into Flashcards) */}
+      {/* Modal: Unified New Deck Creator (MCQ Quiz | Flashcards | Paste / CSV) */}
       {showMcqCreator && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="New Multiple Choice Quiz"
+          aria-label="Create New Deck"
           onClick={(e) => {
             if (e.target === e.currentTarget) setShowMcqCreator(false);
           }}
@@ -2341,10 +2775,12 @@ export function PracticeView({
             <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
               <div>
                 <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  Create Multiple Choice Quiz
+                  Create New Deck
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Automatically converts every question &amp; answer into Flashcards in the same deck.
+                  {creatorTab === 'flashcards'
+                    ? 'Add Flashcards directly or paste Term | Definition lines.'
+                    : 'Every Multiple Choice question also creates a matching Flashcard automatically.'}
                 </p>
               </div>
               <button
@@ -2365,7 +2801,15 @@ export function PracticeView({
                   onClick={() => setCreatorTab('builder')}
                   className="sd-seg-btn"
                 >
-                  Visual Question Builder
+                  MCQ Quiz
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={creatorTab === 'flashcards'}
+                  onClick={() => setCreatorTab('flashcards')}
+                  className="sd-seg-btn"
+                >
+                  Flashcards
                 </button>
                 <button
                   type="button"
@@ -2373,7 +2817,7 @@ export function PracticeView({
                   onClick={() => setCreatorTab('paste')}
                   className="sd-seg-btn"
                 >
-                  Paste Text / Upload CSV
+                  Paste / CSV
                 </button>
               </div>
 
@@ -2552,6 +2996,117 @@ export function PracticeView({
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{savingMcq ? 'Saving…' : 'Save Quiz & Create Flashcards'}</span>
+                    </button>
+                  </div>
+                </form>
+              ) : creatorTab === 'flashcards' ? (
+                <form onSubmit={handleSaveFlashcardDeck} className="space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block text-xs font-semibold text-[var(--mute)]">
+                      Deck Title *
+                      <input
+                        type="text"
+                        required
+                        value={fcDeckTitle}
+                        onChange={(e) => setFcDeckTitle(e.target.value)}
+                        placeholder="e.g. Organic Reactions"
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                    <label className="block text-xs font-semibold text-[var(--mute)]">
+                      Subject
+                      <select
+                        value={fcDeckSubject}
+                        onChange={(e) => {
+                          setFcDeckSubject(e.target.value);
+                          setFcDeckFolderId('');
+                        }}
+                        className="sd-input mt-1 text-xs"
+                      >
+                        {subjectCatalog.map((s) => (
+                          <option key={s.id} value={s.name}>
+                            {s.name}
+                          </option>
+                        ))}
+                        {!subjectCatalog.some((s) => s.name === 'General') && (
+                          <option value="General">General</option>
+                        )}
+                      </select>
+                    </label>
+                  </div>
+
+                  {(() => {
+                    const matchedSubj = workspace.subjects.find(
+                      (s) => s.name.trim().toLowerCase() === fcDeckSubject.trim().toLowerCase()
+                    );
+                    const availFolders = matchedSubj
+                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
+                      : [];
+                    if (!availFolders.length) return null;
+                    return (
+                      <label className="block text-xs font-semibold text-[var(--mute)]">
+                        Folder (Optional)
+                        <select
+                          value={fcDeckFolderId}
+                          onChange={(e) => setFcDeckFolderId(e.target.value)}
+                          className="sd-input mt-1 text-xs"
+                        >
+                          <option value="">No folder (top-level deck)</option>
+                          {availFolders.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })()}
+
+                  <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3.5 sm:grid-cols-2">
+                    <label className="block text-xs font-semibold text-[var(--mute)]">
+                      Single Card Front
+                      <input
+                        type="text"
+                        value={fcSingleQ}
+                        onChange={(e) => setFcSingleQ(e.target.value)}
+                        placeholder="Question / Term"
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                    <label className="block text-xs font-semibold text-[var(--mute)]">
+                      Single Card Back
+                      <input
+                        type="text"
+                        value={fcSingleA}
+                        onChange={(e) => setFcSingleA(e.target.value)}
+                        placeholder="Answer / Definition"
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block text-xs font-semibold text-[var(--mute)]">
+                    Or Paste Batch Lines (one per line, separated by |, ::, or Tab)
+                    <textarea
+                      rows={5}
+                      value={fcBatchLines}
+                      onChange={(e) => setFcBatchLines(e.target.value)}
+                      placeholder={'Mitochondria | Site of aerobic respiration\nRibosome | Site of protein synthesis'}
+                      className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
+                    />
+                  </label>
+
+                  <div className="flex justify-end gap-2 border-t border-[var(--line)] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowMcqCreator(false)}
+                      className="sd-btn px-3 py-1.5 text-xs"
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" className="sd-btn-pri px-4 py-1.5 text-xs">
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Save Flashcards Deck</span>
                     </button>
                   </div>
                 </form>
@@ -3108,6 +3663,63 @@ export function PracticeView({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Merge Selected Decks */}
+      {showMergeModal && selectedDeckEntries.length >= 2 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Merge Selected Decks"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowMergeModal(false);
+          }}
+        >
+          <div className="sd-card w-full max-w-sm space-y-4 p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-[var(--ink)]">
+                Merge {selectedDeckEntries.length} Decks
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowMergeModal(false)}
+                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleMergeSelectedDecks(e)} className="space-y-3">
+              <label className="block text-xs font-semibold text-[var(--mute)]">
+                Merged Deck Name *
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={mergeTitleDraft}
+                  onChange={(e) => setMergeTitleDraft(e.target.value)}
+                  className="sd-input mt-1 text-xs"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowMergeModal(false)}
+                  className="sd-btn px-3 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={mergingDecks || !mergeTitleDraft.trim()}
+                  className="sd-btn-pri px-4 py-1.5 text-xs"
+                >
+                  {mergingDecks ? 'Merging…' : 'Merge Decks'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

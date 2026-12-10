@@ -2,6 +2,7 @@ import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Brain,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -77,6 +78,7 @@ interface FlashcardsViewProps {
   externalDeckLaunch?: {
     subjectId: string;
     deckName?: string;
+    deckNames?: string[];
     screen?: 'setup' | 'play' | 'manage';
     manageSubTab?: 'browse' | 'add';
     algo?: 'smart' | 'cram';
@@ -84,6 +86,8 @@ interface FlashcardsViewProps {
   } | null;
   onConsumeExternalDeckLaunch?: () => void;
   onMcqDeckCreated?: () => void;
+  onLaunchProgressive?: (sectionNames: string[], label?: string) => void;
+  onLaunchLiveArena?: (sectionNames: string[], subjectName?: string, subjectId?: string) => void;
   embedded?: boolean;
   onNavigate: (tab: WorkspaceTab) => void;
 }
@@ -91,22 +95,6 @@ interface FlashcardsViewProps {
 type ViewScreen = 'setup' | 'play' | 'summary' | 'manage';
 type StudyAlgo = 'smart' | 'cram';
 type CardCategory = 'date' | 'stat' | 'person' | 'cause' | 'term';
-
-const CARD_CATEGORIES: Array<[CardCategory, string]> = [
-  ['date', 'Dates'],
-  ['stat', 'Numbers'],
-  ['person', 'People'],
-  ['cause', 'Causes'],
-  ['term', 'Terms & events'],
-];
-
-const CAT_LABEL: Record<CardCategory, string> = {
-  date: 'Date',
-  stat: 'Numbers',
-  person: 'People',
-  cause: 'Causes',
-  term: 'Term',
-};
 
 const STOP_WORDS = new Set(
   'the and with from that this were was for have has had been into over about around more than only their they them then also each which what when where while after before under between across during through other such some many most much very just like even still both either'.split(
@@ -224,6 +212,8 @@ export function FlashcardsView({
   externalDeckLaunch,
   onConsumeExternalDeckLaunch,
   onMcqDeckCreated,
+  onLaunchProgressive,
+  onLaunchLiveArena,
   embedded = false,
   onNavigate,
 }: FlashcardsViewProps) {
@@ -1266,13 +1256,22 @@ export function FlashcardsView({
     setSelectedTopicFilter('ALL');
 
     const targetSubjId = externalDeckLaunch.subjectId || effectiveSubjectId;
-    const deckName = externalDeckLaunch.deckName?.trim();
+    const rawNames =
+      externalDeckLaunch.deckNames && externalDeckLaunch.deckNames.length > 0
+        ? externalDeckLaunch.deckNames.map((n) => n.trim()).filter(Boolean)
+        : externalDeckLaunch.deckName?.trim()
+        ? [externalDeckLaunch.deckName.trim()]
+        : [];
+    const nameSet = new Set(rawNames);
 
-    if (deckName) {
-      const key = `${targetSubjId}:::${deckName}`;
-      setSelectedSections([key]);
-      setManageSectionFilter(deckName);
-      setNewSec(deckName);
+    if (rawNames.length > 0) {
+      setSelectedSections(rawNames.map((n) => `${targetSubjId}:::${n}`));
+      if (rawNames.length === 1) {
+        setManageSectionFilter(rawNames[0]);
+        setNewSec(rawNames[0]);
+      } else {
+        setManageSectionFilter('ALL');
+      }
     } else {
       setManageSectionFilter('ALL');
     }
@@ -1288,7 +1287,7 @@ export function FlashcardsView({
       const matching = workspace.flashcards.filter(
         (c) =>
           (!targetSubjId || c.subjectId === targetSubjId) &&
-          (!deckName || ((c.sectionName || 'Core Deck').trim() || 'Core Deck') === deckName)
+          (nameSet.size === 0 || nameSet.has((c.sectionName || 'Core Deck').trim() || 'Core Deck'))
       );
       if (matching.length > 0) {
         const now = Date.now();
@@ -2754,8 +2753,27 @@ export function FlashcardsView({
             )}
 
             {embedded && (
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] pb-3">
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Active subject"
+                    value={effectiveSubjectId}
+                    onChange={(e) => {
+                      onSelectSubjectId(e.target.value);
+                      setSelectedTopicFilter('ALL');
+                    }}
+                    className="sd-input w-auto max-w-[220px] py-1.5 text-xs font-bold"
+                  >
+                    {sortedSubjects.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
+                      </option>
+                    ))}
+                  </select>
+                  <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                    {sectionBuckets.length} deck{sectionBuckets.length === 1 ? '' : 's'} ·{' '}
+                    {subjectCards.length} card{subjectCards.length === 1 ? '' : 's'}
+                  </span>
                   {linkedTopicsSummary.items.length > 0 && (
                     <select
                       aria-label="Filter by optional linked note topic"
@@ -2764,17 +2782,17 @@ export function FlashcardsView({
                         setSelectedTopicFilter(e.target.value);
                         setSelectedSections([]);
                       }}
-                      className="sd-input w-auto max-w-[230px] py-1.5 text-xs font-semibold"
+                      className="sd-input w-auto max-w-[200px] py-1.5 text-xs font-semibold"
                     >
                       <option value="ALL">All Decks ({subjectCards.length})</option>
                       {linkedTopicsSummary.unlinkedCount > 0 && (
                         <option value="__unlinked__">
-                          Standalone Decks ({linkedTopicsSummary.unlinkedCount})
+                          Standalone ({linkedTopicsSummary.unlinkedCount})
                         </option>
                       )}
                       {linkedTopicsSummary.items.map((tp) => (
                         <option key={tp.topicId} value={tp.topicId}>
-                          Linked: {tp.topicName} ({tp.count})
+                          {tp.topicName} ({tp.count})
                         </option>
                       ))}
                     </select>
@@ -2783,19 +2801,32 @@ export function FlashcardsView({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                    onClick={() => {
+                      setManageSubTab('add');
+                      setScreen('manage');
+                    }}
                     className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                   >
-                    <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                    <span>+ Folder</span>
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add Cards</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setScreen('manage')}
+                    onClick={() => {
+                      setManageSubTab('browse');
+                      setScreen('manage');
+                    }}
                     className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                   >
                     <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Browse &amp; Manage</span>
+                    <span>Manage Cards</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('mcq')}
+                    className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap shrink-0"
+                  >
+                    <span>Decks Hub →</span>
                   </button>
                 </div>
               </div>
@@ -2823,45 +2854,51 @@ export function FlashcardsView({
             )}
 
             <div
-              className={`grid items-start gap-6 transition-all ${
-                fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
-              }`}
+              className={
+                embedded
+                  ? 'space-y-5'
+                  : `grid items-start gap-6 transition-all ${
+                      fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+                    }`
+              }
             >
-              {renderSubjectSidebar()}
+              {!embedded && renderSubjectSidebar()}
 
               {/* Dedicated Page for Selected Subject Only */}
               <div className="min-w-0 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {activeSubjectObj && (
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: activeSubjectObj.color || '#2F5F8A' }}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                      {activeSubjectObj?.name || 'Subject'}
-                    </h2>
-                    <span className="font-mono-num text-xs text-[var(--mute)]">
-                      {sectionBuckets.length} deck{sectionBuckets.length === 1 ? '' : 's'} ·{' '}
-                      {subjectCards.length} card{subjectCards.length === 1 ? '' : 's'}
-                    </span>
+                {!embedded && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {activeSubjectObj && (
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: activeSubjectObj.color || '#2F5F8A' }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                        {activeSubjectObj?.name || 'Subject'}
+                      </h2>
+                      <span className="font-mono-num text-xs text-[var(--mute)]">
+                        {sectionBuckets.length} deck{sectionBuckets.length === 1 ? '' : 's'} ·{' '}
+                        {subjectCards.length} card{subjectCards.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManageSubTab('add');
+                          setScreen('manage');
+                        }}
+                        className="sd-btn px-3 py-1 text-xs whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Add Cards to {activeSubjectObj?.name || 'Subject'}</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setManageSubTab('add');
-                        setScreen('manage');
-                      }}
-                      className="sd-btn px-3 py-1 text-xs whitespace-nowrap shrink-0"
-                    >
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Add Cards to {activeSubjectObj?.name || 'Subject'}</span>
-                    </button>
-                  </div>
-                </div>
+                )}
 
                 {subjectCards.length === 0 ? (
                   <div className="sd-card p-8 text-center">
@@ -2918,7 +2955,7 @@ export function FlashcardsView({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <div className="sd-seg" role="radiogroup" aria-label="Cards to flip">
+                        <div className="sd-seg" role="radiogroup" aria-label="Study mode">
                           <button
                             type="button"
                             role="radio"
@@ -2958,9 +2995,43 @@ export function FlashcardsView({
                           className="sd-btn-pri px-5 py-2 text-sm whitespace-nowrap"
                         >
                           {sessionStartCount > 0
-                            ? `Flip · ${sessionStartCount}`
+                            ? `Study · ${sessionStartCount}`
                             : 'Nothing due'}
                         </button>
+                        {onLaunchProgressive && basePool.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pickedNames = sectionBuckets
+                                .filter((b) => selectedSections.includes(b.key))
+                                .map((b) => b.name);
+                              const names = pickedNames.length > 0 ? pickedNames : sectionBuckets.map((b) => b.name);
+                              onLaunchProgressive(names, activeSubjectObj?.name || 'Flashcards');
+                            }}
+                            title="Run progressive Recall + Typing practice on selected decks"
+                            className="sd-btn px-3 py-2 text-xs font-semibold whitespace-nowrap"
+                          >
+                            <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                            <span>Practice</span>
+                          </button>
+                        )}
+                        {onLaunchLiveArena && basePool.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pickedNames = sectionBuckets
+                                .filter((b) => selectedSections.includes(b.key))
+                                .map((b) => b.name);
+                              const names = pickedNames.length > 0 ? pickedNames : sectionBuckets.map((b) => b.name);
+                              onLaunchLiveArena(names, activeSubjectObj?.name, effectiveSubjectId);
+                            }}
+                            title="Host selected decks in Live Arena"
+                            className="sd-btn px-3 py-2 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                          >
+                            <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Live Arena</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -2969,10 +3040,10 @@ export function FlashcardsView({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <h2 className="font-display text-base font-bold text-[var(--ink)]">
-                            {activeSubjectObj?.name || 'Subject'} Decks &amp; Folders
+                            {activeSubjectObj?.name || 'Subject'} Decks
                           </h2>
                           <p className="text-xs text-[var(--mute)]">
-                            Pick decks to flip or drag into folders ·{' '}
+                            Pick decks to study or drag into folders ·{' '}
                             <button
                               type="button"
                               onClick={() => setScreen('manage')}
@@ -2983,14 +3054,16 @@ export function FlashcardsView({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                            <span>New Folder</span>
-                          </button>
+                          {!embedded && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                              className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                            >
+                              <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                              <span>New Folder</span>
+                            </button>
+                          )}
                           {selectedSections.length >= 2 && (
                             <button
                               type="button"
@@ -3003,31 +3076,33 @@ export function FlashcardsView({
                           )}
                           {selectedSections.length > 0 ? (
                             <>
-                              <button
-                                type="button"
-                                disabled={convertingToQuiz}
-                                onClick={() => {
-                                  const picked = sectionBuckets.filter((b) =>
-                                    selectedSections.includes(b.key)
-                                  );
-                                  const pickedCards = picked.flatMap((b) => b.cards);
-                                  const label =
-                                    picked.length === 1
-                                      ? picked[0].name
-                                      : `${activeSubjectObj?.name || 'Study'} (${picked.length} decks)`;
-                                  void handleConvertCardsToMcqSet(
-                                    label,
-                                    pickedCards,
-                                    activeSubjectObj?.name || 'General',
-                                    true
-                                  );
-                                }}
-                                title="Turn selected flashcard decks into a Multiple Choice Quiz set"
-                                className="sd-btn px-2.5 py-1 text-xs font-semibold text-[var(--e2)] whitespace-nowrap disabled:opacity-50"
-                              >
-                                <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{convertingToQuiz ? 'Creating…' : 'Create Quiz Set'}</span>
-                              </button>
+                              {!embedded && (
+                                <button
+                                  type="button"
+                                  disabled={convertingToQuiz}
+                                  onClick={() => {
+                                    const picked = sectionBuckets.filter((b) =>
+                                      selectedSections.includes(b.key)
+                                    );
+                                    const pickedCards = picked.flatMap((b) => b.cards);
+                                    const label =
+                                      picked.length === 1
+                                        ? picked[0].name
+                                        : `${activeSubjectObj?.name || 'Study'} (${picked.length} decks)`;
+                                    void handleConvertCardsToMcqSet(
+                                      label,
+                                      pickedCards,
+                                      activeSubjectObj?.name || 'General',
+                                      true
+                                    );
+                                  }}
+                                  title="Turn selected flashcard decks into a Multiple Choice Quiz set"
+                                  className="sd-btn px-2.5 py-1 text-xs font-semibold text-[var(--e2)] whitespace-nowrap disabled:opacity-50"
+                                >
+                                  <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>{convertingToQuiz ? 'Creating…' : 'Create Quiz Set'}</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setSelectedSections([])}
@@ -3652,13 +3727,11 @@ export function FlashcardsView({
               </button>
 
               <span
-                className={`rounded-full border px-3 py-1 text-xs font-bold whitespace-nowrap ${
-                  studyAlgo === 'cram'
-                    ? 'border-[var(--e2)] text-[var(--e2)]'
-                    : 'border-[var(--e3)] text-[var(--e3)]'
+                className={`text-xs font-semibold whitespace-nowrap ${
+                  studyAlgo === 'cram' ? 'text-[var(--e2)]' : 'text-[var(--e3)]'
                 }`}
               >
-                {studyAlgo === 'smart' ? '↻ Smart review' : '⚡ Cram'}
+                {studyAlgo === 'smart' ? 'Smart review' : 'Cram'}
               </span>
 
               <div className="font-mono-num flex-1 text-center text-sm font-semibold text-[var(--mute)]">
@@ -3840,8 +3913,7 @@ export function FlashcardsView({
                       className="text-xs font-bold uppercase tracking-wider"
                       style={{ color: 'var(--fc-accent)' }}
                     >
-                      {currentCard.sectionName || 'Core Deck'} ·{' '}
-                      {CAT_LABEL[detectCardCategory(currentCard)]}
+                      {currentCard.sectionName || 'Core Deck'}
                     </span>
                     <span className="font-mono-num text-xs text-[var(--mute)]">
                       {currentCard.flagged ? '⚑ Flagged · ' : ''}Box {currentCard.box}/5
@@ -4120,6 +4192,26 @@ export function FlashcardsView({
                     <span>Redo missed cards ({againCards.length})</span>
                   </button>
                 )}
+                {onLaunchProgressive && basePool.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pickedNames = sectionBuckets
+                        .filter((b) => selectedSections.includes(b.key))
+                        .map((b) => b.name);
+                      const names = pickedNames.length > 0 ? pickedNames : sectionBuckets.map((b) => b.name);
+                      onLaunchProgressive(names, activeSubjectObj?.name || 'Flashcards');
+                    }}
+                    className="sd-btn px-4 py-2 text-xs font-semibold"
+                  >
+                    <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>
+                      {againCards.length > 0
+                        ? `Practice Missed (${againCards.length})`
+                        : 'Practice Deck'}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => launchSession(basePool)}
@@ -4136,11 +4228,21 @@ export function FlashcardsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('quiz')}
+                  onClick={() => {
+                    if (onLaunchLiveArena) {
+                      const pickedNames = sectionBuckets
+                        .filter((b) => selectedSections.includes(b.key))
+                        .map((b) => b.name);
+                      const names = pickedNames.length > 0 ? pickedNames : sectionBuckets.map((b) => b.name);
+                      onLaunchLiveArena(names, activeSubjectObj?.name, effectiveSubjectId);
+                    } else {
+                      onNavigate('quiz');
+                    }
+                  }}
                   className="sd-btn px-4 py-2 text-xs"
                 >
                   <Gamepad2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                  <span>Test in Live Quiz</span>
+                  <span>Live Arena</span>
                 </button>
               </div>
             </div>
@@ -4310,24 +4412,47 @@ export function FlashcardsView({
           return (
             <div className="space-y-5">
               {/* Top Manage Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3.5">
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
                     onClick={() => setScreen('setup')}
                     className="sd-btn h-9 w-9 rounded-full p-0"
-                    aria-label="Back to deck setup"
+                    aria-label="Back to flashcards"
                   >
                     <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                   </button>
-                  <div>
-                    <h1 className="font-display text-xl font-extrabold text-[var(--ink)] sm:text-2xl">
-                      {activeSubjectObj?.name || 'Subject'} — Cards &amp; Folders
-                    </h1>
-                    <p className="text-xs text-[var(--mute)]">
-                      Browse, edit, and organize cards inside {activeSubjectObj?.name || 'this subject'} (use the sidebar to switch subjects).
-                    </p>
-                  </div>
+                  {embedded ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Active subject"
+                        value={effectiveSubjectId}
+                        onChange={(e) => {
+                          onSelectSubjectId(e.target.value);
+                          setSelectedTopicFilter('ALL');
+                        }}
+                        className="sd-input w-auto max-w-[220px] py-1.5 text-xs font-bold"
+                      >
+                        {sortedSubjects.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
+                          </option>
+                        ))}
+                      </select>
+                      <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                        {subjectCards.length} cards
+                      </span>
+                    </div>
+                  ) : (
+                    <div>
+                      <h1 className="font-display text-xl font-extrabold text-[var(--ink)] sm:text-2xl">
+                        {activeSubjectObj?.name || 'Subject'} — Cards &amp; Folders
+                      </h1>
+                      <p className="text-xs text-[var(--mute)]">
+                        Browse, edit, and organize cards inside {activeSubjectObj?.name || 'this subject'}.
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -4350,14 +4475,16 @@ export function FlashcardsView({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleOpenCreateFolder()}
-                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                    <span>+ New Folder</span>
-                  </button>
+                  {!embedded && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCreateFolder()}
+                      className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>+ New Folder</span>
+                    </button>
+                  )}
 
                   {manageFilteredCards.length > 0 && (
                     <button
@@ -4370,7 +4497,7 @@ export function FlashcardsView({
                     </button>
                   )}
 
-                  {(() => {
+                  {!embedded && (() => {
                     const manageSubjId =
                       selectedSubjectId && selectedSubjectId !== 'ALL'
                         ? selectedSubjectId
@@ -4421,14 +4548,24 @@ export function FlashcardsView({
                     );
                   })()}
 
-                  <button
-                    type="button"
-                    onClick={onOpenImport}
-                    className="sd-btn px-3.5 py-1.5 text-xs whitespace-nowrap"
-                  >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Full Importer</span>
-                  </button>
+                  {embedded ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('mcq')}
+                      className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                    >
+                      <span>Decks Hub →</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onOpenImport}
+                      className="sd-btn px-3.5 py-1.5 text-xs whitespace-nowrap"
+                    >
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Full Importer</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -4450,11 +4587,15 @@ export function FlashcardsView({
               )}
 
               <div
-                className={`grid items-start gap-6 transition-all ${
-                  fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
-                }`}
+                className={
+                  embedded
+                    ? 'space-y-4'
+                    : `grid items-start gap-6 transition-all ${
+                        fcSidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
+                      }`
+                }
               >
-                {renderSubjectSidebar()}
+                {!embedded && renderSubjectSidebar()}
 
                 <div className="min-w-0 space-y-4">
               {/* ADD CARDS TAB */}
