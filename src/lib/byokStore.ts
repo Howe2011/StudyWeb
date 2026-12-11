@@ -14,7 +14,7 @@ export interface ByokConfig {
 const BYOK_STORAGE_KEY = 'studydeck_byok_config_v1';
 const BYOK_EVENT = 'studydeck:byok-changed';
 
-export const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.1-flash-lite';
+export const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_GROK_BASE_URL = 'https://api.x.ai/v1';
 export const DEFAULT_GROK_MODEL = 'grok-3-mini';
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
@@ -26,6 +26,13 @@ function normalizeProvider(raw: unknown): ByokProvider {
   return 'gemini';
 }
 
+function migrateLegacyGeminiModel(raw: unknown): string {
+  const m = typeof raw === 'string' ? raw.trim() : '';
+  if (!m) return '';
+  if (/^gemini-3\.1-flash-lite$/i.test(m)) return DEFAULT_GEMINI_FORMAT_MODEL;
+  return m;
+}
+
 export function getByokConfig(): ByokConfig | null {
   try {
     const raw = localStorage.getItem(BYOK_STORAGE_KEY);
@@ -33,13 +40,23 @@ export function getByokConfig(): ByokConfig | null {
     const parsed = JSON.parse(raw) as Partial<ByokConfig>;
     const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
     if (!apiKey) return null;
+    const provider = normalizeProvider(parsed.provider);
     return {
-      provider: normalizeProvider(parsed.provider),
+      provider,
       apiKey,
       baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl.trim() : '',
-      model: typeof parsed.model === 'string' ? parsed.model.trim() : '',
+      model:
+        provider === 'gemini'
+          ? migrateLegacyGeminiModel(parsed.model)
+          : typeof parsed.model === 'string'
+          ? parsed.model.trim()
+          : '',
       verifiedModel:
-        typeof parsed.verifiedModel === 'string' ? parsed.verifiedModel.trim() : undefined,
+        provider === 'gemini'
+          ? migrateLegacyGeminiModel(parsed.verifiedModel) || undefined
+          : typeof parsed.verifiedModel === 'string'
+          ? parsed.verifiedModel.trim() || undefined
+          : undefined,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
     };
   } catch {

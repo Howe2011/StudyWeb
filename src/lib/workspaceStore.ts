@@ -498,13 +498,30 @@ export function loadWorkspaceFromLocal(uid?: string | null): WorkspaceData | nul
 }
 
 export function saveWorkspaceToLocal(workspace: WorkspaceData, uid?: string | null): void {
+  const key = getLocalWorkspaceStorageKey(uid);
   try {
-    localStorage.setItem(
-      getLocalWorkspaceStorageKey(uid),
-      JSON.stringify({ ...workspace, version: 2 })
-    );
+    localStorage.setItem(key, JSON.stringify({ ...workspace, version: 2 }));
   } catch {
-    // ignore quota exceeded
+    try {
+      const slimmed: WorkspaceData = {
+        ...workspace,
+        topics: workspace.topics.map((t) =>
+          t.notes.originalHtml || t.notes.legacyHtml
+            ? {
+                ...t,
+                notes: {
+                  ...t.notes,
+                  originalHtml: undefined,
+                  legacyHtml: undefined,
+                },
+              }
+            : t
+        ),
+      };
+      localStorage.setItem(key, JSON.stringify({ ...slimmed, version: 2 }));
+    } catch {
+      // ignore if still over quota
+    }
   }
 }
 

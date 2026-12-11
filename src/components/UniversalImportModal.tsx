@@ -248,6 +248,11 @@ export function UniversalImportModal({
   const byokConfig = useByokConfig();
   const [sourceTab, setSourceTab] = useState<ImportSourceTab>('paste');
   const [rawText, setRawText] = useState('');
+  const [debouncedRawText, setDebouncedRawText] = useState('');
+  const setRawTextImmediate = useCallback((next: string) => {
+    setRawText(next);
+    setDebouncedRawText(next);
+  }, []);
   const [sourceLabel, setSourceLabel] = useState('Pasted Notes');
   const [legacyHtml, setLegacyHtml] = useState<string | undefined>(undefined);
   const [originalHtml, setOriginalHtml] = useState<string | undefined>(undefined);
@@ -331,20 +336,36 @@ export function UniversalImportModal({
   const [gDocsSearch, setGDocsSearch] = useState('');
   const [gDocUrlInput, setGDocUrlInput] = useState('');
 
-  const backupBundle = useMemo(() => {
-    const t = rawText.trim();
-    if (!t.startsWith('{') && !t.startsWith('[')) return null;
-    return parseBackupJsonToWorkspace(t);
+  useEffect(() => {
+    if (!rawText || rawText.length <= 600) {
+      setDebouncedRawText(rawText);
+      return;
+    }
+    const id = window.setTimeout(() => {
+      setDebouncedRawText(rawText);
+    }, 180);
+    return () => window.clearTimeout(id);
   }, [rawText]);
 
+  const renderedOriginalHtml = useMemo(
+    () => (originalHtml ? renderDocumentHtmlWithLatex(originalHtml) : ''),
+    [originalHtml]
+  );
+
+  const backupBundle = useMemo(() => {
+    const t = debouncedRawText.trim();
+    if (!t.startsWith('{') && !t.startsWith('[')) return null;
+    return parseBackupJsonToWorkspace(t);
+  }, [debouncedRawText]);
+
   const existingFormatQuality = useMemo(
-    () => assessExistingFormattingQuality(rawText),
-    [rawText]
+    () => assessExistingFormattingQuality(debouncedRawText),
+    [debouncedRawText]
   );
 
   const parsedPreview = useMemo(() => {
     if (
-      !rawText.trim() &&
+      !debouncedRawText.trim() &&
       !preExtractedCards?.length &&
       !originalHtml &&
       attachedImages.length === 0
@@ -352,7 +373,7 @@ export function UniversalImportModal({
       return null;
     }
     if (backupBundle) return null;
-    const base = parseUniversalStudyImport(rawText, {
+    const base = parseUniversalStudyImport(debouncedRawText, {
       sourceLabel,
       legacyHtml,
       originalHtml,
@@ -397,7 +418,7 @@ export function UniversalImportModal({
       },
     };
   }, [
-    rawText,
+    debouncedRawText,
     sourceLabel,
     legacyHtml,
     originalHtml,
@@ -444,6 +465,17 @@ export function UniversalImportModal({
     }
   }, [open, sourceTab, hasGoogleToken, gDocsList.length, loadGoogleDocsFiles]);
 
+  const subjectContextRef = useRef({
+    targetSubjectId,
+    newSubjectName,
+    subjects: workspace.subjects,
+  });
+  subjectContextRef.current = {
+    targetSubjectId,
+    newSubjectName,
+    subjects: workspace.subjects,
+  };
+
   // Hydrate editable Pre-Save Preview drafts whenever parsedPreview changes
   useEffect(() => {
     if (!parsedPreview) {
@@ -487,10 +519,15 @@ export function UniversalImportModal({
     setAiFormattedApplied(false);
     setKeptGoodFormatNotice(false);
 
-    const selectedSubj = workspace.subjects.find((s) => s.id === targetSubjectId);
+    const {
+      targetSubjectId: curTargetSubjectId,
+      newSubjectName: curNewSubjectName,
+      subjects: curSubjects,
+    } = subjectContextRef.current;
+    const selectedSubj = curSubjects.find((s) => s.id === curTargetSubjectId);
     const looksLikeHistory =
       Boolean(selectedSubj?.hasTimeline) ||
-      /history/i.test(selectedSubj?.name || newSubjectName) ||
+      /history/i.test(selectedSubj?.name || curNewSubjectName) ||
       parsedPreview.timelineEvents.length >= 2;
 
     if (parsedPreview.mode === 'mcq-deck') {
@@ -527,7 +564,7 @@ export function UniversalImportModal({
       setLinkToTopicId('');
       setLinkCardsWithNoteTopic(false);
     }
-  }, [parsedPreview, targetSubjectId, newSubjectName, workspace.subjects]);
+  }, [parsedPreview]);
 
   if (!open) return null;
 
@@ -585,14 +622,19 @@ export function UniversalImportModal({
           setTopicNameOverride(file.name.replace(/\.[^.]+$/, ''));
         }
         const ab = await file.arrayBuffer();
-        const res = await parsePdfFile(ab);
+        const res = await parsePdfFile(ab, {
+          onProgress: (pg, total) => {
+            setStatusNote(`Reading PDF (${pg}/${total} page${total === 1 ? '' : 's'})…`);
+          },
+        });
         const cleanPdfHtml = res.html ? sanitizeDocumentHtml(res.html) : '';
         if (!res.text.trim() && res.pageImages.length === 0 && !cleanPdfHtml) {
           throw new Error('Could not read any pages or text from this PDF.');
         }
+        const hasSubstantialText = res.text.trim().length >= 80;
         setLegacyHtml(undefined);
         setOriginalHtml(cleanPdfHtml || undefined);
-        setPreferOriginalFormat(Boolean(cleanPdfHtml));
+        setPreferOriginalFormat(Boolean(cleanPdfHtml) && !hasSubstantialText);
         if (!res.text.trim() && res.pageImages.length > 0) {
           setAttachedImages(
             res.pageImages.map((pg) => ({
@@ -601,17 +643,17 @@ export function UniversalImportModal({
               caption: `Page ${pg.pageNum}`,
             }))
           );
-          setRawText('');
+          setRawTextImmediate('');
           setPreviewNotesMode(cleanPdfHtml ? 'original' : 'visual');
           setStatusNote(
             `Rendered ${res.pageCount} scanned PDF page${res.pageCount === 1 ? '' : 's'} as visual pages.`
           );
         } else {
           setAttachedImages([]);
-          if (cleanPdfHtml) setPreviewNotesMode('original');
-          setRawText(res.text);
+          setPreviewNotesMode(hasSubstantialText ? 'visual' : cleanPdfHtml ? 'original' : 'visual');
+          setRawTextImmediate(res.text);
           setStatusNote(
-            `Rendered ${res.pageCount} PDF page${res.pageCount === 1 ? '' : 's'} with exact visual formatting & extracted text.`
+            `Imported ${res.pageCount} PDF page${res.pageCount === 1 ? '' : 's'} into structured study notes.`
           );
         }
       } else if (lower.endsWith('.docx')) {
@@ -625,7 +667,7 @@ export function UniversalImportModal({
         setOriginalHtml(cleanDocxHtml || undefined);
         setPreferOriginalFormat(Boolean(cleanDocxHtml));
         if (cleanDocxHtml) setPreviewNotesMode('original');
-        setRawText(res.text);
+        setRawTextImmediate(res.text);
         setStatusNote(
           'Parsed Word (.docx) fonts, colors, highlights, alignments, lists, and tables.'
         );
@@ -641,7 +683,7 @@ export function UniversalImportModal({
         setOriginalHtml(cleanHtml || undefined);
         setPreferOriginalFormat(Boolean(cleanHtml));
         if (cleanHtml) setPreviewNotesMode('original');
-        setRawText(extractedText || file.name);
+        setRawTextImmediate(extractedText || file.name);
         setStatusNote(`Loaded exact formatting from ${file.name}.`);
       } else {
         const text = await file.text();
@@ -651,7 +693,7 @@ export function UniversalImportModal({
         if (!lower.endsWith('.json') && !topicNameOverride.trim()) {
           setTopicNameOverride(file.name.replace(/\.[^.]+$/, ''));
         }
-        setRawText(text);
+        setRawTextImmediate(text);
         setStatusNote(`Loaded ${file.name}.`);
       }
     } catch (err) {
@@ -767,14 +809,14 @@ export function UniversalImportModal({
       if (data.kind === 'flashcards' && Array.isArray(data.cards) && data.cards.length > 0) {
         setPreExtractedCards(data.cards);
         setSourceLabel(`${data.domain || 'Deck'} · ${pageTitle}`);
-        setRawText(
+        setRawTextImmediate(
           data.markdown || data.cards.map((c) => `${c.q}\t${c.a}`).join('\n')
         );
         setStatusNote(`Extracted ${data.cards.length} flashcards from "${pageTitle}".`);
       } else {
         setPreExtractedCards(undefined);
         setSourceLabel(`${data.domain || 'Web'} · ${pageTitle}`);
-        setRawText(data.markdown || '');
+        setRawTextImmediate(data.markdown || '');
         setStatusNote(
           mode === 'quizlet'
             ? `Fetched page "${pageTitle}". Check cards or switch to paste mode if the deck is behind a login.`
@@ -837,7 +879,7 @@ export function UniversalImportModal({
         setOriginalHtml(safeOrig || undefined);
         setPreferOriginalFormat(Boolean(safeOrig));
         setPreviewNotesMode(safeOrig ? 'original' : 'visual');
-        setRawText(data.markdown || '');
+        setRawTextImmediate(data.markdown || '');
         setStatusNote(`Loaded link-shared "${docTitle}" from Google Docs with original formatting.`);
         return;
       }
@@ -851,7 +893,7 @@ export function UniversalImportModal({
       setOriginalHtml(safeOrig || undefined);
       setPreferOriginalFormat(Boolean(safeOrig));
       setPreviewNotesMode(safeOrig ? 'original' : 'visual');
-      setRawText(res.markdown);
+      setRawTextImmediate(res.markdown);
       setStatusNote(`Loaded "${docTitle}" from Google Docs with exact formatting.`);
     } catch (err) {
       if (err instanceof Error && err.message === 'AUTH_REQUIRED') {
@@ -922,7 +964,7 @@ export function UniversalImportModal({
       firstTopicId
     );
 
-    setRawText('');
+    setRawTextImmediate('');
     setPreExtractedCards(undefined);
     setAttachedImages([]);
     setTopicNameOverride('');
@@ -938,7 +980,21 @@ export function UniversalImportModal({
       return;
     }
 
-    if (!parsedPreview) {
+    const activePreview =
+      parsedPreview ||
+      (rawText.trim()
+        ? parseUniversalStudyImport(rawText, {
+            sourceLabel,
+            legacyHtml,
+            originalHtml,
+            preferOriginalFormat,
+            formatOptions,
+            deckDelimiter: sourceTab === 'quizlet' ? deckDelimiter : 'auto',
+            preExtractedCards,
+          })
+        : null);
+
+    if (!activePreview) {
       setErrorMsg(
         'Paste study notes, import a Quizlet/Gizmo deck, fetch a Web URL, upload PDF/DOCX/Markdown, or choose a Google Doc first.'
       );
@@ -949,23 +1005,95 @@ export function UniversalImportModal({
       return;
     }
 
-    let resolvedSubjId = '';
-    let resolvedSubjName = '';
-    let resolvedTopicId = '';
-    const finalTopicName = effectiveTopicName;
+    const finalTopicName =
+      topicNameOverride.trim() || activePreview.suggestedTitle || 'Imported Study Topic';
 
-    const existingSubj = targetSubjectId !== '__new__'
-      ? workspace.subjects.find((s) => s.id === targetSubjectId)
-      : workspace.subjects.find((s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase());
-    resolvedSubjName = existingSubj ? existingSubj.name : newSubjectName.trim() || 'General';
+    const existingSubj =
+      targetSubjectId !== '__new__'
+        ? workspace.subjects.find((s) => s.id === targetSubjectId)
+        : workspace.subjects.find(
+            (s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase()
+          );
+    const resolvedSubjId = existingSubj ? existingSubj.id : makeId('subj');
+    const resolvedSubjName = existingSubj
+      ? existingSubj.name
+      : newSubjectName.trim() || 'General';
+    const newSubjColor =
+      SUBJECT_COLOR_SWATCHES[workspace.subjects.length % SUBJECT_COLOR_SWATCHES.length];
+
+    // If the user clicked Import right before the 180ms paste debounce settled, fall back cleanly to activePreview
+    const effectiveSummary =
+      rawText === debouncedRawText ? draftSummary : activePreview.note.summary || '';
+    const effectiveSections =
+      rawText === debouncedRawText || draftSections.length > 0
+        ? draftSections
+        : activePreview.note.sections;
+    const effectiveKeyTerms =
+      rawText === debouncedRawText || draftKeyTerms.length > 0
+        ? draftKeyTerms
+        : activePreview.note.keyTerms;
+    const effectiveExamTip =
+      rawText === debouncedRawText ? draftExamTip : activePreview.note.examTip || '';
+    const effectiveWorkedExample =
+      rawText === debouncedRawText
+        ? draftWorkedExample
+        : activePreview.note.workedExample || '';
+    const effectiveMcqCards =
+      rawText === debouncedRawText || draftMcqCards.length > 0
+        ? draftMcqCards
+        : activePreview.mcqCards || [];
+    const effectiveTimelineSource =
+      rawText === debouncedRawText || draftTimeline.length > 0
+        ? draftTimeline
+        : activePreview.timelineEvents;
+    const effectiveCardDrafts =
+      rawText === debouncedRawText || draftCards.length > 0
+        ? draftCards
+        : activePreview.cards.map((c) => ({
+            id: makeNoteId('fc'),
+            q: c.q,
+            a: c.a,
+            sectionName: c.sectionName,
+            folder: c.folder,
+            subfolder: c.subfolder,
+            subject: c.subject,
+          }));
+
+    const validTimeline = includeTimeline
+      ? effectiveTimelineSource
+          .map((ev) => ({
+            ...ev,
+            date: ev.date.trim() || 'Undated',
+            title: ev.title.trim(),
+            detail: ev.detail.trim(),
+            significance: ev.significance?.trim() || undefined,
+            era: ev.era?.trim() || undefined,
+          }))
+          .filter((ev) => ev.title)
+      : [];
+
+    const willSaveNoteTopic = includeNotes || includeTimeline;
+    const existingTopic = willSaveNoteTopic
+      ? workspace.topics.find(
+          (t) =>
+            t.subjectId === resolvedSubjId &&
+            t.name.toLowerCase() === finalTopicName.toLowerCase()
+        )
+      : undefined;
+    const resolvedTopicId = willSaveNoteTopic
+      ? existingTopic
+        ? existingTopic.id
+        : makeId('top')
+      : '';
 
     // 1. If MCQ decks are to be saved in Practice Decks Hub and Live Quiz Arena
     const savedMcqDecksInfo: Array<{ id: string; title: string; folder?: string }> = [];
-    if (saveAsMcqDecks && draftMcqCards.length > 0) {
+    let mcqPersistError: string | null = null;
+    if (saveAsMcqDecks && effectiveMcqCards.length > 0) {
       setSavingMcqDecks(true);
       const backendMode = getStoredMcqBackendMode();
       const grouped = new Map<string, ParsedQuizCardInput[]>();
-      for (const mc of draftMcqCards) {
+      for (const mc of effectiveMcqCards) {
         const sec = (mc.section || finalTopicName || 'Imported Quiz').trim();
         if (!grouped.has(sec)) grouped.set(sec, []);
         grouped.get(sec)!.push(mc);
@@ -988,13 +1116,31 @@ export function UniversalImportModal({
           });
         } catch (err) {
           console.error('Failed to save MCQ deck:', err);
+          mcqPersistError =
+            err instanceof Error ? err.message : 'Could not save quiz deck to storage.';
         }
       }
       setSavingMcqDecks(false);
     }
 
+    const shouldSaveFlashcards =
+      effectiveMcqCards.length > 0 ? autoConvertMcqToFlashcards : includeCards;
+    const validCards = shouldSaveFlashcards
+      ? effectiveCardDrafts.filter((c) => c.q.trim() && c.a.trim())
+      : [];
+
+    if (
+      mcqPersistError &&
+      savedMcqDecksInfo.length === 0 &&
+      !willSaveNoteTopic &&
+      validCards.length === 0
+    ) {
+      setErrorMsg(`Failed to save quiz deck: ${mcqPersistError}`);
+      return;
+    }
+
     // 2. Prepare structured notes & cards
-    const cleanSections = draftSections
+    const cleanSections = effectiveSections
       .map((s) => ({
         ...s,
         heading: s.heading.trim() || 'Key Points',
@@ -1004,61 +1150,43 @@ export function UniversalImportModal({
 
     const cleanOrig = originalHtml
       ? sanitizeDocumentHtml(originalHtml)
-      : parsedPreview.originalHtml || undefined;
+      : activePreview.originalHtml || undefined;
 
     const builtNote = {
-      summary: draftSummary.trim(),
+      summary: effectiveSummary.trim(),
       sections: cleanSections.length
         ? cleanSections
         : [{ id: makeNoteId('sec'), heading: 'Key Points', points: [] }],
-      keyTerms: draftKeyTerms.filter((k) => k.term.trim() && k.definition.trim()),
-      examTip: draftExamTip.trim(),
-      workedExample: draftWorkedExample.trim(),
-      legacyHtml: parsedPreview.legacyHtml,
+      keyTerms: effectiveKeyTerms.filter((k) => k.term.trim() && k.definition.trim()),
+      examTip: effectiveExamTip.trim(),
+      workedExample: effectiveWorkedExample.trim(),
+      legacyHtml: activePreview.legacyHtml,
       originalHtml: cleanOrig,
       preferOriginalFormat: cleanOrig ? preferOriginalFormat : undefined,
       updatedAt: new Date().toISOString(),
     };
 
-    const validTimeline = includeTimeline
-      ? draftTimeline
-          .map((ev) => ({
-            ...ev,
-            date: ev.date.trim() || 'Undated',
-            title: ev.title.trim(),
-            detail: ev.detail.trim(),
-            significance: ev.significance?.trim() || undefined,
-            era: ev.era?.trim() || undefined,
-          }))
-          .filter((ev) => ev.title)
-      : [];
-
-    const shouldSaveFlashcards =
-      draftMcqCards.length > 0 ? autoConvertMcqToFlashcards : includeCards;
-    const validCards = shouldSaveFlashcards
-      ? draftCards.filter((c) => c.q.trim() && c.a.trim())
-      : [];
-
     onApplyImport(
       (prev) => {
         const nextSubjects = [...prev.subjects];
         let subj: StudySubject | undefined =
-          targetSubjectId !== '__new__'
+          nextSubjects.find((s) => s.id === resolvedSubjId) ||
+          (targetSubjectId !== '__new__'
             ? nextSubjects.find((s) => s.id === targetSubjectId)
             : nextSubjects.find(
                 (s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase()
-              );
+              ));
 
         if (!subj) {
           subj = {
-            id: makeId('subj'),
-            name: newSubjectName.trim() || 'General',
+            id: resolvedSubjId,
+            name: resolvedSubjName,
             examBoard: 'GCSE / Revision',
-            color: SUBJECT_COLOR_SWATCHES[nextSubjects.length % SUBJECT_COLOR_SWATCHES.length],
+            color: newSubjColor,
             examDate: '',
             weight: 2,
             hasTimeline:
-              validTimeline.length > 0 || /history/i.test(newSubjectName.trim()),
+              validTimeline.length > 0 || /history/i.test(resolvedSubjName),
             createdAt: new Date().toISOString(),
           };
           nextSubjects.push(subj);
@@ -1067,14 +1195,12 @@ export function UniversalImportModal({
           nextSubjects[sIdx] = { ...subj, hasTimeline: true };
           subj = nextSubjects[sIdx];
         }
-        resolvedSubjId = subj.id;
 
-        const willSaveNoteTopic = includeNotes || includeTimeline;
         const nextTopics = [...prev.topics];
 
         // Folder hierarchy topics creation (parent folder topics + child subfolder topics)
-        if (parsedPreview.detectedHierarchy?.folders.length) {
-          for (const fol of parsedPreview.detectedHierarchy.folderSummaries) {
+        if (activePreview.detectedHierarchy?.folders.length) {
+          for (const fol of activePreview.detectedHierarchy.folderSummaries) {
             let parentTopic = nextTopics.find(
               (t) => t.subjectId === subj!.id && t.name.toLowerCase() === fol.folderName.toLowerCase()
             );
@@ -1108,15 +1234,17 @@ export function UniversalImportModal({
           }
         }
 
+        let finalTopicIdForCards = resolvedTopicId;
         if (willSaveNoteTopic) {
           const topic = nextTopics.find(
             (t) =>
-              t.subjectId === subj!.id &&
-              t.name.toLowerCase() === finalTopicName.toLowerCase()
+              t.id === resolvedTopicId ||
+              (t.subjectId === subj!.id &&
+                t.name.toLowerCase() === finalTopicName.toLowerCase())
           );
 
           if (topic) {
-            resolvedTopicId = topic.id;
+            finalTopicIdForCards = topic.id;
             const mergedTags = Array.from(
               new Set([...(topic.tags || []), ...parsedTags])
             );
@@ -1156,7 +1284,7 @@ export function UniversalImportModal({
               nextTopics.some((t) => t.id === targetParentTopicId && t.subjectId === subj!.id)
                 ? targetParentTopicId
                 : undefined;
-            resolvedTopicId = makeId('top');
+            finalTopicIdForCards = resolvedTopicId;
             const createdTopic: StudyTopic = {
               id: resolvedTopicId,
               subjectId: subj.id,
@@ -1176,7 +1304,7 @@ export function UniversalImportModal({
 
         const optionalLinkedTopicId = willSaveNoteTopic
           ? linkCardsWithNoteTopic
-            ? resolvedTopicId
+            ? finalTopicIdForCards
             : undefined
           : linkToTopicId &&
             nextTopics.some((t) => t.id === linkToTopicId && t.subjectId === subj!.id)
@@ -1294,15 +1422,15 @@ export function UniversalImportModal({
         };
       },
       savedMcqDecksInfo.length > 0
-        ? `Imported ${draftMcqCards.length} MCQ questions into ${savedMcqDecksInfo.length} quiz deck(s)${validCards.length ? ` and auto-converted ${validCards.length} flashcards (Zero AI used)` : ''}.`
-        : !includeNotes && !includeTimeline
-        ? `Imported ${validCards.length} flashcard${validCards.length === 1 ? '' : 's'} into "${finalTopicName}" (kept separate from Study Notes).`
-        : `Imported "${finalTopicName}"${validTimeline.length ? ` · ${validTimeline.length} timeline nodes` : ''}${validCards.length ? ` · ${validCards.length} flashcards` : ''}.`,
-      resolvedSubjId || targetSubjectId,
-      includeNotes || includeTimeline ? resolvedTopicId : ''
+        ? `Imported ${effectiveMcqCards.length} MCQ questions into ${savedMcqDecksInfo.length} quiz deck(s)${validCards.length ? ` and converted ${validCards.length} flashcards` : ''}.`
+        : !willSaveNoteTopic
+        ? `Imported ${validCards.length} flashcard${validCards.length === 1 ? '' : 's'} into "${finalTopicName}".`
+        : `Imported "${finalTopicName}" into ${resolvedSubjName}${validTimeline.length ? ` · ${validTimeline.length} timeline nodes` : ''}${validCards.length ? ` · ${validCards.length} flashcards` : ''}.`,
+      resolvedSubjId,
+      willSaveNoteTopic ? resolvedTopicId : ''
     );
 
-    setRawText('');
+    setRawTextImmediate('');
     setPreExtractedCards(undefined);
     setAttachedImages([]);
     setTopicNameOverride('');
@@ -1846,7 +1974,7 @@ export function UniversalImportModal({
                         setOriginalHtml(undefined);
                         setPreviewNotesMode('visual');
                         setPreExtractedCards(undefined);
-                        setRawText(SAMPLE_SNIPPET);
+                        setRawTextImmediate(SAMPLE_SNIPPET);
                         setTopicNameOverride('Weimar Republic & Early Challenges (1918–1923)');
                         setTagsInput('History, Paper 1, Core');
                         setErrorMsg(null);
@@ -1867,7 +1995,7 @@ export function UniversalImportModal({
                         setOriginalHtml(undefined);
                         setPreviewNotesMode('visual');
                         setPreExtractedCards(undefined);
-                        setRawText(SAMPLE_MCQ_TEXT);
+                        setRawTextImmediate(SAMPLE_MCQ_TEXT);
                         setTopicNameOverride('Biology & History MCQ Quiz');
                         setTagsInput('MCQ, Quiz');
                         setErrorMsg(null);
@@ -1889,7 +2017,7 @@ export function UniversalImportModal({
                         setOriginalHtml(undefined);
                         setPreviewNotesMode('visual');
                         setPreExtractedCards(undefined);
-                        setRawText(SAMPLE_FOLDER_HIERARCHY);
+                        setRawTextImmediate(SAMPLE_FOLDER_HIERARCHY);
                         setTopicNameOverride('Multi-Folder Revision Pack');
                         setTagsInput('');
                         setErrorMsg(null);
@@ -1909,7 +2037,7 @@ export function UniversalImportModal({
                         setLegacyHtml(undefined);
                         setOriginalHtml(undefined);
                         setPreExtractedCards(undefined);
-                        setRawText(BOLD_MCQ_TEMPLATE);
+                        setRawTextImmediate(BOLD_MCQ_TEMPLATE);
                         setStatusNote('Loaded Bold Key-Phrase MCQ template — words in **bold** highlight recall cues.');
                       }}
                       className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
@@ -1926,7 +2054,7 @@ export function UniversalImportModal({
                         setPreExtractedCards(undefined);
                         setSourceLabel('Quizlet Biology Deck');
                         setTopicNameOverride('Cell Biology & Transport');
-                        setRawText(QUIZLET_SAMPLE);
+                        setRawTextImmediate(QUIZLET_SAMPLE);
                         setErrorMsg(null);
                         setStatusNote('Loaded sample Quizlet tab-exported flashcard set.');
                       }}
@@ -1944,7 +2072,7 @@ export function UniversalImportModal({
                         setPreExtractedCards(undefined);
                         setSourceLabel('Gizmo Cloze Deck');
                         setTopicNameOverride('Key Cloze Recall Cards');
-                        setRawText(GIZMO_CLOZE_SAMPLE);
+                        setRawTextImmediate(GIZMO_CLOZE_SAMPLE);
                         setErrorMsg(null);
                         setStatusNote('Loaded sample Gizmo {{cloze}} flashcard deck.');
                       }}
@@ -3126,12 +3254,12 @@ export function UniversalImportModal({
                       </div>
                     </div>
 
-                    {previewNotesMode === 'original' && originalHtml ? (
+                    {previewNotesMode === 'original' && renderedOriginalHtml ? (
                       <div className="max-h-96 overflow-y-auto rounded-xl border border-[var(--line)]">
                         <div className="sd-doc-canvas">
                           <div
                             className="sd-doc-sheet"
-                            dangerouslySetInnerHTML={{ __html: renderDocumentHtmlWithLatex(originalHtml) }}
+                            dangerouslySetInnerHTML={{ __html: renderedOriginalHtml }}
                           />
                         </div>
                       </div>

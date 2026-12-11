@@ -516,12 +516,19 @@ export function NotesStudioView({
 
   const parsedBulkNodes = useMemo(() => parseBulkTimelineNodes(bulkText), [bulkText]);
 
+  const lastAppliedInitialTopicRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialTopicId || !activeSubject) return;
+    if (!initialTopicId || !activeSubject) {
+      if (!initialTopicId) lastAppliedInitialTopicRef.current = null;
+      return;
+    }
     const rawTarget = workspace.topics.find(
       (t) => t.id === initialTopicId && t.subjectId === activeSubject.id
     );
     if (!rawTarget) return;
+    const syncKey = `${activeSubject.id}::${initialTopicId}`;
+    if (lastAppliedInitialTopicRef.current === syncKey) return;
+    lastAppliedInitialTopicRef.current = syncKey;
     const hasNotes = hasTopicNotes(rawTarget);
     if (!hasNotes && !rawTarget.taskOnly) {
       setSessionDraftTopicIds((prev) =>
@@ -613,6 +620,11 @@ export function NotesStudioView({
     if (!activeTopic) return '';
     return (activeTopic.notes.originalHtml || activeTopic.notes.legacyHtml || '').trim();
   }, [activeTopic]);
+
+  const renderedDocHtmlMemo = useMemo(
+    () => (activeDocHtml ? renderDocumentHtmlWithLatex(activeDocHtml) : ''),
+    [activeDocHtml]
+  );
 
   const hasDocHtml = activeDocHtml.length > 0;
   const isPdfPageDoc = hasDocHtml && activeDocHtml.includes('sd-pdf-page');
@@ -1240,7 +1252,11 @@ export function NotesStudioView({
       setBusyMediaNotice(`Rendering PDF "${file.name}"…`);
       try {
         const ab = await file.arrayBuffer();
-        const res = await parsePdfFile(ab);
+        const res = await parsePdfFile(ab, {
+          onProgress: (pg, total) => {
+            setBusyMediaNotice(`Reading PDF "${file.name}" (${pg}/${total} pages)…`);
+          },
+        });
         const showingDoc = hasDocHtml && activeTopic.notes.preferOriginalFormat !== false && !isPdfPageDoc;
         if (showingDoc && res.html) {
           const cleanPdf = sanitizeDocumentHtml(res.html);
@@ -3633,7 +3649,7 @@ export function NotesStudioView({
                               }
                             }}
                             dangerouslySetInnerHTML={{
-                              __html: renderDocumentHtmlWithLatex(activeDocHtml),
+                              __html: renderedDocHtmlMemo,
                             }}
                           />
                         )}

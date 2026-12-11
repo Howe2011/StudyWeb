@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, X } from 'lucide-react';
 import {
   onAuthStateChanged,
   sendEmailVerification,
@@ -488,6 +489,13 @@ export default function App() {
   });
   const [swNowMs, setSwNowMs] = useState<number>(() => Date.now());
   const [swToast, setSwToast] = useState<string | null>(null);
+  const [importToast, setImportToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!importToast) return;
+    const id = window.setTimeout(() => setImportToast(null), 4500);
+    return () => window.clearTimeout(id);
+  }, [importToast]);
 
   const cloudHydratedRef = useRef<boolean>(false);
   const syncTimerRef = useRef<number | null>(null);
@@ -2787,11 +2795,23 @@ export default function App() {
             setImportModalOpen(false);
             setNotebookLmModalOpen(true);
           }}
-          onApplyImport={(updater, _msg, targetSubjectId, targetTopicId) => {
+          onApplyImport={(updater, msg, targetSubjectId, targetTopicId) => {
             updateWorkspace(updater);
-            if (targetSubjectId) setSelectedSubjectId(targetSubjectId);
-            if (targetTopicId) setSelectedTopicId(targetTopicId);
             setImportModalOpen(false);
+            if (targetTopicId) {
+              handleNavigate('notes', {
+                subjectId: targetSubjectId || undefined,
+                topicId: targetTopicId,
+              });
+            } else {
+              if (targetSubjectId) setSelectedSubjectId(targetSubjectId);
+              if (activeTab !== 'practice') {
+                handleNavigate('practice', {
+                  subjectId: targetSubjectId || undefined,
+                });
+              }
+            }
+            if (msg) setImportToast(msg);
           }}
         />
       )}
@@ -2810,9 +2830,12 @@ export default function App() {
         }
         onUpdateWorkspace={updateWorkspace}
         onImported={(subjId, topicId) => {
-          if (subjId) setSelectedSubjectId(subjId);
-          if (topicId) setSelectedTopicId(topicId);
           setNotebookLmModalOpen(false);
+          handleNavigate('notes', {
+            subjectId: subjId || undefined,
+            topicId: topicId || undefined,
+          });
+          setImportToast('Imported NotebookLM notes into your study notebook.');
         }}
       />
 
@@ -2977,6 +3000,25 @@ export default function App() {
         onOpenCalendar={() => handleNavigate('calendar')}
         onOpenFlashcards={() => handleNavigate('flashcards')}
       />
+
+      {importToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 z-50 flex max-w-md -translate-x-1/2 items-center gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--ok)_42%,var(--line))] bg-[var(--card)] px-3.5 py-2.5 text-xs font-medium text-[var(--ink)] shadow-lg"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{importToast}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setImportToast(null)}
+            className="sd-btn h-6 w-6 shrink-0 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       <OfflineIndicator />
     </div>

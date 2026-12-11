@@ -62,10 +62,10 @@ async function renderPdfPageToDataUrl(
 ): Promise<RenderedPdfPageImage | null> {
   if (typeof document === 'undefined') return null;
 
-  const baseScale = pageCount <= 3 ? 1.45 : pageCount <= 8 ? 1.2 : pageCount <= 15 ? 1.0 : 0.85;
+  const baseScale = pageCount <= 3 ? 1.25 : pageCount <= 8 ? 1.05 : 0.9;
   const maxDim = Math.max(pageW, pageH);
-  const clampedScale = maxDim * baseScale > 1500 ? 1500 / maxDim : baseScale;
-  const renderViewport = page.getViewport({ scale: Math.max(0.6, clampedScale) });
+  const clampedScale = maxDim * baseScale > 1200 ? 1200 / maxDim : baseScale;
+  const renderViewport = page.getViewport({ scale: Math.max(0.55, clampedScale) });
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(renderViewport.width));
@@ -82,9 +82,9 @@ async function renderPdfPageToDataUrl(
     viewport: renderViewport,
   }).promise;
 
-  let dataUrl = canvas.toDataURL('image/webp', 0.82);
+  let dataUrl = canvas.toDataURL('image/webp', 0.74);
   if (!dataUrl.startsWith('data:image/webp')) {
-    dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    dataUrl = canvas.toDataURL('image/jpeg', 0.74);
   }
   return {
     pageNum: page.pageNumber,
@@ -94,13 +94,43 @@ async function renderPdfPageToDataUrl(
   };
 }
 
+async function pageHasEmbeddedGraphics(page: pdfjsLib.PDFPageProxy): Promise<boolean> {
+  try {
+    const opList = await page.getOperatorList();
+    const fnArray = opList?.fnArray;
+    if (!fnArray || !fnArray.length) return false;
+    const ops = pdfjsLib.OPS;
+    const opsRecord = ops as unknown as Record<string, number>;
+    const imageOps = new Set<number>(
+      [
+        ops.paintImageXObject,
+        ops.paintInlineImageXObject,
+        ops.paintImageMaskXObject,
+        ops.paintImageXObjectRepeat,
+        ops.paintImageMaskXObjectRepeat,
+        opsRecord.paintJpegXObject,
+      ].filter((v): v is number => typeof v === 'number')
+    );
+    for (let i = 0; i < fnArray.length; i++) {
+      if (imageOps.has(fnArray[i])) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Pure-browser PDF ingestion using pdfjs-dist.
- * Renders true visual PDF pages (preserving figures, diagrams, scans, formulas, and layout)
- * while extracting clean structured Markdown text across all pages.
+ * Extracts clean structured Markdown text across all pages, renders crisp positioned layout
+ * HTML for text-only pages (instant & compact), and rasterizes scanned or diagram-bearing pages.
  */
 export async function parsePdfFile(
-  arrayBuffer: ArrayBuffer
+  arrayBuffer: ArrayBuffer,
+  opts?: {
+    onProgress?: (pageNum: number, totalPages: number) => void;
+    forceRenderPages?: boolean;
+  }
 ): Promise<{
   text: string;
   html: string;
@@ -118,10 +148,11 @@ export async function parsePdfFile(
   const pageHtmlBlocks: string[] = [];
   const pageImages: RenderedPdfPageImage[] = [];
   const fontSizeCounts = new Map<number, number>();
-  const MAX_RENDERED_PAGES = 20;
-  const MAX_VISUAL_SPAN_PAGES = 35;
+  const MAX_RENDERED_PAGES = 12;
+  const MAX_VISUAL_SPAN_PAGES = 45;
 
   for (let p = 1; p <= pageCount; p++) {
+    opts?.onProgress?.(p, pageCount);
     const page = await pdf.getPage(p);
     try {
       const viewport = page.getViewport({ scale: 1 });
@@ -130,6 +161,7 @@ export async function parsePdfFile(
       const content = await page.getTextContent();
       const styles = (content.styles || {}) as Record<string, { fontFamily?: string }>;
       const spans: PdfTextSpan[] = [];
+      let extractedPageChars = 0;
 
       for (const item of content.items) {
         if (!('str' in item)) continue;
@@ -141,10 +173,12 @@ export async function parsePdfFile(
         const fontSize =
           Math.round((Math.hypot(tr[0] || 0, tr[1] || 0) || Math.abs(tr[3] || 11)) * 10) / 10;
         const roundedSize = Math.round(fontSize);
-        if (rawStr.trim()) {
+        const trimmedStr = rawStr.trim();
+        if (trimmedStr) {
+          extractedPageChars += trimmedStr.length;
           fontSizeCounts.set(
             roundedSize,
-            (fontSizeCounts.get(roundedSize) || 0) + rawStr.trim().length
+            (fontSizeCounts.get(roundedSize) || 0) + trimmedStr.length
           );
         }
         const fontInfo = inspectPdfFont(String(item.fontName || ''), styles);
@@ -171,6 +205,14 @@ export async function parsePdfFile(
           lastRow.push(span);
         }
       }
+
+      const isScannedOrSparse = extractedPageChars < 60;
+      const hasImages =
+        pageImages.length < MAX_RENDERED_PAGES &&
+        (opts?.forceRenderPages || isScannedOrSparse || (await pageHasEmbeddedGraphics(page)));
+      const shouldRenderBitmap =
+        pageImages.length < MAX_RENDERED_PAGES && (isScannedOrSparse || hasImages);
+      const collectVisualSpans = !shouldRenderBitmap && p <= MAX_VISUAL_SPAN_PAGES;
 
       const lines: PdfLine[] = [];
       const visualSpanEls: string[] = [];
@@ -228,34 +270,36 @@ export async function parsePdfFile(
             if (!sp.bold) allBold = false;
             if (sp.height > maxFont) maxFont = sp.height;
 
-            const lastVis = mergedVisual[mergedVisual.length - 1];
-            const visGap = lastVis ? sp.x - lastVis.endX : 999;
-            if (
-              lastVis &&
-              lastVis.bold === sp.bold &&
-              lastVis.italic === sp.italic &&
-              lastVis.fontKind === sp.fontKind &&
-              Math.abs(lastVis.height - sp.height) < 1.2 &&
-              visGap < sp.height * 0.75 &&
-              visGap > -sp.height * 0.35
-            ) {
-              const needGapSpace =
-                visGap > Math.max(1.5, sp.height * 0.2) &&
-                !lastVis.text.endsWith(' ') &&
-                !sp.str.startsWith(' ');
-              lastVis.text += (needGapSpace ? ' ' : '') + sp.str;
-              lastVis.endX = Math.max(lastVis.endX, sp.x + sp.width);
-            } else {
-              mergedVisual.push({
-                text: sp.str,
-                x: sp.x,
-                y: sp.y,
-                endX: sp.x + sp.width,
-                height: sp.height,
-                bold: sp.bold,
-                italic: sp.italic,
-                fontKind: sp.fontKind,
-              });
+            if (collectVisualSpans) {
+              const lastVis = mergedVisual[mergedVisual.length - 1];
+              const visGap = lastVis ? sp.x - lastVis.endX : 999;
+              if (
+                lastVis &&
+                lastVis.bold === sp.bold &&
+                lastVis.italic === sp.italic &&
+                lastVis.fontKind === sp.fontKind &&
+                Math.abs(lastVis.height - sp.height) < 1.2 &&
+                visGap < sp.height * 0.75 &&
+                visGap > -sp.height * 0.35
+              ) {
+                const needGapSpace =
+                  visGap > Math.max(1.5, sp.height * 0.2) &&
+                  !lastVis.text.endsWith(' ') &&
+                  !sp.str.startsWith(' ');
+                lastVis.text += (needGapSpace ? ' ' : '') + sp.str;
+                lastVis.endX = Math.max(lastVis.endX, sp.x + sp.width);
+              } else {
+                mergedVisual.push({
+                  text: sp.str,
+                  x: sp.x,
+                  y: sp.y,
+                  endX: sp.x + sp.width,
+                  height: sp.height,
+                  bold: sp.bold,
+                  italic: sp.italic,
+                  fontKind: sp.fontKind,
+                });
+              }
             }
           }
 
@@ -274,7 +318,7 @@ export async function parsePdfFile(
         }
         if (activeBold) flushBoldBuf();
 
-        if (p <= MAX_VISUAL_SPAN_PAGES && p > MAX_RENDERED_PAGES) {
+        if (collectVisualSpans) {
           for (const mv of mergedVisual) {
             if (!mv.text.trim()) continue;
             const leftPct = Math.max(0, Math.min(97, (mv.x / pageW) * 100)).toFixed(3);
@@ -312,7 +356,7 @@ export async function parsePdfFile(
         });
       }
 
-      if (p <= MAX_RENDERED_PAGES) {
+      if (shouldRenderBitmap) {
         let rendered: RenderedPdfPageImage | null = null;
         try {
           rendered = await renderPdfPageToDataUrl(page, pageW, pageH, pageCount);
@@ -344,6 +388,8 @@ export async function parsePdfFile(
       } catch {
         // ignore cleanup errors
       }
+      // Yield to browser paint/events so UI stays responsive on large PDFs
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
 

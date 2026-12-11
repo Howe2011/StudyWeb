@@ -65,9 +65,9 @@ const explicitCacheRegistry = new Map<string, ExplicitCacheEntry>();
 const EXPLICIT_CACHE_TTL_MS = 280_000;
 const EXPLICIT_CACHE_MIN_CHARS = 4200;
 
-export const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.1-flash-lite';
+export const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.5-flash-lite';
 export const BYOK_GEMINI_CANDIDATES = [
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-4-hydrogen',
@@ -171,7 +171,7 @@ export function createGeminiClient(apiKey: string): GoogleGenAI {
 function sanitizeAllowedModel(model: string | undefined, fallback: string): string {
   const m = (model || '').trim();
   if (!m) return fallback;
-  if (/^gemini-(?:1\.5|2\.0|pro\b)/i.test(m)) return fallback;
+  if (/^gemini-(?:1\.5|2\.0|3\.1|pro\b)/i.test(m)) return fallback;
   return m;
 }
 
@@ -179,7 +179,7 @@ export function buildGeminiCandidateList(config: UserAiConfig): string[] {
   const ordered: string[] = [];
   const pushUnique = (m?: string) => {
     const trimmed = (m || '').trim();
-    if (!trimmed || /^gemini-(?:1\.5|2\.0|pro\b)/i.test(trimmed)) return;
+    if (!trimmed || /^gemini-(?:1\.5|2\.0|3\.1|pro\b)/i.test(trimmed)) return;
     if (!ordered.includes(trimmed)) ordered.push(trimmed);
   };
 
@@ -1143,6 +1143,7 @@ async function runSingleChunkByokAutoformat(params: {
   colorCodeParts?: boolean;
   chunkLabel?: string;
   depth?: number;
+  abortSignal?: AbortSignal;
   onProgress?: (ev: { type: 'status' | 'progress'; message?: string; model?: string; chars?: number }) => void;
 }): Promise<{ formatted: CompactFormattedOutput; usage: AiUsageMeta }> {
   const includeTimeline = params.includeTimeline !== false;
@@ -1245,12 +1246,15 @@ async function runSingleChunkByokAutoformat(params: {
         const userContents = cachedContent
           ? optionsLine
           : `${optionsLine}\n\n[SOURCE]\n${params.chunkText}`;
+        const chunkAbortSignal = params.abortSignal
+          ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(45000)])
+          : AbortSignal.timeout(45000);
         const genConfig = {
           ...(cachedContent
             ? { cachedContent }
             : { systemInstruction: STATIC_GEMINI_SYSTEM_INSTRUCTION }),
           ...tuning,
-          abortSignal: AbortSignal.timeout(45000),
+          abortSignal: chunkAbortSignal,
           responseMimeType: 'application/json',
           responseSchema,
         };
@@ -1426,9 +1430,12 @@ async function runSingleChunkByokAutoformat(params: {
       if (opts.stream) {
         bodyObj.stream_options = { include_usage: true };
       }
+      const openAiSignal = params.abortSignal
+        ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(45000)])
+        : AbortSignal.timeout(45000);
       return fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
-        signal: AbortSignal.timeout(45000),
+        signal: openAiSignal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${params.config.apiKey}`,
@@ -1655,6 +1662,7 @@ export async function runByokAutoformat(params: {
   detectFlowDiagrams?: boolean;
   autoTables?: boolean;
   colorCodeParts?: boolean;
+  abortSignal?: AbortSignal;
   onProgress?: (ev: { type: 'status' | 'progress'; message?: string; model?: string; chars?: number }) => void;
 }): Promise<{ formatted: CompactFormattedOutput; usage: AiUsageMeta }> {
   const mismatch = detectKeyProviderMismatch(params.config);
@@ -1684,39 +1692,73 @@ export async function runByokAutoformat(params: {
       detectFlowDiagrams: params.detectFlowDiagrams,
       autoTables: params.autoTables,
       colorCodeParts: params.colorCodeParts,
+      abortSignal: params.abortSignal,
       onProgress: params.onProgress,
     });
   }
 
-  const formattedParts: CompactFormattedOutput[] = [];
+  const formattedParts: CompactFormattedOutput[] = new Array(chunks.length);
   let totalInput = 0;
   let totalOutput = 0;
   let totalTokens = 0;
   let totalCached = 0;
-  let lastModel = params.config.model || DEFAULT_GEMINI_FORMAT_MODEL;
-  let workingConfig: UserAiConfig = { ...params.config };
 
-  for (let idx = 0; idx < chunks.length; idx++) {
-    const label = `part ${idx + 1} of ${chunks.length}`;
-    const res = await runSingleChunkByokAutoformat({
-      config: workingConfig,
-      chunkText: chunks[idx],
-      preset: params.preset,
-      includeCards: Boolean(params.includeCards),
-      includeTimeline: params.includeTimeline,
-      detectFlowDiagrams: params.detectFlowDiagrams,
-      autoTables: params.autoTables,
-      colorCodeParts: params.colorCodeParts,
-      chunkLabel: label,
-      onProgress: params.onProgress,
+  // Run chunk 0 first to lock verified working model before fanning out remaining chunks
+  const firstRes = await runSingleChunkByokAutoformat({
+    config: params.config,
+    chunkText: chunks[0],
+    preset: params.preset,
+    includeCards: Boolean(params.includeCards),
+    includeTimeline: params.includeTimeline,
+    detectFlowDiagrams: params.detectFlowDiagrams,
+    autoTables: params.autoTables,
+    colorCodeParts: params.colorCodeParts,
+    chunkLabel: `part 1 of ${chunks.length}`,
+    abortSignal: params.abortSignal,
+    onProgress: params.onProgress,
+  });
+  formattedParts[0] = firstRes.formatted;
+  totalInput += firstRes.usage.inputTokens;
+  totalOutput += firstRes.usage.outputTokens;
+  totalTokens += firstRes.usage.totalTokens;
+  totalCached += firstRes.usage.cachedTokens || 0;
+  const lastModel = firstRes.usage.model || params.config.model || DEFAULT_GEMINI_FORMAT_MODEL;
+  const workingConfig: UserAiConfig = { ...params.config, verifiedModel: lastModel };
+
+  const CONCURRENCY = 2;
+  for (let startIdx = 1; startIdx < chunks.length; startIdx += CONCURRENCY) {
+    if (params.abortSignal?.aborted) {
+      throw new Error('AI Autoformat cancelled.');
+    }
+    const batchIndices: number[] = [];
+    for (let j = startIdx; j < Math.min(chunks.length, startIdx + CONCURRENCY); j++) {
+      batchIndices.push(j);
+    }
+    const batchResults = await Promise.all(
+      batchIndices.map((idx) =>
+        runSingleChunkByokAutoformat({
+          config: workingConfig,
+          chunkText: chunks[idx],
+          preset: params.preset,
+          includeCards: Boolean(params.includeCards),
+          includeTimeline: params.includeTimeline,
+          detectFlowDiagrams: params.detectFlowDiagrams,
+          autoTables: params.autoTables,
+          colorCodeParts: params.colorCodeParts,
+          chunkLabel: `part ${idx + 1} of ${chunks.length}`,
+          abortSignal: params.abortSignal,
+          onProgress: params.onProgress,
+        })
+      )
+    );
+    batchResults.forEach((res, offset) => {
+      const idx = batchIndices[offset];
+      formattedParts[idx] = res.formatted;
+      totalInput += res.usage.inputTokens;
+      totalOutput += res.usage.outputTokens;
+      totalTokens += res.usage.totalTokens;
+      totalCached += res.usage.cachedTokens || 0;
     });
-    formattedParts.push(res.formatted);
-    totalInput += res.usage.inputTokens;
-    totalOutput += res.usage.outputTokens;
-    totalTokens += res.usage.totalTokens;
-    totalCached += res.usage.cachedTokens || 0;
-    lastModel = res.usage.model;
-    workingConfig = { ...workingConfig, verifiedModel: lastModel };
   }
 
   return {
@@ -2171,29 +2213,44 @@ export function registerAiRoutes(app: Express): void {
       }
 
       if (wantsStream) {
+        const reqAbort = new AbortController();
+        const abortUpstream = () => reqAbort.abort();
+        req.on('close', abortUpstream);
+        res.on('close', abortUpstream);
+
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-transform');
         res.setHeader('Connection', 'keep-alive');
         res.flushHeaders?.();
 
         const sendSse = (payload: Record<string, unknown>) => {
-          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          if (!res.writableEnded && !reqAbort.signal.aborted) {
+            res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          }
         };
         sendSse({ type: 'status', message: 'Filtered webpage noise. Connecting to AI…' });
 
-        const result = await runByokAutoformat({
-          config,
-          rawText,
-          preset: body.preset,
-          includeCards,
-          includeTimeline: body.includeTimeline !== false,
-          detectFlowDiagrams: body.detectFlowDiagrams !== false,
-          autoTables: body.autoTables !== false,
-          colorCodeParts,
-          onProgress: (ev) => sendSse(ev),
-        });
-        sendSse({ type: 'done', ...result });
-        res.end();
+        try {
+          const result = await runByokAutoformat({
+            config,
+            rawText,
+            preset: body.preset,
+            includeCards,
+            includeTimeline: body.includeTimeline !== false,
+            detectFlowDiagrams: body.detectFlowDiagrams !== false,
+            autoTables: body.autoTables !== false,
+            colorCodeParts,
+            abortSignal: reqAbort.signal,
+            onProgress: (ev) => sendSse(ev),
+          });
+          if (!reqAbort.signal.aborted && !res.writableEnded) {
+            sendSse({ type: 'done', ...result });
+            res.end();
+          }
+        } finally {
+          req.off('close', abortUpstream);
+          res.off('close', abortUpstream);
+        }
         return;
       }
 
@@ -2212,8 +2269,10 @@ export function registerAiRoutes(app: Express): void {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI Autoformatting failed.';
       if (wantsStream) {
-        res.write(`data: ${JSON.stringify({ type: 'error', error: msg })}\n\n`);
-        res.end();
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'error', error: msg })}\n\n`);
+          res.end();
+        }
         return;
       }
       res.status(502).json({ error: msg });

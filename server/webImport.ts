@@ -17,6 +17,7 @@ export interface WebImportResponse {
   kind: 'notes' | 'flashcards';
   title: string;
   markdown: string;
+  originalHtml?: string;
   cards: WebImportedCard[];
 }
 
@@ -822,12 +823,23 @@ export function registerWebImportRoutes(app: Express): void {
           return;
         }
 
+        const gStyles = $g('head style')
+          .map((_, el) => `<style>${$g(el).text()}</style>`)
+          .get()
+          .join('\n');
+        $g('body script, body noscript').remove();
+        const gBodyHtml = ($g('body').html() || '').trim();
+        const originalHtml = gBodyHtml
+          ? `${gStyles ? `${gStyles}\n` : ''}${gBodyHtml}`
+          : undefined;
+
         const payload: WebImportResponse = {
           url: safeUrl.toString(),
           domain: 'docs.google.com',
           kind: 'notes',
           title: docTitle,
           markdown: gMarkdown,
+          ...(originalHtml ? { originalHtml } : {}),
           cards: [],
         };
         res.json(payload);

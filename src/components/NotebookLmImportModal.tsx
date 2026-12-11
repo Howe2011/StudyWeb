@@ -888,45 +888,66 @@ export function NotebookLmImportModal({
     if (!parsed) return;
     const nowIso = new Date().toISOString();
     const nowTs = Date.now();
+    const noteTitle = effectiveTitle || 'NotebookLM Study Notes';
 
+    // Pre-compute deterministic IDs before React queues state updater
     let finalSubjectId = resolvedSubjectId;
-    let finalTopicId = '';
-    let createdFlashcards = 0;
+    let createSubjPayload: WorkspaceData['subjects'][number] | null = null;
+    if (finalSubjectId === '__NEW__' || !workspace.subjects.some((s) => s.id === finalSubjectId)) {
+      const name = newSubjectName.trim() || 'NotebookLM Notes';
+      const existingByName = workspace.subjects.find(
+        (s) => s.name.trim().toLowerCase() === name.toLowerCase()
+      );
+      if (existingByName) {
+        finalSubjectId = existingByName.id;
+      } else {
+        const palette = ['#2563eb', '#16a34a', '#9333ea', '#d97706', '#e11d48', '#0891b2'];
+        const newSubId = makeId('sub');
+        createSubjPayload = {
+          id: newSubId,
+          name,
+          examBoard: '',
+          color: palette[workspace.subjects.length % palette.length],
+          examDate: '',
+          weight: 2 as const,
+          hasTimeline: parsed.timelineEvents.length > 0,
+          createdAt: nowIso,
+        };
+        finalSubjectId = newSubId;
+      }
+    }
+
+    const canAppend =
+      saveMode === 'append' &&
+      Boolean(activeTopic) &&
+      workspace.topics.some((t) => t.id === activeTopic!.id);
+    if (canAppend && activeTopic) {
+      finalSubjectId = activeTopic.subjectId;
+    }
+    const finalTopicId = canAppend && activeTopic ? activeTopic.id : makeId('top');
+    const createdFlashcards =
+      alsoCreateFlashcards && potentialFlashcardCount > 0 ? potentialFlashcardCount : 0;
 
     onUpdateWorkspace((prev) => {
       const nextSubjects = [...prev.subjects];
-      if (finalSubjectId === '__NEW__' || !nextSubjects.some((s) => s.id === finalSubjectId)) {
-        const name = newSubjectName.trim() || 'NotebookLM Notes';
+      let subjIdInPrev = finalSubjectId;
+      if (createSubjPayload) {
         const existingByName = nextSubjects.find(
-          (s) => s.name.trim().toLowerCase() === name.toLowerCase()
+          (s) => s.name.trim().toLowerCase() === createSubjPayload!.name.toLowerCase()
         );
         if (existingByName) {
-          finalSubjectId = existingByName.id;
-        } else {
-          const palette = ['#2563eb', '#16a34a', '#9333ea', '#d97706', '#e11d48', '#0891b2'];
-          const createdSubj = {
-            id: makeId('sub'),
-            name,
-            examBoard: '',
-            color: palette[nextSubjects.length % palette.length],
-            examDate: '',
-            weight: 2 as const,
-            hasTimeline: parsed.timelineEvents.length > 0,
-            createdAt: nowIso,
-          };
-          nextSubjects.push(createdSubj);
-          finalSubjectId = createdSubj.id;
+          subjIdInPrev = existingByName.id;
+        } else if (!nextSubjects.some((s) => s.id === createSubjPayload!.id)) {
+          nextSubjects.push(createSubjPayload);
         }
       }
 
       const nextTopics = [...prev.topics];
-      const noteTitle = effectiveTitle || 'NotebookLM Study Notes';
 
-      if (saveMode === 'append' && activeTopic && prev.topics.some((t) => t.id === activeTopic.id)) {
-        finalTopicId = activeTopic.id;
-        finalSubjectId = activeTopic.subjectId;
+      if (canAppend && activeTopic && nextTopics.some((t) => t.id === activeTopic.id)) {
         const idx = nextTopics.findIndex((t) => t.id === activeTopic.id);
         const existing = nextTopics[idx];
+        subjIdInPrev = existing.subjectId;
         const existingTermKeys = new Set(
           existing.notes.keyTerms.map((k) => k.term.trim().toLowerCase())
         );
@@ -960,7 +981,6 @@ export function NotebookLmImportModal({
           ],
         };
       } else {
-        finalTopicId = makeId('top');
         const notesData: StructuredNoteData = {
           summary: parsed.summary,
           sections: parsed.sections,
@@ -972,7 +992,7 @@ export function NotebookLmImportModal({
         };
         const newTopic: StudyTopic = {
           id: finalTopicId,
-          subjectId: finalSubjectId,
+          subjectId: subjIdInPrev,
           name: noteTitle,
           tags: ['NotebookLM'],
           confidence: 0,
@@ -986,10 +1006,10 @@ export function NotebookLmImportModal({
       // Optionally generate Flashcards from Key Terms + Quiz/FAQ Q&A
       let nextFlashcards = prev.flashcards;
       if (alsoCreateFlashcards && potentialFlashcardCount > 0) {
-        const deckName = saveMode === 'append' && activeTopic ? activeTopic.name : noteTitle;
+        const deckName = canAppend && activeTopic ? activeTopic.name : noteTitle;
         const dupSet = new Set(
           prev.flashcards
-            .filter((fc) => fc.subjectId === finalSubjectId)
+            .filter((fc) => fc.subjectId === subjIdInPrev)
             .map((fc) => `${fc.q.trim().toLowerCase()}|||${fc.a.trim().toLowerCase()}`)
         );
         const added: StudyFlashcard[] = [];
@@ -1001,7 +1021,7 @@ export function NotebookLmImportModal({
           dupSet.add(dk);
           added.push({
             id: makeId('fc'),
-            subjectId: finalSubjectId,
+            subjectId: subjIdInPrev,
             sectionName: deckName,
             q,
             a,
@@ -1017,7 +1037,7 @@ export function NotebookLmImportModal({
           dupSet.add(dk);
           added.push({
             id: makeId('fc'),
-            subjectId: finalSubjectId,
+            subjectId: subjIdInPrev,
             sectionName: deckName,
             q: qa.q.trim(),
             a: qa.a.trim(),
@@ -1027,7 +1047,6 @@ export function NotebookLmImportModal({
             createdAt: nowIso,
           });
         }
-        createdFlashcards = added.length;
         if (added.length > 0) {
           nextFlashcards = [...added, ...prev.flashcards];
         }
