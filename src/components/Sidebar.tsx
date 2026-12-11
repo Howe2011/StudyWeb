@@ -155,7 +155,7 @@ export function Sidebar({
         aria-label="StudyWeb sidebar"
         className={`hidden shrink-0 border-r border-[var(--line)] lg:block ${
           collapsed ? 'w-[64px]' : 'w-[228px]'
-        } transition-[width] duration-150`}
+        } transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]`}
       >
         {navContent(false)}
       </aside>
@@ -168,11 +168,11 @@ export function Sidebar({
           aria-label="Navigation menu"
         >
           <div
-            className="fixed inset-0 bg-black/50"
+            className="sd-fade-in fixed inset-0 bg-black/50"
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative z-10 h-full w-[260px] max-w-[85vw] border-r border-[var(--line)] shadow-xl">
+          <aside className="sd-drawer-slide-in relative z-10 h-full w-[260px] max-w-[85vw] border-r border-[var(--line)] shadow-xl">
             {navContent(true)}
           </aside>
         </div>

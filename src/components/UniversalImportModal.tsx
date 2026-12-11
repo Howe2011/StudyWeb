@@ -12,11 +12,15 @@ import {
   BookOpen,
   Calendar,
   Check,
+  ChevronDown,
   Database,
   Download,
   FileCheck2,
   FileText,
+  Folder,
+  FolderTree,
   Globe,
+  HelpCircle,
   ImagePlus,
   Indent,
   KeyRound,
@@ -60,6 +64,7 @@ import {
 } from '../lib/googleDocsImport';
 import { getTableSurfaceStyles, renderRichInline } from '../lib/inlineRichText';
 import { renderDocumentHtmlWithLatex, renderKatexToHtml } from '../lib/latexRenderer';
+import { getStoredMcqBackendMode, persistMcqDeckApi } from '../lib/mcqDeckApi';
 import {
   applyVerifiedPartColors,
   NOTE_PART_ROLE_MAP,
@@ -75,6 +80,7 @@ import {
   NoteFormatPreset,
 } from '../lib/noteFormat';
 import { parsePdfFile } from '../lib/pdfImporter';
+import { BOLD_MCQ_TEMPLATE, ParsedQuizCardInput, SAMPLE_MCQ_TEXT } from '../lib/quizMcq';
 import { parseBackupJsonToWorkspace, parseDocxFile, parseUniversalStudyImport, QuizletDelimiterMode } from '../lib/smartImporter';
 import { ByokQuickModal } from './ByokQuickModal';
 import { FlowchartBlock } from './FlowchartBlock';
@@ -86,7 +92,9 @@ import {
   normalizeWorkspace,
 } from '../lib/workspaceStore';
 import {
+  DeckGroup,
   KeyTermPair,
+  McqFolderGroup,
   NoteAccentColor,
   NotePartRole,
   NoteSectionBlock,
@@ -113,13 +121,16 @@ interface UniversalImportModalProps {
 }
 
 type ImportSourceTab = 'paste' | 'quizlet' | 'web' | 'file' | 'gdocs';
-type PreviewEditorTab = 'notes' | 'timeline' | 'cards';
+type PreviewEditorTab = 'notes' | 'timeline' | 'cards' | 'mcq';
 
 interface EditableCardDraft {
   id: string;
   q: string;
   a: string;
   sectionName: string;
+  folder?: string;
+  subfolder?: string;
+  subject?: string;
 }
 
 const SAMPLE_SNIPPET = `# Weimar Republic & Early Challenges (1918–1923)
@@ -153,6 +164,37 @@ const GIZMO_CLOZE_SAMPLE = `- In photosynthesis, {{chlorophyll}} absorbs light e
 - The balanced symbol equation for aerobic respiration is {{C6H12O6 + 6O2 -> 6CO2 + 6H2O}}.
 - During {{mitosis}}, one parent cell divides to produce {{two genetically identical}} daughter cells.
 - The {{Treaty of Versailles}} forced Germany to pay {{£6.6 billion}} in reparations in 1919.`;
+
+const SAMPLE_FOLDER_HIERARCHY = `Subject: Biology
+Folder: Cell Biology
+Subfolder: Organelles
+Deck: Mitochondria & Respiration
+Q: Which organelle is the main site of **ATP synthesis** via **aerobic respiration**?
+A) Golgi apparatus
+B) **Mitochondrion** *
+C) Lysosome
+D) Endoplasmic reticulum
+
+Q: What type of transport moves **water molecules** across a **partially permeable membrane**?
+A) Active transport
+B) Exocytosis
+C) **Osmosis** *
+D) Phagocytosis
+
+Deck: Protein Production
+Q: Which tiny cellular structures are the site of **protein synthesis**?
+A) **Ribosomes** *
+B) Vacuoles
+C) Centrioles
+D) Chloroplasts
+
+Folder: Weimar Germany
+Deck: Economic Crises
+Q: Which currency replaced the worthless mark in **November 1923**?
+A) Reichsmark
+B) **Rentenmark** *
+C) Goldmark
+D) Euro`;
 
 
 
@@ -227,6 +269,10 @@ export function UniversalImportModal({
     strictHeadings: false,
   });
   const [colorCodeParts, setColorCodeParts] = useState<boolean>(true);
+  const [showFormatOptions, setShowFormatOptions] = useState<boolean>(false);
+  const [samplesMenuOpen, setSamplesMenuOpen] = useState<boolean>(false);
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState<boolean>(false);
+  const samplesMenuRef = useRef<HTMLDivElement | null>(null);
   const [deckDelimiter, setDeckDelimiter] = useState<QuizletDelimiterMode>('auto');
 
   const [targetSubjectId, setTargetSubjectId] = useState<string>(
@@ -252,6 +298,10 @@ export function UniversalImportModal({
   const [draftExamTip, setDraftExamTip] = useState('');
   const [draftWorkedExample, setDraftWorkedExample] = useState('');
   const [draftCards, setDraftCards] = useState<EditableCardDraft[]>([]);
+  const [draftMcqCards, setDraftMcqCards] = useState<ParsedQuizCardInput[]>([]);
+  const [autoConvertMcqToFlashcards, setAutoConvertMcqToFlashcards] = useState(true);
+  const [saveAsMcqDecks, setSaveAsMcqDecks] = useState(true);
+  const [savingMcqDecks, setSavingMcqDecks] = useState(false);
   const [draftTimeline, setDraftTimeline] = useState<TimelineEventItem[]>([]);
 
   const [backupImportMode, setBackupImportMode] = useState<'merge' | 'replace'>('merge');
@@ -403,6 +453,7 @@ export function UniversalImportModal({
       setDraftExamTip('');
       setDraftWorkedExample('');
       setDraftCards([]);
+      setDraftMcqCards([]);
       setDraftTimeline([]);
       return;
     }
@@ -426,8 +477,12 @@ export function UniversalImportModal({
         q: c.q,
         a: c.a,
         sectionName: c.sectionName,
+        folder: c.folder,
+        subfolder: c.subfolder,
+        subject: c.subject,
       }))
     );
+    setDraftMcqCards(parsedPreview.mcqCards ? [...parsedPreview.mcqCards] : []);
     setDraftTimeline(parsedPreview.timelineEvents.map((ev) => ({ ...ev })));
     setAiFormattedApplied(false);
     setKeptGoodFormatNotice(false);
@@ -438,7 +493,25 @@ export function UniversalImportModal({
       /history/i.test(selectedSubj?.name || newSubjectName) ||
       parsedPreview.timelineEvents.length >= 2;
 
-    if (parsedPreview.mode === 'flashcards-only') {
+    if (parsedPreview.mode === 'mcq-deck') {
+      setIncludeNotes(false);
+      setIncludeCards(true);
+      setAutoConvertMcqToFlashcards(true);
+      setSaveAsMcqDecks(true);
+      setIncludeTimeline(false);
+      setPreviewTab('mcq');
+      setLinkToTopicId('');
+      setLinkCardsWithNoteTopic(false);
+    } else if (parsedPreview.mode === 'folder-hierarchy') {
+      setIncludeNotes(false);
+      setIncludeCards(true);
+      setAutoConvertMcqToFlashcards(true);
+      setSaveAsMcqDecks(Boolean(parsedPreview.mcqCards?.length));
+      setIncludeTimeline(false);
+      setPreviewTab(parsedPreview.mcqCards?.length ? 'mcq' : 'cards');
+      setLinkToTopicId('');
+      setLinkCardsWithNoteTopic(false);
+    } else if (parsedPreview.mode === 'flashcards-only') {
       setIncludeNotes(false);
       setIncludeCards(true);
       setIncludeTimeline(false);
@@ -795,7 +868,7 @@ export function UniversalImportModal({
     }
   };
 
-  const handleConfirmBackupAll = () => {
+  const handleConfirmBackupAll = async () => {
     if (!backupBundle) return;
     const incoming = backupBundle.workspace;
     const firstIncoming = incoming.subjects[0];
@@ -810,11 +883,31 @@ export function UniversalImportModal({
         : matchingExisting?.id || firstIncoming?.id || workspace.subjects[0]?.id || '';
     const firstTopicId = incoming.topics[0]?.id || '';
 
+    if (backupBundle.mcqDecks?.length) {
+      const mode = getStoredMcqBackendMode();
+      for (const md of backupBundle.mcqDecks) {
+        try {
+          await persistMcqDeckApi(mode, md.title, {
+            subject: md.subject,
+            cards: md.cards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              section: c.section || md.subject || 'General',
+              ...(c.options ? { options: c.options } : {}),
+            })),
+          });
+        } catch (err) {
+          console.error('Error persisting backup MCQ deck:', err);
+        }
+      }
+    }
+
     const parts: string[] = [];
     if (backupBundle.counts.subjects > 0) parts.push(`${backupBundle.counts.subjects} subjects`);
     if (backupBundle.counts.topics > 0) parts.push(`${backupBundle.counts.topics} topics`);
     if (backupBundle.counts.notes > 0) parts.push(`${backupBundle.counts.notes} notes`);
     if (backupBundle.counts.flashcards > 0) parts.push(`${backupBundle.counts.flashcards} flashcards`);
+    if (backupBundle.counts.mcqDecks > 0) parts.push(`${backupBundle.counts.mcqDecks} quiz decks (${backupBundle.counts.mcqCards} MCQs)`);
     if (backupBundle.counts.timelines > 0) parts.push(`${backupBundle.counts.timelines} timeline nodes`);
     if (backupBundle.counts.planner > 0) parts.push(`${backupBundle.counts.planner} planner items`);
     if (backupBundle.counts.studyLogs > 0) parts.push(`${backupBundle.counts.studyLogs} study logs`);
@@ -839,9 +932,9 @@ export function UniversalImportModal({
     onClose();
   };
 
-  const handleConfirmImport = () => {
+  const handleConfirmImport = async () => {
     if (backupBundle) {
-      handleConfirmBackupAll();
+      void handleConfirmBackupAll();
       return;
     }
 
@@ -857,9 +950,50 @@ export function UniversalImportModal({
     }
 
     let resolvedSubjId = '';
+    let resolvedSubjName = '';
     let resolvedTopicId = '';
     const finalTopicName = effectiveTopicName;
 
+    const existingSubj = targetSubjectId !== '__new__'
+      ? workspace.subjects.find((s) => s.id === targetSubjectId)
+      : workspace.subjects.find((s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase());
+    resolvedSubjName = existingSubj ? existingSubj.name : newSubjectName.trim() || 'General';
+
+    // 1. If MCQ decks are to be saved in Practice Decks Hub and Live Quiz Arena
+    const savedMcqDecksInfo: Array<{ id: string; title: string; folder?: string }> = [];
+    if (saveAsMcqDecks && draftMcqCards.length > 0) {
+      setSavingMcqDecks(true);
+      const backendMode = getStoredMcqBackendMode();
+      const grouped = new Map<string, ParsedQuizCardInput[]>();
+      for (const mc of draftMcqCards) {
+        const sec = (mc.section || finalTopicName || 'Imported Quiz').trim();
+        if (!grouped.has(sec)) grouped.set(sec, []);
+        grouped.get(sec)!.push(mc);
+      }
+      for (const [deckTitle, cardsList] of grouped.entries()) {
+        try {
+          const res = await persistMcqDeckApi(backendMode, deckTitle, {
+            subject: resolvedSubjName,
+            cards: cardsList.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              section: deckTitle,
+              options: c.options,
+            })),
+          });
+          savedMcqDecksInfo.push({
+            id: res.deck.id,
+            title: deckTitle,
+            folder: cardsList[0]?.folder,
+          });
+        } catch (err) {
+          console.error('Failed to save MCQ deck:', err);
+        }
+      }
+      setSavingMcqDecks(false);
+    }
+
+    // 2. Prepare structured notes & cards
     const cleanSections = draftSections
       .map((s) => ({
         ...s,
@@ -899,7 +1033,9 @@ export function UniversalImportModal({
           .filter((ev) => ev.title)
       : [];
 
-    const validCards = includeCards
+    const shouldSaveFlashcards =
+      draftMcqCards.length > 0 ? autoConvertMcqToFlashcards : includeCards;
+    const validCards = shouldSaveFlashcards
       ? draftCards.filter((c) => c.q.trim() && c.a.trim())
       : [];
 
@@ -935,6 +1071,42 @@ export function UniversalImportModal({
 
         const willSaveNoteTopic = includeNotes || includeTimeline;
         const nextTopics = [...prev.topics];
+
+        // Folder hierarchy topics creation (parent folder topics + child subfolder topics)
+        if (parsedPreview.detectedHierarchy?.folders.length) {
+          for (const fol of parsedPreview.detectedHierarchy.folderSummaries) {
+            let parentTopic = nextTopics.find(
+              (t) => t.subjectId === subj!.id && t.name.toLowerCase() === fol.folderName.toLowerCase()
+            );
+            if (!parentTopic) {
+              parentTopic = {
+                id: makeId('top'),
+                subjectId: subj.id,
+                name: fol.folderName,
+                completed: false,
+                notes: createEmptyStructuredNote(''),
+                createdAt: new Date().toISOString(),
+              };
+              nextTopics.push(parentTopic);
+            }
+            for (const sub of fol.subfolders) {
+              const childExists = nextTopics.some(
+                (t) => t.subjectId === subj!.id && t.name.toLowerCase() === sub.toLowerCase() && t.parentTopicId === parentTopic!.id
+              );
+              if (!childExists) {
+                nextTopics.push({
+                  id: makeId('top'),
+                  subjectId: subj.id,
+                  parentTopicId: parentTopic.id,
+                  name: sub,
+                  completed: false,
+                  notes: createEmptyStructuredNote(''),
+                  createdAt: new Date().toISOString(),
+                });
+              }
+            }
+          }
+        }
 
         if (willSaveNoteTopic) {
           const topic = nextTopics.find(
@@ -1011,7 +1183,10 @@ export function UniversalImportModal({
           ? linkToTopicId
           : undefined;
 
+        // Flashcards insertion
         const nextCards = [...prev.flashcards];
+        const folderDeckNamesMap = new Map<string, Set<string>>();
+
         if (validCards.length > 0) {
           const existingQ = new Set(
             nextCards
@@ -1019,16 +1194,25 @@ export function UniversalImportModal({
               .map((c) => c.q.trim().toLowerCase())
           );
           for (const c of validCards) {
+            const secName =
+              c.sectionName && c.sectionName !== 'Imported Deck'
+                ? c.sectionName
+                : finalTopicName;
+
+            if (c.folder) {
+              if (!folderDeckNamesMap.has(c.folder)) {
+                folderDeckNamesMap.set(c.folder, new Set());
+              }
+              folderDeckNamesMap.get(c.folder)!.add(secName);
+            }
+
             if (!c.q.trim() || !c.a.trim() || existingQ.has(c.q.trim().toLowerCase())) continue;
             existingQ.add(c.q.trim().toLowerCase());
             const fc: StudyFlashcard = {
               id: makeId('fc'),
               subjectId: subj.id,
               ...(optionalLinkedTopicId ? { topicId: optionalLinkedTopicId } : {}),
-              sectionName:
-                c.sectionName && c.sectionName !== 'Imported Deck'
-                  ? c.sectionName
-                  : finalTopicName,
+              sectionName: secName,
               q: c.q.trim(),
               a: c.a.trim(),
               box: 1,
@@ -1040,15 +1224,78 @@ export function UniversalImportModal({
           }
         }
 
+        // Build or update DeckGroups from folderDeckNamesMap
+        let nextDeckGroups = prev.deckGroups ? [...prev.deckGroups] : [];
+        for (const [folName, deckSet] of folderDeckNamesMap.entries()) {
+          const existingGroup = nextDeckGroups.find(
+            (g) => g.subjectId === subj!.id && g.name.toLowerCase() === folName.toLowerCase()
+          );
+          const deckArr = Array.from(deckSet);
+          if (existingGroup) {
+            const mergedDecks = Array.from(new Set([...existingGroup.sectionNames, ...deckArr]));
+            nextDeckGroups = nextDeckGroups.map((g) =>
+              g.id === existingGroup.id ? { ...g, sectionNames: mergedDecks } : g
+            );
+          } else {
+            nextDeckGroups.push({
+              id: makeId('grp'),
+              name: folName,
+              subjectId: subj.id,
+              sectionNames: deckArr,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+
+        // Build or update mcqFolders from savedMcqDecksInfo
+        let nextMcqFolders = prev.mcqFolders ? [...prev.mcqFolders] : [];
+        const mcqFolderMap = new Map<string, string[]>();
+        for (const sm of savedMcqDecksInfo) {
+          if (sm.folder) {
+            if (!mcqFolderMap.has(sm.folder)) mcqFolderMap.set(sm.folder, []);
+            mcqFolderMap.get(sm.folder)!.push(sm.id);
+          }
+        }
+        for (const [folName, ids] of mcqFolderMap.entries()) {
+          const existingMcqFol = nextMcqFolders.find(
+            (f) => f.subject.toLowerCase() === subj!.name.toLowerCase() && f.name.toLowerCase() === folName.toLowerCase()
+          );
+          if (existingMcqFol) {
+            const mergedIds = Array.from(new Set([...existingMcqFol.deckIds, ...ids]));
+            nextMcqFolders = nextMcqFolders.map((f) =>
+              f.id === existingMcqFol.id ? { ...f, deckIds: mergedIds } : f
+            );
+          } else {
+            nextMcqFolders.push({
+              id: makeId('mcq_fol'),
+              name: folName,
+              subject: subj.name,
+              deckIds: ids,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+
+        const nextMcqSubjects =
+          subj.name !== 'General' &&
+          !(prev.mcqSubjects || []).some((s) => s.toLowerCase() === subj!.name.toLowerCase())
+            ? [...(prev.mcqSubjects || []), subj.name]
+            : prev.mcqSubjects;
+
         return {
           ...prev,
           subjects: nextSubjects,
           topics: nextTopics,
           flashcards: nextCards,
+          ...(nextDeckGroups.length ? { deckGroups: nextDeckGroups } : {}),
+          ...(nextMcqFolders.length ? { mcqFolders: nextMcqFolders } : {}),
+          ...(nextMcqSubjects !== prev.mcqSubjects ? { mcqSubjects: nextMcqSubjects } : {}),
           updatedAt: new Date().toISOString(),
         };
       },
-      !includeNotes && !includeTimeline
+      savedMcqDecksInfo.length > 0
+        ? `Imported ${draftMcqCards.length} MCQ questions into ${savedMcqDecksInfo.length} quiz deck(s)${validCards.length ? ` and auto-converted ${validCards.length} flashcards (Zero AI used)` : ''}.`
+        : !includeNotes && !includeTimeline
         ? `Imported ${validCards.length} flashcard${validCards.length === 1 ? '' : 's'} into "${finalTopicName}" (kept separate from Study Notes).`
         : `Imported "${finalTopicName}"${validTimeline.length ? ` · ${validTimeline.length} timeline nodes` : ''}${validCards.length ? ` · ${validCards.length} flashcards` : ''}.`,
       resolvedSubjId || targetSubjectId,
@@ -1109,12 +1356,31 @@ export function UniversalImportModal({
   useEffect(() => {
     if (!open) {
       setAttachedImages([]);
+      setSamplesMenuOpen(false);
       if (aiAbortRef.current) {
         aiAbortRef.current.abort();
         aiAbortRef.current = null;
       }
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!samplesMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (samplesMenuRef.current && !samplesMenuRef.current.contains(e.target as Node)) {
+        setSamplesMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSamplesMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [samplesMenuOpen]);
 
   const handleCancelAiAutoformat = () => {
     if (aiAbortRef.current) {
@@ -1444,17 +1710,17 @@ export function UniversalImportModal({
     >
       <div className="sd-card flex max-h-[94dvh] w-full max-w-4xl flex-col overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
-          <div>
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
+          <div className="min-w-0">
             <h2
               id="universal-import-title"
-              className="font-display text-xl font-bold text-[var(--ink)]"
+              className="font-display text-lg font-bold text-[var(--ink)] sm:text-xl"
             >
-              Note &amp; Study Importer
+              Universal Importer
             </h2>
-            <p className="mt-0.5 text-xs text-[var(--mute)]">
-              Ingest pasted notes, Quizlet &amp; Gizmo decks, revision webpages (Save My Exams, BBC
-              Bitesize), PDF/DOCX, Google Docs, or NotebookLM — customize the autoformatter before saving.
+            <p className="mt-0.5 truncate text-xs text-[var(--mute)]">
+              Notes, folder trees, MCQs (Zero AI), flashcards, Quizlet, PDF/DOCX, or Google Docs.
             </p>
           </div>
           <button
@@ -1468,7 +1734,7 @@ export function UniversalImportModal({
         </div>
 
         {/* Body */}
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {errorMsg && (
             <div className="rounded-xl border border-[var(--bad)] bg-[var(--bg)] px-3.5 py-2.5 text-xs font-semibold text-[var(--bad)]">
               {errorMsg}
@@ -1480,7 +1746,7 @@ export function UniversalImportModal({
             </div>
           )}
 
-          {/* Source Switcher */}
+          {/* Source Switcher + Compact Samples & Templates Dropdown */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="sd-seg flex-wrap" role="tablist" aria-label="Import source">
@@ -1548,32 +1814,195 @@ export function UniversalImportModal({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setSourceTab('paste');
-                  setSourceLabel('Sample History Notes');
-                  setLegacyHtml(undefined);
-                  setOriginalHtml(undefined);
-                  setPreviewNotesMode('visual');
-                  setPreExtractedCards(undefined);
-                  setRawText(SAMPLE_SNIPPET);
-                  setTopicNameOverride('Weimar Republic & Early Challenges (1918–1923)');
-                  setTagsInput('History, Paper 1, Core');
-                  setErrorMsg(null);
-                  setStatusNote('Loaded structured lecture sample with dates and definitions.');
-                }}
-                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-              >
-                Load Example
-              </button>
+              <div ref={samplesMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-expanded={samplesMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setSamplesMenuOpen((v) => !v)}
+                  className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                >
+                  <span>Samples &amp; Templates</span>
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+
+                {samplesMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Examples and downloadable templates"
+                    className="sd-card absolute right-0 z-30 mt-1.5 w-64 p-1.5 shadow-lg"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--mute)]">
+                      Load Example
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('paste');
+                        setSourceLabel('Sample History Notes');
+                        setLegacyHtml(undefined);
+                        setOriginalHtml(undefined);
+                        setPreviewNotesMode('visual');
+                        setPreExtractedCards(undefined);
+                        setRawText(SAMPLE_SNIPPET);
+                        setTopicNameOverride('Weimar Republic & Early Challenges (1918–1923)');
+                        setTagsInput('History, Paper 1, Core');
+                        setErrorMsg(null);
+                        setStatusNote('Loaded structured lecture sample with dates and definitions.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>Structured Notes Sample</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('paste');
+                        setSourceLabel('MCQ Quiz Sample');
+                        setLegacyHtml(undefined);
+                        setOriginalHtml(undefined);
+                        setPreviewNotesMode('visual');
+                        setPreExtractedCards(undefined);
+                        setRawText(SAMPLE_MCQ_TEXT);
+                        setTopicNameOverride('Biology & History MCQ Quiz');
+                        setTagsInput('MCQ, Quiz');
+                        setErrorMsg(null);
+                        setStatusNote('Loaded MCQ quiz sample — auto-converted into flashcards with zero AI.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>MCQ Quiz Sample</span>
+                      <span className="text-[10px] text-[var(--ok)]">Zero AI</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('paste');
+                        setSourceLabel('Folders & Decks Hierarchy');
+                        setLegacyHtml(undefined);
+                        setOriginalHtml(undefined);
+                        setPreviewNotesMode('visual');
+                        setPreExtractedCards(undefined);
+                        setRawText(SAMPLE_FOLDER_HIERARCHY);
+                        setTopicNameOverride('Multi-Folder Revision Pack');
+                        setTagsInput('');
+                        setErrorMsg(null);
+                        setStatusNote('Loaded multi-folder / subfolder / deck hierarchy with MCQ questions.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>Folders + Decks Tree</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('paste');
+                        setSourceLabel('Bold MCQ Template');
+                        setLegacyHtml(undefined);
+                        setOriginalHtml(undefined);
+                        setPreExtractedCards(undefined);
+                        setRawText(BOLD_MCQ_TEMPLATE);
+                        setStatusNote('Loaded Bold Key-Phrase MCQ template — words in **bold** highlight recall cues.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>MCQ + Bold Key-Phrase</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('quizlet');
+                        setDeckDelimiter('tab');
+                        setPreExtractedCards(undefined);
+                        setSourceLabel('Quizlet Biology Deck');
+                        setTopicNameOverride('Cell Biology & Transport');
+                        setRawText(QUIZLET_SAMPLE);
+                        setErrorMsg(null);
+                        setStatusNote('Loaded sample Quizlet tab-exported flashcard set.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>Quizlet Tab Deck</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('quizlet');
+                        setDeckDelimiter('cloze');
+                        setPreExtractedCards(undefined);
+                        setSourceLabel('Gizmo Cloze Deck');
+                        setTopicNameOverride('Key Cloze Recall Cards');
+                        setRawText(GIZMO_CLOZE_SAMPLE);
+                        setErrorMsg(null);
+                        setStatusNote('Loaded sample Gizmo {{cloze}} flashcard deck.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>Gizmo Cloze Deck</span>
+                    </button>
+
+                    <div className="my-1 border-t border-[var(--line)]" />
+                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--mute)]">
+                      Download Template
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        downloadFlashcardsCsvTemplate();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--e3)] hover:bg-[var(--bg)]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Flashcards (.csv)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        downloadNotesMarkdownTemplate();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--e3)] hover:bg-[var(--bg)]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Notes (.md)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        downloadWorkspaceBackupTemplate();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--e2)] hover:bg-[var(--bg)]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Full Backup (.json)</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Source 1: Paste Text */}
             {sourceTab === 'paste' && (
               <div className="space-y-2.5">
                 <textarea
-                  rows={6}
+                  rows={5}
                   value={rawText}
                   onPaste={(e: ClipboardEvent<HTMLTextAreaElement>) => {
                     const clipImages = extractClipboardImageFiles(e.clipboardData);
@@ -1615,7 +2044,7 @@ export function UniversalImportModal({
                     setErrorMsg(null);
                   }}
                   placeholder={
-                    'Paste raw lecture notes, Ctrl+V screenshots/images, Word/Google Docs copy, Markdown, Q:/A:, CSV, or a .json backup:\n• Press Ctrl+V to attach copied images or rich formatted Word/Google Docs text\n• Or type # Headings, ## Subsections, - Bullets, and Term: Definition'
+                    'Paste notes, MCQ quizzes (Q: / A) B) *), Folder: / Subfolder: / Deck: trees, Docs/Word copy, CSV, or .json backups…'
                   }
                   className="sd-input font-mono-num text-xs leading-relaxed"
                 />
@@ -1683,7 +2112,7 @@ export function UniversalImportModal({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--e3)_35%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_7%,var(--bg))] px-3 py-1.5 text-xs">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
                       <FileCheck2 className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                      Rich document formatting preserved — open &ldquo;Original Document&rdquo; in preview below.
+                      Rich document formatting preserved in preview.
                     </span>
                     <button
                       type="button"
@@ -1698,85 +2127,20 @@ export function UniversalImportModal({
                     </button>
                   </div>
                 )}
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--mute)]">
-                  <span className="font-semibold">Download template:</span>
-                  <button
-                    type="button"
-                    onClick={downloadFlashcardsCsvTemplate}
-                    className="cursor-pointer inline-flex items-center gap-1 font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
-                  >
-                    <Download className="h-3 w-3" aria-hidden="true" />
-                    <span>Flashcards (.csv)</span>
-                  </button>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={downloadNotesMarkdownTemplate}
-                    className="cursor-pointer inline-flex items-center gap-1 font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
-                  >
-                    <Download className="h-3 w-3" aria-hidden="true" />
-                    <span>Notes (.md)</span>
-                  </button>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={downloadWorkspaceBackupTemplate}
-                    className="cursor-pointer inline-flex items-center gap-1 font-semibold text-[var(--e2)] hover:underline whitespace-nowrap"
-                  >
-                    <Download className="h-3 w-3" aria-hidden="true" />
-                    <span>Full Backup (.json)</span>
-                  </button>
-                </div>
               </div>
             )}
 
             {/* Source 2: Quizlet & Gizmo (URL Fetch + Paste Export / Cloze) */}
             {sourceTab === 'quizlet' && (
               <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
-                      <Layers className="h-4 w-4 text-[var(--ok)]" aria-hidden="true" />
-                      <span>Quizlet &amp; Gizmo Deck Importer</span>
-                    </div>
-                    <p className="mt-0.5 text-xs text-[var(--mute)]">
-                      Fetch a public Quizlet/Gizmo set URL, or paste Quizlet Export text, copied
-                      term/definition pairs, or Gizmo <code className="font-mono-num">{'{{cloze}}'}</code>{' '}
-                      highlights below.
-                    </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
+                    <Layers className="h-4 w-4 text-[var(--ok)]" aria-hidden="true" />
+                    <span>Quizlet &amp; Gizmo Deck</span>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDeckDelimiter('tab');
-                        setPreExtractedCards(undefined);
-                        setSourceLabel('Quizlet Biology Deck');
-                        setTopicNameOverride('Cell Biology & Transport');
-                        setRawText(QUIZLET_SAMPLE);
-                        setErrorMsg(null);
-                        setStatusNote('Loaded sample Quizlet tab-exported flashcard set.');
-                      }}
-                      className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                    >
-                      Quizlet Sample
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDeckDelimiter('cloze');
-                        setPreExtractedCards(undefined);
-                        setSourceLabel('Gizmo Cloze Deck');
-                        setTopicNameOverride('Key Cloze Recall Cards');
-                        setRawText(GIZMO_CLOZE_SAMPLE);
-                        setErrorMsg(null);
-                        setStatusNote('Loaded sample Gizmo {{cloze}} flashcard deck.');
-                      }}
-                      className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                    >
-                      Gizmo Cloze Sample
-                    </button>
-                  </div>
+                  <span className="text-xs text-[var(--mute)]">
+                    Fetch URL or paste Term/Def or <code className="font-mono-num">{'{{cloze}}'}</code> pairs
+                  </span>
                 </div>
 
                 {/* Quizlet / Gizmo URL input */}
@@ -1811,7 +2175,7 @@ export function UniversalImportModal({
                 {/* Format / Delimiter Selector */}
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <label className="font-semibold text-[var(--mute)]" htmlFor="quizlet-delim">
-                    Card Format:
+                    Format:
                   </label>
                   <select
                     id="quizlet-delim"
@@ -1831,7 +2195,7 @@ export function UniversalImportModal({
                 </div>
 
                 <textarea
-                  rows={5}
+                  rows={4}
                   value={rawText}
                   onChange={(e) => {
                     setRawText(e.target.value);
@@ -1839,27 +2203,23 @@ export function UniversalImportModal({
                     setPreExtractedCards(undefined);
                     setErrorMsg(null);
                   }}
-                  placeholder={
-                    'Paste Quizlet Export (Tab/Semicolon) or copied Quizlet/Gizmo cards:\n• Term [Tab] Definition\n• Term (line 1) / Definition (line 2)\n• In Gizmo format: Germany paid {{£6.6 billion}} in 1919.'
-                  }
+                  placeholder="Paste Quizlet Export (Tab/Semicolon), alternating lines, or Gizmo {{cloze}} cards…"
                   className="sd-input font-mono-num text-xs leading-relaxed"
                 />
               </div>
             )}
 
-            {/* Source 3: Web URL Importer (Save My Exams, BBC Bitesize, Wikipedia, etc.) */}
+            {/* Source 3: Web URL Importer */}
             {sourceTab === 'web' && (
               <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
-                <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
                     <Globe className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                    <span>Import Revision Webpage (Save My Exams, BBC Bitesize, Wikipedia…)</span>
+                    <span>Import Revision Webpage</span>
                   </div>
-                  <p className="mt-0.5 text-xs text-[var(--mute)]">
-                    Automatically strips site menus, banners, and sidebars — preserving revision
-                    headings, nested bullet lists, comparison tables, worked examples, and examiner
-                    tips.
-                  </p>
+                  <span className="text-xs text-[var(--mute)]">
+                    Strips menus &amp; keeps headings, tables, and tips
+                  </span>
                 </div>
 
                 <div className="flex flex-wrap gap-2">
@@ -1886,14 +2246,8 @@ export function UniversalImportModal({
                     ) : (
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                     )}
-                    <span>{fetchingUrl ? 'Extracting Notes…' : 'Fetch & Format Notes'}</span>
+                    <span>{fetchingUrl ? 'Extracting…' : 'Fetch & Format'}</span>
                   </button>
-                </div>
-
-                <div className="text-[11px] text-[var(--mute)]">
-                  Tip: If a webpage requires a paid login or blocks automated access, select &amp;
-                  copy the article text and paste it in the <strong className="text-[var(--ink)]">Paste Text</strong>{' '}
-                  tab — the autoformatter cleans navigation lines and rebuilds headings &amp; tables automatically.
                 </div>
               </div>
             )}
@@ -1907,7 +2261,7 @@ export function UniversalImportModal({
                 }}
                 onDragLeave={() => setDragActive(false)}
                 onDrop={(e) => void handleDropFile(e)}
-                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition-colors ${
+                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition-colors ${
                   dragActive
                     ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--bg))]'
                     : 'border-[var(--line)] bg-[var(--bg)]'
@@ -1920,11 +2274,11 @@ export function UniversalImportModal({
                 )}
                 <p className="mt-2 text-sm font-semibold text-[var(--ink)]">
                   {readingFile
-                    ? 'Rendering PDF pages / optimizing files…'
-                    : 'Drop a PDF, image (PNG/JPG/WebP), Word (.docx), HTML, Markdown (.md), CSV, or Planner / Backup file'}
+                    ? 'Reading & optimizing file…'
+                    : 'Drop PDF, Word (.docx), images, Markdown, CSV, or Backup files'}
                 </p>
-                <p className="mt-1 text-xs text-[var(--mute)]">
-                  Renders PDF pages visually, integrates images seamlessly into notes, imports Revision Planner / StudyWeb backups (with or without .json extension), and extracts flashcards.
+                <p className="mt-0.5 text-xs text-[var(--mute)]">
+                  Automatically parses notes, folder trees, flashcards, and backups.
                 </p>
                 <label className="sd-btn-pri mt-3 cursor-pointer px-4 py-2 text-xs whitespace-nowrap">
                   <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2191,25 +2545,59 @@ export function UniversalImportModal({
             </div>
           )}
 
-          {/* Step 2: Interactive Editable Pre-Save Preview */}
+          {/* Step 2: Streamlined Destination, Toggles & Preview */}
           {parsedPreview && (
             <div className="space-y-4 border-t border-[var(--line)] pt-4">
-              {!includeNotes && !includeTimeline && includeCards && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--ok)]/40 bg-[color-mix(in_srgb,var(--ok)_7%,var(--bg))] px-4 py-2.5 text-xs">
+              {draftMcqCards.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--e3)_35%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] px-4 py-2 text-xs">
                   <div className="flex items-center gap-2 font-semibold text-[var(--ink)]">
-                    <Layers className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                    <HelpCircle className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
                     <span>
-                      Flashcard deck detected ({draftCards.length} cards) — no Study Notes page will be added.
+                      {draftMcqCards.length} MCQ{draftMcqCards.length === 1 ? '' : 's'} detected
+                      {autoConvertMcqToFlashcards ? ' → ready for Quiz & Flashcards' : ''}
                     </span>
                   </div>
-                  <span className="text-[11px] text-[var(--mute)]">
-                    Separate from Study Notes by default
-                  </span>
+                  <span className="font-semibold text-[var(--ok)]">Zero AI · 0 tokens</span>
                 </div>
               )}
 
-              {/* Assignment & Tags / Optional Link Row */}
-              <div className="grid gap-3 sm:grid-cols-3">
+              {parsedPreview.detectedHierarchy && parsedPreview.detectedHierarchy.folders.length > 0 && (
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-bold text-[var(--ink)]">
+                      <FolderTree className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+                      <span>
+                        Detected {parsedPreview.detectedHierarchy.folders.length} Folder{parsedPreview.detectedHierarchy.folders.length === 1 ? '' : 's'} · {parsedPreview.detectedHierarchy.decks.length} Deck{parsedPreview.detectedHierarchy.decks.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                    {parsedPreview.detectedHierarchy.folderSummaries.map((fol) => (
+                      <div
+                        key={fol.folderName}
+                        className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-3 py-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 font-semibold text-[var(--ink)]">
+                          <span className="inline-flex items-center gap-1.5 truncate">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                            <span className="truncate">{fol.folderName}</span>
+                          </span>
+                          <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)]">
+                            {fol.mcqCount > 0 ? `${fol.mcqCount} MCQs` : `${fol.cardCount} cards`}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate pl-5 text-[11px] text-[var(--mute)]">
+                          {fol.subfolders.length > 0 ? `${fol.subfolders.join(', ')} · ` : ''}
+                          {fol.decks.join(' · ')}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Primary Destination Row (2 clean fields) */}
+              <div className="grid gap-3 sm:grid-cols-2">
                 <label className="block text-xs font-semibold text-[var(--mute)]">
                   Course / Subject
                   <select
@@ -2230,269 +2618,63 @@ export function UniversalImportModal({
                   </select>
                 </label>
 
-                {targetSubjectId === '__new__' ? (
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    New Subject Name *
-                    <input
-                      type="text"
-                      value={newSubjectName}
-                      onChange={(e) => setNewSubjectName(e.target.value)}
-                      placeholder="e.g. History"
-                      className="sd-input mt-1 text-sm"
-                    />
-                  </label>
-                ) : (
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    {!includeNotes && !includeTimeline ? 'Deck / Section Name' : 'Topic Name'}
-                    <input
-                      type="text"
-                      value={topicNameOverride}
-                      onChange={(e) => setTopicNameOverride(e.target.value)}
-                      placeholder={parsedPreview.suggestedTitle}
-                      className="sd-input mt-1 text-sm"
-                    />
-                  </label>
-                )}
-
-                {includeNotes || includeTimeline ? (
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    <span className="inline-flex items-center gap-1">
-                      <Tag className="h-3 w-3" aria-hidden="true" />
-                      Tags (comma-separated)
-                    </span>
-                    <input
-                      type="text"
-                      value={tagsInput}
-                      onChange={(e) => setTagsInput(e.target.value)}
-                      placeholder="e.g. Paper 1, Causes, Exam Core"
-                      className="sd-input mt-1 text-sm"
-                    />
-                  </label>
-                ) : targetSubjectId !== '__new__' ? (
-                  (() => {
-                    const subjTopics = workspace.topics.filter(
-                      (t) => t.subjectId === targetSubjectId
-                    );
-                    const tree = buildTopicTreeList(subjTopics);
-                    return (
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
-                        Link to Study Notes Topic (optional)
-                        <select
-                          value={linkToTopicId}
-                          onChange={(e) => setLinkToTopicId(e.target.value)}
-                          className="sd-input mt-1 text-sm"
-                        >
-                          <option value="">None — Keep separate from Study Notes</option>
-                          {tree.map((node) => (
-                            <option key={node.topic.id} value={node.topic.id}>
-                              {'\u00A0\u00A0'.repeat(node.depth)}
-                              {node.depth > 0 ? '↳ ' : ''}
-                              {node.topic.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    );
-                  })()
-                ) : (
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Deck / Section Name
-                    <input
-                      type="text"
-                      value={topicNameOverride}
-                      onChange={(e) => setTopicNameOverride(e.target.value)}
-                      placeholder={parsedPreview.suggestedTitle}
-                      className="sd-input mt-1 text-sm"
-                    />
-                  </label>
-                )}
-              </div>
-
-              {(includeNotes || includeTimeline) &&
-                targetSubjectId !== '__new__' &&
-                (() => {
-                  const subjTopics = workspace.topics.filter(
-                    (t) => t.subjectId === targetSubjectId
-                  );
-                  if (subjTopics.length === 0) return null;
-                  const tree = buildTopicTreeList(subjTopics);
-                  return (
-                    <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Place Under Parent Topic (optional — leave as top-level or nest as a sub-topic)
-                      <select
-                        value={targetParentTopicId}
-                        onChange={(e) => setTargetParentTopicId(e.target.value)}
-                        className="sd-input mt-1 text-sm"
-                      >
-                        <option value="">Top-level topic</option>
-                        {tree.map((node) => (
-                          <option key={node.topic.id} value={node.topic.id}>
-                            {'\u00A0\u00A0'.repeat(node.depth)}
-                            {node.depth > 0 ? '↳ ' : ''}
-                            {node.topic.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  );
-                })()}
-
-              {(includeNotes || includeTimeline) && targetSubjectId === '__new__' && (
                 <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Topic Name
+                  {targetSubjectId === '__new__'
+                    ? 'New Subject Name *'
+                    : !includeNotes && !includeTimeline
+                    ? 'Deck / Section Name'
+                    : 'Topic Name'}
                   <input
                     type="text"
-                    value={topicNameOverride}
-                    onChange={(e) => setTopicNameOverride(e.target.value)}
-                    placeholder={parsedPreview.suggestedTitle}
+                    value={targetSubjectId === '__new__' ? newSubjectName : topicNameOverride}
+                    onChange={(e) =>
+                      targetSubjectId === '__new__'
+                        ? setNewSubjectName(e.target.value)
+                        : setTopicNameOverride(e.target.value)
+                    }
+                    placeholder={
+                      targetSubjectId === '__new__' ? 'e.g. History' : parsedPreview.suggestedTitle
+                    }
                     className="sd-input mt-1 text-sm"
                   />
                 </label>
-              )}
+              </div>
 
-              {/* Autoformatter Style & Exact Document Mode Bar */}
-              {(includeNotes || includeTimeline) && (
-                <div className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3.5">
-                  {originalHtml && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
-                      <div>
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                          <FileCheck2 className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Default Topic View Mode</span>
-                        </div>
-                        <p className="text-[11px] text-[var(--mute)]">
-                          Choose whether opening this topic displays the exact original document first or auto-formatted revision notes. (Both tabs remain saved!)
-                        </p>
-                      </div>
-                      <div className="sd-seg" role="group" aria-label="Document formatting mode">
-                        <button
-                          type="button"
-                          aria-pressed={preferOriginalFormat}
-                          onClick={() => {
-                            setPreferOriginalFormat(true);
-                            setPreviewNotesMode('original');
-                          }}
-                          className="sd-seg-btn whitespace-nowrap"
-                        >
-                          Keep Original Formatting
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={!preferOriginalFormat}
-                          onClick={() => {
-                            setPreferOriginalFormat(false);
-                            if (previewNotesMode === 'original') {
-                              setPreviewNotesMode('visual');
-                            }
-                          }}
-                          className="sd-seg-btn whitespace-nowrap"
-                        >
-                          Auto-Format Notes
-                        </button>
-                      </div>
-                    </div>
-                  )}
+              {/* Compact More Options & Formatting Toggle Bar */}
+              <div className="rounded-xl border border-[var(--line)] bg-[var(--card)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+                  <button
+                    type="button"
+                    aria-expanded={showAdvancedOptions}
+                    onClick={() => setShowAdvancedOptions((v) => !v)}
+                    className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--ink)]"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>Formatting, Tags &amp; Nesting</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 text-[var(--mute)] transition-transform ${
+                        showAdvancedOptions ? 'rotate-180' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {!showAdvancedOptions && (
+                      <span className="hidden text-[11px] font-normal text-[var(--mute)] sm:inline">
+                        · {FORMAT_PRESETS.find((p) => p.id === formatOptions.preset)?.label || 'Balanced'}
+                        {tagsInput.trim() ? ` · ${tagsInput.trim()}` : ''}
+                      </span>
+                    )}
+                  </button>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                      <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                      <span>Autoformatter Style &amp; Structure Controls</span>
-                    </div>
-                    <div className="sd-seg flex-wrap" role="group" aria-label="Formatting preset">
-                      {FORMAT_PRESETS.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          title={p.hint}
-                          aria-pressed={formatOptions.preset === p.id}
-                          onClick={() =>
-                            setFormatOptions((prev) => ({ ...prev, preset: p.id }))
-                          }
-                          className="sd-seg-btn whitespace-nowrap"
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--ink)]">
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={formatOptions.detectFlowDiagrams !== false}
-                          onChange={() => toggleFormatFlag('detectFlowDiagrams')}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>Flow Diagrams (→)</span>
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={formatOptions.autoTables !== false}
-                          onChange={() => toggleFormatFlag('autoTables')}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>Auto-Tables</span>
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={formatOptions.extractKeyTerms !== false}
-                          onChange={() => toggleFormatFlag('extractKeyTerms')}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>Extract Key Terms</span>
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={formatOptions.splitDenseParagraphs !== false}
-                          onChange={() => toggleFormatFlag('splitDenseParagraphs')}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>Split Dense Prose</span>
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(formatOptions.strictHeadings)}
-                          onChange={() => toggleFormatFlag('strictHeadings')}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>Strict # Headings</span>
-                      </label>
-                      <label
-                        title="AI identifies Core Theory, Processes, Comparisons, Examples & Risks and verifies distinct colours per section"
-                        className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[var(--ink)]"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={colorCodeParts}
-                          onChange={handleToggleColorCodeParts}
-                          className="accent-[var(--e3)]"
-                        />
-                        <span>AI Colour-Code Parts</span>
-                        <span className="inline-flex items-center gap-0.5" aria-hidden="true">
-                          <span className="h-2 w-2 rounded-full bg-[#2563EB]" />
-                          <span className="h-2 w-2 rounded-full bg-[#16A34A]" />
-                          <span className="h-2 w-2 rounded-full bg-[#7C3AED]" />
-                          <span className="h-2 w-2 rounded-full bg-[#D97706]" />
-                          <span className="h-2 w-2 rounded-full bg-[#E11D48]" />
-                        </span>
-                      </label>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
+                  {(includeNotes || includeTimeline) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {aiFormattedApplied && (
                         <button
                           type="button"
                           onClick={handleRevertInstantFormat}
-                          className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                          className="sd-btn px-2 py-1 text-xs whitespace-nowrap"
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          <span>Instant Format</span>
+                          <span>Reset</span>
                         </button>
                       )}
                       {byokConfig ? (
@@ -2501,7 +2683,7 @@ export function UniversalImportModal({
                             type="button"
                             disabled={aiFormatting}
                             onClick={() => void handleAiAutoformat(true)}
-                            className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                            className="sd-btn-pri px-2.5 py-1 text-xs whitespace-nowrap"
                           >
                             {aiFormatting ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -2511,18 +2693,16 @@ export function UniversalImportModal({
                             <span className="font-mono-num">
                               {aiFormatting
                                 ? `Formatting… ${(aiElapsedMs / 1000).toFixed(1)}s`
-                                : aiFormattedApplied
-                                ? 'Re-run AI Autoformat'
                                 : existingFormatQuality.isGood
-                                ? 'Enhance Formatting (Your Key)'
-                                : 'AI Autoformat (Your Key)'}
+                                ? 'AI Polish'
+                                : 'AI Autoformat'}
                             </span>
                           </button>
                           {aiFormatting && (
                             <button
                               type="button"
                               onClick={handleCancelAiAutoformat}
-                              className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
+                              className="sd-btn px-2 py-1 text-xs whitespace-nowrap"
                             >
                               Cancel
                             </button>
@@ -2532,40 +2712,265 @@ export function UniversalImportModal({
                         <button
                           type="button"
                           onClick={() => setByokQuickOpen(true)}
-                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
                         >
-                          <KeyRound className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Import API Key for AI Autoformat</span>
+                          <KeyRound className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                          <span>AI Polish (Key)</span>
                         </button>
                       )}
                     </div>
-                  </div>
-                  {aiFormatting && aiProgressText && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--e3)]/40 bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--ink)]">
-                      <span className="truncate font-medium">{aiProgressText}</span>
-                      <span className="font-mono-num shrink-0 font-semibold text-[var(--e3)]">
-                        {(aiElapsedMs / 1000).toFixed(1)}s
-                      </span>
-                    </div>
                   )}
                 </div>
-              )}
+
+                {showAdvancedOptions && (
+                  <div className="space-y-3 border-t border-[var(--line)] px-3.5 py-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {targetSubjectId === '__new__' && (includeNotes || includeTimeline) && (
+                        <label className="block text-xs font-semibold text-[var(--mute)]">
+                          Topic Name
+                          <input
+                            type="text"
+                            value={topicNameOverride}
+                            onChange={(e) => setTopicNameOverride(e.target.value)}
+                            placeholder={parsedPreview.suggestedTitle}
+                            className="sd-input mt-1 text-sm"
+                          />
+                        </label>
+                      )}
+
+                      {(includeNotes || includeTimeline) && (
+                        <label className="block text-xs font-semibold text-[var(--mute)]">
+                          <span className="inline-flex items-center gap-1">
+                            <Tag className="h-3 w-3" aria-hidden="true" />
+                            Tags (comma-separated)
+                          </span>
+                          <input
+                            type="text"
+                            value={tagsInput}
+                            onChange={(e) => setTagsInput(e.target.value)}
+                            placeholder="e.g. Paper 1, Causes, Exam Core"
+                            className="sd-input mt-1 text-sm"
+                          />
+                        </label>
+                      )}
+
+                      {(includeNotes || includeTimeline) &&
+                        targetSubjectId !== '__new__' &&
+                        (() => {
+                          const subjTopics = workspace.topics.filter(
+                            (t) => t.subjectId === targetSubjectId
+                          );
+                          if (subjTopics.length === 0) return null;
+                          const tree = buildTopicTreeList(subjTopics);
+                          return (
+                            <label className="block text-xs font-semibold text-[var(--mute)]">
+                              Nest Under Parent Topic (optional)
+                              <select
+                                value={targetParentTopicId}
+                                onChange={(e) => setTargetParentTopicId(e.target.value)}
+                                className="sd-input mt-1 text-sm"
+                              >
+                                <option value="">Top-level topic</option>
+                                {tree.map((node) => (
+                                  <option key={node.topic.id} value={node.topic.id}>
+                                    {'\u00A0\u00A0'.repeat(node.depth)}
+                                    {node.depth > 0 ? '↳ ' : ''}
+                                    {node.topic.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          );
+                        })()}
+
+                      {!includeNotes && !includeTimeline && targetSubjectId !== '__new__' && (() => {
+                        const subjTopics = workspace.topics.filter(
+                          (t) => t.subjectId === targetSubjectId
+                        );
+                        const tree = buildTopicTreeList(subjTopics);
+                        return (
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            Link Deck to Note Topic (optional)
+                            <select
+                              value={linkToTopicId}
+                              onChange={(e) => setLinkToTopicId(e.target.value)}
+                              className="sd-input mt-1 text-sm"
+                            >
+                              <option value="">None — Keep separate from Study Notes</option>
+                              {tree.map((node) => (
+                                <option key={node.topic.id} value={node.topic.id}>
+                                  {'\u00A0\u00A0'.repeat(node.depth)}
+                                  {node.depth > 0 ? '↳ ' : ''}
+                                  {node.topic.name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        );
+                      })()}
+                    </div>
+
+                    {(includeNotes || includeTimeline) && originalHtml && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
+                        <span className="text-xs font-semibold text-[var(--ink)]">
+                          Default Topic View
+                        </span>
+                        <div className="sd-seg" role="group" aria-label="Document formatting mode">
+                          <button
+                            type="button"
+                            aria-pressed={preferOriginalFormat}
+                            onClick={() => {
+                              setPreferOriginalFormat(true);
+                              setPreviewNotesMode('original');
+                            }}
+                            className="sd-seg-btn whitespace-nowrap"
+                          >
+                            Keep Original
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={!preferOriginalFormat}
+                            onClick={() => {
+                              setPreferOriginalFormat(false);
+                              if (previewNotesMode === 'original') {
+                                setPreviewNotesMode('visual');
+                              }
+                            }}
+                            className="sd-seg-btn whitespace-nowrap"
+                          >
+                            Autoformat Notes
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(includeNotes || includeTimeline) && (
+                      <div className="space-y-2 border-t border-[var(--line)] pt-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="sd-seg flex-wrap" role="group" aria-label="Formatting preset">
+                            {FORMAT_PRESETS.map((p) => (
+                              <button
+                                key={p.id}
+                                type="button"
+                                title={p.hint}
+                                aria-pressed={formatOptions.preset === p.id}
+                                onClick={() =>
+                                  setFormatOptions((prev) => ({ ...prev, preset: p.id }))
+                                }
+                                className="sd-seg-btn whitespace-nowrap"
+                              >
+                                {p.label}
+                              </button>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowFormatOptions((v) => !v)}
+                            className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
+                          >
+                            {showFormatOptions ? 'Hide Rules' : 'Formatting Rules'}
+                          </button>
+                        </div>
+
+                        {showFormatOptions && (
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs text-[var(--ink)]">
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={formatOptions.detectFlowDiagrams !== false}
+                                onChange={() => toggleFormatFlag('detectFlowDiagrams')}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Flow Diagrams (→)</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={formatOptions.autoTables !== false}
+                                onChange={() => toggleFormatFlag('autoTables')}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Auto-Tables</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={formatOptions.extractKeyTerms !== false}
+                                onChange={() => toggleFormatFlag('extractKeyTerms')}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Extract Key Terms</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={formatOptions.splitDenseParagraphs !== false}
+                                onChange={() => toggleFormatFlag('splitDenseParagraphs')}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Split Dense Prose</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(formatOptions.strictHeadings)}
+                                onChange={() => toggleFormatFlag('strictHeadings')}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Strict # Headings</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                              <input
+                                type="checkbox"
+                                checked={colorCodeParts}
+                                onChange={handleToggleColorCodeParts}
+                                className="accent-[var(--e3)]"
+                              />
+                              <span>Colour-Code Sections</span>
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {aiFormatting && aiProgressText && (
+                  <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] px-3.5 py-2 text-xs text-[var(--ink)]">
+                    <span className="truncate font-medium">{aiProgressText}</span>
+                    <span className="font-mono-num shrink-0 font-semibold text-[var(--e3)]">
+                      {(aiElapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                )}
+              </div>
 
               {/* Pre-Save Split & Entity Preview Box */}
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
                   <div>
                     <div className="text-xs font-bold uppercase tracking-wider text-[var(--e3)]">
-                      Pre-Save Preview &amp; Cleanup
+                      Preview
                     </div>
                     <div className="font-mono-num mt-0.5 text-xs text-[var(--mute)]">
                       {draftSections.length} sections · {totalDraftPoints} points ·{' '}
-                      {parsedPreview.entityStats.tables} tables · {draftKeyTerms.length} terms ·{' '}
-                      {draftTimeline.length} timeline events · {draftCards.length} flashcards
+                      {draftKeyTerms.length} terms · {draftTimeline.length} events ·{' '}
+                      {draftCards.length} flashcards
+                      {draftMcqCards.length > 0 ? ` · ${draftMcqCards.length} MCQs` : ''}
                     </div>
                   </div>
 
                   <div className="sd-seg" role="tablist" aria-label="Preview category">
+                    {draftMcqCards.length > 0 && (
+                      <button
+                        type="button"
+                        aria-pressed={previewTab === 'mcq'}
+                        onClick={() => setPreviewTab('mcq')}
+                        className="sd-seg-btn whitespace-nowrap"
+                      >
+                        MCQs ({draftMcqCards.length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       aria-pressed={previewTab === 'notes'}
@@ -2595,6 +3000,36 @@ export function UniversalImportModal({
 
                 {/* Output Toggles */}
                 <div className="mt-3 flex flex-wrap items-center gap-3">
+                  {draftMcqCards.length > 0 && (
+                    <>
+                      <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+                        <input
+                          type="checkbox"
+                          checked={saveAsMcqDecks}
+                          onChange={(e) => setSaveAsMcqDecks(e.target.checked)}
+                          className="accent-[var(--e3)]"
+                        />
+                        <HelpCircle className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <span>Save MCQ Quiz Decks ({draftMcqCards.length})</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--ok)]">
+                        <input
+                          type="checkbox"
+                          checked={autoConvertMcqToFlashcards}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAutoConvertMcqToFlashcards(checked);
+                            setIncludeCards(checked);
+                          }}
+                          className="accent-[var(--ok)]"
+                        />
+                        <Layers className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
+                        <span>Auto-convert MCQs → Flashcards (No AI)</span>
+                      </label>
+                    </>
+                  )}
+
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--ink)]">
                     <input
                       type="checkbox"
@@ -2614,37 +3049,40 @@ export function UniversalImportModal({
                       className="accent-[var(--e2)]"
                     />
                     <Calendar className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                    <span>Save timeline events ({draftTimeline.length})</span>
+                    <span>Save timeline ({draftTimeline.length})</span>
                   </label>
 
-                  <button
-                    type="button"
-                    onClick={() => setIncludeCards((v) => !v)}
-                    className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      includeCards
-                        ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ok)]'
-                        : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--e3)]'
-                    }`}
-                  >
-                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      {includeCards
-                        ? `Import Flashcards Enabled (${draftCards.length})`
-                        : `Make Flashcards (${draftCards.length})`}
-                    </span>
-                  </button>
-
-                  {includeCards && (includeNotes || includeTimeline) && (
-                    <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--mute)]">
-                      <input
-                        type="checkbox"
-                        checked={linkCardsWithNoteTopic}
-                        onChange={(e) => setLinkCardsWithNoteTopic(e.target.checked)}
-                        className="accent-[var(--e3)]"
-                      />
-                      <span>Link flashcards to this Note Topic</span>
-                    </label>
+                  {draftMcqCards.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setIncludeCards((v) => !v)}
+                      className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        includeCards
+                          ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ok)]'
+                          : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--e3)]'
+                      }`}
+                    >
+                      <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {includeCards
+                          ? `Import Flashcards Enabled (${draftCards.length})`
+                          : `Make Flashcards (${draftCards.length})`}
+                      </span>
+                    </button>
                   )}
+
+                  {(includeCards || (draftMcqCards.length > 0 && autoConvertMcqToFlashcards)) &&
+                    (includeNotes || includeTimeline) && (
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--mute)]">
+                        <input
+                          type="checkbox"
+                          checked={linkCardsWithNoteTopic}
+                          onChange={(e) => setLinkCardsWithNoteTopic(e.target.checked)}
+                          className="accent-[var(--e3)]"
+                        />
+                        <span>Link flashcards to this Note Topic</span>
+                      </label>
+                    )}
                 </div>
 
                 {/* Preview Tab 1: Original Document OR Visual Pretty Preview OR Editable Structured Sections */}
@@ -3481,6 +3919,88 @@ export function UniversalImportModal({
                     )}
                   </div>
                 )}
+                {/* Preview Tab 4: Recognized MCQ Questions */}
+                {previewTab === 'mcq' && (
+                  <div className="mt-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[var(--mute)]">
+                        MCQs save directly as quiz decks{autoConvertMcqToFlashcards ? ' and convert to Flashcards instantly (Zero AI)' : ''}. Key phrases in <code className="font-mono-num">**bold**</code> highlight automatically in Practice.
+                      </span>
+                    </div>
+
+                    {draftMcqCards.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--card)] p-4 text-center text-xs text-[var(--mute)]">
+                        No multiple-choice questions detected.
+                      </div>
+                    ) : (
+                      <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+                        {draftMcqCards.map((mc, idx) => (
+                          <div
+                            key={`${mc.question}_${idx}`}
+                            className="space-y-2 rounded-lg border border-[var(--line)] bg-[var(--card)] p-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[var(--mute)]">
+                                  {mc.folder && (
+                                    <span className="inline-flex items-center gap-1 text-[var(--e3)]">
+                                      <Folder className="h-3 w-3" aria-hidden="true" />
+                                      <span>{mc.folder}</span>
+                                    </span>
+                                  )}
+                                  {mc.subfolder && <span>/ {mc.subfolder}</span>}
+                                  <span>· Deck: {mc.section || effectiveTopicName}</span>
+                                </div>
+                                <div className="text-xs font-semibold text-[var(--ink)]">
+                                  {renderRichInline(mc.question)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                title="Remove MCQ"
+                                onClick={() => {
+                                  const removed = draftMcqCards[idx];
+                                  setDraftMcqCards((prev) => prev.filter((_, j) => j !== idx));
+                                  if (removed) {
+                                    setDraftCards((prev) =>
+                                      prev.filter((c) => c.q.trim() !== removed.question.trim())
+                                    );
+                                  }
+                                }}
+                                className="sd-btn h-7 w-7 shrink-0 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                            <div className="grid gap-1.5 sm:grid-cols-2">
+                              {(mc.options && mc.options.length > 0 ? mc.options : [mc.answer]).map((opt, oi) => {
+                                const isAns = opt.trim().toLowerCase() === mc.answer.trim().toLowerCase();
+                                return (
+                                  <div
+                                    key={oi}
+                                    className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11.5px] ${
+                                      isAns
+                                        ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))] font-semibold text-[var(--ink)]'
+                                        : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)]'
+                                    }`}
+                                  >
+                                    <span className="font-mono-num font-bold">
+                                      {String.fromCharCode(65 + oi)})
+                                    </span>
+                                    <span className="min-w-0 flex-1">{renderRichInline(opt)}</span>
+                                    {isAns && (
+                                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -3494,7 +4014,7 @@ export function UniversalImportModal({
           {backupBundle ? (
             <button
               type="button"
-              onClick={handleConfirmBackupAll}
+              onClick={() => void handleConfirmBackupAll()}
               className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
             >
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -3503,13 +4023,28 @@ export function UniversalImportModal({
           ) : (
             <button
               type="button"
-              disabled={!parsedPreview || (!includeNotes && !includeCards && !includeTimeline)}
-              onClick={handleConfirmImport}
+              disabled={
+                savingMcqDecks ||
+                !parsedPreview ||
+                (!includeNotes &&
+                  !includeCards &&
+                  !includeTimeline &&
+                  !(saveAsMcqDecks && draftMcqCards.length > 0))
+              }
+              onClick={() => void handleConfirmImport()}
               className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
             >
-              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              {savingMcqDecks ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
               <span>
-                {!includeNotes && !includeTimeline && includeCards
+                {savingMcqDecks
+                  ? 'Saving Decks…'
+                  : saveAsMcqDecks && draftMcqCards.length > 0 && !includeNotes && !includeTimeline
+                  ? `Import ${draftMcqCards.length} MCQs${autoConvertMcqToFlashcards ? ` + ${draftCards.filter((c) => c.q.trim() && c.a.trim()).length} Flashcards` : ''}`
+                  : !includeNotes && !includeTimeline && includeCards
                   ? `Import ${draftCards.filter((c) => c.q.trim() && c.a.trim()).length} Flashcards`
                   : 'Import into Workspace'}
               </span>

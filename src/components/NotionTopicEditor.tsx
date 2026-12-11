@@ -19,6 +19,7 @@ import {
   BookOpen,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   Code,
   Copy,
   Eraser,
@@ -38,9 +39,11 @@ import {
   Minus,
   Outdent,
   Palette,
+  Plus,
   Quote,
   Redo2,
   Sigma,
+  Sparkles,
   Square,
   Table2,
   Terminal,
@@ -69,11 +72,14 @@ import {
 import { renderKatexToHtml } from '../lib/latexRenderer';
 import { NOTE_COLOR_OPTIONS, NOTE_PART_ROLE_MAP, normalizeNoteColor } from '../lib/noteColors';
 import {
+  cleanMessyNoteArtifacts,
   encodeCalloutPoint,
   encodeCodePoint,
   encodeMathPoint,
   groupSectionPoints,
   makeNoteId,
+  reformatStructuredNote,
+  stitchWrappedLines,
 } from '../lib/noteFormat';
 import { countRightArrows, normalizeStudySymbols, splitRightArrowSteps } from '../lib/noteSymbols';
 import { parsePdfFile } from '../lib/pdfImporter';
@@ -821,6 +827,8 @@ export function NotionTopicEditor({
   const [fileDropActive, setFileDropActive] = useState<boolean>(false);
   const [textColorOpen, setTextColorOpen] = useState(false);
   const [highlightOpen, setHighlightOpen] = useState(false);
+  const [insertMenuOpen, setInsertMenuOpen] = useState(false);
+  const [autoformatStatus, setAutoformatStatus] = useState<string | null>(null);
   const [mediaBusyMsg, setMediaBusyMsg] = useState<string | null>(null);
   const [mediaErrorMsg, setMediaErrorMsg] = useState<string | null>(null);
 
@@ -833,6 +841,7 @@ export function NotionTopicEditor({
   const activeEditableCommitRef = useRef<((el: HTMLDivElement) => void) | null>(null);
   const textColorRef = useRef<HTMLDivElement | null>(null);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
+  const insertMenuRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImageTargetRef = useRef<{
@@ -844,7 +853,7 @@ export function NotionTopicEditor({
   latestNotesRef.current = notes;
 
   useEffect(() => {
-    if (!textColorOpen && !highlightOpen) return;
+    if (!textColorOpen && !highlightOpen && !insertMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       if (textColorRef.current && !textColorRef.current.contains(e.target as Node)) {
         setTextColorOpen(false);
@@ -852,10 +861,19 @@ export function NotionTopicEditor({
       if (highlightMenuRef.current && !highlightMenuRef.current.contains(e.target as Node)) {
         setHighlightOpen(false);
       }
+      if (insertMenuRef.current && !insertMenuRef.current.contains(e.target as Node)) {
+        setInsertMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
-  }, [textColorOpen, highlightOpen]);
+  }, [textColorOpen, highlightOpen, insertMenuOpen]);
+
+  useEffect(() => {
+    if (!autoformatStatus) return;
+    const t = window.setTimeout(() => setAutoformatStatus(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [autoformatStatus]);
 
   // Resync blocks cleanly when switching to a different topic
   useEffect(() => {
@@ -868,6 +886,8 @@ export function NotionTopicEditor({
     setFocusedBlockId(null);
     setOpenMenuBlockId(null);
     setSlashBlockId(null);
+    setInsertMenuOpen(false);
+    setAutoformatStatus(null);
     setDragBlockId(null);
     setDropTargetIdx(null);
   }, [topicId]);
@@ -1113,6 +1133,7 @@ export function NotionTopicEditor({
   };
 
   const insertFromRibbon = (type: SlashActionType) => {
+    setInsertMenuOpen(false);
     const focusedIdx = focusedBlockId
       ? blocks.findIndex((b) => b.id === focusedBlockId)
       : -1;
@@ -1136,6 +1157,18 @@ export function NotionTopicEditor({
       return;
     }
     insertBlockAfter(targetIdx, type);
+  };
+
+  const handleAutoformatNote = () => {
+    setInsertMenuOpen(false);
+    const currentStructured = blocksToStructuredNote(blocks, notes);
+    const cleaned = reformatStructuredNote(currentStructured, {
+      preset: 'balanced-visual',
+      extractKeyTerms: false,
+    });
+    const nextBlocks = structuredNoteToBlocks(cleaned);
+    commitBlocks(nextBlocks, true, true);
+    setAutoformatStatus('Autoformatted notes cleanly · Ctrl+Z to undo');
   };
 
   const updateBlock = (id: string, patch: Partial<NotionBlock>, forceResync = false) => {
@@ -1536,12 +1569,12 @@ export function NotionTopicEditor({
     }
 
     const pasted = normalizeStudySymbols(rawPasted, { preserveLeadingFlowMarker: true });
-    const lines = pasted.replace(/\r/g, '').split('\n');
+    const rawLines = pasted.replace(/\r/g, '').split('\n');
     const canConvertBlock =
       block.type === 'paragraph' || block.type === 'bullet' || block.type === 'heading';
 
-    if (lines.length <= 1) {
-      const singleTrimmed = pasted.trim();
+    if (rawLines.length <= 1) {
+      const singleTrimmed = cleanMessyNoteArtifacts(pasted).trim();
       const { before, after } = splitEditableAtCaret(el);
       const onEmptyBlock = canConvertBlock && !before.trim() && !after.trim();
       if (onEmptyBlock && singleTrimmed) {
@@ -1593,10 +1626,10 @@ export function NotionTopicEditor({
           }
         }
       }
-      if (rawPasted && rawPasted !== pasted) {
+      if (rawPasted && (rawPasted !== pasted || singleTrimmed !== pasted.trim())) {
         e.preventDefault();
         try {
-          document.execCommand('insertText', false, pasted);
+          document.execCommand('insertText', false, singleTrimmed || pasted);
         } catch {
           // ignore
         }
@@ -1607,6 +1640,7 @@ export function NotionTopicEditor({
     if (!canConvertBlock) return;
 
     e.preventDefault();
+    const lines = stitchWrappedLines(cleanMessyNoteArtifacts(pasted).replace(/\r/g, '').split('\n'));
     const bulletGlyphRe =
       /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣]|\d+[.)])\s+/;
     const newBlocks: NotionBlock[] = [];
@@ -2035,9 +2069,8 @@ export function NotionTopicEditor({
         className="hidden"
       />
 
-      {/* Word-Like Sticky Top Formatting & One-Click Study Ribbon */}
-      <div className="sd-card sticky top-2 z-20 space-y-2 px-3.5 py-2.5 backdrop-blur">
-        {/* Row 1: Undo/Redo, Rich Formatting, Text/Highlight Colour, Hierarchy */}
+      {/* Clean Single-Row Sticky Formatting & Insert Toolbar */}
+      <div className="sd-card sticky top-2 z-20 px-3.5 py-2 backdrop-blur">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1">
             <button
@@ -2105,6 +2138,7 @@ export function NotionTopicEditor({
                 onClick={() => {
                   setTextColorOpen((v) => !v);
                   setHighlightOpen(false);
+                  setInsertMenuOpen(false);
                 }}
                 title="Text Colour"
                 className="sd-btn h-8 px-2 text-xs font-bold"
@@ -2160,6 +2194,7 @@ export function NotionTopicEditor({
                 onClick={() => {
                   setHighlightOpen((v) => !v);
                   setTextColorOpen(false);
+                  setInsertMenuOpen(false);
                 }}
                 title="Highlight Text"
                 className="sd-btn h-8 w-8 p-0"
@@ -2213,10 +2248,9 @@ export function NotionTopicEditor({
                 insertArrowAtCursor();
               }}
               title="Insert arrow →"
-              className="sd-btn h-8 px-2.5 text-xs font-semibold"
+              className="sd-btn h-8 px-2 text-xs font-semibold"
             >
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Arrow</span>
             </button>
 
             <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
@@ -2226,8 +2260,8 @@ export function NotionTopicEditor({
               {(
                 [
                   ['paragraph', 'Text'],
-                  ['heading', 'Heading'],
-                  ['subheading', 'Subhead'],
+                  ['heading', 'H2'],
+                  ['subheading', 'H3'],
                   ['bullet', 'Bullet'],
                 ] as const
               ).map(([st, label]) => (
@@ -2268,55 +2302,154 @@ export function NotionTopicEditor({
             >
               <Indent className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
+
+            <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
+
+            {/* Compact Categorised + Insert Dropdown */}
+            <div className="relative" ref={insertMenuRef}>
+              <button
+                type="button"
+                aria-expanded={insertMenuOpen}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setInsertMenuOpen((v) => !v);
+                  setTextColorOpen(false);
+                  setHighlightOpen(false);
+                }}
+                className="sd-btn h-8 px-2.5 text-xs font-semibold whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
+                <span>Insert</span>
+                <ChevronDown className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
+              </button>
+
+              {insertMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Insert note block"
+                  className="sd-card absolute left-0 top-9 z-40 w-[min(92vw,340px)] p-2.5 shadow-lg"
+                >
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="px-2 pb-1 text-[11px] font-bold text-[var(--mute)]">
+                        Structure &amp; Visuals
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {(
+                          [
+                            ['heading', 'Section (H2)', Heading2],
+                            ['subheading', 'Subheading', Heading3],
+                            ['ordered', 'Numbered List', ListOrdered],
+                            ['checklist', 'Checklist', CheckSquare],
+                            ['table', 'Table', Table2],
+                            ['flow', 'Flow Steps', GitBranch],
+                            ['divider', 'Divider', Minus],
+                            ['summary', 'Overview Box', BookOpen],
+                          ] as const
+                        ).map(([type, label, Icon]) => (
+                          <button
+                            key={type}
+                            type="button"
+                            onClick={() => insertFromRibbon(type)}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)] whitespace-nowrap"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-[var(--line)] pt-2">
+                      <div className="px-2 pb-1 text-[11px] font-bold text-[var(--mute)]">
+                        Study Callouts &amp; Terms
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {(
+                          [
+                            ['key_term', 'Key Term', Layers],
+                            ['factbox', 'Fact Box', Quote],
+                            ['exam_tip', 'Examiner Tip', AlertCircle],
+                            ['worked_example', 'Worked Example', CheckCircle2],
+                          ] as const
+                        ).map(([type, label, Icon]) => (
+                          <button
+                            key={type}
+                            type="button"
+                            onClick={() => insertFromRibbon(type)}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)] whitespace-nowrap"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-[var(--line)] pt-2">
+                      <div className="px-2 pb-1 text-[11px] font-bold text-[var(--mute)]">
+                        Media, Math &amp; Code
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {(
+                          [
+                            ['image', 'Image (or Ctrl+V)', ImagePlus],
+                            ['pdf_pages', 'PDF Pages', FileText],
+                            ['math', 'LaTeX Equation', Sigma],
+                            ['code', 'Code Block', Terminal],
+                          ] as const
+                        ).map(([type, label, Icon]) => (
+                          <button
+                            key={type}
+                            type="button"
+                            onClick={() => insertFromRibbon(type)}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)] whitespace-nowrap"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onMakeFlashcards}
-            className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
-          >
-            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Make Flashcards{validTermsCount > 0 ? ` (${validTermsCount})` : ''}</span>
-          </button>
-        </div>
-
-        {/* Row 2: One-Click Word Study Box Inserts */}
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)] pt-2">
-          <span className="mr-1 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-            Insert:
-          </span>
-          {(
-            [
-              ['image', 'Image', ImagePlus],
-              ['pdf_pages', 'PDF', FileText],
-              ['math', 'Math (LaTeX)', Sigma],
-              ['code', 'Code', Terminal],
-              ['checklist', 'Checklist', CheckSquare],
-              ['ordered', 'Numbered', ListOrdered],
-              ['table', 'Table', Table2],
-              ['exam_tip', 'Examiner Tip', AlertCircle],
-              ['worked_example', 'Worked Example', CheckCircle2],
-              ['factbox', 'Fact Box', Quote],
-              ['key_term', 'Key Term', Layers],
-              ['flow', 'Flow Steps', GitBranch],
-              ['divider', 'Divider', Minus],
-              ['heading', 'Section', Heading2],
-            ] as const
-          ).map(([type, label, Icon]) => (
+          <div className="flex items-center gap-1.5">
             <button
-              key={type}
               type="button"
-              onClick={() => insertFromRibbon(type)}
-              className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+              onClick={handleAutoformatNote}
+              title="Clean broken PDF wraps, citations, headings, bullets, tables & highlights (no AI required)"
+              className="sd-btn h-8 px-2.5 text-xs font-semibold whitespace-nowrap"
             >
-              <Icon className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-              <span>+ {label}</span>
+              <Sparkles className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
+              <span>Autoformat</span>
             </button>
-          ))}
-          <span className="ml-auto hidden text-[11px] text-[var(--mute)] md:inline">
-            Tip: Ctrl+V pastes images directly
-          </span>
+
+            <button
+              type="button"
+              onClick={onMakeFlashcards}
+              className="sd-btn-pri h-8 px-3 text-xs whitespace-nowrap"
+            >
+              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Make Flashcards{validTermsCount > 0 ? ` (${validTermsCount})` : ''}</span>
+            </button>
+          </div>
         </div>
+        {autoformatStatus && (
+          <div className="mt-1.5 flex items-center justify-between border-t border-[var(--line)] pt-1.5 text-[11px] font-semibold text-[var(--ok)]">
+            <span>{autoformatStatus}</span>
+            <button
+              type="button"
+              onClick={() => setAutoformatStatus(null)}
+              className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
       </div>
 
       {(mediaBusyMsg || mediaErrorMsg || fileDropActive) && (

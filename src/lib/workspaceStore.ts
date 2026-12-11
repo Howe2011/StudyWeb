@@ -2224,6 +2224,7 @@ export function getUnifiedExamsForWorkspace(
   const out: UnifiedExamItem[] = [];
   const seenKeys = new Set<string>();
   const seenGenericSubjDates = new Set<string>();
+  const seenTodoIds = new Set<string>();
   const coveredSubjDates = new Set<string>();
 
   const normalizeTitle = (title: string, subjName?: string): string => {
@@ -2234,12 +2235,16 @@ export function getUnifiedExamsForWorkspace(
         s = s.replace(new RegExp(`^${escaped}\\s*[:\\-·]?\\s*`, 'i'), '');
       }
     }
-    s = s.replace(/\b(exam|examination)\b/gi, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    s = s.replace(/\b(exam|examination|test|quiz|mock|paper)\b/gi, '').replace(/[^a-z0-9]+/g, ' ').trim();
     return s;
   };
 
   for (const b of calendarBlocks) {
     if (b.kind !== 'exam' || !b.date || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) continue;
+    if (b.todoId) {
+      if (seenTodoIds.has(b.todoId)) continue;
+      seenTodoIds.add(b.todoId);
+    }
     const rawTitle = (b.title || 'Exam').trim();
     const lowerRaw = rawTitle.toLowerCase();
     const resolvedSubj =
@@ -2254,13 +2259,15 @@ export function getUnifiedExamsForWorkspace(
     // Prevent generic "Subject Exam" from duplicating another exam block on the same date/subject
     const exactKey = `${b.date}::${subjKey}::${norm}::${startNorm}`;
     const noTimeKey = `${b.date}::${subjKey}::${norm}`;
+    const looseTitleKey = `${b.date}::${norm}`;
     const genericSubjKey = subjKey ? `${b.date}::${subjKey}` : '';
 
-    if (seenKeys.has(exactKey) || seenKeys.has(noTimeKey)) continue;
+    if (seenKeys.has(exactKey) || seenKeys.has(noTimeKey) || (norm && seenKeys.has(looseTitleKey))) continue;
     if (norm === '' && genericSubjKey && seenGenericSubjDates.has(genericSubjKey)) continue;
 
     seenKeys.add(exactKey);
     seenKeys.add(noTimeKey);
+    if (norm) seenKeys.add(looseTitleKey);
     if (genericSubjKey) {
       seenGenericSubjDates.add(genericSubjKey);
     }

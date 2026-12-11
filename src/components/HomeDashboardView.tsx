@@ -45,6 +45,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { isNoteEmpty } from '../lib/noteFormat';
+import { isExamOrTestTask } from '../lib/plannerGroups';
 import {
   addLoggedStudyMinutes,
   DEFAULT_HOME_LAYOUT,
@@ -588,9 +589,26 @@ export function HomeDashboardView({
   }, [workspace.calendarBlocks]);
 
   const todosByDate = useMemo(() => {
+    const linkedTodoIds = new Set(
+      workspace.calendarBlocks.map((b) => b.todoId).filter((id): id is string => Boolean(id))
+    );
     const map = new Map<string, TodoTaskItem[]>();
     for (const t of workspace.todos) {
       if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
+      // Already represented as a scheduled Calendar block
+      if (linkedTodoIds.has(t.id)) continue;
+      // Avoid duplicating an exam task already displayed via unifiedExams on that same date
+      if (isExamOrTestTask(t)) {
+        const dayExams = examsByDate.get(t.dueDate) || [];
+        const normTitle = t.title.toLowerCase().trim();
+        const matchesExistingExam = dayExams.some(
+          (ex) =>
+            (t.subjectId && ex.subjectId === t.subjectId) ||
+            ex.title.toLowerCase().trim() === normTitle ||
+            ex.displayLabel.toLowerCase().trim() === normTitle
+        );
+        if (matchesExistingExam) continue;
+      }
       const list = map.get(t.dueDate) || [];
       list.push(t);
       map.set(t.dueDate, list);
@@ -599,7 +617,7 @@ export function HomeDashboardView({
       arr.sort((a, b) => Number(a.done) - Number(b.done) || b.priority - a.priority)
     );
     return map;
-  }, [workspace.todos]);
+  }, [workspace.todos, workspace.calendarBlocks, examsByDate]);
 
   const todaysBlocks = useMemo(
     () =>

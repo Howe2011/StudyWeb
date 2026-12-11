@@ -20,8 +20,6 @@ import {
   LayoutGrid,
   ListChecks,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pause,
   Play,
   Plus,
@@ -73,6 +71,7 @@ interface SubjectsViewProps {
   onOpenTopicCards?: (subjectId: string, topicId: string) => void;
   onShareSubject: (subjectId: string) => void;
   onNavigate: (tab: WorkspaceTab) => void;
+  sidebarOpen?: boolean;
 }
 
 type TopicScopeFilter = 'all' | 'notes' | 'tasks';
@@ -145,6 +144,7 @@ export function SubjectsView({
   onOpenSubjectCards,
   onOpenTopicCards,
   onShareSubject,
+  sidebarOpen = true,
 }: SubjectsViewProps) {
   // Active subject view vs Overview ('overview' shows all subjects)
   const [activeSubjId, setActiveSubjId] = useState<string | null>(() => {
@@ -167,26 +167,6 @@ export function SubjectsView({
       }
     }
   }, [selectedSubjectId, workspace.subjects]);
-
-  // Collapsible Subjects sidebar (persisted)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('studydeck_subjects_sidebar_collapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
-  const toggleSidebarCollapsed = () => {
-    setSidebarCollapsed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('studydeck_subjects_sidebar_collapsed', next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
 
   // Quick-add & custom subject dialogs/panels
   const [quickAddOpen, setQuickAddOpen] = useState(
@@ -1450,127 +1430,19 @@ export function SubjectsView({
   // =========================================================================
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg)] lg:flex-row">
-      {/* Persistent Collapsible Left Subjects Sidebar */}
+      {/* Smooth Drop-In Left Subjects Sidebar (toggled by TopBar three-line button) */}
       <aside
-        className={`shrink-0 border-b border-[var(--line)] bg-[var(--card)] transition-[width] duration-150 lg:flex lg:flex-col lg:border-b-0 lg:border-r ${
-          sidebarCollapsed ? 'lg:w-[58px]' : 'lg:w-[258px]'
+        aria-hidden={!sidebarOpen}
+        className={`grid shrink-0 bg-[var(--card)] transition-[grid-template-rows,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:flex lg:flex-col lg:overflow-hidden ${
+          sidebarOpen
+            ? 'grid-rows-[1fr] border-b border-[var(--line)] opacity-100 translate-y-0 lg:w-[258px] lg:border-b-0 lg:border-r lg:translate-x-0 lg:translate-y-0'
+            : 'pointer-events-none grid-rows-[0fr] border-b-0 border-r-0 opacity-0 -translate-y-1.5 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
         }`}
       >
-        <div
-          className={`flex items-center gap-2 py-3 lg:border-b lg:border-[var(--line)] ${
-            sidebarCollapsed ? 'justify-between px-3.5 lg:justify-center lg:px-1.5' : 'justify-between px-3.5'
-          }`}
-        >
-          <span
-            className={`font-display text-sm font-bold text-[var(--ink)] ${
-              sidebarCollapsed ? 'lg:hidden' : ''
-            }`}
-          >
-            Subjects
-          </span>
-          <div className="flex items-center gap-1">
-            {!sidebarCollapsed && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveSubjId(null);
-                    setCustomOpen(false);
-                    setQuickAddOpen(true);
-                  }}
-                  title="Browse 22 preset subjects"
-                  className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>Library</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveSubjId(null);
-                    setQuickAddOpen(false);
-                    setCustomOpen(true);
-                  }}
-                  title="Create a custom subject"
-                  className="sd-btn-pri px-2 py-1 text-[11px] whitespace-nowrap"
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>New</span>
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={toggleSidebarCollapsed}
-              title={sidebarCollapsed ? 'Expand subjects sidebar' : 'Collapse subjects sidebar'}
-              aria-label={sidebarCollapsed ? 'Expand subjects sidebar' : 'Collapse subjects sidebar'}
-              className="sd-btn hidden h-7 w-7 shrink-0 p-0 text-[var(--mute)] hover:text-[var(--ink)] lg:inline-flex"
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        {sidebarCollapsed ? (
-          <>
-            {/* Compact Desktop Rail */}
-            <nav
-              aria-label="Subjects navigation"
-              className="hidden min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto px-1.5 py-2.5 lg:flex"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  selectSubject(null);
-                  setQuickAddOpen(false);
-                  setCustomOpen(false);
-                }}
-                title={`All Subjects (${workspace.subjects.length})`}
-                aria-label="All Subjects"
-                className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
-                  !activeSubject && !quickAddOpen && !customOpen
-                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
-                    : 'border-transparent text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]'
-                }`}
-              >
-                <LayoutGrid className="h-4 w-4" aria-hidden="true" />
-              </button>
-
-              {workspace.subjects.length > 0 && (
-                <div className="my-0.5 h-px w-6 bg-[var(--line)]" />
-              )}
-
-              {workspace.subjects.map((s) => {
-                const st = subjectStatsMap.get(s.id);
-                const selected = activeSubject?.id === s.id;
-                const initials = s.name.trim().slice(0, 2).toUpperCase();
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => selectSubject(s.id)}
-                    title={`${s.name} · ${st?.readinessPct || 0}% ready (${st?.withNotes || 0} notes)`}
-                    aria-label={s.name}
-                    className={`relative flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border text-[11px] font-bold transition-colors ${
-                      selected
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_14%,var(--bg))] text-[var(--ink)]'
-                        : 'border-transparent text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]'
-                    }`}
-                  >
-                    <span
-                      className="h-2.5 w-2.5 rounded-full"
-                      style={{ backgroundColor: s.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="sr-only">{initials}</span>
-                  </button>
-                );
-              })}
-
+        <div className="min-h-0 overflow-hidden lg:flex lg:h-full lg:w-[258px] lg:flex-col">
+          <div className="flex items-center justify-between gap-2 px-3.5 py-3 lg:border-b lg:border-[var(--line)]">
+            <span className="font-display text-sm font-bold text-[var(--ink)]">Subjects</span>
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => {
@@ -1578,57 +1450,28 @@ export function SubjectsView({
                   setCustomOpen(false);
                   setQuickAddOpen(true);
                 }}
-                title="Add subject"
-                aria-label="Add subject"
-                className="sd-btn-pri mt-auto flex h-8 w-8 shrink-0 p-0"
+                title="Browse 22 preset subjects"
+                className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
               >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>Library</span>
               </button>
-            </nav>
-
-            {/* Mobile horizontal strip stays normal even if desktop rail collapsed */}
-            <nav
-              aria-label="Subjects navigation"
-              className="flex gap-1.5 overflow-x-auto px-3 pb-2.5 lg:hidden"
-            >
               <button
                 type="button"
                 onClick={() => {
-                  selectSubject(null);
+                  setActiveSubjId(null);
                   setQuickAddOpen(false);
-                  setCustomOpen(false);
+                  setCustomOpen(true);
                 }}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                  !activeSubject && !quickAddOpen && !customOpen
-                    ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--ink)]'
-                    : 'border-transparent text-[var(--mute)]'
-                }`}
+                title="Create a custom subject"
+                className="sd-btn-pri px-2 py-1 text-[11px] whitespace-nowrap"
               >
-                <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>All ({workspace.subjects.length})</span>
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>New</span>
               </button>
-              {workspace.subjects.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => selectSubject(s.id)}
-                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                    activeSubject?.id === s.id
-                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--ink)]'
-                      : 'border-transparent text-[var(--mute)]'
-                  }`}
-                >
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: s.color }}
-                    aria-hidden="true"
-                  />
-                  <span>{s.name}</span>
-                </button>
-              ))}
-            </nav>
-          </>
-        ) : (
+            </div>
+          </div>
+
           <nav
             aria-label="Subjects navigation"
             className="flex gap-1.5 overflow-x-auto px-3 pb-2.5 lg:min-h-0 lg:flex-1 lg:flex-col lg:overflow-y-auto lg:overflow-x-visible lg:py-2.5"
@@ -1729,7 +1572,7 @@ export function SubjectsView({
               );
             })}
           </nav>
-        )}
+        </div>
       </aside>
 
       {/* Main Content Area */}

@@ -10,6 +10,17 @@ import { QuizDeckSummary } from '../types';
 
 export type McqBackendMode = 'server' | 'cloud';
 
+export function getStoredMcqBackendMode(): McqBackendMode {
+  if (typeof window === 'undefined') return 'server';
+  try {
+    const saved = window.localStorage.getItem('studyweb_mcq_backend_mode');
+    if (saved === 'cloud' || saved === 'server') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'server';
+}
+
 export async function fetchMcqDecksApi(
   preferredMode: McqBackendMode = 'server'
 ): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> {
@@ -46,6 +57,12 @@ export async function fetchMcqDecksApi(
   }
 }
 
+function notifyMcqDecksUpdated() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('studyweb:mcq-decks-updated'));
+  }
+}
+
 export async function persistMcqDeckApi(
   mode: McqBackendMode,
   title: string,
@@ -68,6 +85,7 @@ export async function persistMcqDeckApi(
       if (contentType.includes('application/json')) {
         const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
         if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save set.');
+        notifyMcqDecksUpdated();
         return { deck: data.deck, mode: 'server' };
       }
     } catch (err) {
@@ -77,6 +95,7 @@ export async function persistMcqDeckApi(
   const rawSource = payload.rawText ?? payload.csvText;
   const cards = rawSource ? parseQuizInputText(rawSource).cards : payload.cards || [];
   const deck = await saveCloudDeck(title, cards, cleanSubject);
+  notifyMcqDecksUpdated();
   return { deck, mode: 'cloud' };
 }
 
@@ -96,10 +115,12 @@ export async function updateMcqDeckMetaApi(
       if (contentType.includes('application/json')) {
         if (res.ok) {
           await updateCloudDeckMeta(deckId, updates).catch(() => null);
+          notifyMcqDecksUpdated();
           return 'server';
         }
         if (res.status === 404) {
           await updateCloudDeckMeta(deckId, updates);
+          notifyMcqDecksUpdated();
           return 'server';
         }
         const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -108,12 +129,14 @@ export async function updateMcqDeckMetaApi(
     } catch (err) {
       if (err instanceof TypeError) {
         await updateCloudDeckMeta(deckId, updates);
+        notifyMcqDecksUpdated();
         return 'cloud';
       }
       throw err;
     }
   }
   await updateCloudDeckMeta(deckId, updates);
+  notifyMcqDecksUpdated();
   return 'cloud';
 }
 
@@ -151,6 +174,7 @@ export async function deleteMcqDeckApi(
       if (contentType.includes('application/json')) {
         if (res.ok || res.status === 404) {
           await deleteCloudDeck(deckId);
+          notifyMcqDecksUpdated();
           return 'server';
         }
         throw new Error('Delete failed.');
@@ -160,5 +184,6 @@ export async function deleteMcqDeckApi(
     }
   }
   await deleteCloudDeck(deckId);
+  notifyMcqDecksUpdated();
   return 'cloud';
 }

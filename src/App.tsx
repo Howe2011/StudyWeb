@@ -243,6 +243,34 @@ function dailyBriefingStorageKey(uid?: string | null): string {
   return `studyweb_daily_briefing_dismissed:${uid || 'local'}`;
 }
 
+type PageSidebarKey = 'subjects' | 'notes' | 'practice' | 'calendar' | 'planner';
+
+const PAGE_SIDEBAR_STORAGE_KEYS: Record<PageSidebarKey, string> = {
+  subjects: 'studydeck_subjects_sidebar_collapsed',
+  notes: 'studydeck_notes_sidebar_collapsed',
+  practice: 'studydeck_practice_sidebar_collapsed',
+  calendar: 'studydeck_calendar_sidebar_collapsed',
+  planner: 'studydeck_planner_sidebar_collapsed',
+};
+
+function loadInitialPageSidebarsCollapsed(): Record<PageSidebarKey, boolean> {
+  const result: Record<PageSidebarKey, boolean> = {
+    subjects: false,
+    notes: false,
+    practice: false,
+    calendar: false,
+    planner: false,
+  };
+  try {
+    (Object.keys(PAGE_SIDEBAR_STORAGE_KEYS) as PageSidebarKey[]).forEach((key) => {
+      result[key] = localStorage.getItem(PAGE_SIDEBAR_STORAGE_KEYS[key]) === '1';
+    });
+  } catch {
+    // ignore storage read errors
+  }
+  return result;
+}
+
 export default function App() {
   const [initialShareCode, setInitialShareCode] = useState<string | null>(() =>
     readInitialShareCode()
@@ -296,6 +324,10 @@ export default function App() {
       return false;
     }
   });
+  const [pageSidebarsCollapsed, setPageSidebarsCollapsed] = useState<Record<PageSidebarKey, boolean>>(
+    () => loadInitialPageSidebarsCollapsed()
+  );
+  const [practiceLibrarySidebarActive, setPracticeLibrarySidebarActive] = useState<boolean>(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
@@ -2244,6 +2276,61 @@ export default function App() {
     });
   };
 
+  const setPageSidebarOpen = useCallback((key: PageSidebarKey, open: boolean) => {
+    setPageSidebarsCollapsed((prev) => {
+      const collapsed = !open;
+      if (prev[key] === collapsed) return prev;
+      try {
+        localStorage.setItem(PAGE_SIDEBAR_STORAGE_KEYS[key], collapsed ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return { ...prev, [key]: collapsed };
+    });
+  }, []);
+
+  const handleEnsureNotesSidebarOpen = useCallback(() => {
+    setPageSidebarOpen('notes', true);
+  }, [setPageSidebarOpen]);
+
+  const activeSidebarPageKey: PageSidebarKey | null = useMemo(() => {
+    if (activeTab === 'subjects') return 'subjects';
+    if (activeTab === 'notes') return 'notes';
+    if (activeTab === 'calendar') return 'calendar';
+    if (activeTab === 'planner') return 'planner';
+    if (
+      (activeTab === 'practice' ||
+        activeTab === 'flashcards' ||
+        activeTab === 'mcq' ||
+        activeTab === 'quiz') &&
+      practiceLibrarySidebarActive
+    ) {
+      return 'practice';
+    }
+    return null;
+  }, [activeTab, practiceLibrarySidebarActive]);
+
+  const hasPageSidebar = activeSidebarPageKey !== null;
+  const pageSidebarOpen = activeSidebarPageKey
+    ? !pageSidebarsCollapsed[activeSidebarPageKey]
+    : false;
+
+  const handleTogglePageSidebar = useCallback(() => {
+    if (!activeSidebarPageKey) return;
+    setPageSidebarsCollapsed((prev) => {
+      const nextCollapsed = !prev[activeSidebarPageKey];
+      try {
+        localStorage.setItem(
+          PAGE_SIDEBAR_STORAGE_KEYS[activeSidebarPageKey],
+          nextCollapsed ? '1' : '0'
+        );
+      } catch {
+        // ignore
+      }
+      return { ...prev, [activeSidebarPageKey]: nextCollapsed };
+    });
+  }, [activeSidebarPageKey]);
+
   const handleNavigate = useCallback(
     (
       tab: WorkspaceTab,
@@ -2359,6 +2446,9 @@ export default function App() {
           selectedSubjectName={selectedSubjectName}
           onSelectTab={(tab, opts) => handleNavigate(tab, opts)}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          hasPageSidebar={hasPageSidebar}
+          pageSidebarOpen={pageSidebarOpen}
+          onTogglePageSidebar={handleTogglePageSidebar}
           onOpenImport={() => setImportModalOpen(true)}
           firebaseUser={firebaseUser}
           account={account}
@@ -2432,6 +2522,7 @@ export default function App() {
               workspace={workspace}
               selectedSubjectId={selectedSubjectId}
               onSelectSubjectId={setSelectedSubjectId}
+              sidebarOpen={!pageSidebarsCollapsed.subjects}
               initialQuickAddOpen={openQuickAddSignal}
               stopwatch={stopwatch}
               onStartStopwatch={handleStartStopwatch}
@@ -2458,6 +2549,8 @@ export default function App() {
               selectedSubjectId={selectedSubjectId}
               initialTopicId={selectedTopicId}
               onSelectSubjectId={setSelectedSubjectId}
+              sidebarOpen={!pageSidebarsCollapsed.notes}
+              onEnsureSidebarOpen={handleEnsureNotesSidebarOpen}
               onUpdateWorkspace={updateWorkspace}
               onOpenImport={() => setImportModalOpen(true)}
               onShareTopic={handleShareTopic}
@@ -2485,6 +2578,7 @@ export default function App() {
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
               focusDate={calendarFocusDate}
+              sidebarOpen={!pageSidebarsCollapsed.calendar}
               onOpenPlanner={() => handleNavigate('planner')}
               onStartSession={(subjectName) => {
                 setTimerSubject(subjectName || 'General Study');
@@ -2498,6 +2592,7 @@ export default function App() {
             <PlannerView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
+              sidebarOpen={!pageSidebarsCollapsed.planner}
               onOpenCalendar={(dateIso) => handleNavigate('calendar', { dateIso })}
               onStartStudySession={(subjectName) => {
                 if (subjectName) setTimerSubject(subjectName);
@@ -2652,6 +2747,8 @@ export default function App() {
                   workspace={workspace}
                   selectedSubjectId={selectedSubjectId}
                   onSelectSubjectId={setSelectedSubjectId}
+                  sidebarOpen={!pageSidebarsCollapsed.practice}
+                  onLibrarySidebarActiveChange={setPracticeLibrarySidebarActive}
                   onUpdateWorkspace={updateWorkspace}
                   onOpenImport={() => setImportModalOpen(true)}
                   onShareDeck={handleShareDeck}

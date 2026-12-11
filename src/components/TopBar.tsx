@@ -38,6 +38,9 @@ interface TopBarProps {
   selectedSubjectName?: string;
   onSelectTab: (tab: WorkspaceTab, opts?: { plannerTab?: PlannerSubTab }) => void;
   onOpenMobileSidebar: () => void;
+  hasPageSidebar?: boolean;
+  pageSidebarOpen?: boolean;
+  onTogglePageSidebar?: () => void;
   onOpenImport?: () => void;
   firebaseUser: User | null;
   account: UserAccountDoc | null;
@@ -94,6 +97,9 @@ export function TopBar({
   selectedSubjectName,
   onSelectTab,
   onOpenMobileSidebar,
+  hasPageSidebar = false,
+  pageSidebarOpen = false,
+  onTogglePageSidebar,
   onOpenImport,
   firebaseUser,
   account,
@@ -171,19 +177,33 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--card)] px-3 sm:px-5">
-      {/* Left: Mobile Sidebar Toggle + Current Context */}
+      {/* Left: Page Drop-In Sidebar Toggle (only on pages with a sidebar) + Mobile Workspace Nav */}
       <div className="flex min-w-0 items-center gap-2.5">
+        {hasPageSidebar && onTogglePageSidebar && (
+          <button
+            type="button"
+            onClick={onTogglePageSidebar}
+            aria-expanded={pageSidebarOpen}
+            aria-label={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            title={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            className={`h-9 w-9 shrink-0 cursor-pointer inline-flex items-center justify-center rounded-lg border transition-all duration-200 ${
+              pageSidebarOpen
+                ? 'border-[var(--e3)]/50 bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--e3)]'
+                : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--mute)] hover:bg-[var(--bg)]'
+            }`}
+          >
+            <Menu className="h-4 w-4" aria-hidden="true" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenMobileSidebar}
-          aria-label="Open navigation menu"
-          className="sd-btn h-9 w-9 shrink-0 rounded-lg p-0 lg:hidden"
+          aria-label="Open workspace navigation"
+          className="font-display inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-base font-extrabold tracking-tight text-[var(--ink)] transition-colors hover:bg-[var(--bg)] lg:hidden"
         >
-          <Menu className="h-4 w-4" aria-hidden="true" />
+          <span>StudyWeb</span>
+          <ChevronDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
         </button>
-        <span className="font-display shrink-0 text-base font-extrabold tracking-tight text-[var(--ink)] lg:hidden">
-          StudyWeb
-        </span>
         <span className="hidden truncate text-sm font-semibold text-[var(--ink)] sm:inline lg:text-[15px]">
           {contextTitle}
         </span>

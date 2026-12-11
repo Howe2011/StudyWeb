@@ -42,9 +42,8 @@ import {
   ListPlus,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Palette,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -54,6 +53,7 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Sparkles,
   Star,
   Square,
   Table2,
@@ -94,6 +94,7 @@ import {
   groupSectionPoints,
   isNoteEmpty,
   legacyHtmlToStructuredNote,
+  reformatStructuredNote,
 } from '../lib/noteFormat';
 import { parseBulkTimelineNodes } from '../lib/smartImporter';
 import { FlowchartBlock } from './FlowchartBlock';
@@ -133,6 +134,8 @@ interface NotesStudioViewProps {
   onStudyTopicFlashcards?: (subjectId: string, topicId: string) => void;
   onOpenSubjectChecklist?: (subjectId: string) => void;
   onNavigate: (tab: WorkspaceTab) => void;
+  sidebarOpen?: boolean;
+  onEnsureSidebarOpen?: () => void;
 }
 
 const MONTH_MAP: Record<string, number> = {
@@ -255,6 +258,8 @@ export function NotesStudioView({
   onStudyTopicFlashcards,
   onOpenSubjectChecklist,
   onNavigate,
+  sidebarOpen = true,
+  onEnsureSidebarOpen,
 }: NotesStudioViewProps) {
   const activeSubject = useMemo(
     () =>
@@ -307,14 +312,6 @@ export function NotesStudioView({
   const isHistorySubject = Boolean(
     activeSubject && /\bhistory\b/i.test(activeSubject.name.trim())
   );
-
-  const [sidebarCompressed, setSidebarCompressed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('studydeck_notes_sidebar_collapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
 
   const [selectedTopicId, setSelectedTopicId] = useState<string>(initialTopicId || '');
 
@@ -382,26 +379,69 @@ export function NotesStudioView({
   const noteImageInputRef = useRef<HTMLInputElement | null>(null);
   const notePdfInputRef = useRef<HTMLInputElement | null>(null);
   const [colorMenuOpen, setColorMenuOpen] = useState(false);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const [docTextColorOpen, setDocTextColorOpen] = useState(false);
   const [docHighlightOpen, setDocHighlightOpen] = useState(false);
   const activeDocTableRef = useRef<HTMLTableElement | null>(null);
   const colorMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreActionsRef = useRef<HTMLDivElement | null>(null);
   const docTextColorRef = useRef<HTMLDivElement | null>(null);
   const docHighlightRef = useRef<HTMLDivElement | null>(null);
+  const [noteUndoSnapshot, setNoteUndoSnapshot] = useState<{
+    topicId: string;
+    notes: StructuredNoteData;
+  } | null>(null);
+  const [collapsedSectionIds, setCollapsedSectionIds] = useState<Set<string>>(new Set());
 
-  // Present Mode state
+  // Two-way active recall & Present Mode state
+  type RecallBlurMode = 'off' | 'answers' | 'terms';
+  const [readRecallMode, setReadRecallMode] = useState<RecallBlurMode>('off');
+  const readRootRef = useRef<HTMLDivElement | null>(null);
   const [presentMode, setPresentMode] = useState(false);
   const [presentSlideIdx, setPresentSlideIdx] = useState(0);
   const [presentScale, setPresentScale] = useState<'normal' | 'large' | 'xlarge'>('large');
   const [presentFullscreen, setPresentFullscreen] = useState(false);
+  const [presentRecallMode, setPresentRecallMode] = useState<RecallBlurMode>('off');
   const presentRootRef = useRef<HTMLDivElement | null>(null);
+
+  const handleRecallRevealClick = useCallback(
+    (mode: RecallBlurMode, e: React.MouseEvent<HTMLElement>) => {
+      if (mode === 'off') return;
+      const rawTarget = e.target as HTMLElement | null;
+      if (!rawTarget) return;
+      if (rawTarget.closest('button, a, input, select, textarea')) return;
+
+      const match =
+        mode === 'terms'
+          ? rawTarget.closest('.sd-recall-term')
+          : rawTarget.closest('.sd-bold-term, .sd-mark-term, strong, b, mark, .sd-recall-answer');
+
+      if (!match) return;
+      if (mode === 'answers' && match.closest('.sd-recall-term, h1, h2, h3, th')) return;
+      if (mode === 'terms' && match.closest('.sd-recall-answer, h1, h2, h3, th')) return;
+
+      match.classList.toggle('sd-revealed');
+    },
+    []
+  );
 
   useEffect(() => {
     setPublishShareNotice(null);
     setLightboxImage(null);
     setPresentMode(false);
     setPresentSlideIdx(0);
+    setPresentRecallMode('off');
+    setReadRecallMode('off');
+    setMoreActionsOpen(false);
+    setNoteUndoSnapshot(null);
+    setCollapsedSectionIds(new Set());
   }, [selectedTopicId]);
+
+  useEffect(() => {
+    readRootRef.current
+      ?.querySelectorAll('.sd-revealed')
+      .forEach((el) => el.classList.remove('sd-revealed'));
+  }, [readRecallMode, selectedTopicId]);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -413,10 +453,13 @@ export function NotesStudioView({
   }, [lightboxImage]);
 
   useEffect(() => {
-    if (!colorMenuOpen && !docTextColorOpen && !docHighlightOpen) return;
+    if (!colorMenuOpen && !moreActionsOpen && !docTextColorOpen && !docHighlightOpen) return;
     const onDown = (e: MouseEvent) => {
       if (colorMenuRef.current && !colorMenuRef.current.contains(e.target as Node)) {
         setColorMenuOpen(false);
+      }
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setMoreActionsOpen(false);
       }
       if (docTextColorRef.current && !docTextColorRef.current.contains(e.target as Node)) {
         setDocTextColorOpen(false);
@@ -428,6 +471,7 @@ export function NotesStudioView({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setColorMenuOpen(false);
+        setMoreActionsOpen(false);
         setDocTextColorOpen(false);
         setDocHighlightOpen(false);
       }
@@ -438,7 +482,7 @@ export function NotesStudioView({
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [colorMenuOpen, docTextColorOpen, docHighlightOpen]);
+  }, [colorMenuOpen, moreActionsOpen, docTextColorOpen, docHighlightOpen]);
 
   // History Timeline state
   const [hideTimelineDates, setHideTimelineDates] = useState(false);
@@ -471,18 +515,6 @@ export function NotesStudioView({
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
 
   const parsedBulkNodes = useMemo(() => parseBulkTimelineNodes(bulkText), [bulkText]);
-
-  const toggleSidebarCompressed = () => {
-    setSidebarCompressed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('studydeck_notes_sidebar_collapsed', next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
 
   useEffect(() => {
     if (!initialTopicId || !activeSubject) return;
@@ -774,18 +806,36 @@ export function NotesStudioView({
 
   useEffect(() => {
     if (!presentMode) return;
+    presentRootRef.current
+      ?.querySelectorAll('.sd-revealed')
+      .forEach((el) => el.classList.remove('sd-revealed'));
+  }, [presentMode, presentSlideIdx, presentRecallMode]);
+
+  useEffect(() => {
+    if (!presentMode) return;
     const onKey = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const inControl =
+        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
       if (e.key === 'Escape') {
         if (document.fullscreenElement) {
           void document.exitFullscreen().catch(() => undefined);
         }
         setPresentMode(false);
-      } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+      } else if (!inControl && (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ')) {
         e.preventDefault();
         setPresentSlideIdx((i) => Math.min(Math.max(0, presentSlides.length - 1), i + 1));
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      } else if (!inControl && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
         e.preventDefault();
         setPresentSlideIdx((i) => Math.max(0, i - 1));
+      } else if (!inControl && (e.key === 'r' || e.key === 'R')) {
+        e.preventDefault();
+        setPresentRecallMode((v) =>
+          v === 'off' ? 'answers' : v === 'answers' ? 'terms' : 'off'
+        );
+      } else if (!inControl && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        togglePresentFullscreen();
       }
     };
     const onFsChange = () => {
@@ -1057,6 +1107,32 @@ export function NotesStudioView({
     [activeTopic, onUpdateWorkspace]
   );
 
+  const handleAutoformatActiveNote = () => {
+    if (!activeTopic) return;
+    setNoteUndoSnapshot({ topicId: activeTopic.id, notes: activeTopic.notes });
+    const cleaned = reformatStructuredNote(activeTopic.notes, {
+      preset: 'balanced-visual',
+      extractKeyTerms: false,
+    });
+    replaceActiveNote(cleaned);
+    setCollapsedSectionIds(new Set());
+  };
+
+  const handleUndoAutoformat = () => {
+    if (!activeTopic || !noteUndoSnapshot || noteUndoSnapshot.topicId !== activeTopic.id) return;
+    replaceActiveNote(noteUndoSnapshot.notes);
+    setNoteUndoSnapshot(null);
+  };
+
+  const toggleSectionCollapsed = (secId: string) => {
+    setCollapsedSectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(secId)) next.delete(secId);
+      else next.add(secId);
+      return next;
+    });
+  };
+
   const insertImageFilesIntoDoc = useCallback(
     async (files: File[]) => {
       if (!files.length || !activeTopic) return;
@@ -1325,13 +1401,8 @@ export function NotesStudioView({
   };
 
   const startAddingTopic = (parentId: string | null) => {
-    if (sidebarCompressed) {
-      setSidebarCompressed(false);
-      try {
-        localStorage.setItem('studydeck_notes_sidebar_collapsed', '0');
-      } catch {
-        // ignore
-      }
+    if (!sidebarOpen) {
+      onEnsureSidebarOpen?.();
     }
     if (parentId) {
       setCollapsedTopicIds((prev) => {
@@ -1922,104 +1993,37 @@ export function NotesStudioView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg)] lg:flex-row">
-      {/* Compressible Left Subject & Topic Navigator */}
+      {/* Smooth Drop-In Subject & Topic Navigator (toggled by TopBar three-line button) */}
       <aside
-        className={`shrink-0 border-b border-[var(--line)] bg-[var(--card)] transition-[width] duration-200 lg:overflow-y-auto lg:border-b-0 lg:border-r ${
-          sidebarCompressed ? 'p-2.5 lg:w-[54px] lg:px-1.5 lg:py-3' : 'p-4 lg:w-[272px]'
+        aria-hidden={!sidebarOpen}
+        className={`grid shrink-0 bg-[var(--card)] transition-[grid-template-rows,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-y-auto ${
+          sidebarOpen
+            ? 'grid-rows-[1fr] border-b border-[var(--line)] opacity-100 translate-y-0 lg:w-[272px] lg:border-b-0 lg:border-r lg:translate-x-0 lg:translate-y-0'
+            : 'pointer-events-none grid-rows-[0fr] border-b-0 border-r-0 opacity-0 -translate-y-1.5 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
         }`}
       >
-        {sidebarCompressed ? (
-          /* Compressed Sidebar Rail (Desktop rail + compact strip on mobile) */
-          <div className="flex items-center justify-between gap-2 lg:flex-col lg:items-center lg:gap-2.5">
-            <button
-              type="button"
-              onClick={toggleSidebarCompressed}
-              title="Expand Topics Sidebar"
-              aria-label="Expand topics sidebar"
-              className="sd-btn h-9 w-9 shrink-0 p-0 text-[var(--e3)]"
-            >
-              <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
-            </button>
-
-            <div className="hidden h-px w-6 bg-[var(--line)] lg:block" />
-
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto lg:w-full lg:flex-col lg:overflow-x-visible">
-              {(() => {
-                let rootCounter = 0;
-                return topicTreeNodes.map((node) => {
-                  const tp = node.topic;
-                  const selected = tp.id === activeTopic?.id;
-                  if (node.depth === 0) rootCounter += 1;
-                  const fullLabel = [...node.ancestors.map((a) => a.name), tp.name].join(' › ');
-                  return (
-                    <button
-                      key={tp.id}
-                      type="button"
-                      onClick={() => selectTopic(tp.id)}
-                      title={fullLabel}
-                      aria-label={fullLabel}
-                      className={`font-mono-num flex shrink-0 cursor-pointer items-center justify-center rounded-lg border font-bold transition-colors ${
-                        node.depth > 0 ? 'h-6 w-6 text-[10px]' : 'h-8 w-8 text-xs'
-                      } ${
-                        selected
-                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_15%,var(--bg))] text-[var(--e3)]'
-                          : tp.completed
-                          ? 'border-[var(--ok)]/50 bg-[var(--bg)] text-[var(--ok)]'
-                          : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      {node.depth === 0 ? rootCounter : '↳'}
-                    </button>
-                  );
-                });
-              })()}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => startAddingTopic(null)}
-              title="Add new topic"
-              aria-label="Expand and add topic"
-              className="sd-btn-pri h-8 w-8 shrink-0 p-0"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        ) : (
-          /* Expanded Sidebar */
-          <div className="space-y-3">
+        <div className="min-h-0 overflow-hidden lg:w-[272px]">
+          <div className="space-y-3 p-4">
             <div className="space-y-1.5">
-              <div className="flex items-end gap-2">
-                <label className="min-w-0 flex-1 text-xs font-semibold text-[var(--mute)]">
-                  Subject
-                  <select
-                    value={activeSubject?.id || ''}
-                    onChange={(e) => onSelectSubjectId(e.target.value)}
-                    className="sd-input mt-1 py-1.5 text-sm font-semibold"
-                  >
-                    {workspace.subjects.map((s) => {
-                      const noteCount = workspace.topics.filter(
-                        (t) => t.subjectId === s.id && !t.taskOnly && hasTopicNotes(t)
-                      ).length;
-                      return (
-                        <option key={s.id} value={s.id}>
-                          {s.name} ({noteCount})
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
-
-                <button
-                  type="button"
-                  onClick={toggleSidebarCompressed}
-                  title="Compress topics sidebar"
-                  aria-label="Compress topics sidebar"
-                  className="sd-btn h-[34px] w-[34px] shrink-0 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+              <label className="block text-xs font-semibold text-[var(--mute)]">
+                Subject
+                <select
+                  value={activeSubject?.id || ''}
+                  onChange={(e) => onSelectSubjectId(e.target.value)}
+                  className="sd-input mt-1 py-1.5 text-sm font-semibold"
                 >
-                  <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </div>
+                  {workspace.subjects.map((s) => {
+                    const noteCount = workspace.topics.filter(
+                      (t) => t.subjectId === s.id && !t.taskOnly && hasTopicNotes(t)
+                    ).length;
+                    return (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({noteCount})
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
 
               {onOpenSubjectChecklist && activeSubject && (
                 <button
@@ -2396,7 +2400,7 @@ export function NotesStudioView({
               </button>
             )}
           </div>
-        )}
+        </div>
       </aside>
 
       {/* Main Reader / Notion Editor / History Timeline Canvas */}
@@ -2470,14 +2474,14 @@ export function NotesStudioView({
             >
               <div className="min-w-[min(100%,220px)] flex-1">
                 <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--mute)]">
-                  {sidebarCompressed && (
+                  {!sidebarOpen && onEnsureSidebarOpen && (
                     <>
                       <button
                         type="button"
-                        onClick={toggleSidebarCompressed}
+                        onClick={onEnsureSidebarOpen}
                         className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
                       >
-                        Show Topics ({subjectTopics.length})
+                        Topics ({subjectTopics.length})
                       </button>
                       <span aria-hidden="true">·</span>
                     </>
@@ -2609,14 +2613,14 @@ export function NotesStudioView({
                     setPresentSlideIdx(0);
                     setPresentMode(true);
                   }}
-                  title="Open slide-by-slide Present Mode (arrow keys to advance)"
+                  title="Open clean slide-by-slide Present Mode (arrow keys + R recall blur)"
                   className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                 >
                   <Presentation className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
                   <span>Present</span>
                 </button>
 
-                {/* Compact Standalone Edit Toggle Button */}
+                {/* Edit Toggle Button */}
                 <button
                   type="button"
                   aria-pressed={isEditingAnything}
@@ -2654,14 +2658,46 @@ export function NotesStudioView({
                   )}
                 </button>
 
-                {/* Note Colour Option */}
+                {/* One-click Zero-AI Autoformat in Read View */}
+                {viewMode === 'read' && !isDocViewActive && (
+                  <button
+                    type="button"
+                    onClick={handleAutoformatActiveNote}
+                    title="Clean broken line wraps, PDF hyphens, citations, headings, bullets, and callouts (no AI required)"
+                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                    <span>Autoformat</span>
+                  </button>
+                )}
+
+                {activeTopicLinkedCards.length > 0 && activeSubject && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStudyTopicFlashcards
+                        ? onStudyTopicFlashcards(activeSubject.id, activeTopic.id)
+                        : onNavigate('flashcards')
+                    }
+                    title={`Study ${activeTopicLinkedCards.length} linked flashcard${activeTopicLinkedCards.length === 1 ? '' : 's'} for ${activeTopic.name}`}
+                    className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Flashcards ({activeTopicLinkedCards.length})</span>
+                  </button>
+                )}
+
+                {/* Note Colour Picker */}
                 <div className="relative" ref={colorMenuRef}>
                   <button
                     type="button"
-                    onClick={() => setColorMenuOpen((v) => !v)}
+                    onClick={() => {
+                      setColorMenuOpen((v) => !v);
+                      setMoreActionsOpen(false);
+                    }}
                     aria-expanded={colorMenuOpen}
                     aria-label="Note colour"
-                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                    className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
                   >
                     {hasMultiPartColors ? (
                       <span
@@ -2680,7 +2716,6 @@ export function NotesStudioView({
                       />
                     )}
                     <Palette className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                    <span>{hasMultiPartColors ? 'By Part' : 'Colour'}</span>
                   </button>
 
                   {colorMenuOpen && (
@@ -2773,142 +2808,181 @@ export function NotesStudioView({
                   )}
                 </div>
 
-                {/* Link Flashcards & Folders to Note Button */}
-                <button
-                  type="button"
-                  onClick={() => setLinkDecksModalOpen(true)}
-                  title={`Link flashcard decks or folders to ${activeTopic.name}`}
-                  aria-label={`Link flashcard decks or folders to ${activeTopic.name}`}
-                  className={`sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0 ${
-                    linkedDecksCount + linkedFoldersCount > 0
-                      ? 'border-[var(--e3)] text-[var(--e3)] font-semibold'
-                      : ''
-                  }`}
-                >
-                  <Layers className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                  <span>
-                    Link Cards
-                    {linkedDecksCount + linkedFoldersCount > 0
-                      ? ` (${linkedDecksCount + linkedFoldersCount})`
-                      : ''}
-                  </span>
-                </button>
-
-                {activeTopicLinkedCards.length > 0 && activeSubject && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onStudyTopicFlashcards
-                        ? onStudyTopicFlashcards(activeSubject.id, activeTopic.id)
-                        : onNavigate('flashcards')
-                    }
-                    title={`Study ${activeTopicLinkedCards.length} linked flashcard${activeTopicLinkedCards.length === 1 ? '' : 's'} for ${activeTopic.name}`}
-                    className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                  >
-                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Do Flashcards ({activeTopicLinkedCards.length})</span>
-                  </button>
-                )}
-
-                {viewMode === 'read' && !isPdfPageDoc && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => noteImageInputRef.current?.click()}
-                      title="Insert an image from files (or press Ctrl+V anytime)"
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
-                    >
-                      <ImagePlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                      <span>+ Image</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => notePdfInputRef.current?.click()}
-                      title="Insert PDF pages into this note"
-                      className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
-                    >
-                      <FileText className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                      <span>+ PDF</span>
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => startAddingTopic(activeTopic.id)}
-                  title={`Create a sub-topic under ${activeTopic.name}`}
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                >
-                  <FolderPlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                  <span>+ Sub-topic</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateTopic(activeTopic.id, (t) => ({ ...t, completed: !t.completed }))
-                  }
-                  className={`sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0 ${
-                    activeTopic.completed ? 'border-[var(--ok)] text-[var(--ok)]' : ''
-                  }`}
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{activeTopic.completed ? 'Studied' : 'Mark Studied'}</span>
-                </button>
-
-                {activeTopicShare && onPublishTopicChanges && (
+                {activeTopicShare && onPublishTopicChanges && hasUnpublishedNoteChanges && (
                   <button
                     type="button"
                     disabled={publishingShare}
                     onClick={() => void handlePublishChangesClick()}
-                    title={`Update shared link #${activeTopicShare.shareCode} in Community Share with the newest version of these notes`}
-                    className={`sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                      hasUnpublishedNoteChanges
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)] font-bold'
-                        : 'border-[var(--ok)]/60 text-[var(--ok)] font-semibold'
-                    }`}
+                    title={`Update shared link #${activeTopicShare.shareCode} with the newest changes`}
+                    className="sd-btn border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] px-3 py-1.5 text-xs font-bold text-[var(--e3)] whitespace-nowrap shrink-0 disabled:opacity-60"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${publishingShare ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>{publishingShare ? 'Publishing…' : 'Publish Changes'}</span>
-                    {hasUnpublishedNoteChanges && !publishingShare && (
-                      <span
-                        className="h-1.5 w-1.5 rounded-full bg-[var(--e3)]"
-                        aria-hidden="true"
-                      />
-                    )}
+                    <span>{publishingShare ? 'Publishing…' : 'Publish'}</span>
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => activeSubject && onShareTopic(activeSubject.id, activeTopic.id)}
-                  title={
-                    activeTopicShare
-                      ? `Manage share link #${activeTopicShare.shareCode}`
-                      : `Share ${activeTopic.name}`
-                  }
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                >
-                  <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{activeTopicShare ? `Share #${activeTopicShare.shareCode}` : 'Share'}</span>
-                </button>
+                {/* Consolidated More Actions Menu */}
+                <div className="relative" ref={moreActionsRef}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreActionsOpen((v) => !v);
+                      setColorMenuOpen(false);
+                    }}
+                    aria-expanded={moreActionsOpen}
+                    aria-label="More note actions"
+                    title="More actions"
+                    className="sd-btn h-8 w-8 p-0 shrink-0"
+                  >
+                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    setConfirmDeleteTopicId((cur) =>
-                      cur === activeTopic.id ? null : activeTopic.id
-                    )
-                  }
-                  title="Delete topic"
-                  aria-label={`Delete ${activeTopic.name}`}
-                  className="sd-btn h-8 w-8 p-0 text-[var(--bad)] shrink-0"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                  {moreActionsOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Topic actions"
+                      className="sd-card absolute right-0 z-30 mt-2 w-60 p-1.5 shadow-lg"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreActionsOpen(false);
+                          setLinkDecksModalOpen(true);
+                        }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Layers className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                          <span>Link Flashcard Decks</span>
+                        </span>
+                        {linkedDecksCount + linkedFoldersCount > 0 && (
+                          <span className="font-mono-num text-[11px] text-[var(--e3)]">
+                            {linkedDecksCount + linkedFoldersCount}
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreActionsOpen(false);
+                          startAddingTopic(activeTopic.id);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                      >
+                        <FolderPlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                        <span>Add Sub-topic</span>
+                      </button>
+
+                      {viewMode === 'read' && !isPdfPageDoc && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreActionsOpen(false);
+                              noteImageInputRef.current?.click();
+                            }}
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                          >
+                            <ImagePlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                            <span>Insert Image</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreActionsOpen(false);
+                              notePdfInputRef.current?.click();
+                            }}
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                          >
+                            <FileText className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                            <span>Insert PDF Pages</span>
+                          </button>
+                        </>
+                      )}
+
+                      <div className="my-1 border-t border-[var(--line)]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreActionsOpen(false);
+                          updateTopic(activeTopic.id, (t) => ({ ...t, completed: !t.completed }));
+                        }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                      >
+                        <span className="flex items-center gap-2">
+                          <CheckCircle2
+                            className={`h-3.5 w-3.5 ${
+                              activeTopic.completed ? 'text-[var(--ok)]' : 'text-[var(--mute)]'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>{activeTopic.completed ? 'Marked Studied' : 'Mark as Studied'}</span>
+                        </span>
+                        {activeTopic.completed && (
+                          <Check className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
+                        )}
+                      </button>
+
+                      {activeTopicShare && onPublishTopicChanges && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={publishingShare}
+                          onClick={() => {
+                            setMoreActionsOpen(false);
+                            void handlePublishChangesClick();
+                          }}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)] disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                          <span>Publish Changes (#{activeTopicShare.shareCode})</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreActionsOpen(false);
+                          if (activeSubject) onShareTopic(activeSubject.id, activeTopic.id);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                      >
+                        <Share2 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                        <span>
+                          {activeTopicShare ? `Share Settings (#${activeTopicShare.shareCode})` : 'Share Topic'}
+                        </span>
+                      </button>
+
+                      <div className="my-1 border-t border-[var(--line)]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreActionsOpen(false);
+                          setConfirmDeleteTopicId((cur) =>
+                            cur === activeTopic.id ? null : activeTopic.id
+                          );
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,var(--bg))]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Delete Topic</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -3038,6 +3112,35 @@ export function NotesStudioView({
                 className="rounded-xl border border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))] px-4 py-2.5 text-xs font-semibold text-[var(--ink)]"
               >
                 {cardsFeedback}
+              </div>
+            )}
+
+            {noteUndoSnapshot && noteUndoSnapshot.topicId === activeTopic.id && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--ok)_40%,var(--line))] bg-[color-mix(in_srgb,var(--ok)_7%,var(--card))] px-4 py-2 text-xs"
+              >
+                <span className="font-semibold text-[var(--ink)]">
+                  Cleaned line wraps, citations, headings, and formatting.
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleUndoAutoformat}
+                    className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  >
+                    <Undo2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Undo Autoformat</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNoteUndoSnapshot(null)}
+                    aria-label="Dismiss autoformat banner"
+                    className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -3585,6 +3688,8 @@ export function NotesStudioView({
 
               return (
                 <div
+                  ref={readRootRef}
+                  onClick={(e) => handleRecallRevealClick(readRecallMode, e)}
                   onDragOver={(e: DragEvent<HTMLDivElement>) => {
                     if (
                       e.dataTransfer?.types?.includes('Files') &&
@@ -3607,43 +3712,125 @@ export function NotesStudioView({
                     if (images.length > 0) void handleInsertNoteImages(images);
                     if (pdf) void handleInsertNotePdf(pdf);
                   }}
-                  className={`space-y-9 text-[16.5px] leading-[1.75] text-[var(--ink)] transition-colors ${
+                  className={`mx-auto max-w-4xl space-y-9 text-[16.5px] leading-[1.75] text-[var(--ink)] transition-colors ${
+                    readRecallMode === 'answers'
+                      ? 'sd-blur-answers'
+                      : readRecallMode === 'terms'
+                      ? 'sd-blur-terms'
+                      : ''
+                  } ${
                     readDragActive
                       ? 'rounded-2xl ring-2 ring-[var(--e3)] ring-offset-4 ring-offset-[var(--bg)]'
                       : ''
                   }`}
                 >
 
-                  {/* Quick Section Jump Index (TOC) */}
-                  {populatedSections.length >= 2 && (
+                  {/* Quick Section Jump Index (TOC) + Two-Way Reveal & Collapse Controls */}
+                  {(populatedSections.length >= 1 || activeTopic.notes.keyTerms.length > 0) && (
                     <nav
-                      aria-label="Topic section contents"
-                      className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-[var(--line)] pb-3.5 text-sm"
+                      aria-label="Topic section contents and reveal controls"
+                      className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3.5 text-sm"
                     >
-                      <span className="font-bold text-[var(--mute)]">Contents</span>
-                      {populatedSections.map((sec) => {
-                        const meta = cleanSectionTitle(sec.heading);
-                        const secAccent = normalizeNoteColor(sec.accentColor);
-                        return (
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                        {populatedSections.length >= 2 && (
+                          <>
+                            <span className="font-bold text-[var(--mute)]">Contents</span>
+                            {populatedSections.map((sec) => {
+                              const meta = cleanSectionTitle(sec.heading);
+                              const secAccent = normalizeNoteColor(sec.accentColor);
+                              return (
+                                <a
+                                  key={sec.id}
+                                  href={`#note-sec-${sec.id}`}
+                                  onClick={() => {
+                                    if (collapsedSectionIds.has(sec.id)) {
+                                      toggleSectionCollapsed(sec.id);
+                                    }
+                                  }}
+                                  data-note-color={secAccent !== 'default' ? secAccent : undefined}
+                                  className="inline-flex items-baseline gap-1.5 font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
+                                >
+                                  <span className="max-w-[260px] truncate">{meta.title}</span>
+                                </a>
+                              );
+                            })}
+                          </>
+                        )}
+                        {activeTopic.notes.keyTerms.length > 0 && (
                           <a
-                            key={sec.id}
-                            href={`#note-sec-${sec.id}`}
-                            data-note-color={secAccent !== 'default' ? secAccent : undefined}
-                            className="inline-flex items-baseline gap-1.5 font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
+                            href="#note-key-terms"
+                            className="font-semibold text-[var(--mute)] hover:text-[var(--note-accent)] hover:underline whitespace-nowrap"
                           >
-                            <span className="max-w-[260px] truncate">{meta.title}</span>
+                            Key Terms ({activeTopic.notes.keyTerms.length})
                           </a>
-                        );
-                      })}
-                      {activeTopic.notes.keyTerms.length > 0 && (
-                        <a
-                          href="#note-key-terms"
-                          className="font-semibold text-[var(--mute)] hover:text-[var(--note-accent)] hover:underline whitespace-nowrap"
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div
+                          className="sd-seg"
+                          role="group"
+                          aria-label="Two-way active recall reveal mode"
                         >
-                          Key Terms ({activeTopic.notes.keyTerms.length})
-                        </a>
-                      )}
+                          {(
+                            [
+                              ['off', 'Show All'],
+                              ['answers', 'Hide Answers'],
+                              ['terms', 'Hide Terms'],
+                            ] as const
+                          ).map(([mode, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              aria-pressed={readRecallMode === mode}
+                              onClick={() => setReadRecallMode(mode)}
+                              className="sd-seg-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {populatedSections.length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (collapsedSectionIds.size >= populatedSections.length) {
+                                setCollapsedSectionIds(new Set());
+                              } else {
+                                setCollapsedSectionIds(new Set(populatedSections.map((s) => s.id)));
+                              }
+                            }}
+                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                          >
+                            {collapsedSectionIds.size >= populatedSections.length
+                              ? 'Expand all'
+                              : 'Collapse all'}
+                          </button>
+                        )}
+                      </div>
                     </nav>
+                  )}
+
+                  {readRecallMode !== 'off' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
+                      <span>
+                        {readRecallMode === 'answers'
+                          ? 'Answers & key highlights hidden — click any blurred phrase to reveal.'
+                          : 'Key terms hidden — read the explanations and click any blurred term to reveal.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          readRootRef.current
+                            ?.querySelectorAll('.sd-revealed')
+                            .forEach((el) => el.classList.remove('sd-revealed'))
+                        }
+                        className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
+                      >
+                        Hide all again
+                      </button>
+                    </div>
                   )}
 
                   {/* Summary Lead-In (Open Tinted Callout) */}
@@ -3789,15 +3976,16 @@ export function NotesStudioView({
                     </section>
                   )}
 
-                  {/* Specification Sections (Open Editorial Flowing Layout — Big Bold Titles, Clear Typography, Clear Tables) */}
+                  {/* Specification Sections (Open Editorial Flowing Layout — Big Bold Titles, Clear Typography, Collapsible) */}
                   {populatedSections.length > 0 ? (
-                    <div className="space-y-11 pt-1">
+                    <div className="space-y-10 pt-1">
                       {populatedSections.map((sec) => {
                         const meta = cleanSectionTitle(sec.heading);
                         const blocks = groupSectionPoints(sec.points);
                         const secAccent = normalizeNoteColor(sec.accentColor);
                         const roleInfo = sec.partRole ? NOTE_PART_ROLE_MAP[sec.partRole] : undefined;
                         const hasCustomAccent = secAccent !== 'default';
+                        const isCollapsed = collapsedSectionIds.has(sec.id);
 
                         return (
                           <section
@@ -3813,13 +4001,29 @@ export function NotesStudioView({
                             }`}
                           >
                             <div
-                              className={`flex flex-wrap items-baseline justify-between gap-3 border-b-2 pb-3 ${
+                              className={`flex flex-wrap items-center justify-between gap-3 border-b pb-3 ${
                                 meta.isCaseStudy && !hasCustomAccent
                                   ? 'border-[color-mix(in_srgb,var(--e2)_40%,var(--line))]'
-                                  : 'border-[color-mix(in_srgb,var(--note-accent)_34%,var(--line))]'
+                                  : 'border-[color-mix(in_srgb,var(--note-accent)_30%,var(--line))]'
                               }`}
                             >
-                              <div className="flex min-w-[min(100%,240px)] flex-1 items-baseline gap-3">
+                              <button
+                                type="button"
+                                onClick={() => toggleSectionCollapsed(sec.id)}
+                                aria-expanded={!isCollapsed}
+                                className="flex min-w-[min(100%,240px)] flex-1 cursor-pointer items-baseline gap-2.5 text-left"
+                              >
+                                {isCollapsed ? (
+                                  <ChevronRight
+                                    className="mt-1 h-4 w-4 shrink-0 text-[var(--mute)]"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <ChevronDown
+                                    className="mt-1 h-4 w-4 shrink-0 text-[var(--note-accent)]"
+                                    aria-hidden="true"
+                                  />
+                                )}
                                 {meta.isCaseStudy && (
                                   <span
                                     className={`shrink-0 text-sm font-bold whitespace-nowrap ${
@@ -3829,21 +4033,28 @@ export function NotesStudioView({
                                     Case Study
                                   </span>
                                 )}
-                                <h2 className="min-w-0 flex-1 font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-[1.75rem] sm:leading-[1.22]">
+                                <h2 className="min-w-0 flex-1 font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-[1.7rem] sm:leading-[1.24]">
                                   {renderRichInline(meta.title)}
                                 </h2>
+                              </button>
+                              <div className="flex shrink-0 items-baseline gap-2.5 text-sm">
+                                {isCollapsed && (
+                                  <span className="font-mono-num text-xs text-[var(--mute)]">
+                                    {sec.points.length} {sec.points.length === 1 ? 'item' : 'items'}
+                                  </span>
+                                )}
+                                {(roleInfo || meta.contextTag) && (
+                                  <span className="flex items-baseline gap-2.5 whitespace-nowrap font-semibold text-[var(--note-accent)]">
+                                    {roleInfo && <span>{roleInfo.label}</span>}
+                                    {meta.contextTag && (
+                                      <span className="font-mono-num opacity-90">{meta.contextTag}</span>
+                                    )}
+                                  </span>
+                                )}
                               </div>
-                              {(roleInfo || meta.contextTag) && (
-                                <span className="flex shrink-0 items-baseline gap-2.5 whitespace-nowrap text-sm font-semibold text-[var(--note-accent)]">
-                                  {roleInfo && <span>{roleInfo.label}</span>}
-                                  {meta.contextTag && (
-                                    <span className="font-mono-num opacity-90">{meta.contextTag}</span>
-                                  )}
-                                </span>
-                              )}
                             </div>
 
-                            {blocks.length > 0 && (
+                            {!isCollapsed && blocks.length > 0 && (
                               <div className="mt-5 space-y-4 text-[var(--ink)]">
                                 {blocks.map((blk, i) => {
                                   if (blk.kind === 'subheading') {
@@ -3937,7 +4148,13 @@ export function NotesStudioView({
                                                         : ''
                                                     }`}
                                                   >
-                                                    {renderRichInline(cell)}
+                                                    {row.length >= 2 ? (
+                                                        <span className={ci === 0 ? 'sd-recall-term' : 'sd-recall-answer'}>
+                                                          {renderRichInline(cell)}
+                                                        </span>
+                                                      ) : (
+                                                        renderRichInline(cell)
+                                                      )}
                                                   </td>
                                                 ))}
                                               </tr>
@@ -4160,9 +4377,9 @@ export function NotesStudioView({
                                         />
                                         <div className="min-w-0 flex-1">
                                           <span className="font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
-                                            {renderRichInline(kv.term)}:{' '}
+                                            <span className="sd-recall-term">{renderRichInline(kv.term)}</span>:{' '}
                                           </span>
-                                          <span className="text-[var(--ink)]/92">
+                                          <span className="sd-recall-answer text-[var(--ink)]/92">
                                             {renderRichInline(kv.body)}
                                           </span>
                                         </div>
@@ -4369,10 +4586,10 @@ export function NotesStudioView({
                                   }
                                 >
                                   <td className="px-5 py-3.5 align-top font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
-                                    {kt.term}
+                                    <span className="sd-recall-term">{kt.term}</span>
                                   </td>
                                   <td className="px-5 py-3.5 align-top leading-[1.65] text-[var(--ink)]/92">
-                                    {kt.definition}
+                                    <span className="sd-recall-answer">{kt.definition}</span>
                                   </td>
                                 </tr>
                               ))}
@@ -5746,10 +5963,19 @@ export function NotesStudioView({
         const slide = presentSlides[curIdx];
         const scaleClass =
           presentScale === 'xlarge'
-            ? 'text-[19px] sm:text-[21px] leading-[1.75]'
+            ? 'text-[19px] sm:text-[21px] leading-[1.72]'
             : presentScale === 'large'
-            ? 'text-[17px] sm:text-[18.5px] leading-[1.72]'
-            : 'text-[15.5px] sm:text-[16px] leading-[1.68]';
+            ? 'text-[17px] sm:text-[18.5px] leading-[1.7]'
+            : 'text-[15.5px] sm:text-[16px] leading-[1.66]';
+        const progressPct = Math.round(((curIdx + 1) / presentSlides.length) * 100);
+        const slideLabel = (s: typeof presentSlides[number], idx: number): string => {
+          if (s.kind === 'cover') return `${idx + 1}. Cover — ${s.title}`;
+          if (s.kind === 'section')
+            return `${idx + 1}. ${s.heading}${s.subheading ? ` (${s.subheading})` : ''}`;
+          if (s.kind === 'doc') return `${idx + 1}. Document View`;
+          if (s.kind === 'exam') return `${idx + 1}. Worked Example & Examiner Advice`;
+          return `${idx + 1}. Key Terms (${s.terms.length})`;
+        };
 
         return (
           <div
@@ -5757,21 +5983,59 @@ export function NotesStudioView({
             role="dialog"
             aria-modal="true"
             aria-label={`Presenting ${activeTopic.name}`}
-            className="sd-present-viewport sd-note-scope"
+            className={`sd-present-viewport sd-note-scope ${
+              presentRecallMode === 'answers'
+                ? 'sd-blur-answers'
+                : presentRecallMode === 'terms'
+                ? 'sd-blur-terms'
+                : ''
+            }`}
             data-note-color={normalizeNoteColor(activeTopic.notes.accentColor)}
           >
             {/* Presenter Top Chrome */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--card)]/90 px-4 py-2.5 backdrop-blur sm:px-6">
               <div className="flex min-w-0 items-center gap-2.5 text-xs">
                 <Presentation className="h-4 w-4 shrink-0 text-[var(--note-accent)]" aria-hidden="true" />
-                <span className="truncate font-bold text-[var(--ink)]">{activeTopic.name}</span>
-                <span className="text-[var(--mute)]">·</span>
-                <span className="font-mono-num shrink-0 font-semibold text-[var(--mute)]">
-                  Slide {curIdx + 1} / {presentSlides.length}
-                </span>
+                <select
+                  aria-label="Jump to slide"
+                  value={curIdx}
+                  onChange={(e) => setPresentSlideIdx(Number(e.target.value))}
+                  className="max-w-[min(52vw,320px)] cursor-pointer truncate rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-bold text-[var(--ink)] outline-none focus:border-[var(--note-accent)]"
+                >
+                  {presentSlides.map((s, idx) => (
+                    <option key={idx} value={idx}>
+                      {slideLabel(s, idx)}
+                    </option>
+                  ))}
+                </select>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="sd-seg"
+                  role="group"
+                  aria-label="Two-way reveal mode (shortcut: R)"
+                  title="Cycle reveal modes with R"
+                >
+                  {(
+                    [
+                      ['off', 'Show All'],
+                      ['answers', 'Hide Answers'],
+                      ['terms', 'Hide Terms'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={presentRecallMode === mode}
+                      onClick={() => setPresentRecallMode(mode)}
+                      className="sd-seg-btn px-2.5 py-0.5 text-xs whitespace-nowrap"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
                 <div className="sd-seg" role="group" aria-label="Presentation text size">
                   {(
                     [
@@ -5795,7 +6059,7 @@ export function NotesStudioView({
                 <button
                   type="button"
                   onClick={togglePresentFullscreen}
-                  title={presentFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                  title={presentFullscreen ? 'Exit fullscreen (F)' : 'Enter fullscreen (F)'}
                   className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
                 >
                   {presentFullscreen ? (
@@ -5824,12 +6088,23 @@ export function NotesStudioView({
               </div>
             </div>
 
+            {/* Thin Reading Progress Track */}
+            <div className="h-0.5 w-full bg-[var(--line)]/50" aria-hidden="true">
+              <div
+                className="h-full bg-[var(--note-accent)] transition-[width] duration-200"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+
             {/* Slide Stage */}
             <div className="sd-present-slide-stage">
-              <div className={`sd-present-slide-card ${scaleClass}`}>
+              <div
+                className={`sd-present-slide-card ${scaleClass}`}
+                onClick={(e) => handleRecallRevealClick(presentRecallMode, e)}
+              >
                 {slide.kind === 'cover' && (
-                  <div className="flex min-h-[320px] flex-col justify-center space-y-5 py-6">
-                    <div className="text-sm font-bold uppercase tracking-widest text-[var(--note-accent)]">
+                  <div className="mx-auto flex min-h-[300px] max-w-3xl flex-col justify-center space-y-5 py-6">
+                    <div className="text-sm font-bold text-[var(--note-accent)]">
                       {slide.subject}
                       {slide.specCode ? ` · Spec ${slide.specCode}` : ''}
                     </div>
@@ -5837,12 +6112,12 @@ export function NotesStudioView({
                       {slide.title}
                     </h2>
                     {slide.summary && (
-                      <div className="rounded-2xl border border-[color-mix(in_srgb,var(--note-accent)_26%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_6%,var(--bg))] px-6 py-4 text-[var(--ink)]">
+                      <div className="rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_24%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_5%,var(--bg))] px-5 py-4 text-[var(--ink)]">
                         {renderRichInline(slide.summary)}
                       </div>
                     )}
                     <div className="pt-2 text-xs text-[var(--mute)]">
-                      Use Arrow keys or Space to step through slides · {presentSlides.length} slides
+                      ← / → or Space to advance · R to cycle Reveal · F for fullscreen
                     </div>
                   </div>
                 )}
@@ -5852,7 +6127,7 @@ export function NotesStudioView({
                     className="space-y-6"
                     data-note-color={slide.accent && slide.accent !== 'default' ? slide.accent : undefined}
                   >
-                    <div className="border-b-2 border-[color-mix(in_srgb,var(--note-accent)_34%,var(--line))] pb-3">
+                    <div className="border-b border-[color-mix(in_srgb,var(--note-accent)_30%,var(--line))] pb-3.5">
                       <h2 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-3xl">
                         {renderRichInline(slide.heading)}
                       </h2>
@@ -5879,7 +6154,7 @@ export function NotesStudioView({
                           return (
                             <div key={bi} className="sd-math-card">
                               {blk.label && (
-                                <div className="mb-1 text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                                <div className="mb-1 text-xs font-bold text-[var(--mute)]">
                                   {blk.label}
                                 </div>
                               )}
@@ -5896,7 +6171,7 @@ export function NotesStudioView({
                           return (
                             <div key={bi} className="sd-code-card">
                               {blk.lang && blk.lang !== 'text' && (
-                                <div className="mb-1 text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                                <div className="mb-1 text-xs font-bold text-[var(--mute)]">
                                   {blk.lang}
                                 </div>
                               )}
@@ -5909,7 +6184,7 @@ export function NotesStudioView({
                         if (blk.kind === 'callout') {
                           return (
                             <div key={bi} className={`sd-callout-card sd-callout-${blk.type}`}>
-                              <div className="text-xs font-bold uppercase tracking-wider text-[var(--note-accent)]">
+                              <div className="text-xs font-bold text-[var(--note-accent)]">
                                 {blk.title || blk.type}
                               </div>
                               <div className="mt-1">{renderRichInline(blk.text)}</div>
@@ -5917,12 +6192,17 @@ export function NotesStudioView({
                           );
                         }
                         if (blk.kind === 'factbox') {
+                          const boxStyles = getTableSurfaceStyles(blk.color);
                           return (
                             <div
                               key={bi}
+                              style={boxStyles.boxStyle}
                               className="rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_30%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_7%,var(--bg))] px-5 py-4"
                             >
-                              <div className="text-xs font-bold uppercase tracking-wider text-[var(--note-accent)]">
+                              <div
+                                style={boxStyles.boxTitleStyle}
+                                className="text-xs font-bold text-[var(--note-accent)]"
+                              >
                                 {blk.title || 'Key Fact'}
                               </div>
                               <div className="mt-1">{renderRichInline(blk.text)}</div>
@@ -5933,10 +6213,18 @@ export function NotesStudioView({
                           return <FlowchartBlock key={bi} label={blk.label} steps={blk.steps} />;
                         }
                         if (blk.kind === 'table') {
+                          const tblStyles = getTableSurfaceStyles(blk.color);
                           return (
-                            <div key={bi} className="overflow-x-auto rounded-xl border border-[var(--line)]">
+                            <div
+                              key={bi}
+                              style={tblStyles.wrapperStyle}
+                              className="overflow-x-auto rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_26%,var(--line))] bg-[var(--card)]"
+                            >
                               <table className="w-full border-collapse text-left text-[0.9em]">
-                                <thead className="border-b-2 border-[var(--line)] bg-[var(--bg)]">
+                                <thead
+                                  style={tblStyles.theadStyle}
+                                  className="border-b-2 border-[color-mix(in_srgb,var(--note-accent)_38%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_12%,var(--card))]"
+                                >
                                   <tr>
                                     {blk.headers.map((h, hi) => (
                                       <th key={hi} className="px-4 py-2.5 font-bold">
@@ -5947,10 +6235,28 @@ export function NotesStudioView({
                                 </thead>
                                 <tbody className="divide-y divide-[var(--line)]">
                                   {blk.rows.map((r, ri) => (
-                                    <tr key={ri}>
+                                    <tr
+                                      key={ri}
+                                      style={ri % 2 === 1 ? tblStyles.zebraStyle : undefined}
+                                      className={
+                                        ri % 2 === 1 && !tblStyles.zebraStyle
+                                          ? 'bg-[color-mix(in_srgb,var(--note-accent)_4%,var(--card))]'
+                                          : ''
+                                      }
+                                    >
                                       {r.map((c, ci) => (
-                                        <td key={ci} className="px-4 py-2.5 align-top">
-                                          {renderRichInline(c)}
+                                        <td
+                                          key={ci}
+                                          style={ci === 0 ? tblStyles.firstColStyle : undefined}
+                                          className={`px-4 py-2.5 align-top ${ci === 0 ? 'font-semibold' : ''}`}
+                                        >
+                                          {r.length >= 2 ? (
+                                            <span className={ci === 0 ? 'sd-recall-term' : 'sd-recall-answer'}>
+                                              {renderRichInline(c)}
+                                            </span>
+                                          ) : (
+                                            renderRichInline(c)
+                                          )}
                                         </td>
                                       ))}
                                     </tr>
@@ -6017,13 +6323,49 @@ export function NotesStudioView({
                           );
                         }
                         if (blk.kind !== 'bullet') return null;
+
+                        const isSubBullet = Boolean(blk.indent && blk.indent > 0);
+                        const kv = splitTermBullet(blk.text);
+                        if (kv) {
+                          return (
+                            <div
+                              key={bi}
+                              className={`flex items-start gap-3 ${isSubBullet ? 'pl-7' : 'pl-1'}`}
+                            >
+                              <span
+                                className={`mt-[0.55em] h-2 w-2 shrink-0 rounded-full ${
+                                  isSubBullet
+                                    ? 'border-[1.5px] border-[var(--note-accent)] bg-transparent'
+                                    : 'bg-[var(--note-accent)]'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <span className="sd-recall-term font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
+                                  {renderRichInline(kv.term)}
+                                </span>
+                                <span className="font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
+                                  :{' '}
+                                </span>
+                                <span className="sd-recall-answer text-[var(--ink)]/92">
+                                  {renderRichInline(kv.body)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div
                             key={bi}
-                            className={`flex items-start gap-3 ${blk.indent ? 'pl-7' : 'pl-1'}`}
+                            className={`flex items-start gap-3 ${isSubBullet ? 'pl-7' : 'pl-1'}`}
                           >
                             <span
-                              className="mt-[0.55em] h-2 w-2 shrink-0 rounded-full bg-[var(--note-accent)]"
+                              className={`mt-[0.55em] h-2 w-2 shrink-0 rounded-full ${
+                                isSubBullet
+                                  ? 'border-[1.5px] border-[var(--note-accent)] bg-transparent'
+                                  : 'bg-[var(--note-accent)]'
+                              }`}
                               aria-hidden="true"
                             />
                             <span className="min-w-0 flex-1">{renderRichInline(blk.text)}</span>
@@ -6042,12 +6384,12 @@ export function NotesStudioView({
 
                 {slide.kind === 'exam' && (
                   <div className="space-y-6">
-                    <h2 className="font-display border-b-2 border-[var(--line)] pb-3 text-2xl font-extrabold text-[var(--ink)]">
+                    <h2 className="font-display border-b border-[var(--line)] pb-3 text-2xl font-extrabold text-[var(--ink)]">
                       Worked Example &amp; Examiner Advice
                     </h2>
                     {slide.workedExample && (
-                      <div className="rounded-2xl border border-[color-mix(in_srgb,var(--ok)_35%,var(--line))] bg-[color-mix(in_srgb,var(--ok)_7%,var(--bg))] p-6">
-                        <div className="text-sm font-bold uppercase tracking-wider text-[var(--ok)]">
+                      <div className="rounded-xl border border-[color-mix(in_srgb,var(--ok)_35%,var(--line))] bg-[color-mix(in_srgb,var(--ok)_7%,var(--bg))] p-6">
+                        <div className="text-sm font-bold text-[var(--ok)]">
                           Worked Example
                         </div>
                         <p className="mt-2 whitespace-pre-line">
@@ -6056,8 +6398,8 @@ export function NotesStudioView({
                       </div>
                     )}
                     {slide.examTip && (
-                      <div className="rounded-2xl border border-[color-mix(in_srgb,var(--e2)_38%,var(--line))] bg-[color-mix(in_srgb,var(--e2)_7%,var(--bg))] p-6">
-                        <div className="text-sm font-bold uppercase tracking-wider text-[var(--e2)]">
+                      <div className="rounded-xl border border-[color-mix(in_srgb,var(--e2)_38%,var(--line))] bg-[color-mix(in_srgb,var(--e2)_7%,var(--bg))] p-6">
+                        <div className="text-sm font-bold text-[var(--e2)]">
                           Examiner Tip
                         </div>
                         <p className="mt-2 whitespace-pre-line">
@@ -6070,19 +6412,28 @@ export function NotesStudioView({
 
                 {slide.kind === 'terms' && (
                   <div className="space-y-5">
-                    <h2 className="font-display border-b-2 border-[var(--line)] pb-3 text-2xl font-extrabold text-[var(--ink)]">
-                      Key Terms &amp; Definitions
-                    </h2>
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--line)] pb-3">
+                      <h2 className="font-display text-2xl font-extrabold text-[var(--ink)]">
+                        Key Terms &amp; Definitions
+                      </h2>
+                      {presentRecallMode !== 'off' && (
+                        <span className="text-xs font-semibold text-[var(--mute)]">
+                          {presentRecallMode === 'answers'
+                            ? 'Click any blurred definition to reveal'
+                            : 'Click any blurred term to reveal'}
+                        </span>
+                      )}
+                    </div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       {slide.terms.map((kt) => (
                         <div
                           key={kt.id}
                           className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4"
                         >
-                          <div className="font-bold text-[var(--note-accent)]">
+                          <div className="sd-recall-term font-bold text-[var(--note-accent)]">
                             {renderRichInline(kt.term)}
                           </div>
-                          <div className="mt-1 text-[0.92em] text-[var(--ink)]">
+                          <div className="sd-recall-answer mt-1 text-[0.92em] text-[var(--ink)]">
                             {renderRichInline(kt.definition)}
                           </div>
                         </div>
@@ -6105,20 +6456,28 @@ export function NotesStudioView({
                 <span>Previous</span>
               </button>
 
-              <div className="flex max-w-[55vw] items-center gap-1.5 overflow-x-auto px-2 py-1">
-                {presentSlides.map((_s, sIdx) => (
-                  <button
-                    key={sIdx}
-                    type="button"
-                    aria-label={`Go to slide ${sIdx + 1}`}
-                    onClick={() => setPresentSlideIdx(sIdx)}
-                    className={`h-2.5 shrink-0 cursor-pointer rounded-full transition-all ${
-                      sIdx === curIdx
-                        ? 'w-7 bg-[var(--note-accent)]'
-                        : 'w-2.5 bg-[var(--line)] hover:bg-[var(--mute)]'
-                    }`}
-                  />
-                ))}
+              <div className="flex flex-col items-center gap-0.5 text-center">
+                <div className="font-mono-num text-xs font-bold text-[var(--ink)]">
+                  Slide {curIdx + 1} of {presentSlides.length}
+                </div>
+                {presentRecallMode !== 'off' && (
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--mute)]">
+                    <span className="hidden sm:inline">
+                      Click blurred {presentRecallMode === 'terms' ? 'terms' : 'answers'} to reveal · Press R to cycle
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        presentRootRef.current
+                          ?.querySelectorAll('.sd-revealed')
+                          .forEach((el) => el.classList.remove('sd-revealed'))
+                      }
+                      className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
               </div>
 
               <button

@@ -19,6 +19,7 @@ import {
   parseLatexDocumentToMarkdown,
   renderKatexToHtml,
 } from './latexRenderer';
+import { parseQuizInputText, ParsedQuizCardInput, parseRawCsvRows } from './quizMcq';
 
 export type QuizletDelimiterMode =
   | 'auto'
@@ -40,16 +41,41 @@ export interface SmartImportEntityStats {
   cards: number;
 }
 
+export interface ImportedFolderSummary {
+  folderName: string;
+  subfolders: string[];
+  decks: string[];
+  cardCount: number;
+  mcqCount: number;
+}
+
+export interface ImportedHierarchy {
+  folders: string[];
+  subfolders: string[];
+  decks: string[];
+  folderSummaries: ImportedFolderSummary[];
+  hasNestedHierarchy: boolean;
+}
+
 export interface SmartImportPreview {
   sourceLabel: string;
   suggestedTitle: string;
-  mode: 'notes-and-cards' | 'flashcards-only';
+  mode: 'notes-and-cards' | 'flashcards-only' | 'mcq-deck' | 'folder-hierarchy';
   note: StructuredNoteData;
-  cards: Array<{ q: string; a: string; sectionName: string }>;
+  cards: Array<{
+    q: string;
+    a: string;
+    sectionName: string;
+    folder?: string;
+    subfolder?: string;
+    subject?: string;
+  }>;
+  mcqCards?: ParsedQuizCardInput[];
   timelineEvents: TimelineEventItem[];
   entityStats: SmartImportEntityStats;
   legacyHtml?: string;
   originalHtml?: string;
+  detectedHierarchy?: ImportedHierarchy;
 }
 
 export interface BackupMcqDeckRecord {
@@ -960,10 +986,20 @@ export function parseUniversalStudyImport(
     .replace(/\r/g, '')
     .trim();
   const lines = cleanText.split('\n');
-  const cards: Array<{ q: string; a: string; sectionName: string }> = [];
+  const cards: Array<{
+    q: string;
+    a: string;
+    sectionName: string;
+    folder?: string;
+    subfolder?: string;
+    subject?: string;
+  }> = [];
   let detectedPureFlashcards = 0;
   let skippedDeckMetaLines = 0;
   let explicitDeckHeading = '';
+  let currentFolder = '';
+  let currentSubfolder = '';
+  let currentSubject = '';
 
   const firstHeading = cleanText.match(/^#{1,3}\s+(.+)$/m)?.[1]?.trim();
   const baseFileName = (opts?.sourceLabel || '').replace(/\.[^.]+$/, '').trim();
@@ -983,8 +1019,47 @@ export function parseUniversalStudyImport(
     }
   }
 
+  let detectedMcqCards: ParsedQuizCardInput[] = [];
+
+  // 1. Detect if input contains Multiple Choice Questions (instant Zero-AI conversion to flashcards)
+  if (
+    !opts?.originalHtml &&
+    !opts?.preExtractedCards?.length &&
+    (opts?.deckDelimiter === undefined || opts?.deckDelimiter === 'auto')
+  ) {
+    const quizCheck = parseQuizInputText(cleanText);
+    if (
+      quizCheck.cards.length > 0 &&
+      (quizCheck.mcqCount > 0 ||
+        quizCheck.formatDetected === 'mcq-text' ||
+        quizCheck.formatDetected === 'mcq-csv')
+    ) {
+      detectedMcqCards = quizCheck.cards;
+      for (const mc of quizCheck.cards) {
+        cards.push({
+          q: mc.question,
+          a: mc.answer,
+          sectionName: mc.section || explicitDeckHeading || defaultDeckSection,
+          ...(mc.folder ? { folder: mc.folder } : {}),
+          ...(mc.subfolder ? { subfolder: mc.subfolder } : {}),
+          ...(mc.subject ? { subject: mc.subject } : {}),
+        });
+        detectedPureFlashcards++;
+      }
+      if (quizCheck.cards[0]?.section) {
+        explicitDeckHeading = quizCheck.cards[0].section;
+      }
+      if (quizCheck.cards[0]?.folder) {
+        currentFolder = quizCheck.cards[0].folder;
+      }
+      if (quizCheck.cards[0]?.subfolder) {
+        currentSubfolder = quizCheck.cards[0].subfolder;
+      }
+    }
+  }
+
   // If explicit Quizlet/Gizmo delimiter mode chosen (alternating / blank-line / semicolon / etc.)
-  if (opts?.deckDelimiter && opts.deckDelimiter !== 'auto') {
+  if (detectedMcqCards.length === 0 && opts?.deckDelimiter && opts.deckDelimiter !== 'auto') {
     const deckCards = parseQuizletOrGizmoCards(cleanText, opts.deckDelimiter, defaultDeckSection);
     const seen = new Set(cards.map((c) => c.q.toLowerCase()));
     for (const c of deckCards) {
@@ -994,8 +1069,8 @@ export function parseUniversalStudyImport(
         detectedPureFlashcards++;
       }
     }
-  } else {
-    // 1. Scan explicitly for Q:/A: blocks, Quizlet tab-separated, pipe, ::, Gizmo cloze, or CSV flashcard rows
+  } else if (detectedMcqCards.length === 0) {
+    // 2. Scan explicitly for Q:/A: blocks, Quizlet tab-separated, pipe, ::, Gizmo cloze, or CSV rows
     const looksLikeCsvFile = /\.(?:csv|tsv)$/i.test(opts?.sourceLabel || '');
     const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
     const csvHeaderRe =
@@ -1004,22 +1079,84 @@ export function parseUniversalStudyImport(
     let hasCsvHeader = false;
     let pendingQ = '';
 
+    const splitHierarchyPath = (rawPath: string) => {
+      const clean = rawPath.trim();
+      const parts = clean.split(/\s*[/|>]\s*/).map((p) => p.trim()).filter(Boolean);
+      if (parts.length >= 3) {
+        return { folder: parts[0], subfolder: parts[1], deck: parts.slice(2).join(' - ') };
+      }
+      if (parts.length === 2) {
+        return { folder: parts[0], subfolder: '', deck: parts[1] };
+      }
+      return { folder: '', subfolder: '', deck: clean };
+    };
+
     for (let idx = 0; idx < lines.length; idx++) {
       const t = lines[idx].trim();
       if (!t) continue;
 
-      // Optional Deck Title on first line (e.g. "# Biology Deck" or "Deck: Cell Biology")
-      if (idx === firstNonEmptyIdx) {
-        const deckPrefix = t.match(/^(?:deck|set|flashcards?)\s*:\s*(.+)$/i);
-        if (deckPrefix) {
-          explicitDeckHeading = deckPrefix[1].trim();
-          skippedDeckMetaLines++;
-          continue;
+      // Subject directive
+      const subjMatch = t.match(/^(?:subject|course)\s*:\s*(.+)$/i);
+      if (subjMatch) {
+        currentSubject = subjMatch[1].trim();
+        skippedDeckMetaLines++;
+        continue;
+      }
+
+      // Folder directive: "Folder: ...", "Group: ...", "Folder: Unit 1 / Subtopic / Deck"
+      const folderMatch = t.match(/^(?:folder|group|parent\s*folder|unit)\s*:\s*(.+)$/i);
+      if (folderMatch) {
+        const rawVal = folderMatch[1].trim();
+        const hp = splitHierarchyPath(rawVal);
+        if (hp.folder && hp.deck) {
+          currentFolder = hp.folder;
+          currentSubfolder = hp.subfolder;
+          explicitDeckHeading = hp.deck;
+        } else {
+          currentFolder = rawVal;
+          currentSubfolder = '';
         }
-        if (/^#{1,3}\s+/.test(t) && lines.slice(idx + 1).some((l) => l.trim())) {
-          skippedDeckMetaLines++;
-          continue;
+        skippedDeckMetaLines++;
+        continue;
+      }
+
+      // Subfolder directive: "Subfolder: ...", "Sub-folder: ...", "Subtopic: ..."
+      const subfolderMatch = t.match(/^(?:subfolder|sub-folder|sub\s*folder|subtopic|nested\s*folder)\s*:\s*(.+)$/i);
+      if (subfolderMatch) {
+        currentSubfolder = subfolderMatch[1].trim();
+        skippedDeckMetaLines++;
+        continue;
+      }
+
+      // Deck directive: "Deck: ...", "Set: ...", "Section: ..."
+      const deckMatch = t.match(/^(?:deck|set|section)\s*:\s*(.+)$/i);
+      if (deckMatch) {
+        const rawVal = deckMatch[1].trim();
+        const hp = splitHierarchyPath(rawVal);
+        if (hp.folder && hp.deck) {
+          currentFolder = hp.folder;
+          currentSubfolder = hp.subfolder || currentSubfolder;
+          explicitDeckHeading = hp.deck;
+        } else {
+          explicitDeckHeading = rawVal;
         }
+        skippedDeckMetaLines++;
+        continue;
+      }
+
+      // Markdown headings on top of file or between sections
+      const mdH1 = t.match(/^#\s+(.+)$/);
+      if (mdH1 && !pendingQ && idx === firstNonEmptyIdx) {
+        const hp = splitHierarchyPath(mdH1[1]);
+        if (hp.folder && hp.deck) {
+          currentFolder = hp.folder;
+          currentSubfolder = hp.subfolder;
+          explicitDeckHeading = hp.deck;
+        } else {
+          explicitDeckHeading = mdH1[1].trim();
+        }
+        skippedDeckMetaLines++;
+        continue;
       }
 
       if (/^\|.+\|$/.test(t) || isNoteImagePoint(t)) {
@@ -1051,6 +1188,9 @@ export function parseUniversalStudyImport(
               q,
               a: ans,
               sectionName: explicitDeckHeading || defaultDeckSection,
+              ...(currentFolder ? { folder: currentFolder } : {}),
+              ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+              ...(currentSubject ? { subject: currentSubject } : {}),
             });
             matchedAny = true;
           }
@@ -1070,6 +1210,9 @@ export function parseUniversalStudyImport(
           q: qaInline[1].trim(),
           a: qaInline[2].trim(),
           sectionName: explicitDeckHeading || defaultDeckSection,
+          ...(currentFolder ? { folder: currentFolder } : {}),
+          ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+          ...(currentSubject ? { subject: currentSubject } : {}),
         });
         detectedPureFlashcards++;
         pendingQ = '';
@@ -1088,6 +1231,9 @@ export function parseUniversalStudyImport(
           q: pendingQ,
           a: aOnly[1].trim(),
           sectionName: explicitDeckHeading || defaultDeckSection,
+          ...(currentFolder ? { folder: currentFolder } : {}),
+          ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+          ...(currentSubject ? { subject: currentSubject } : {}),
         });
         detectedPureFlashcards += 2;
         pendingQ = '';
@@ -1101,6 +1247,9 @@ export function parseUniversalStudyImport(
             q: parts[0],
             a: parts[1],
             sectionName: parts[2] || explicitDeckHeading || defaultDeckSection,
+            ...(currentFolder ? { folder: currentFolder } : {}),
+            ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+            ...(currentSubject ? { subject: currentSubject } : {}),
           });
           detectedPureFlashcards++;
           continue;
@@ -1114,6 +1263,9 @@ export function parseUniversalStudyImport(
             q: parts[0],
             a: parts[1],
             sectionName: parts[2] || explicitDeckHeading || defaultDeckSection,
+            ...(currentFolder ? { folder: currentFolder } : {}),
+            ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+            ...(currentSubject ? { subject: currentSubject } : {}),
           });
           detectedPureFlashcards++;
           continue;
@@ -1130,8 +1282,47 @@ export function parseUniversalStudyImport(
               csvRow[2] !== 'Imported Deck'
                 ? csvRow[2]
                 : explicitDeckHeading || defaultDeckSection,
+            ...(currentFolder ? { folder: currentFolder } : {}),
+            ...(currentSubfolder ? { subfolder: currentSubfolder } : {}),
+            ...(currentSubject ? { subject: currentSubject } : {}),
           });
           detectedPureFlashcards++;
+        }
+      }
+    }
+
+    // Advanced CSV parsing if text has Folder/Subfolder/Deck columns
+    if (cards.length === 0 && (looksLikeCsvFile || hasCsvHeader || cleanText.includes(','))) {
+      const csvRows = parseRawCsvRows(cleanText);
+      if (csvRows.length >= 2) {
+        const hdr = csvRows[0].map((c) => c.trim().toLowerCase());
+        const qIdx = hdr.findIndex((h) => /^(q|question|prompt|term|front|concept)$/.test(h));
+        const aIdx = hdr.findIndex((h) => /^(a|answer|definition|def|back|response)$/.test(h));
+        const deckIdx = hdr.findIndex((h) => /^(deck|section|topic|set)$/.test(h));
+        const folderIdx = hdr.findIndex((h) => /^(folder|group|category|unit)$/.test(h));
+        const subfolderIdx = hdr.findIndex((h) => /^(subfolder|sub-folder|subtopic)$/.test(h));
+        const subjIdx = hdr.findIndex((h) => /^(subject|course)$/.test(h));
+
+        if (qIdx >= 0 && aIdx >= 0) {
+          for (let r = 1; r < csvRows.length; r++) {
+            const row = csvRows[r];
+            const q = (row[qIdx] || '').trim();
+            const a = (row[aIdx] || '').trim();
+            if (!q || !a) continue;
+            const sec = deckIdx >= 0 ? (row[deckIdx] || '').trim() || defaultDeckSection : defaultDeckSection;
+            const fol = folderIdx >= 0 ? (row[folderIdx] || '').trim() : '';
+            const subfol = subfolderIdx >= 0 ? (row[subfolderIdx] || '').trim() : '';
+            const subj = subjIdx >= 0 ? (row[subjIdx] || '').trim() : '';
+            cards.push({
+              q,
+              a,
+              sectionName: sec,
+              ...(fol ? { folder: fol } : {}),
+              ...(subfol ? { subfolder: subfol } : {}),
+              ...(subj ? { subject: subj } : {}),
+            });
+            detectedPureFlashcards++;
+          }
         }
       }
     }
@@ -1149,7 +1340,7 @@ export function parseUniversalStudyImport(
           return true;
         });
 
-      // Check unquoted CSV rows (e.g., pasted CSV without .csv extension)
+      // Check unquoted CSV rows
       if (contentLines.length >= 2) {
         const csvCandidates = contentLines.map((l) => parseCsvLine(l));
         const validCsv = csvCandidates.filter(
@@ -1197,7 +1388,7 @@ export function parseUniversalStudyImport(
         }
       }
 
-      // Check blank-line Quizlet copy-paste pairs ("Term\nDefinition\n\nTerm 2\nDefinition 2")
+      // Check blank-line Quizlet copy-paste pairs
       if (cards.length === 0) {
         const rawBlocks = cleanText
           .replace(/^(?:#{1,3}\s+.+|(?:deck|set|flashcards?)\s*:\s*.+)\n+/i, '')
@@ -1252,7 +1443,7 @@ export function parseUniversalStudyImport(
     }
   }
 
-  // 2. Structure the text into cleanly formatted study sections according to user's chosen preset & options
+  // 3. Structure the text into cleanly formatted study sections according to user's chosen preset & options
   const { note, extractedCards } = parseTextIntoStructuredNote(cleanText, opts?.formatOptions);
   const rawOrig = opts?.originalHtml || opts?.legacyHtml || '';
   const cleanOriginalHtml = rawOrig
@@ -1276,21 +1467,99 @@ export function parseUniversalStudyImport(
     }
   }
 
+  // 4. Compute Detected Folder & Subfolder Hierarchy
+  const folderMap = new Map<
+    string,
+    { subfolders: Set<string>; decks: Set<string>; cardCount: number; mcqCount: number }
+  >();
+  const allFolders = new Set<string>();
+  const allSubfolders = new Set<string>();
+  const allDecks = new Set<string>();
+
+  for (const c of cards) {
+    if (c.sectionName) allDecks.add(c.sectionName);
+    if (c.folder) {
+      allFolders.add(c.folder);
+      if (!folderMap.has(c.folder)) {
+        folderMap.set(c.folder, {
+          subfolders: new Set(),
+          decks: new Set(),
+          cardCount: 0,
+          mcqCount: 0,
+        });
+      }
+      const entry = folderMap.get(c.folder)!;
+      entry.cardCount++;
+      if (c.sectionName) entry.decks.add(c.sectionName);
+      if (c.subfolder) {
+        allSubfolders.add(c.subfolder);
+        entry.subfolders.add(c.subfolder);
+      }
+    }
+  }
+
+  for (const m of detectedMcqCards) {
+    if (m.section) allDecks.add(m.section);
+    if (m.folder) {
+      allFolders.add(m.folder);
+      if (!folderMap.has(m.folder)) {
+        folderMap.set(m.folder, {
+          subfolders: new Set(),
+          decks: new Set(),
+          cardCount: 0,
+          mcqCount: 0,
+        });
+      }
+      const entry = folderMap.get(m.folder)!;
+      entry.mcqCount++;
+      if (m.section) entry.decks.add(m.section);
+      if (m.subfolder) {
+        allSubfolders.add(m.subfolder);
+        entry.subfolders.add(m.subfolder);
+      }
+    }
+  }
+
+  const folderSummaries: ImportedFolderSummary[] = Array.from(folderMap.entries()).map(
+    ([name, data]) => ({
+      folderName: name,
+      subfolders: Array.from(data.subfolders),
+      decks: Array.from(data.decks),
+      cardCount: data.cardCount,
+      mcqCount: data.mcqCount,
+    })
+  );
+
+  const hasNestedHierarchy = allFolders.size > 0 || allSubfolders.size > 0 || allDecks.size > 1;
+  const detectedHierarchy: ImportedHierarchy = {
+    folders: Array.from(allFolders),
+    subfolders: Array.from(allSubfolders),
+    decks: Array.from(allDecks),
+    folderSummaries,
+    hasNestedHierarchy,
+  };
+
   const nonEmptyLines = lines.filter((l) => l.trim().length > 0).length;
   const effectiveContentLines = Math.max(1, nonEmptyLines - skippedDeckMetaLines);
   const isPureFlashcards =
     Boolean(opts?.preExtractedCards?.length) ||
+    detectedMcqCards.length > 0 ||
     (opts?.deckDelimiter !== undefined && opts.deckDelimiter !== 'auto' && cards.length > 0) ||
     (cards.length > 0 &&
       detectedPureFlashcards >= Math.max(1, Math.floor(effectiveContentLines * 0.6)));
 
   const suggestedTitle =
     explicitDeckHeading ||
+    currentFolder ||
     firstHeading ||
     (baseFileName && !/pasted|text|quizlet|gizmo/i.test(baseFileName) ? baseFileName : '') ||
-    (isPureFlashcards ? 'Imported Deck' : 'Imported Study Topic');
+    (detectedMcqCards.length > 0
+      ? 'Imported MCQ Quiz'
+      : isPureFlashcards
+      ? 'Imported Deck'
+      : 'Imported Study Topic');
 
-  const timelineEvents = isPureFlashcards
+  const timelineEvents = isPureFlashcards || detectedMcqCards.length > 0
     ? []
     : extractTimelineEventsFromNote(note, cleanText);
 
@@ -1318,12 +1587,22 @@ export function parseUniversalStudyImport(
     inTable = false;
   }
 
+  const mode: 'notes-and-cards' | 'flashcards-only' | 'mcq-deck' | 'folder-hierarchy' =
+    detectedMcqCards.length > 0
+      ? 'mcq-deck'
+      : detectedHierarchy.hasNestedHierarchy && cards.length > 0
+      ? 'folder-hierarchy'
+      : isPureFlashcards
+      ? 'flashcards-only'
+      : 'notes-and-cards';
+
   return {
     sourceLabel: opts?.sourceLabel || 'Pasted Notes',
     suggestedTitle,
-    mode: isPureFlashcards ? 'flashcards-only' : 'notes-and-cards',
+    mode,
     note,
     cards,
+    mcqCards: detectedMcqCards.length > 0 ? detectedMcqCards : undefined,
     timelineEvents,
     entityStats: {
       headings: note.sections.length,
@@ -1337,6 +1616,7 @@ export function parseUniversalStudyImport(
     },
     legacyHtml: opts?.legacyHtml,
     originalHtml: cleanOriginalHtml || undefined,
+    detectedHierarchy,
   };
 }
 
@@ -1401,19 +1681,25 @@ export function parseBackupJsonToWorkspace(rawJson: string): ParsedBackupBundle 
       }
     };
 
-    if (obj.app === 'studyweb' && obj.kind === 'deck-pack' && Array.isArray(obj.decks)) {
-      formatLabel = 'StudyWeb Deck Pack (.json)';
+    if (
+      (obj.app === 'studyweb' && obj.kind === 'deck-pack' && Array.isArray(obj.decks)) ||
+      Array.isArray(obj.folders) ||
+      Array.isArray(obj.folderTree)
+    ) {
+      formatLabel = Array.isArray(obj.folders) || Array.isArray(obj.folderTree)
+        ? 'Folder & Deck Hierarchy (.json)'
+        : 'StudyWeb Deck Pack (.json)';
       const empty = createEmptyWorkspace();
       const subjSet = new Set<string>();
-      extractMcqDecks(obj.decks);
-      for (const rawDeck of obj.decks as Array<Record<string, unknown>>) {
-        const subjectName = String(rawDeck.subjectName || rawDeck.subject || 'General').trim() || 'General';
-        subjSet.add(subjectName);
-        const subjId = `subj_pack_${subjectName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+
+      const ensureSubject = (subjectName: string): string => {
+        const cleanName = subjectName.trim() || 'General';
+        subjSet.add(cleanName);
+        const subjId = `subj_pack_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
         if (!empty.subjects.some((s) => s.id === subjId)) {
           empty.subjects.push({
             id: subjId,
-            name: subjectName,
+            name: cleanName,
             examBoard: 'General',
             color: '#2F5F8A',
             examDate: '',
@@ -1421,8 +1707,37 @@ export function parseBackupJsonToWorkspace(rawJson: string): ParsedBackupBundle 
             createdAt: new Date().toISOString(),
           });
         }
-        const deckTitle = String(rawDeck.title || 'Imported Deck').trim() || 'Imported Deck';
-        const fcs = Array.isArray(rawDeck.flashcards) ? rawDeck.flashcards : [];
+        return subjId;
+      };
+
+      const folderDecksMap = new Map<string, { subjId: string; deckTitles: string[] }>();
+
+      const addDeckToWorkspace = (
+        rawDeck: Record<string, unknown>,
+        defaultSubj = 'General',
+        parentFolder = '',
+        subfolder = ''
+      ) => {
+        const subjectName = String(rawDeck.subjectName || rawDeck.subject || defaultSubj).trim() || 'General';
+        const subjId = ensureSubject(subjectName);
+        const deckTitle = String(rawDeck.title || rawDeck.deck || 'Imported Deck').trim() || 'Imported Deck';
+
+        if (parentFolder) {
+          const key = `${subjId}::${parentFolder}`;
+          if (!folderDecksMap.has(key)) {
+            folderDecksMap.set(key, { subjId, deckTitles: [] });
+          }
+          const fd = folderDecksMap.get(key)!;
+          if (!fd.deckTitles.includes(deckTitle)) fd.deckTitles.push(deckTitle);
+        }
+
+        // Extract flashcards
+        const fcs = Array.isArray(rawDeck.flashcards)
+          ? rawDeck.flashcards
+          : Array.isArray(rawDeck.cards) && !Array.isArray((rawDeck.cards[0] as any)?.options)
+          ? rawDeck.cards
+          : [];
+
         for (const fc of fcs) {
           if (!fc || typeof fc !== 'object') continue;
           const fr = fc as Record<string, unknown>;
@@ -1441,7 +1756,142 @@ export function parseBackupJsonToWorkspace(rawJson: string): ParsedBackupBundle 
             createdAt: new Date().toISOString(),
           });
         }
+
+        // Extract MCQ cards
+        const rawMcqs = Array.isArray(rawDeck.mcqCards)
+          ? rawDeck.mcqCards
+          : Array.isArray(rawDeck.cards) && Array.isArray((rawDeck.cards[0] as any)?.options)
+          ? rawDeck.cards
+          : [];
+
+        if (rawMcqs.length > 0) {
+          extractMcqDecks([
+            {
+              title: deckTitle,
+              subject: subjectName,
+              cards: rawMcqs,
+            },
+          ]);
+        }
+      };
+
+      if (Array.isArray(obj.decks)) {
+        extractMcqDecks(obj.decks);
+        for (const rawDeck of obj.decks as Array<Record<string, unknown>>) {
+          const folder = String(rawDeck.folder || rawDeck.group || '').trim();
+          const subfolder = String(rawDeck.subfolder || rawDeck.subtopic || '').trim();
+          addDeckToWorkspace(rawDeck, 'General', folder, subfolder);
+        }
       }
+
+      // If explicit folders array
+      const rawFoldersList = Array.isArray(obj.folders)
+        ? (obj.folders as Array<Record<string, unknown>>)
+        : Array.isArray(obj.folderTree)
+        ? (obj.folderTree as Array<Record<string, unknown>>)
+        : [];
+
+      for (const fol of rawFoldersList) {
+        if (!fol || typeof fol !== 'object') continue;
+        const folName = String(fol.name || fol.folder || fol.title || 'Folder').trim();
+        const folSubj = String(fol.subject || fol.subjectName || 'General').trim() || 'General';
+        const subjId = ensureSubject(folSubj);
+
+        // Parent topic for note tree
+        const parentTopicId = `top_fol_${Math.random().toString(36).slice(2, 9)}`;
+        empty.topics.push({
+          id: parentTopicId,
+          subjectId: subjId,
+          name: folName,
+          completed: false,
+          notes: {
+            summary: '',
+            sections: [],
+            keyTerms: [],
+            examTip: '',
+            workedExample: '',
+            updatedAt: new Date().toISOString(),
+          },
+          createdAt: new Date().toISOString(),
+        });
+
+        // Subfolders
+        if (Array.isArray(fol.subfolders)) {
+          for (const sub of fol.subfolders as Array<Record<string, unknown>>) {
+            if (!sub || typeof sub !== 'object') continue;
+            const subName = String(sub.name || sub.title || 'Subfolder').trim();
+            const childTopicId = `top_sub_${Math.random().toString(36).slice(2, 9)}`;
+            empty.topics.push({
+              id: childTopicId,
+              subjectId: subjId,
+              parentTopicId,
+              name: subName,
+              completed: false,
+              notes: {
+                summary: '',
+                sections: [],
+                keyTerms: [],
+                examTip: '',
+                workedExample: '',
+                updatedAt: new Date().toISOString(),
+              },
+              createdAt: new Date().toISOString(),
+            });
+
+            if (Array.isArray(sub.decks)) {
+              for (const d of sub.decks as Array<Record<string, unknown>>) {
+                addDeckToWorkspace(d, folSubj, folName, subName);
+              }
+            }
+          }
+        }
+
+        // Direct decks in folder
+        if (Array.isArray(fol.decks)) {
+          for (const d of fol.decks as Array<Record<string, unknown>>) {
+            addDeckToWorkspace(d, folSubj, folName);
+          }
+        }
+      }
+
+      // Build deckGroups from folders map
+      for (const [key, val] of folderDecksMap.entries()) {
+        const folderName = key.split('::')[1];
+        if (!folderName || val.deckTitles.length === 0) continue;
+        if (!empty.deckGroups) empty.deckGroups = [];
+        empty.deckGroups.push({
+          id: `grp_${Math.random().toString(36).slice(2, 9)}`,
+          name: folderName,
+          subjectId: val.subjId,
+          sectionNames: val.deckTitles,
+          createdAt: new Date().toISOString(),
+        });
+
+        // Also build mcqFolders if mcqDecks exist
+        const matchingDeckIds = mcqDecks
+          .filter((d) => val.deckTitles.includes(d.title))
+          .map((d) => d.id || d.title);
+        if (matchingDeckIds.length > 0) {
+          if (!empty.mcqFolders) empty.mcqFolders = [];
+          const subjName = empty.subjects.find((s) => s.id === val.subjId)?.name || 'General';
+          empty.mcqFolders.push({
+            id: `mcq_fol_${Math.random().toString(36).slice(2, 9)}`,
+            name: folderName,
+            subject: subjName,
+            deckIds: matchingDeckIds,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      // Preserve existing deckGroups and mcqFolders from deck pack if explicitly present
+      if (Array.isArray(obj.deckGroups)) {
+        empty.deckGroups = [...(empty.deckGroups || []), ...(obj.deckGroups as any)];
+      }
+      if (Array.isArray(obj.mcqFolders)) {
+        empty.mcqFolders = [...(empty.mcqFolders || []), ...(obj.mcqFolders as any)];
+      }
+
       empty.mcqSubjects = Array.from(subjSet);
       parsedWs = empty;
     } else if ((obj.app === 'studydeck' || obj.app === 'studyweb') && obj.v === 2 && obj.workspace) {

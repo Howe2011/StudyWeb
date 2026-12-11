@@ -35,6 +35,7 @@ interface CalendarViewProps {
   onStartSession: (subjectName: string) => void;
   onOpenPlanner?: () => void;
   focusDate?: string | null;
+  sidebarOpen?: boolean;
 }
 
 type CalViewMode = 'month' | 'week' | 'day' | 'agenda';
@@ -106,6 +107,7 @@ export function CalendarView({
   onStartSession,
   onOpenPlanner,
   focusDate,
+  sidebarOpen = true,
 }: CalendarViewProps) {
   const todayStr = useMemo(() => getLocalTodayIso(), []);
   const [calMode, setCalMode] = useState<CalViewMode>('week');
@@ -117,17 +119,20 @@ export function CalendarView({
     }
   }, [focusDate]);
 
-  // Active modals / popovers
+  // Active modals / popovers & integrated sidebar state
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [quickAddTab, setQuickAddTab] = useState<QuickAddTab>('session');
   const [autoPlanOpen, setAutoPlanOpen] = useState(false);
-  const [tasksDrawerOpen, setTasksDrawerOpen] = useState(false);
+  const [sidebarTaskFilter, setSidebarTaskFilter] = useState<'unscheduled' | 'all'>('unscheduled');
+  const [sidebarQuickTitle, setSidebarQuickTitle] = useState('');
+  const [sidebarQuickDue, setSidebarQuickDue] = useState('');
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
   const [editingFallbackExam, setEditingFallbackExam] = useState<UnifiedExamItem | null>(null);
   const [editingTodoId, setEditingTodoId] = useState<string | null>(null);
 
-  // Drag-and-drop rescheduling between days
+  // Drag-and-drop rescheduling blocks OR scheduling Planner tasks onto days
   const [dragBlockId, setDragBlockId] = useState<string | null>(null);
+  const [dragTodoId, setDragTodoId] = useState<string | null>(null);
   const [dragOverDate, setDragOverDate] = useState<string | null>(null);
 
   // Subtle toast notification
@@ -149,7 +154,6 @@ export function CalendarView({
     if (
       !quickAddOpen &&
       !autoPlanOpen &&
-      !tasksDrawerOpen &&
       !editingBlockId &&
       !editingFallbackExam &&
       !editingTodoId
@@ -160,7 +164,6 @@ export function CalendarView({
       if (e.key === 'Escape') {
         setQuickAddOpen(false);
         setAutoPlanOpen(false);
-        setTasksDrawerOpen(false);
         setEditingBlockId(null);
         setEditingFallbackExam(null);
         setEditingTodoId(null);
@@ -168,7 +171,7 @@ export function CalendarView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [quickAddOpen, autoPlanOpen, tasksDrawerOpen, editingBlockId, editingFallbackExam, editingTodoId]);
+  }, [quickAddOpen, autoPlanOpen, editingBlockId, editingFallbackExam, editingTodoId]);
 
   // Quick-Add form state
   const [qaSubjId, setQaSubjId] = useState<string>(() => workspace.subjects[0]?.id || '');
@@ -231,8 +234,13 @@ export function CalendarView({
 
   const blocksByDate = useMemo(() => {
     const map = new Map<string, CalendarStudyBlock[]>();
+    const seenTodoIds = new Set<string>();
     for (const b of workspace.calendarBlocks) {
       if (b.kind === 'exam') continue;
+      if (b.todoId) {
+        if (seenTodoIds.has(b.todoId)) continue;
+        seenTodoIds.add(b.todoId);
+      }
       const list = map.get(b.date) || [];
       list.push(b);
       map.set(b.date, list);
@@ -246,29 +254,47 @@ export function CalendarView({
     [workspace.plannerGroups]
   );
 
-  const scheduledTodoIdsOnSameDate = useMemo(() => {
-    const map = new Map<string, Set<string>>();
+  const linkedBlockByTodoId = useMemo(() => {
+    const map = new Map<string, CalendarStudyBlock>();
     for (const b of workspace.calendarBlocks) {
-      if (!b.todoId) continue;
-      const set = map.get(b.todoId) || new Set<string>();
-      set.add(b.date);
-      map.set(b.todoId, set);
+      if (b.todoId && !map.has(b.todoId)) {
+        map.set(b.todoId, b);
+      }
     }
     return map;
   }, [workspace.calendarBlocks]);
 
-  const unscheduledTodos = useMemo(() => {
-    const scheduled = new Set(workspace.calendarBlocks.map((b) => b.todoId).filter(Boolean));
-    return workspace.todos
-      .filter((t) => !t.done && !scheduled.has(t.id))
-      .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
-  }, [workspace.todos, workspace.calendarBlocks]);
+  const openTodos = useMemo(
+    () =>
+      workspace.todos
+        .filter((t) => !t.done)
+        .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999') || b.priority - a.priority),
+    [workspace.todos]
+  );
+
+  const unscheduledTodos = useMemo(
+    () => openTodos.filter((t) => !linkedBlockByTodoId.has(t.id)),
+    [openTodos, linkedBlockByTodoId]
+  );
 
   const todosByDate = useMemo(() => {
     const map = new Map<string, TodoTaskItem[]>();
     for (const t of workspace.todos) {
       if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
-      if (scheduledTodoIdsOnSameDate.get(t.id)?.has(t.dueDate)) continue;
+      // If a task already has a linked Calendar block on ANY date, never double-render it
+      if (linkedBlockByTodoId.has(t.id)) continue;
+      // Avoid duplicating an exam todo already shown via unifiedExams on the same day
+      if (isExamOrTestTask(t)) {
+        const dayExams = examsByDate.get(t.dueDate) || [];
+        const normTitle = t.title.toLowerCase().trim();
+        const matchesExam = dayExams.some(
+          (ex) =>
+            (t.subjectId && ex.subjectId === t.subjectId) ||
+            ex.title.toLowerCase().trim() === normTitle ||
+            ex.displayLabel.toLowerCase().trim() === normTitle
+        );
+        if (matchesExam) continue;
+      }
       const list = map.get(t.dueDate) || [];
       list.push(t);
       map.set(t.dueDate, list);
@@ -277,7 +303,7 @@ export function CalendarView({
       arr.sort((a, b) => Number(a.done) - Number(b.done) || b.priority - a.priority)
     );
     return map;
-  }, [workspace.todos, scheduledTodoIdsOnSameDate]);
+  }, [workspace.todos, linkedBlockByTodoId, examsByDate]);
 
   const editingBlock = useMemo(
     () => workspace.calendarBlocks.find((b) => b.id === editingBlockId) || null,
@@ -700,7 +726,7 @@ export function CalendarView({
         }
         return next;
       });
-      // Sync done/groupId/title/date changes back to linked Planner todo
+      // Sync done/groupId/title/date/subject/duration changes back to linked Planner todo
       const nextTodos = target?.todoId
         ? prev.todos.map((t) =>
             t.id === target.todoId
@@ -710,8 +736,10 @@ export function CalendarView({
                     ? { done: patch.done, doneAt: patch.done ? todayStr : undefined }
                     : {}),
                   ...(patch.title !== undefined ? { title: patch.title } : {}),
+                  ...(patch.subjectId !== undefined ? { subjectId: patch.subjectId } : {}),
                   ...(patch.groupId !== undefined ? { category: patch.groupId } : {}),
                   ...(patch.date !== undefined ? { dueDate: patch.date } : {}),
+                  ...(patch.durationMins !== undefined ? { estMins: patch.durationMins } : {}),
                 }
               : t
           )
@@ -754,26 +782,96 @@ export function CalendarView({
   };
 
   const handleToggleTodo = (todoId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos: prev.todos.map((t) =>
-        t.id === todoId
-          ? { ...t, done: !t.done, doneAt: !t.done ? todayStr : undefined }
-          : t
-      ),
-      calendarBlocks: prev.calendarBlocks.map((b) =>
-        b.todoId === todoId ? { ...b, done: !b.done } : b
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const target = prev.todos.find((t) => t.id === todoId);
+      const nextDone = target ? !target.done : true;
+      return {
+        ...prev,
+        todos: prev.todos.map((t) =>
+          t.id === todoId
+            ? { ...t, done: nextDone, doneAt: nextDone ? todayStr : undefined }
+            : t
+        ),
+        calendarBlocks: prev.calendarBlocks.map((b) =>
+          b.todoId === todoId ? { ...b, done: nextDone } : b
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+    });
   };
 
   const handleUpdateTodo = (todoId: string, patch: Partial<TodoTaskItem>) => {
+    onUpdateWorkspace((prev) => {
+      const nextTodos = prev.todos.map((t) => (t.id === todoId ? { ...t, ...patch } : t));
+      const updated = nextTodos.find((t) => t.id === todoId);
+      const validDue =
+        updated?.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(updated.dueDate)
+          ? updated.dueDate
+          : undefined;
+      const nextBlocks = updated
+        ? prev.calendarBlocks.map((b) => {
+            if (b.todoId !== todoId) return b;
+            const isExam = isExamOrTestTask(updated);
+            const grp = resolveTaskGroupInfo(
+              updated,
+              plannerGroups,
+              updated.subjectId ? subjById.get(updated.subjectId) : undefined
+            );
+            return {
+              ...b,
+              title: updated.title,
+              subjectId: updated.subjectId,
+              groupId: isExam ? 'exam' : grp.id,
+              kind: isExam ? ('exam' as const) : b.kind === 'exam' ? ('revision' as const) : b.kind,
+              done: updated.done,
+              ...(validDue ? { date: validDue } : {}),
+              ...(typeof updated.estMins === 'number' && updated.estMins >= 15
+                ? { durationMins: updated.estMins }
+                : {}),
+            };
+          })
+        : prev.calendarBlocks;
+      return {
+        ...prev,
+        todos: nextTodos,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  };
+
+  const handleSidebarAddTodo = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = sidebarQuickTitle.trim();
+    if (!clean) return;
+    const isExam = /\b(exam|test|quiz|mock|finals)\b/i.test(clean);
+    const matchedSubj = workspace.subjects.find(
+      (s) => s.name && clean.toLowerCase().includes(s.name.toLowerCase())
+    );
+    const item: TodoTaskItem = {
+      id: makeId('todo'),
+      title: clean,
+      subjectId: matchedSubj?.id,
+      dueDate: sidebarQuickDue || '',
+      priority: 0,
+      done: false,
+      category: isExam ? 'exam' : plannerGroups[0]?.id || 'oth',
+      starred: false,
+      addedToday: sidebarQuickDue === todayStr ? todayStr : '',
+      tags: [],
+      steps: [],
+      note: '',
+      repeat: '',
+      createdAt: new Date().toISOString(),
+    };
     onUpdateWorkspace((prev) => ({
       ...prev,
-      todos: prev.todos.map((t) => (t.id === todoId ? { ...t, ...patch } : t)),
+      todos: [item, ...prev.todos],
       updatedAt: new Date().toISOString(),
     }));
+    setSidebarQuickTitle('');
+    setSidebarQuickDue('');
+    showToast(`Added "${clean}" to Planner`);
   };
 
   const handleScheduleTodoToCalendar = (td: TodoTaskItem, targetDate?: string) => {
@@ -784,32 +882,63 @@ export function CalendarView({
       plannerGroups,
       td.subjectId ? subjById.get(td.subjectId) : undefined
     );
-    const blk: CalendarStudyBlock = {
-      id: makeId('blk'),
-      date: dateIso,
-      startTime: isExam ? '09:00' : '17:00',
-      durationMins: td.estMins || (isExam ? 90 : 45),
-      title: td.title,
-      subjectId: td.subjectId,
-      groupId: isExam ? 'exam' : grp.id,
-      todoId: td.id,
-      kind: isExam ? 'exam' : 'revision',
-      done: td.done,
-      manual: true,
-    };
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos:
-        !td.dueDate || td.dueDate !== dateIso
-          ? prev.todos.map((t) => (t.id === td.id ? { ...t, dueDate: dateIso } : t))
-          : prev.todos,
-      calendarBlocks: [...prev.calendarBlocks, blk],
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const existing = prev.calendarBlocks.find((b) => b.todoId === td.id);
+      const nextBlocks = existing
+        ? prev.calendarBlocks
+            .filter((b) => b.todoId !== td.id || b.id === existing.id)
+            .map((b) =>
+              b.id === existing.id
+                ? {
+                    ...b,
+                    date: dateIso,
+                    title: td.title,
+                    subjectId: td.subjectId,
+                    groupId: isExam ? 'exam' : grp.id,
+                    kind: isExam ? ('exam' as const) : ('revision' as const),
+                    done: td.done,
+                    manual: true,
+                  }
+                : b
+            )
+        : [
+            ...prev.calendarBlocks,
+            {
+              id: makeId('blk'),
+              date: dateIso,
+              startTime: isExam ? '09:00' : '17:00',
+              durationMins: td.estMins || (isExam ? 90 : 45),
+              title: td.title,
+              subjectId: td.subjectId,
+              groupId: isExam ? 'exam' : grp.id,
+              todoId: td.id,
+              kind: isExam ? ('exam' as const) : ('revision' as const),
+              done: td.done,
+              manual: true,
+            },
+          ];
+      return {
+        ...prev,
+        todos:
+          !td.dueDate || td.dueDate !== dateIso
+            ? prev.todos.map((t) => (t.id === td.id ? { ...t, dueDate: dateIso } : t))
+            : prev.todos,
+        calendarBlocks: nextBlocks,
+        updatedAt: new Date().toISOString(),
+      };
+    });
     showToast(`Scheduled "${td.title}" on ${formatShortExamDate(dateIso)}`);
   };
 
   const handleDropOnDay = (targetIso: string) => {
+    if (dragTodoId) {
+      const td = workspace.todos.find((t) => t.id === dragTodoId);
+      setDragTodoId(null);
+      setDragBlockId(null);
+      setDragOverDate(null);
+      if (td) handleScheduleTodoToCalendar(td, targetIso);
+      return;
+    }
     if (!dragBlockId) return;
     const blk = workspace.calendarBlocks.find((b) => b.id === dragBlockId);
     setDragBlockId(null);
@@ -862,22 +991,14 @@ export function CalendarView({
               >
                 <ListTodo className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
                 <span>Planner</span>
+                {openTodos.length > 0 && (
+                  <span className="font-mono-num rounded bg-[var(--e3)]/15 px-1.5 py-px text-[10px] font-bold text-[var(--e3)] tabular-nums">
+                    {openTodos.length}
+                  </span>
+                )}
                 <ArrowRight className="h-3 w-3 opacity-60" aria-hidden="true" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setTasksDrawerOpen(true)}
-              className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-            >
-              <ListTodo className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Schedule Task</span>
-              {unscheduledTodos.length > 0 && (
-                <span className="font-mono-num rounded bg-[var(--e3)]/15 px-1.5 py-px text-[10px] font-bold text-[var(--e3)] tabular-nums">
-                  {unscheduledTodos.length}
-                </span>
-              )}
-            </button>
             {autoPlannedCount > 0 && (
               <button
                 type="button"
@@ -958,8 +1079,209 @@ export function CalendarView({
           </button>
         </div>
 
-        {/* Main Calendar Surface */}
-        <section className="sd-card space-y-4 p-4 sm:p-5">
+        {/* Main Workspace: Smooth Drop-In Planner Tasks Sidebar + Calendar Surface */}
+        <div className="flex flex-col lg:flex-row lg:items-start">
+          {/* Smooth Drop-In Tasks Sidebar (toggled by TopBar three-line button) */}
+          <aside
+            aria-hidden={!sidebarOpen}
+            className={`grid shrink-0 transition-[grid-template-rows,width,opacity,transform,margin] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-hidden ${
+              sidebarOpen
+                ? 'mb-4 grid-rows-[1fr] opacity-100 translate-y-0 lg:mb-0 lg:mr-5 lg:w-[272px] lg:translate-x-0 lg:translate-y-0'
+                : 'pointer-events-none mb-0 grid-rows-[0fr] opacity-0 -translate-y-1.5 lg:mr-0 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
+            }`}
+          >
+            <div className="min-h-0 overflow-hidden">
+              <div className="sd-card flex w-full flex-col gap-3 p-3.5 lg:w-[272px]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ListTodo className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+                    <span className="text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                      Tasks
+                    </span>
+                    <span className="font-mono-num rounded bg-[var(--bg)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--ink)] tabular-nums">
+                      {sidebarTaskFilter === 'unscheduled' ? unscheduledTodos.length : openTodos.length}
+                    </span>
+                  </div>
+                  {onOpenPlanner && (
+                    <button
+                      type="button"
+                      onClick={onOpenPlanner}
+                      className="cursor-pointer text-[11px] font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
+                    >
+                      All in Planner →
+                    </button>
+                  )}
+                </div>
+
+                {/* Segmented Filter */}
+                <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarTaskFilter('unscheduled')}
+                    className={`cursor-pointer rounded-md py-1 text-[11px] font-semibold transition-colors ${
+                      sidebarTaskFilter === 'unscheduled'
+                        ? 'bg-[var(--card)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    To Schedule ({unscheduledTodos.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSidebarTaskFilter('all')}
+                    className={`cursor-pointer rounded-md py-1 text-[11px] font-semibold transition-colors ${
+                      sidebarTaskFilter === 'all'
+                        ? 'bg-[var(--card)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    All Open ({openTodos.length})
+                  </button>
+                </div>
+
+                {/* Quick-Add Planner Task */}
+                <form onSubmit={handleSidebarAddTodo} className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={sidebarQuickTitle}
+                      onChange={(e) => setSidebarQuickTitle(e.target.value)}
+                      placeholder="Quick add task…"
+                      className="sd-input min-w-0 flex-1 py-1.5 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="Add task"
+                      className="sd-btn-pri h-8 w-8 shrink-0 p-0"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                  {sidebarQuickTitle.trim() && (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--mute)]">
+                      <span>Due date:</span>
+                      <input
+                        type="date"
+                        value={sidebarQuickDue}
+                        onChange={(e) => setSidebarQuickDue(e.target.value)}
+                        aria-label="Task due date"
+                        className="sd-input w-auto py-0.5 text-[11px]"
+                      />
+                    </div>
+                  )}
+                </form>
+
+                {/* Task Queue (draggable onto any day cell) */}
+                <div className="max-h-[430px] space-y-1.5 overflow-y-auto pr-0.5">
+                  {(() => {
+                    const list =
+                      sidebarTaskFilter === 'unscheduled' ? unscheduledTodos : openTodos;
+                    if (list.length === 0) {
+                      return (
+                        <div className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-3 py-5 text-center text-xs text-[var(--mute)]">
+                          {sidebarTaskFilter === 'unscheduled'
+                            ? 'All open tasks are on your calendar.'
+                            : 'No open Planner tasks yet.'}
+                        </div>
+                      );
+                    }
+                    return list.map((td) => {
+                      const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
+                      const grp = resolveTaskGroupInfo(td, plannerGroups, subj);
+                      const linkedBlk = linkedBlockByTodoId.get(td.id);
+                      const isOverdue = Boolean(td.dueDate && td.dueDate < todayStr);
+                      return (
+                        <div
+                          key={td.id}
+                          draggable
+                          onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                            setDragTodoId(td.id);
+                            setDragBlockId(null);
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', td.id);
+                          }}
+                          onDragEnd={() => {
+                            setDragTodoId(null);
+                            setDragOverDate(null);
+                          }}
+                          style={{
+                            borderColor: grp.isExam
+                              ? '#111827'
+                              : `color-mix(in srgb, ${grp.color} 35%, var(--line))`,
+                            backgroundColor: grp.isExam
+                              ? 'color-mix(in srgb, #FDE047 22%, var(--card))'
+                              : `color-mix(in srgb, ${grp.color} 6%, var(--card))`,
+                          }}
+                          className={`group flex cursor-grab items-start gap-2 rounded-lg border p-2 transition-colors hover:border-[var(--ink)]/45 active:cursor-grabbing ${
+                            dragTodoId === td.id ? 'opacity-40' : ''
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleToggleTodo(td.id)}
+                            aria-label="Mark task done"
+                            style={{
+                              borderColor: grp.isExam ? '#111827' : grp.color,
+                              backgroundColor: grp.isExam ? '#FDE047' : 'transparent',
+                            }}
+                            className="mt-0.5 flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-2"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => setEditingTodoId(td.id)}
+                              className="w-full cursor-pointer text-left"
+                            >
+                              <div className="line-clamp-2 text-xs font-semibold leading-snug text-[var(--ink)]">
+                                {td.title}
+                              </div>
+                            </button>
+                            <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5">
+                              <span
+                                className={`text-[10px] font-medium ${
+                                  isOverdue ? 'font-bold text-[var(--bad)]' : 'text-[var(--mute)]'
+                                }`}
+                              >
+                                {grp.isExam ? 'EXAM' : grp.name}
+                                {td.dueDate ? ` · ${formatShortExamDate(td.dueDate)}` : ''}
+                              </span>
+                              {linkedBlk ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setRefDate(linkedBlk.date)}
+                                  title="Jump to scheduled block"
+                                  className="font-mono-num cursor-pointer rounded bg-[var(--e3)]/12 px-1.5 py-0.5 text-[10px] font-bold text-[var(--e3)] tabular-nums hover:bg-[var(--e3)]/20"
+                                >
+                                  {formatShortExamDate(linkedBlk.date)}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleScheduleTodoToCalendar(td, td.dueDate || refDate)
+                                  }
+                                  className="cursor-pointer rounded border border-[var(--line)] bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--e3)] hover:border-[var(--e3)]"
+                                >
+                                  + Pin
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+
+                <p className="text-[10.5px] leading-snug text-[var(--mute)]">
+                  Drag any task onto a day or click <strong>+ Pin</strong> to schedule it.
+                </p>
+              </div>
+            </div>
+          </aside>
+
+          {/* Main Calendar Surface */}
+          <section className="sd-card min-w-0 flex-1 space-y-4 p-4 sm:p-5">
           {/* Top Controls: View Mode + Period Title + Navigation */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
@@ -1036,7 +1358,7 @@ export function CalendarView({
                   <div
                     key={iso}
                     onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                      if (!dragBlockId) return;
+                      if (!dragBlockId && !dragTodoId) return;
                       e.preventDefault();
                       if (dragOverDate !== iso) setDragOverDate(iso);
                     }}
@@ -1347,7 +1669,7 @@ export function CalendarView({
                   <div
                     key={iso}
                     onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                      if (!dragBlockId) return;
+                      if (!dragBlockId && !dragTodoId) return;
                       e.preventDefault();
                       if (dragOverDate !== iso) setDragOverDate(iso);
                     }}
@@ -1687,9 +2009,10 @@ export function CalendarView({
           )}
 
           <p className="text-xs text-[var(--mute)]">
-            Drag any session onto another day to move it · click <strong>+</strong> on any day to add · click an item to edit or start a timer.
+            Drag any session or task onto a day to schedule/move it · click <strong>+</strong> on any day to add · click an item to edit or start a timer.
           </p>
         </section>
+        </div>
       </div>
 
       {/* =================================================================== */}
@@ -2386,14 +2709,16 @@ export function CalendarView({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
-              <button
-                type="button"
-                onClick={() => handleDeleteBlock(editingBlock.id)}
-                className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Delete</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDeleteBlock(editingBlock.id)}
+                  className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{editingBlock.todoId ? 'Unschedule' : 'Delete'}</span>
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 {editingBlock.kind !== 'busy' && editingBlock.kind !== 'exam' && (
@@ -2533,93 +2858,6 @@ export function CalendarView({
               </button>
             </div>
           </form>
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* SCHEDULE PLANNER TASK TO CALENDAR DRAWER MODAL                       */}
-      {/* =================================================================== */}
-      {tasksDrawerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setTasksDrawerOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="sd-card flex max-h-[82dvh] w-full max-w-md flex-col overflow-hidden"
-          >
-            <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-4">
-              <div>
-                <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                  Schedule Planner Tasks
-                </h2>
-                <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Add unscheduled Planner tasks to {formatShortExamDate(refDate)} with their group colors.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTasksDrawerOpen(false)}
-                aria-label="Close"
-                className="sd-btn h-8 w-8 p-0"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-5 py-4">
-              {unscheduledTodos.length === 0 ? (
-                <div className="py-8 text-center text-xs text-[var(--mute)]">
-                  All open Planner tasks are already scheduled on Calendar.
-                </div>
-              ) : (
-                unscheduledTodos.map((td) => {
-                  const grp = resolveTaskGroupInfo(
-                    td,
-                    plannerGroups,
-                    td.subjectId ? subjById.get(td.subjectId) : undefined
-                  );
-                  return (
-                    <div
-                      key={td.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          {grp.isExam ? (
-                            <span className="rounded border border-[#111827] bg-[#FDE047] px-1 py-px text-[9px] font-black text-[#111827]">
-                              EXAM
-                            </span>
-                          ) : (
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-full"
-                              style={{ backgroundColor: grp.color }}
-                            />
-                          )}
-                          <span className="truncate text-xs font-bold text-[var(--ink)]">
-                            {td.title}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                          {grp.name}
-                          {td.dueDate ? ` · Due ${formatShortExamDate(td.dueDate)}` : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleScheduleTodoToCalendar(td, td.dueDate || refDate)}
-                        className="sd-btn-pri shrink-0 px-2.5 py-1 text-[11px] whitespace-nowrap"
-                      >
-                        Schedule
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
         </div>
       )}
 

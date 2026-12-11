@@ -9,6 +9,9 @@ export interface ParsedQuizCardInput {
   answer: string;
   section: string;
   options?: string[];
+  folder?: string;
+  subfolder?: string;
+  subject?: string;
 }
 
 export interface QuizParseResult {
@@ -165,12 +168,31 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     .replace(/\r/g, '\n')
     .split('\n');
 
+  let currentSubject = '';
+  let currentFolder = '';
+  let currentSubfolder = '';
   let currentSection = 'General';
+
   let currentQuestion = '';
   let currentOptions: Array<{ label: string; text: string; marked: boolean }> = [];
   let explicitAnswer = '';
+  let blockSubject = '';
+  let blockFolder = '';
+  let blockSubfolder = '';
   let blockSection = '';
   const cards: ParsedQuizCardInput[] = [];
+
+  const splitHierarchyPath = (rawPath: string) => {
+    const clean = rawPath.trim();
+    const parts = clean.split(/\s*[/|>]\s*/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 3) {
+      return { folder: parts[0], subfolder: parts[1], deck: parts.slice(2).join(' - ') };
+    }
+    if (parts.length === 2) {
+      return { folder: parts[0], subfolder: '', deck: parts[1] };
+    }
+    return { folder: '', subfolder: '', deck: clean };
+  };
 
   const flushBlock = () => {
     const q = currentQuestion.trim();
@@ -178,11 +200,17 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       currentQuestion = '';
       currentOptions = [];
       explicitAnswer = '';
+      blockSubject = '';
+      blockFolder = '';
+      blockSubfolder = '';
       blockSection = '';
       return;
     }
 
     const sec = (blockSection || currentSection || 'General').trim() || 'General';
+    const fol = (blockFolder || currentFolder || '').trim();
+    const subfol = (blockSubfolder || currentSubfolder || '').trim();
+    const subj = (blockSubject || currentSubject || '').trim();
     let resolvedAnswer = '';
 
     if (currentOptions.length >= 2) {
@@ -221,18 +249,27 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         answer: resolvedAnswer || uniqueOpts[0],
         section: sec,
         options: uniqueOpts,
+        ...(fol ? { folder: fol } : {}),
+        ...(subfol ? { subfolder: subfol } : {}),
+        ...(subj ? { subject: subj } : {}),
       });
     } else if (explicitAnswer) {
       cards.push({
         question: q,
         answer: explicitAnswer.trim(),
         section: sec,
+        ...(fol ? { folder: fol } : {}),
+        ...(subfol ? { subfolder: subfol } : {}),
+        ...(subj ? { subject: subj } : {}),
       });
     }
 
     currentQuestion = '';
     currentOptions = [];
     explicitAnswer = '';
+    blockSubject = '';
+    blockFolder = '';
+    blockSubfolder = '';
     blockSection = '';
   };
 
@@ -245,22 +282,85 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       continue;
     }
 
-    // Section directive: "Section: ...", "Topic: ...", "## Section"
-    const secMatch = line.match(/^(?:section|topic|deck|category)\s*:\s*(.+)$/i);
+    // Directives: Subject: ...
+    const subjMatch = line.match(/^(?:subject|course)\s*:\s*(.+)$/i);
+    if (subjMatch) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      currentSubject = subjMatch[1].trim();
+      continue;
+    }
+
+    // Directives: Folder: ...
+    const folderMatch = line.match(/^(?:folder|group|parent\s*folder|unit)\s*:\s*(.+)$/i);
+    if (folderMatch) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      const rawVal = folderMatch[1].trim();
+      const hp = splitHierarchyPath(rawVal);
+      if (hp.folder && hp.deck) {
+        currentFolder = hp.folder;
+        currentSubfolder = hp.subfolder || '';
+        currentSection = hp.deck;
+      } else {
+        currentFolder = rawVal;
+        currentSubfolder = '';
+      }
+      continue;
+    }
+
+    // Directives: Subfolder: ...
+    const subfolderMatch = line.match(/^(?:subfolder|sub-folder|sub\s*folder|subtopic|nested\s*folder)\s*:\s*(.+)$/i);
+    if (subfolderMatch) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      currentSubfolder = subfolderMatch[1].trim();
+      continue;
+    }
+
+    // Section/Deck directive: "Section: ...", "Topic: ...", "Deck: ...", "Set: ..."
+    const secMatch = line.match(/^(?:section|topic|deck|set|category)\s*:\s*(.+)$/i);
     if (secMatch) {
       const secVal = secMatch[1].trim();
+      const hp = splitHierarchyPath(secVal);
+      if (hp.folder && hp.deck) {
+        if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+          flushBlock();
+        }
+        currentFolder = hp.folder;
+        currentSubfolder = hp.subfolder || currentSubfolder;
+        currentSection = hp.deck;
+        continue;
+      }
       if (currentQuestion && currentOptions.length === 0 && !explicitAnswer) {
         blockSection = secVal;
       } else if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
-        blockSection = secVal;
+        flushBlock();
+        currentSection = secVal || 'General';
       } else {
         currentSection = secVal || 'General';
       }
       continue;
     }
-    const mdHeading = line.match(/^#{1,4}\s+(.+)$/);
-    if (mdHeading && !currentQuestion) {
-      currentSection = mdHeading[1].trim() || 'General';
+
+    // Markdown hierarchy headings (# Folder, ## Subfolder, ### Deck)
+    const h1Match = line.match(/^#\s+(.+)$/);
+    if (h1Match && !currentQuestion) {
+      currentFolder = h1Match[1].trim() || 'General';
+      currentSubfolder = '';
+      continue;
+    }
+    const h2Match = line.match(/^##\s+(.+)$/);
+    if (h2Match && !currentQuestion) {
+      currentSubfolder = h2Match[1].trim();
+      continue;
+    }
+    const h3Match = line.match(/^###\s+(.+)$/);
+    if (h3Match && !currentQuestion) {
+      currentSection = h3Match[1].trim() || 'General';
       continue;
     }
 
@@ -341,13 +441,15 @@ function parseMcqOrStandardCsv(rawText: string): {
   const header = rows[0].map((c) => c.trim().toLowerCase());
   const isHeaderRow =
     /^(q|question|prompt)$/.test(header[0] || '') ||
-    header.some((h) => /^(a|answer|option\s*a|correct|choices|options)$/.test(h));
+    header.some((h) => /^(a|answer|option\s*a|correct|choices|options|deck|section|folder)$/.test(h));
 
   const dataRows = isHeaderRow ? rows.slice(1) : rows;
   if (!dataRows.length) return { cards: [], isMcqCsv: false };
 
-  // Pattern 1: Header has Question, A, B, C, D, Correct, [Section]
   const colIdx = {
+    folder: header.findIndex((h) => /^(folder|group|category|unit|module)$/.test(h)),
+    subfolder: header.findIndex((h) => /^(subfolder|sub-folder|subtopic|sub_folder)$/.test(h)),
+    subject: header.findIndex((h) => /^(subject|course)$/.test(h)),
     q: header.findIndex((h) => /^(q|question|prompt)$/.test(h)),
     optA: header.findIndex((h) => /^(a|opt\s*a|option\s*a|option1|choice\s*a)$/.test(h)),
     optB: header.findIndex((h) => /^(b|opt\s*b|option\s*b|option2|choice\s*b)$/.test(h)),
@@ -356,7 +458,18 @@ function parseMcqOrStandardCsv(rawText: string): {
     correct: header.findIndex((h) => /^(correct|correct\s*answer|ans|key)$/.test(h)),
     answer: header.findIndex((h) => /^(a|answer|response|correct\s*answer)$/.test(h)),
     options: header.findIndex((h) => /^(options|choices)$/.test(h)),
-    section: header.findIndex((h) => /^(section|topic|category|subject)$/.test(h)),
+    section: header.findIndex((h) => /^(section|deck|set|topic)$/.test(h)),
+  };
+
+  const getRowHierarchy = (r: string[]) => {
+    const fol = colIdx.folder >= 0 ? (r[colIdx.folder] || '').trim() : '';
+    const subfol = colIdx.subfolder >= 0 ? (r[colIdx.subfolder] || '').trim() : '';
+    const subj = colIdx.subject >= 0 ? (r[colIdx.subject] || '').trim() : '';
+    return {
+      ...(fol ? { folder: fol } : {}),
+      ...(subfol ? { subfolder: subfol } : {}),
+      ...(subj ? { subject: subj } : {}),
+    };
   };
 
   if (isHeaderRow && colIdx.optA >= 0 && colIdx.optB >= 0) {
@@ -388,6 +501,7 @@ function parseMcqOrStandardCsv(rawText: string): {
         answer: resolvedAns,
         section: sec,
         options: dedupeOptions(opts, resolvedAns),
+        ...getRowHierarchy(r),
       });
     }
     return { cards, isMcqCsv: cards.length > 0 };
@@ -412,14 +526,13 @@ function parseMcqOrStandardCsv(rawText: string): {
         answer,
         section: sec,
         options: rawOpts.length >= 2 ? dedupeOptions(rawOpts, answer) : undefined,
+        ...getRowHierarchy(r),
       });
     }
     return { cards, isMcqCsv: cards.some((c) => (c.options?.length || 0) >= 2) };
   }
 
-  // Pattern 3: 6 or 7 column MCQ CSV without matching A/B/C/D header names:
-  // Either Question, A, B, C, D, Correct [, Section] (when col 5 is A-D or 1-4)
-  // OR Question, CorrectAnswer, Distractor1, Distractor2, Distractor3 [, Section]
+  // Pattern 3: 6 or 7 column MCQ CSV without matching A/B/C/D header names
   const looksLikeSixCol = dataRows.some((r) => r.length >= 5);
   if (looksLikeSixCol && (!isHeaderRow || header.length >= 5)) {
     const cards: ParsedQuizCardInput[] = [];
@@ -443,6 +556,7 @@ function parseMcqOrStandardCsv(rawText: string): {
           answer: ans,
           section: c6 || 'General',
           options: dedupeOptions(opts, ans),
+          ...getRowHierarchy(r),
         });
         continue;
       }
@@ -458,6 +572,7 @@ function parseMcqOrStandardCsv(rawText: string): {
           answer: c1,
           section: c3 || 'General',
           options: dedupeOptions(opts, c1),
+          ...getRowHierarchy(r),
         });
         continue;
       }
@@ -470,6 +585,7 @@ function parseMcqOrStandardCsv(rawText: string): {
           answer: c1,
           section: c5 || 'General',
           options: dedupeOptions(opts, c1),
+          ...getRowHierarchy(r),
         });
         continue;
       }
@@ -479,6 +595,7 @@ function parseMcqOrStandardCsv(rawText: string): {
           question,
           answer: c1,
           section: c2 || 'General',
+          ...getRowHierarchy(r),
         });
       }
     }
@@ -494,6 +611,7 @@ function parseMcqOrStandardCsv(rawText: string): {
       question: (r[0] || '').trim(),
       answer: (r[1] || '').trim(),
       section: (r[2] || '').trim() || 'General',
+      ...getRowHierarchy(r),
     }))
     .filter((c) => c.question && c.answer);
 

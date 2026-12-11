@@ -24,8 +24,6 @@ import {
   Layers,
   ListChecks,
   MoveRight,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -121,6 +119,8 @@ interface PracticeViewProps {
   pendingQuizLaunch?: QuizLaunchRequest | null;
   onConsumeQuizLaunch?: () => void;
   onNavigate: (tab: WorkspaceTab) => void;
+  sidebarOpen?: boolean;
+  onLibrarySidebarActiveChange?: (active: boolean) => void;
 }
 
 interface UnifiedDeckEntry {
@@ -163,6 +163,8 @@ export function PracticeView({
   pendingQuizLaunch,
   onConsumeQuizLaunch,
   onNavigate,
+  sidebarOpen = true,
+  onLibrarySidebarActiveChange,
 }: PracticeViewProps) {
   const byokConfig = useByokConfig();
 
@@ -256,6 +258,14 @@ export function PracticeView({
     void refreshMcqDecks();
   }, [refreshMcqDecks]);
 
+  useEffect(() => {
+    const onMcqUpdated = () => {
+      void refreshMcqDecks();
+    };
+    window.addEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
+    return () => window.removeEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
+  }, [refreshMcqDecks]);
+
   // Feedback banners
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -289,14 +299,7 @@ export function PracticeView({
   const [loadingProgressiveKey, setLoadingProgressiveKey] = useState<string | null>(null);
   const [adaptiveMemoryTick, setAdaptiveMemoryTick] = useState(0);
 
-  // Library navigation, sidebar, selection & search
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('studydeck_practice_sidebar_collapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
+  // Library navigation, selection & search
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [selectedDeckKeys, setSelectedDeckKeys] = useState<Set<string>>(new Set());
@@ -304,17 +307,9 @@ export function PracticeView({
   const [mergeTitleDraft, setMergeTitleDraft] = useState('');
   const [mergingDecks, setMergingDecks] = useState(false);
 
-  const toggleSidebar = () => {
-    setSidebarCollapsed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('studydeck_practice_sidebar_collapsed', next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
+  useEffect(() => {
+    onLibrarySidebarActiveChange?.(mode === 'library' && !progressiveSession);
+  }, [mode, progressiveSession, onLibrarySidebarActiveChange]);
 
   // Unified Subject directory combining workspace.subjects + any extra MCQ subject names
   const subjectCatalog = useMemo<SubjectOptionItem[]>(() => {
@@ -2242,21 +2237,22 @@ export function PracticeView({
               </div>
             )}
 
-            <div
-              className={`grid items-start gap-6 transition-all ${
-                sidebarCollapsed ? 'lg:grid-cols-[44px_1fr]' : 'lg:grid-cols-[248px_1fr]'
-              }`}
-            >
-              {/* Collapsible Subject Sidebar */}
-              <aside className="sd-card min-w-0 p-3">
-                <div className="flex items-center justify-between gap-1">
-                  {!sidebarCollapsed && (
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                      Subjects
-                    </span>
-                  )}
-                  <div className="flex items-center gap-1">
-                    {!sidebarCollapsed && (
+            <div className="flex flex-col lg:flex-row lg:items-start">
+              {/* Smooth Drop-In Subject Sidebar (toggled by TopBar three-line button) */}
+              <aside
+                aria-hidden={!sidebarOpen}
+                className={`grid shrink-0 transition-[grid-template-rows,width,opacity,transform,margin] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-hidden ${
+                  sidebarOpen
+                    ? 'mb-4 grid-rows-[1fr] opacity-100 translate-y-0 lg:mb-0 lg:mr-6 lg:w-[248px] lg:translate-x-0 lg:translate-y-0'
+                    : 'pointer-events-none mb-0 grid-rows-[0fr] opacity-0 -translate-y-1.5 lg:mr-0 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
+                }`}
+              >
+                <div className="min-h-0 overflow-hidden">
+                  <div className="sd-card w-full p-3 lg:w-[248px]">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
+                        Subjects
+                      </span>
                       <button
                         type="button"
                         onClick={() => {
@@ -2268,24 +2264,9 @@ export function PracticeView({
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={toggleSidebar}
-                      title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                      className="sd-btn h-6 w-6 p-0"
-                    >
-                      {sidebarCollapsed ? (
-                        <PanelLeftOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      ) : (
-                        <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                    </button>
-                  </div>
-                </div>
+                    </div>
 
-                {!sidebarCollapsed && (
-                  <nav className="mt-2.5 space-y-1" aria-label="Practice subjects">
+                    <nav className="mt-2.5 space-y-1" aria-label="Practice subjects">
                     {subjectCatalog.map((s) => {
                       const isActive = activeSubject?.id === s.id;
                       const stats = subjectStatsMap.get(s.id) || { decks: 0, cards: 0, mcqs: 0 };
@@ -2392,12 +2373,13 @@ export function PracticeView({
                         </div>
                       );
                     })}
-                  </nav>
-                )}
+                    </nav>
+                  </div>
+                </div>
               </aside>
 
               {/* Dedicated Subject Decks & Folders Workspace */}
-              <div className="min-w-0 space-y-5">
+              <div className="min-w-0 flex-1 space-y-5">
                 {/* Subject Bar + Search + Quick Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
                   <div className="flex items-center gap-2.5">

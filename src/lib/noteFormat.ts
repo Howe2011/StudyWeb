@@ -253,14 +253,58 @@ function isBoilerplateNoiseLine(line: string): boolean {
   if (!clean) return true;
   if (/^(?:={3,}|-{3,}|_{3,}|\*{3,})$/.test(clean)) return true;
   if (
-    /^(?:advertisement|sponsored|did this page help you\??|yes\s*no|test yourself|join now|sign up|log in|cookie preferences|next topic|previous topic|back to top|download pdf|view all topics|jump to|table of contents|skip to (?:main )?content|\[edit\]|share this page|print this page)$/i.test(
+    /^(?:advertisement|sponsored|did this page help you\??|yes\s*no|test yourself|join now|sign up|log in|cookie preferences|next topic|previous topic|back to top|download pdf|view all topics|jump to|table of contents|skip to (?:main )?content|\[edit\]|share this page|print this page|all rights reserved|printed on .+)$/i.test(
       clean
     )
   ) {
     return true;
   }
-  if (/^(?:page\s*)?\d{1,3}(?:\s*(?:of|\/)\s*\d{1,3})?$/i.test(clean)) return true;
+  if (/^(?:--\s*)?(?:page\s*)?\d{1,3}(?:\s*(?:of|\/)\s*\d{1,3})?(?:\s*--)?$/i.test(clean)) return true;
+  if (/^(?:©|\(c\))\s*\d{4}\b/i.test(clean)) return true;
   return false;
+}
+
+/**
+ * Cleans messy real-world copy-paste artifacts (NotebookLM citations, PDF soft hyphens,
+ * academic bracket citations, weird dashes/bullets) while keeping code, math, URLs & image tokens safe.
+ */
+export function cleanMessyNoteArtifacts(raw: string): string {
+  const tokens: string[] = [];
+  const hold = (val: string) => {
+    const idx = tokens.length;
+    tokens.push(val);
+    return `\uE000ART_${idx}\uE001`;
+  };
+
+  let s = raw
+    .replace(/```[\s\S]*?```/g, (m) => hold(m))
+    .replace(/\$\$[\s\S]*?\$\$/g, (m) => hold(m))
+    .replace(/\\\[[\s\S]*?\\\]/g, (m) => hold(m))
+    .replace(/\$([^\$\n]+)\$/g, (m) => hold(m))
+    .replace(/(@(?:image|math|code|callout):\{[^\n]+\}|`[^`\n]+`|https?:\/\/[^\s)>\]"']+)/gi, (m) => hold(m));
+
+  // Rejoin hyphenated word wraps from PDFs: `photo-\nsynthesis` -> `photosynthesis`
+  s = s.replace(/([a-z]{2,})-\n([a-z]{2,})/g, '$1$2');
+
+  // Remove NotebookLM / Wikipedia / academic bracket citations like [1], [2, 3], [12-14]
+  s = s.replace(/([A-Za-z0-9)"'”.,;:!?%])(?:\s*\[(?:\d{1,3}(?:\s*[,–-]\s*\d{1,3})*)\])+/g, '$1');
+  s = s.replace(/(^|\s)\[(?:\d{1,3}(?:\s*[,–-]\s*\d{1,3})*)\](?=\s|$)/gm, '$1');
+
+  // Remove citation superscripts attached after punctuation or 2+ superscript digits
+  s = s.replace(/([.,;:)"'”])[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g, '$1');
+  s = s.replace(/([A-Za-z])[¹²³⁴⁵⁶⁷⁸⁹⁰]{2,}\b/g, '$1');
+
+  // Normalize curly quotes and extra horizontal spaces (keep leading indent)
+  s = s
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/^([ \t]*)/gm, '$1')
+    .replace(/([^\n \t])[ \t]{2,}(?=[^\n])/g, (m, ch) => {
+      // Keep multi-space alignment gaps inside potential multi-column lines untouched
+      return m.length >= 3 ? m : `${ch} `;
+    });
+
+  return s.replace(/\uE000ART_(\d+)\uE001/g, (_m, i) => tokens[Number(i)] ?? '');
 }
 
 export interface FormattingQualityReport {
@@ -408,18 +452,131 @@ function splitAlignedColumns(line: string): string[] | null {
   return null;
 }
 
+function isStructuredLineBoundary(line: string): boolean {
+  const t = line.trim();
+  if (!t) return true;
+  if (/^(?:#{1,6}\s|={3,}|-{3,}|\*{3,}|_{3,}|\||>|⇒\s|📌\s|↳\s|¶\s|__SD_BLOCK_POINT_)/.test(t)) {
+    return true;
+  }
+  if (/^@(?:image|math|code|callout|table-color|ol|check|divider)/i.test(t)) return true;
+  if (/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\[[ xX✓✔]?\]|[☐☑✓✔✅]|\d+[.)])\s+/.test(t)) return true;
+  if (/^(?:summary|overview|introduction|key\s*idea|exam(?:iner)?\s*tip|top\s*tip|pro\s*tip|worked\s*example|model\s*answer|key\s*fact|quick\s*fact|formula\s*box)\s*[:–—-]/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+export function stitchWrappedLines(rawLines: string[]): string[] {
+  // Pass 1: Merge orphan bullet markers (`•` on a line by itself) with the following text line
+  const unorphaned: string[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const trimmed = line.trim();
+    if (/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\d+[.)])$/.test(trimmed)) {
+      let nextIdx = i + 1;
+      while (nextIdx < rawLines.length && !rawLines[nextIdx].trim()) nextIdx++;
+      if (nextIdx < rawLines.length && !isStructuredLineBoundary(rawLines[nextIdx])) {
+        const lead = line.match(/^\s*/)?.[0] || '';
+        unorphaned.push(`${lead}${trimmed} ${rawLines[nextIdx].trim()}`);
+        i = nextIdx;
+        continue;
+      }
+    }
+    unorphaned.push(line);
+  }
+
+  // Pass 2: Stitch wrapped PDF / article lines cleanly inside paragraphs & multi-line bullets
+  const stitched: string[] = [];
+  for (let i = 0; i < unorphaned.length; i++) {
+    const curr = unorphaned[i];
+    const currTrim = curr.trim();
+    const prevIdx = stitched.length - 1;
+    if (prevIdx >= 0 && currTrim) {
+      const prev = stitched[prevIdx];
+      const prevTrim = prev.trim();
+      const nextRaw = unorphaned[i + 1] || '';
+
+      // Special case: **Bold Term:**\nDefinition...
+      const isBoldColonLabel = /^\*\*[^*]{2,55}:\*\*$|\*\*[^*]{2,55}\*\*:$/.test(prevTrim);
+      if (isBoldColonLabel && !isStructuredLineBoundary(currTrim)) {
+        const cleanLabel = prevTrim.replace(/:\*\*$/, '**:');
+        stitched[prevIdx] = `${cleanLabel} ${currTrim}`;
+        continue;
+      }
+
+      const prevIsSetextCandidate =
+        prevTrim.length <= 75 && /^[-=]{3,}$/.test(nextRaw.trim());
+      const prevIsHeadingCandidate =
+        /^#{1,6}\s/.test(prevTrim) ||
+        prevIsSetextCandidate ||
+        (/^[A-Z0-9"'(]/.test(prevTrim) &&
+          prevTrim.length <= 68 &&
+          prevTrim.split(/\s+/).length <= 9 &&
+          !/[.,;!?]$/.test(prevTrim) &&
+          !prevTrim.includes(':') &&
+          !/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\d+[.)])\s+/.test(prevTrim) &&
+          (prevIdx === 0 || !stitched[prevIdx - 1].trim()) &&
+          /^[A-Z]/.test(currTrim));
+
+      const prevIsTableOrColumns =
+        prevTrim.startsWith('|') ||
+        prevTrim.includes('\t') ||
+        /\S\s{3,}\S/.test(prevTrim);
+      const currIsTableOrColumns =
+        currTrim.startsWith('|') ||
+        currTrim.includes('\t') ||
+        /\S\s{3,}\S/.test(currTrim);
+
+      const prevIsBullet = /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\d+[.)])\s+/.test(prevTrim);
+      const prevEndsSentence = /[.!?]["'”)]*$/.test(prevTrim);
+      const prevEndsCommaOrMidClause =
+        /[,;\-–—]$|\b(?:and|or|but|the|a|an|of|to|in|for|with|by|from|that|which|as|is|are|was|were|be|into|through|during|because)$/i.test(
+          prevTrim
+        );
+      const currStartsLowerOrContinuation = /^[a-z(,;:)%\]]/.test(currTrim);
+      const currLooksLikeColonLabel = /^[A-Za-z0-9 ()/%'’&-]{2,46}:\s+\S/.test(currTrim);
+      const prevIsArrow = countRightArrows(prevTrim) >= 1;
+      const currIsArrow = countRightArrows(currTrim) >= 1;
+
+      const canStitch =
+        prevTrim.length > 0 &&
+        !prevIsHeadingCandidate &&
+        !prevIsTableOrColumns &&
+        !currIsTableOrColumns &&
+        !prevIsArrow &&
+        !currIsArrow &&
+        !currLooksLikeColonLabel &&
+        !isStructuredLineBoundary(currTrim) &&
+        !DATE_ROW_RE.test(currTrim) &&
+        (!/^(?:#{1,6}\s|={3,}|-{3,}|\*{3,}|_{3,}|\||>|⇒\s|📌\s|__SD_BLOCK_POINT_|@)/i.test(prevTrim)) &&
+        (currStartsLowerOrContinuation ||
+          prevEndsCommaOrMidClause ||
+          (!prevEndsSentence && !prevTrim.endsWith(':') && (!prevIsBullet || currStartsLowerOrContinuation || /^\s{2,}/.test(curr))));
+
+      if (canStitch) {
+        stitched[prevIdx] = `${prev.trimEnd()} ${currTrim}`;
+        continue;
+      }
+    }
+    stitched.push(curr);
+  }
+  return stitched;
+}
+
 /**
- * Normalizes Setext headings, strips web/PDF boilerplate, detects tab & multi-space tables,
- * converts arrow-separator rows into flowchains, preserves blank-line section cues, and splits dense prose walls safely.
+ * Normalizes Setext headings, cleans PDF/copy-paste artifacts, stitches wrapped lines,
+ * strips web/PDF boilerplate, detects tab & multi-space tables, converts arrow-separator rows
+ * into flowchains, preserves blank-line section cues, and splits dense prose walls safely.
  */
 function preprocessPlainStudyText(
   rawInput: string,
   opts: AutoFormatOptions
 ): string {
-  const normalized = normalizeStudySymbols(rawInput, { preserveLeadingFlowMarker: true }).trim();
-  if (!normalized) return '';
+  const symbolClean = normalizeStudySymbols(rawInput, { preserveLeadingFlowMarker: true }).trim();
+  if (!symbolClean) return '';
+  const normalized = cleanMessyNoteArtifacts(symbolClean);
 
-  const rawLines = normalized.split('\n');
+  const rawLines = stitchWrappedLines(normalized.split('\n'));
   const outLines: string[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
@@ -1170,8 +1327,10 @@ export function parseTextIntoStructuredNote(
       continue;
     }
 
-    // **Term**: Definition or **Term** - Definition
-    const boldDef = cleanBullet.match(/^\*\*(.+?)\*\*\s*[:–—-]\s*(.+)$/);
+    // **Term**: Definition or **Term:** Definition or **Term** - Definition
+    const boldDef =
+      cleanBullet.match(/^\*\*([^*]+?):\*\*\s*(.+)$/) ||
+      cleanBullet.match(/^\*\*(.+?)\*\*\s*[:–—-]\s*(.+)$/);
     if (boldDef && boldDef[1].length <= 80) {
       const term = boldDef[1].trim();
       const def = boldDef[2].trim();
@@ -1189,11 +1348,12 @@ export function parseTextIntoStructuredNote(
       continue;
     }
 
-    // Term: Definition (when term is crisp & descriptive and not a date prefix or math expression)
+    // Term: Definition (when term is crisp & descriptive and not a date prefix, URL, or math expression)
     const colonDef = cleanBullet.match(/^([A-Za-z0-9 ()/%'’&-]{2,52}):\s+(.{6,})$/);
     if (
       colonDef &&
-      !/^http/i.test(colonDef[1]) &&
+      !/^https?$/i.test(colonDef[1]) &&
+      !cleanBullet.startsWith('http') &&
       !colonDef[1].includes('$') &&
       !colonDef[1].includes('\\') &&
       !/^(?:in|on|by|at|during)\s+\d{3,4}/i.test(colonDef[1]) &&
@@ -1215,16 +1375,19 @@ export function parseTextIntoStructuredNote(
       continue;
     }
 
-    // Natural lecture prose definitions: "X is defined as Y" / "X refers to Y" / "X means Y" / "X is the process..."
+    // Natural lecture prose definitions: "X is defined as Y" / "X refers to Y" / "X means Y" / "X is a/the ..."
     let boldedProsePoint: string | null = null;
     const proseDef = cleanBullet.match(
-      /^(?:\*\*)?([A-Za-z][A-Za-z0-9 ()/'’&-]{1,50}?)(?:\*\*)?\s+(is defined as|refers to|is the process (?:by|in) which|means|describes)\s+(.{12,})$/i
+      /^(?:\*\*)?([A-Za-z][A-Za-z0-9 ()/'’&-]{1,50}?)(?:\*\*)?\s+(is defined as|refers to|is the process (?:by|in) which|means|describes|is (?:the|a|an) (?:process|reaction|law|rule|principle|theory|policy|event|treaty|system|organelle|structure|method|force|rate|unit|measure)\b)\s*(.{8,})$/i
     );
     if (proseDef) {
       const term = proseDef[1].replace(/\*\*/g, '').trim();
       const verb = proseDef[2];
       const def = proseDef[3].trim();
-      if (term.split(/\s+/).length <= 6) {
+      const nonTermLead = /^(?:it|this|that|these|those|there|they|he|she|we|you|what|which|when|where|how|why|however|therefore|moreover|furthermore|for example|such as|one|some|many|most)$/i.test(
+        term
+      );
+      if (!nonTermLead && term.split(/\s+/).length <= 5) {
         addTermAndCard(
           keyTerms,
           extractedCards,
@@ -2197,5 +2360,122 @@ export function extractTimelineEventsFromNote(
 
   return events;
 }
+
+/**
+ * Serializes any existing StructuredNoteData back into clean Markdown/StudyDeck editable text
+ * while preserving special tokens (@image, @math, @code, @callout, @ol, @check, tables, flows).
+ */
+export function structuredNoteToEditableText(note: StructuredNoteData): string {
+  const lines: string[] = [];
+  if (note.summary?.trim()) {
+    lines.push(`Summary: ${note.summary.trim()}`);
+    lines.push('');
+  }
+  for (const sec of note.sections || []) {
+    const heading = (sec.heading || 'Key Points').trim();
+    lines.push(`## ${heading}`);
+    for (const pt of sec.points || []) {
+      const t = pt.trim();
+      if (!t) continue;
+      if (
+        /^@(?:image|math|code|callout|table-color|divider):?/i.test(t) ||
+        t.startsWith('|') ||
+        t.startsWith('### ') ||
+        t.startsWith('⇒ ') ||
+        t.startsWith('📌 ')
+      ) {
+        lines.push(t);
+      } else if (t.startsWith('@ol:')) {
+        const m = t.match(/^@ol:(\d+)\|(.*)$/);
+        if (m) lines.push(`${m[1]}. ${m[2]}`);
+      } else if (t.startsWith('@check:')) {
+        const checked = t.startsWith('@check:1|');
+        const txt = t.replace(/^@check:[01]\|/, '');
+        lines.push(`- [${checked ? 'x' : ' '}] ${txt}`);
+      } else if (t.startsWith('↳ @ol:')) {
+        const m = t.slice(2).match(/^@ol:(\d+)\|(.*)$/);
+        if (m) lines.push(`  ${m[1]}. ${m[2]}`);
+      } else if (t.startsWith('↳ @check:')) {
+        const checked = t.slice(2).startsWith('@check:1|');
+        const txt = t.slice(2).replace(/^@check:[01]\|/, '');
+        lines.push(`  - [${checked ? 'x' : ' '}] ${txt}`);
+      } else if (t.startsWith('↳ ')) {
+        lines.push(`  - ${t.slice(2).trim()}`);
+      } else if (t.startsWith('¶ ')) {
+        lines.push(t.slice(2).trim());
+      } else {
+        lines.push(`- ${t}`);
+      }
+    }
+    lines.push('');
+  }
+  if (note.workedExample?.trim()) {
+    lines.push(`Worked Example: ${note.workedExample.trim()}`);
+    lines.push('');
+  }
+  if (note.examTip?.trim()) {
+    lines.push(`Examiner Tip: ${note.examTip.trim()}`);
+  }
+  return lines.join('\n').trim();
+}
+
+/**
+ * Re-runs durable local autoformatting (no AI needed) on an existing StructuredNoteData
+ * to fix ragged paragraphs, broken bullets, bold key terms, tables, and causal flow diagrams
+ * while keeping existing images, math, code, custom section colors, and manual key terms intact.
+ */
+export function reformatStructuredNote(
+  note: StructuredNoteData,
+  options: AutoFormatOptions = {
+    preset: 'balanced-visual',
+    extractKeyTerms: true,
+    detectFlowDiagrams: true,
+    autoTables: true,
+    splitDenseParagraphs: true,
+  }
+): StructuredNoteData {
+  const serialized = structuredNoteToEditableText(note);
+  const { note: parsed } = parseTextIntoStructuredNote(serialized, options);
+
+  // Preserve custom section accent colors & roles when headings match
+  const oldMetaByHeading = new Map<
+    string,
+    { accentColor?: NoteSectionBlock['accentColor']; partRole?: NoteSectionBlock['partRole'] }
+  >();
+  for (const s of note.sections || []) {
+    if (s.accentColor || s.partRole) {
+      oldMetaByHeading.set(s.heading.trim().toLowerCase(), {
+        accentColor: s.accentColor,
+        partRole: s.partRole,
+      });
+    }
+  }
+
+  const nextSections = parsed.sections.map((sec) => {
+    const meta = oldMetaByHeading.get(sec.heading.trim().toLowerCase());
+    return meta ? { ...sec, ...meta } : sec;
+  });
+
+  // Merge existing manual keyTerms with newly extracted keyTerms without losing any
+  const mergedTerms: KeyTermPair[] = [];
+  const seen = new Set<string>();
+  for (const t of [...(note.keyTerms || []), ...(parsed.keyTerms || [])]) {
+    const k = t.term.trim().toLowerCase();
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    mergedTerms.push(t);
+  }
+
+  return {
+    ...note,
+    summary: parsed.summary || note.summary,
+    sections: nextSections.length > 0 ? nextSections : note.sections,
+    keyTerms: mergedTerms,
+    examTip: parsed.examTip || note.examTip,
+    workedExample: parsed.workedExample || note.workedExample,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 
 
