@@ -1073,13 +1073,13 @@ export function PlannerView({
                   value={quickInput}
                   onChange={(e) => setQuickInput(e.target.value)}
                   placeholder="Add task (e.g. chem essay friday !! ~45m)"
-                  className="sd-input min-w-[210px] flex-1 py-2.5 text-[15px]"
+                  className="sd-input min-w-0 w-full sm:min-w-[210px] sm:flex-1 py-2.5 text-[15px]"
                 />
                 <select
                   aria-label="Group"
                   value={manualGroupId}
                   onChange={(e) => setManualGroupId(e.target.value)}
-                  className="sd-input w-auto py-2.5 text-[13px] font-semibold"
+                  className="sd-input min-w-0 flex-1 sm:w-auto sm:flex-none py-2.5 text-[13px] font-semibold"
                 >
                   <option value="auto">Group: Auto</option>
                   <option value="exam">Exam / Test (Yellow)</option>
@@ -1094,7 +1094,7 @@ export function PlannerView({
                   value={manualDue}
                   onChange={(e) => setManualDue(e.target.value)}
                   aria-label="Due date"
-                  className="sd-input w-auto py-2.5 text-[13px]"
+                  className="sd-input min-w-0 flex-1 sm:w-auto sm:flex-none py-2.5 text-[13px]"
                 />
                 <label
                   title="Also add directly to Calendar with matching group color"
@@ -1108,7 +1108,7 @@ export function PlannerView({
                   />
                   <span>+ Calendar</span>
                 </label>
-                <button type="submit" className="sd-btn-pri px-4 py-2.5 text-[13px] whitespace-nowrap">
+                <button type="submit" className="sd-btn-pri flex-1 sm:flex-none px-4 py-2.5 text-[13px] whitespace-nowrap">
                   <Plus className="h-4 w-4" aria-hidden="true" />
                   <span>Add</span>
                 </button>
@@ -1205,7 +1205,7 @@ export function PlannerView({
                     value={searchQ}
                     onChange={(e) => setSearchQ(e.target.value)}
                     placeholder="Search tasks…"
-                    className="sd-input min-w-[160px] flex-1 py-2 text-[13px]"
+                    className="sd-input min-w-0 w-full sm:min-w-[160px] sm:flex-1 py-2 text-[13px]"
                   />
                   <select
                     aria-label="Filter by subject"

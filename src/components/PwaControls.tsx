@@ -104,7 +104,7 @@ export function PWAInstallButton() {
           type="button"
           onClick={() => setShowIOSGuide(true)}
           title="Install StudyWeb on iPhone / iPad for offline study"
-          className="sd-btn h-9 px-2.5 text-xs whitespace-nowrap"
+          className="sd-btn h-10 sm:h-9 px-2.5 text-xs whitespace-nowrap"
         >
           <Download className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
           <span className="hidden sm:inline">Offline App</span>
@@ -129,7 +129,7 @@ export function PWAInstallButton() {
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
                   aria-label="Close"
-                  className="sd-btn h-7 w-7 p-0"
+                  className="sd-btn h-9 w-9 sm:h-7 sm:w-7 p-0"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -162,10 +162,10 @@ export function OfflineIndicator() {
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs font-semibold text-[var(--ink)] shadow-lg"
+      className="fixed bottom-16 left-3 right-3 z-50 flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs font-semibold text-[var(--ink)] shadow-lg md:bottom-4 md:left-4 md:right-auto"
     >
-      <WifiOff className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-      <span>Offline Mode — Study notes, flashcards &amp; planner saved locally.</span>
+      <WifiOff className="h-3.5 w-3.5 shrink-0 text-[var(--e2)]" aria-hidden="true" />
+      <span className="truncate">Offline Mode — Study notes, flashcards &amp; planner saved locally.</span>
     </div>
   );
 }

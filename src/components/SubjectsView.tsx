@@ -1011,7 +1011,7 @@ export function SubjectsView({
                       setEditingTopicId(null);
                     }
                   }}
-                  className="sd-input min-w-[140px] flex-1 py-1 text-sm"
+                  className="sd-input min-w-0 flex-1 py-1 text-sm"
                 />
                 <button
                   type="button"

@@ -1,6 +1,6 @@
 import { makeNoteId } from './noteFormat';
 import { normalizePlannerGroups } from './plannerGroups';
-import { BOLD_MCQ_TEMPLATE } from './quizMcq';
+import { BOLD_MCQ_TEMPLATE, SAMPLE_MCQ_CSV } from './quizMcq';
 import { createEmptyWorkspace, makeId } from './workspaceStore';
 import { WorkspaceData } from '../types';
 
@@ -290,5 +290,13 @@ export function downloadBoldMcqTemplate(): void {
     'studyweb-mcq-template.txt',
     BOLD_MCQ_TEMPLATE,
     'text/plain;charset=utf-8'
+  );
+}
+
+export function downloadMcqCsvTemplate(): void {
+  triggerDownload(
+    'studyweb-mcq-template.csv',
+    SAMPLE_MCQ_CSV,
+    'text/csv;charset=utf-8'
   );
 }

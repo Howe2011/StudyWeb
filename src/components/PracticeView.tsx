@@ -48,6 +48,7 @@ import {
   fetchMcqDecksApi,
   loadMcqDeckCardsApi,
   McqBackendMode,
+  notifyMcqDecksUpdated,
   persistMcqDeckApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
@@ -69,10 +70,12 @@ import {
 } from '../lib/practiceExport';
 import {
   BOLD_MCQ_TEMPLATE,
+  ParsedQuizCardInput,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
+import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import {
   DeckGroup,
@@ -559,6 +562,7 @@ export function PracticeView({
   const [builderTitle, setBuilderTitle] = useState('');
   const [builderSubject, setBuilderSubject] = useState('General');
   const [builderFolderId, setBuilderFolderId] = useState('');
+  const [builderNewFolderName, setBuilderNewFolderName] = useState('');
   const [builderQ, setBuilderQ] = useState('');
   const [builderOpts, setBuilderOpts] = useState<[string, string, string, string]>(['', '', '', '']);
   const [builderCorrectIdx, setBuilderCorrectIdx] = useState(0);
@@ -576,6 +580,7 @@ export function PracticeView({
   const [fcDeckTitle, setFcDeckTitle] = useState('');
   const [fcDeckSubject, setFcDeckSubject] = useState('General');
   const [fcDeckFolderId, setFcDeckFolderId] = useState('');
+  const [fcDeckNewFolderName, setFcDeckNewFolderName] = useState('');
   const [fcSingleQ, setFcSingleQ] = useState('');
   const [fcSingleA, setFcSingleA] = useState('');
   const [fcBatchLines, setFcBatchLines] = useState('');
@@ -583,15 +588,86 @@ export function PracticeView({
   const [importTitle, setImportTitle] = useState('');
   const [importSubject, setImportSubject] = useState('General');
   const [importFolderId, setImportFolderId] = useState('');
+  const [importNewFolderName, setImportNewFolderName] = useState('');
   const [csvText, setCsvText] = useState('');
   const [autoConvertToFlashcards, setAutoConvertToFlashcards] = useState(true);
   const [templateCopied, setTemplateCopied] = useState(false);
   const csvFileRef = useRef<HTMLInputElement | null>(null);
 
   const csvParsed = useMemo(() => {
-    if (!csvText.trim()) return { cards: [] };
+    if (!csvText.trim()) return { cards: [] as ParsedQuizCardInput[], mcqCount: 0 };
     return parseQuizInputText(csvText);
   }, [csvText]);
+
+  const csvStructure = useMemo(() => {
+    const folders = new Set<string>();
+    const decks = new Set<string>();
+    const subjects = new Set<string>();
+    for (const c of csvParsed.cards) {
+      const f = (c.folder || '').trim();
+      const sf = (c.subfolder || '').trim();
+      const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+      if (fol) folders.add(fol);
+      if (c.subject?.trim()) subjects.add(c.subject.trim());
+      const hasSec =
+        c.hasExplicitSection !== undefined
+          ? c.hasExplicitSection
+          : Boolean(c.section && c.section !== 'General');
+      if (hasSec && c.section?.trim()) decks.add(c.section.trim());
+    }
+    return {
+      folders: Array.from(folders),
+      decks: Array.from(decks),
+      subjects: Array.from(subjects),
+      hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
+    };
+  }, [csvParsed.cards]);
+
+  const fcBatchParsed = useMemo(() => {
+    if (!fcBatchLines.trim()) {
+      return {
+        cards: [] as Array<{
+          q: string;
+          a: string;
+          sectionName?: string;
+          folder?: string;
+          subfolder?: string;
+          subject?: string;
+        }>,
+        folders: [] as string[],
+        decks: [] as string[],
+        subjects: [] as string[],
+        hasStructure: false,
+      };
+    }
+    const parsed = parseUniversalStudyImport(fcBatchLines, { deckDelimiter: 'auto' });
+    const cards = parsed.cards.filter((c) => c.q.trim() && c.a.trim());
+    const folders = new Set<string>();
+    const decks = new Set<string>();
+    const subjects = new Set<string>();
+    for (const c of cards) {
+      const f = (c.folder || '').trim();
+      const sf = (c.subfolder || '').trim();
+      const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+      if (fol) folders.add(fol);
+      if (c.subject?.trim()) subjects.add(c.subject.trim());
+      if (
+        c.sectionName &&
+        c.sectionName !== 'Imported Deck' &&
+        c.sectionName !== 'Imported Quiz' &&
+        c.sectionName !== 'General'
+      ) {
+        decks.add(c.sectionName);
+      }
+    }
+    return {
+      cards,
+      folders: Array.from(folders),
+      decks: Array.from(decks),
+      subjects: Array.from(subjects),
+      hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
+    };
+  }, [fcBatchLines]);
 
   // Inline Edit MCQ Deck Modal
   const [editingMcqDeck, setEditingMcqDeck] = useState<QuizDeckSummary | null>(null);
@@ -1036,7 +1112,8 @@ export function PracticeView({
     folderId: string,
     cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
     rawText?: string,
-    shouldConvertToFlashcards = true
+    shouldConvertToFlashcards = true,
+    newFolderName?: string
   ) => {
     const cleanTitle = title.trim();
     const cleanSubject = subjectName.trim() || 'General';
@@ -1051,8 +1128,18 @@ export function PracticeView({
     if (savedMode !== backendMode) setBackendMode(savedMode);
 
     let syncedCount = 0;
-    let resolvedSubjId = '';
+    const resolvedSubjId = shouldConvertToFlashcards
+      ? ensureWorkspaceSubjectId(cleanSubject)
+      : workspace.subjects.find(
+          (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+        )?.id || '';
+
+    const cleanNewFol = (newFolderName || '').trim();
+
     onUpdateWorkspace((prev) => {
+      let nextWorkspace = prev;
+      let nextSubjId = resolvedSubjId;
+
       if (shouldConvertToFlashcards) {
         const synced = syncMcqToFlashcards(prev, {
           subjectName: cleanSubject,
@@ -1060,47 +1147,89 @@ export function PracticeView({
           cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
         });
         syncedCount = synced.addedCount;
-        resolvedSubjId = synced.subjectId;
-        let nextDeckGroups = synced.workspace.deckGroups || [];
-        if (folderId) {
-          nextDeckGroups = nextDeckGroups.map((g) => {
-            if (g.id === folderId && g.subjectId === resolvedSubjId) {
-              const exists = g.sectionNames.some(
-                (n) => n.trim().toLowerCase() === cleanTitle.toLowerCase()
-              );
-              return exists ? g : { ...g, sectionNames: [...g.sectionNames, cleanTitle] };
-            }
-            return g;
-          });
-        }
-        return {
-          ...synced.workspace,
-          deckGroups: nextDeckGroups,
-        };
+        nextSubjId = synced.subjectId;
+        nextWorkspace = synced.workspace;
       }
 
-      // Saved as MCQ only: associate with matching folder if selected
-      const existingSubj = prev.subjects.find(
-        (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
-      );
-      resolvedSubjId = existingSubj?.id || '';
-      const nextMcqFolders = folderId
-        ? (prev.mcqFolders || []).map((f) =>
-            f.id === folderId
+      const nowIso = new Date().toISOString();
+      let nextDeckGroups = [...(nextWorkspace.deckGroups || [])];
+      let nextMcqFolders = [...(nextWorkspace.mcqFolders || [])];
+
+      const resolvedFolderName =
+        cleanNewFol ||
+        nextDeckGroups.find((g) => g.id === folderId)?.name ||
+        nextMcqFolders.find((f) => f.id === folderId)?.name ||
+        '';
+
+      if (resolvedFolderName) {
+        if (nextSubjId) {
+          const existingFcGroup = nextDeckGroups.find(
+            (g) =>
+              g.id === folderId ||
+              (g.subjectId === nextSubjId &&
+                g.name.trim().toLowerCase() === resolvedFolderName.toLowerCase())
+          );
+          if (existingFcGroup) {
+            const exists = existingFcGroup.sectionNames.some(
+              (n) => n.trim().toLowerCase() === cleanTitle.toLowerCase()
+            );
+            if (!exists) {
+              nextDeckGroups = nextDeckGroups.map((g) =>
+                g.id === existingFcGroup.id
+                  ? { ...g, sectionNames: [...g.sectionNames, cleanTitle] }
+                  : g
+              );
+            }
+          } else {
+            nextDeckGroups.push({
+              id: makeId('grp'),
+              name: resolvedFolderName,
+              subjectId: nextSubjId,
+              sectionNames: [cleanTitle],
+              createdAt: nowIso,
+            });
+          }
+        }
+
+        const existingMcqFol = nextMcqFolders.find(
+          (f) =>
+            f.id === folderId ||
+            (f.subject.trim().toLowerCase() === cleanSubject.toLowerCase() &&
+              f.name.trim().toLowerCase() === resolvedFolderName.toLowerCase())
+        );
+        if (existingMcqFol) {
+          nextMcqFolders = nextMcqFolders.map((f) =>
+            f.id === existingMcqFol.id
               ? { ...f, deckIds: Array.from(new Set([...(f.deckIds || []), newDeck.id])) }
               : f
-          )
-        : prev.mcqFolders;
+          );
+        } else {
+          nextMcqFolders.push({
+            id: makeId('mcq_fol'),
+            name: resolvedFolderName,
+            subject: cleanSubject,
+            deckIds: [newDeck.id],
+            createdAt: nowIso,
+          });
+        }
+      }
+
       const nextMcqSubjects =
         cleanSubject !== 'General' &&
-        !(prev.mcqSubjects || []).some((s) => s.toLowerCase() === cleanSubject.toLowerCase())
-          ? [...(prev.mcqSubjects || []), cleanSubject]
-          : prev.mcqSubjects;
+        !(nextWorkspace.mcqSubjects || []).some(
+          (s) => s.toLowerCase() === cleanSubject.toLowerCase()
+        )
+          ? [...(nextWorkspace.mcqSubjects || []), cleanSubject]
+          : nextWorkspace.mcqSubjects;
+
       return {
-        ...prev,
-        ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
-        ...(nextMcqSubjects !== prev.mcqSubjects ? { mcqSubjects: nextMcqSubjects } : {}),
-        updatedAt: new Date().toISOString(),
+        ...nextWorkspace,
+        deckGroups: nextDeckGroups,
+        mcqFolders: nextMcqFolders,
+        ...(nextMcqSubjects !== nextWorkspace.mcqSubjects
+          ? { mcqSubjects: nextMcqSubjects }
+          : {}),
+        updatedAt: nowIso,
       };
     });
 
@@ -1121,6 +1250,10 @@ export function PracticeView({
     const title = builderTitle.trim();
     if (!title) {
       setErrorMsg('Enter a Quiz Deck Name.');
+      return;
+    }
+    if (builderFolderId === '__new__' && !builderNewFolderName.trim()) {
+      setErrorMsg('Enter a name for the new folder.');
       return;
     }
     const cards = [...builderCards];
@@ -1144,7 +1277,7 @@ export function PracticeView({
       await finalizeMcqAndSyncFlashcards(
         title,
         builderSubject,
-        builderFolderId,
+        builderFolderId === '__new__' ? '' : builderFolderId,
         cards.map((c) => ({
           question: c.question,
           answer: c.answer,
@@ -1152,10 +1285,13 @@ export function PracticeView({
           options: c.options,
         })),
         undefined,
-        autoConvertToFlashcards
+        autoConvertToFlashcards,
+        builderFolderId === '__new__' ? builderNewFolderName.trim() : undefined
       );
       setShowMcqCreator(false);
       setBuilderTitle('');
+      setBuilderFolderId('');
+      setBuilderNewFolderName('');
       setBuilderCards([]);
       setBuilderQ('');
       setBuilderOpts(['', '', '', '']);
@@ -1168,106 +1304,523 @@ export function PracticeView({
 
   const handleSaveFlashcardDeck = (e: FormEvent) => {
     e.preventDefault();
-    const title = fcDeckTitle.trim() || 'Core Deck';
-    const subjId = ensureWorkspaceSubjectId(fcDeckSubject || activeSubject?.name || 'General');
+    if (fcDeckFolderId === '__new__' && !fcDeckNewFolderName.trim()) {
+      setErrorMsg('Enter a name for the new folder.');
+      return;
+    }
+    const defaultSubjName = (fcDeckSubject || activeSubject?.name || 'General').trim() || 'General';
+    const defaultTitle = fcDeckTitle.trim();
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
-    const parsedCards: Array<{ q: string; a: string }> = [];
+
+    const parsedCards: Array<{
+      q: string;
+      a: string;
+      sectionName: string;
+      folder?: string;
+      subject?: string;
+    }> = [];
 
     if (fcSingleQ.trim() && fcSingleA.trim()) {
-      parsedCards.push({ q: fcSingleQ.trim(), a: fcSingleA.trim() });
+      parsedCards.push({
+        q: fcSingleQ.trim(),
+        a: fcSingleA.trim(),
+        sectionName: defaultTitle || 'Core Deck',
+        subject: defaultSubjName,
+      });
     }
+
     if (fcBatchLines.trim()) {
-      const lines = fcBatchLines
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      for (const line of lines) {
-        let parts: string[] = [];
-        if (line.includes('\t')) parts = line.split('\t');
-        else if (line.includes('::')) parts = line.split('::');
-        else if (line.includes('|')) parts = line.split('|');
-        else if (line.includes('→')) parts = line.split('→');
-        else if (line.includes(' - ')) parts = line.split(' - ');
-        if (parts.length >= 2) {
-          const q = parts[0].trim();
-          const a = parts.slice(1).join(' ').trim();
-          if (q && a) parsedCards.push({ q, a });
+      for (const c of fcBatchParsed.cards) {
+        const f = (c.folder || '').trim();
+        const sf = (c.subfolder || '').trim();
+        const combinedFolder =
+          f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+        const hasExplicitSec =
+          c.sectionName &&
+          c.sectionName !== 'Imported Deck' &&
+          c.sectionName !== 'Imported Quiz' &&
+          c.sectionName !== 'General';
+        const resolvedSec =
+          (hasExplicitSec ? c.sectionName : '') ||
+          defaultTitle ||
+          combinedFolder ||
+          'Core Deck';
+        parsedCards.push({
+          q: c.q.trim(),
+          a: c.a.trim(),
+          sectionName: resolvedSec,
+          ...(combinedFolder ? { folder: combinedFolder } : {}),
+          ...(c.subject?.trim() ? { subject: c.subject.trim() } : {}),
+        });
+      }
+
+      // Fallback line splitter if universal parser didn't extract plain delimiter lines
+      if (fcBatchParsed.cards.length === 0) {
+        const lines = fcBatchLines
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        let curFolder = '';
+        let curSubfolder = '';
+        let curDeck = defaultTitle;
+        let curSubject = defaultSubjName;
+        for (const line of lines) {
+          const sm = line.match(/^(?:subject|course)\s*:\s*(.+)$/i);
+          if (sm) {
+            curSubject = sm[1].trim();
+            continue;
+          }
+          const fm = line.match(/^(?:folder|group|parent\s*folder|unit)\s*:\s*(.+)$/i);
+          if (fm) {
+            curFolder = fm[1].trim();
+            curSubfolder = '';
+            continue;
+          }
+          const sfm = line.match(/^(?:subfolder|sub-folder|sub\s*folder|subtopic)\s*:\s*(.+)$/i);
+          if (sfm) {
+            curSubfolder = sfm[1].trim();
+            continue;
+          }
+          const dm = line.match(/^(?:deck|set|section)\s*:\s*(.+)$/i);
+          if (dm) {
+            curDeck = dm[1].trim();
+            continue;
+          }
+          let parts: string[] = [];
+          if (line.includes('\t')) parts = line.split('\t');
+          else if (line.includes('::')) parts = line.split('::');
+          else if (line.includes('|')) parts = line.split('|');
+          else if (line.includes('→')) parts = line.split('→');
+          else if (line.includes(' - ')) parts = line.split(' - ');
+          if (parts.length >= 2) {
+            const q = parts[0].trim();
+            const a = parts.slice(1).join(' ').trim();
+            const combinedFolder =
+              curFolder && curSubfolder && curSubfolder.toLowerCase() !== curFolder.toLowerCase()
+                ? `${curFolder} / ${curSubfolder}`
+                : curFolder || curSubfolder;
+            if (q && a) {
+              parsedCards.push({
+                q,
+                a,
+                sectionName: curDeck || combinedFolder || 'Core Deck',
+                ...(combinedFolder ? { folder: combinedFolder } : {}),
+                subject: curSubject,
+              });
+            }
+          }
         }
       }
     }
 
     if (!parsedCards.length) {
-      setErrorMsg('Enter at least one Question & Answer or paste lines separated by |, ::, or Tab.');
+      setErrorMsg(
+        'Enter at least one Question & Answer or paste lines (supports CSV, Folder:/Deck: headings, |, ::, or Tab).'
+      );
       return;
     }
 
+    let primarySelectedSubjId = '';
+    const uniqueDecks = new Set<string>();
+    const uniqueFolders = new Set<string>();
+
     onUpdateWorkspace((prev) => {
-      const newCards: StudyFlashcard[] = parsedCards.map((c, idx) => ({
-        id: makeId(`fc_${idx}`),
-        subjectId: subjId,
-        topicId: '',
-        sectionName: title,
-        q: c.q,
-        a: c.a,
-        box: 1,
-        dueAt: now,
-        flagged: false,
-        createdAt: nowIso,
-      }));
-      const nextDeckGroups = fcDeckFolderId
-        ? (prev.deckGroups || []).map((g) => {
-            if (g.id === fcDeckFolderId && g.subjectId === subjId) {
-              const exists = g.sectionNames.some(
-                (n) => n.trim().toLowerCase() === title.toLowerCase()
-              );
-              return exists ? g : { ...g, sectionNames: [...g.sectionNames, title] };
-            }
-            return g;
-          })
-        : prev.deckGroups;
+      const nextSubjects = [...prev.subjects];
+      const ensureSubj = (nameRaw: string): StudySubject => {
+        const clean = (nameRaw || 'General').trim() || 'General';
+        const existing = nextSubjects.find(
+          (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        if (existing) return existing;
+        const created: StudySubject = {
+          id: makeId('subj'),
+          name: clean,
+          examBoard: 'Revision',
+          color: SUBJECT_PALETTE[nextSubjects.length % SUBJECT_PALETTE.length],
+          examDate: '',
+          weight: 2,
+          createdAt: nowIso,
+        };
+        nextSubjects.push(created);
+        return created;
+      };
+
+      const defaultSubj = ensureSubj(defaultSubjName);
+      primarySelectedSubjId = defaultSubj.id;
+
+      const selectedFolderObj =
+        fcDeckFolderId && fcDeckFolderId !== '__new__'
+          ? (prev.deckGroups || []).find((g) => g.id === fcDeckFolderId) ||
+            (prev.mcqFolders || []).find((f) => f.id === fcDeckFolderId)
+          : undefined;
+      const manualFolderName =
+        fcDeckFolderId === '__new__'
+          ? fcDeckNewFolderName.trim()
+          : selectedFolderObj?.name || '';
+
+      let nextDeckGroups = [...(prev.deckGroups || [])];
+      const newCards: StudyFlashcard[] = [];
+      const folderDeckPairs = new Map<
+        string,
+        { subjectId: string; folderName: string; decks: Set<string> }
+      >();
+
+      parsedCards.forEach((c, idx) => {
+        const cardSubj = ensureSubj(c.subject || defaultSubjName);
+        if (!primarySelectedSubjId) primarySelectedSubjId = cardSubj.id;
+        uniqueDecks.add(c.sectionName);
+        newCards.push({
+          id: makeId(`fc_${idx}`),
+          subjectId: cardSubj.id,
+          topicId: '',
+          sectionName: c.sectionName,
+          q: c.q,
+          a: c.a,
+          box: 1,
+          dueAt: now,
+          flagged: false,
+          createdAt: nowIso,
+        });
+        const folName = (c.folder || manualFolderName || '').trim();
+        if (folName) {
+          uniqueFolders.add(folName);
+          const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
+          if (!folderDeckPairs.has(fKey)) {
+            folderDeckPairs.set(fKey, {
+              subjectId: cardSubj.id,
+              folderName: folName,
+              decks: new Set(),
+            });
+          }
+          folderDeckPairs.get(fKey)!.decks.add(c.sectionName);
+        }
+      });
+
+      for (const { subjectId, folderName, decks } of folderDeckPairs.values()) {
+        const existingGroup = nextDeckGroups.find(
+          (g) =>
+            g.subjectId === subjectId &&
+            g.name.trim().toLowerCase() === folderName.toLowerCase()
+        );
+        const deckArr = Array.from(decks);
+        if (existingGroup) {
+          const merged = Array.from(new Set([...existingGroup.sectionNames, ...deckArr]));
+          nextDeckGroups = nextDeckGroups.map((g) =>
+            g.id === existingGroup.id ? { ...g, sectionNames: merged } : g
+          );
+        } else {
+          nextDeckGroups.push({
+            id: makeId('grp'),
+            name: folderName,
+            subjectId,
+            sectionNames: deckArr,
+            createdAt: nowIso,
+          });
+        }
+      }
+
       return {
         ...prev,
+        subjects: nextSubjects,
         flashcards: [...prev.flashcards, ...newCards],
         deckGroups: nextDeckGroups,
         updatedAt: nowIso,
       };
     });
 
-    onSelectSubjectId(subjId);
+    if (primarySelectedSubjId) onSelectSubjectId(primarySelectedSubjId);
     setShowMcqCreator(false);
     setFcDeckTitle('');
+    setFcDeckFolderId('');
+    setFcDeckNewFolderName('');
     setFcSingleQ('');
     setFcSingleA('');
     setFcBatchLines('');
     setErrorMsg(null);
-    setInfoMsg(`Added ${parsedCards.length} flashcard${parsedCards.length === 1 ? '' : 's'} to "${title}".`);
+    setInfoMsg(
+      uniqueDecks.size > 1 || uniqueFolders.size > 0
+        ? `Added ${parsedCards.length} flashcards across ${uniqueDecks.size} deck${
+            uniqueDecks.size === 1 ? '' : 's'
+          }${
+            uniqueFolders.size > 0
+              ? ` in ${uniqueFolders.size} folder${uniqueFolders.size === 1 ? '' : 's'}`
+              : ''
+          }.`
+        : `Added ${parsedCards.length} flashcard${parsedCards.length === 1 ? '' : 's'} to "${
+            Array.from(uniqueDecks)[0] || defaultTitle || 'Core Deck'
+          }".`
+    );
   };
 
   const handleSavePaste = async (e: FormEvent) => {
     e.preventDefault();
-    const title = importTitle.trim();
-    if (!title) {
-      setErrorMsg('Enter a Deck Title.');
-      return;
-    }
     if (!csvParsed.cards.length) {
       setErrorMsg('Paste questions or upload a CSV first.');
       return;
     }
+    if (importFolderId === '__new__' && !importNewFolderName.trim()) {
+      setErrorMsg('Enter a name for the new folder.');
+      return;
+    }
+
+    const manualTitle = importTitle.trim();
+    const defaultSubj = importSubject.trim() || 'General';
+    const selectedExistingFolderName =
+      importFolderId && importFolderId !== '__new__'
+        ? workspace.deckGroups?.find((g) => g.id === importFolderId)?.name ||
+          workspace.mcqFolders?.find((f) => f.id === importFolderId)?.name ||
+          ''
+        : '';
+    const manualFolderName =
+      importFolderId === '__new__'
+        ? importNewFolderName.trim()
+        : selectedExistingFolderName;
+
+    if (!manualTitle && !csvStructure.hasStructure && !manualFolderName) {
+      setErrorMsg('Enter a Deck Title or include Folder / Deck columns in your import.');
+      return;
+    }
+
     setSavingMcq(true);
     setErrorMsg(null);
     try {
-      await finalizeMcqAndSyncFlashcards(
-        title,
-        importSubject,
-        importFolderId,
-        csvParsed.cards,
-        csvText,
-        autoConvertToFlashcards
-      );
+      const grouped = new Map<
+        string,
+        {
+          subject: string;
+          folder: string;
+          title: string;
+          cards: ParsedQuizCardInput[];
+        }
+      >();
+
+      for (const c of csvParsed.cards) {
+        const cardSubj = (c.subject || '').trim() || defaultSubj;
+        const f = (c.folder || '').trim();
+        const sf = (c.subfolder || '').trim();
+        const explicitFolder =
+          f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+        const resolvedFolder = explicitFolder || manualFolderName;
+        const hasExplicitSec =
+          c.hasExplicitSection !== undefined
+            ? c.hasExplicitSection
+            : Boolean(c.section && c.section !== 'General');
+        const deckTitle =
+          (hasExplicitSec && c.section?.trim() ? c.section.trim() : '') ||
+          manualTitle ||
+          resolvedFolder ||
+          'Imported Quiz';
+        const gKey = `${cardSubj.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+        if (!grouped.has(gKey)) {
+          grouped.set(gKey, {
+            subject: cardSubj,
+            folder: resolvedFolder,
+            title: deckTitle,
+            cards: [],
+          });
+        } else if (!grouped.get(gKey)!.folder && resolvedFolder) {
+          grouped.get(gKey)!.folder = resolvedFolder;
+        }
+        grouped.get(gKey)!.cards.push(c);
+      }
+
+      const groups = Array.from(grouped.values());
+
+      // Fast path for single flat deck with no hierarchy overrides
+      if (groups.length === 1 && !groups[0].folder && groups[0].subject === defaultSubj) {
+        await finalizeMcqAndSyncFlashcards(
+          groups[0].title,
+          defaultSubj,
+          '',
+          groups[0].cards,
+          csvText,
+          autoConvertToFlashcards
+        );
+      } else {
+        let latestMode = backendMode;
+        const savedDecks: Array<{
+          id: string;
+          title: string;
+          subject: string;
+          folder: string;
+          cards: ParsedQuizCardInput[];
+        }> = [];
+
+        const results = await Promise.all(
+          groups.map(async (g) => {
+            const res = await persistMcqDeckApi(
+              backendMode,
+              g.title,
+              {
+                subject: g.subject,
+                ...(groups.length === 1 && csvText ? { rawText: csvText } : {}),
+                cards: g.cards.map((c) => ({
+                  question: c.question,
+                  answer: c.answer,
+                  section: g.title,
+                  ...(c.options?.length ? { options: c.options } : {}),
+                })),
+              },
+              { suppressEvent: true }
+            );
+            return { ...g, id: res.deck.id, mode: res.mode };
+          })
+        );
+
+        for (const r of results) {
+          latestMode = r.mode;
+          savedDecks.push({
+            id: r.id,
+            title: r.title,
+            subject: r.subject,
+            folder: r.folder,
+            cards: r.cards,
+          });
+        }
+        if (latestMode !== backendMode) setBackendMode(latestMode);
+        notifyMcqDecksUpdated();
+
+        let totalSyncedFlashcards = 0;
+        let primarySubjId = '';
+        const folderSet = new Set<string>();
+        const nowIso = new Date().toISOString();
+
+        onUpdateWorkspace((prev) => {
+          let nextWorkspace = { ...prev, subjects: [...prev.subjects] };
+
+          const ensureSubjInWs = (nameRaw: string): StudySubject => {
+            const clean = (nameRaw || 'General').trim() || 'General';
+            const existing = nextWorkspace.subjects.find(
+              (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
+            );
+            if (existing) return existing;
+            const created: StudySubject = {
+              id: makeId('subj'),
+              name: clean,
+              examBoard: 'Revision',
+              color: SUBJECT_PALETTE[nextWorkspace.subjects.length % SUBJECT_PALETTE.length],
+              examDate: '',
+              weight: 2,
+              createdAt: nowIso,
+            };
+            nextWorkspace.subjects.push(created);
+            return created;
+          };
+
+          const touchedSubjects = new Set<string>();
+          for (const sd of savedDecks) {
+            const subj = ensureSubjInWs(sd.subject);
+            if (!primarySubjId) primarySubjId = subj.id;
+            touchedSubjects.add(subj.name);
+
+            if (autoConvertToFlashcards) {
+              const synced = syncMcqToFlashcards(nextWorkspace, {
+                subjectName: subj.name,
+                deckTitle: sd.title,
+                cards: sd.cards.map((c) => ({ question: c.question, answer: c.answer })),
+              });
+              totalSyncedFlashcards += synced.addedCount;
+              nextWorkspace = synced.workspace;
+            }
+          }
+
+          let nextDeckGroups = [...(nextWorkspace.deckGroups || [])];
+          let nextMcqFolders = [...(nextWorkspace.mcqFolders || [])];
+
+          for (const sd of savedDecks) {
+            if (!sd.folder) continue;
+            folderSet.add(sd.folder);
+            const subj = ensureSubjInWs(sd.subject);
+
+            const existingFcGroup = nextDeckGroups.find(
+              (g) =>
+                g.subjectId === subj.id &&
+                g.name.trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingFcGroup) {
+              const hasDeck = existingFcGroup.sectionNames.some(
+                (n) => n.trim().toLowerCase() === sd.title.toLowerCase()
+              );
+              if (!hasDeck) {
+                nextDeckGroups = nextDeckGroups.map((g) =>
+                  g.id === existingFcGroup.id
+                    ? { ...g, sectionNames: [...g.sectionNames, sd.title] }
+                    : g
+                );
+              }
+            } else {
+              nextDeckGroups.push({
+                id: makeId('grp'),
+                name: sd.folder,
+                subjectId: subj.id,
+                sectionNames: [sd.title],
+                createdAt: nowIso,
+              });
+            }
+
+            const existingMcqFol = nextMcqFolders.find(
+              (f) =>
+                f.subject.trim().toLowerCase() === subj.name.toLowerCase() &&
+                f.name.trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingMcqFol) {
+              nextMcqFolders = nextMcqFolders.map((f) =>
+                f.id === existingMcqFol.id
+                  ? { ...f, deckIds: Array.from(new Set([...(f.deckIds || []), sd.id])) }
+                  : f
+              );
+            } else {
+              nextMcqFolders.push({
+                id: makeId('mcq_fol'),
+                name: sd.folder,
+                subject: subj.name,
+                deckIds: [sd.id],
+                createdAt: nowIso,
+              });
+            }
+          }
+
+          const existingMcqSubsLower = new Set(
+            (nextWorkspace.mcqSubjects || []).map((s) => s.toLowerCase())
+          );
+          const addedMcqSubs = Array.from(touchedSubjects).filter(
+            (n) => n !== 'General' && !existingMcqSubsLower.has(n.toLowerCase())
+          );
+
+          return {
+            ...nextWorkspace,
+            deckGroups: nextDeckGroups,
+            mcqFolders: nextMcqFolders,
+            ...(addedMcqSubs.length
+              ? { mcqSubjects: [...(nextWorkspace.mcqSubjects || []), ...addedMcqSubs] }
+              : {}),
+            updatedAt: nowIso,
+          };
+        });
+
+        if (primarySubjId) onSelectSubjectId(primarySubjId);
+        await refreshMcqDecks(latestMode);
+        setMcqRefreshNonce((n) => n + 1);
+        setInfoMsg(
+          `Imported ${csvParsed.cards.length} Qs into ${savedDecks.length} deck${
+            savedDecks.length === 1 ? '' : 's'
+          }${
+            folderSet.size > 0
+              ? ` across ${folderSet.size} folder${folderSet.size === 1 ? '' : 's'}`
+              : ''
+          }${
+            autoConvertToFlashcards
+              ? ` (${totalSyncedFlashcards} flashcards created)`
+              : ''
+          }!`
+        );
+      }
+
       setShowMcqCreator(false);
       setImportTitle('');
+      setImportFolderId('');
+      setImportNewFolderName('');
       setCsvText('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to import MCQ Quiz.');
@@ -1283,7 +1836,15 @@ export function PracticeView({
     try {
       const text = await file.text();
       setCsvText(text);
-      if (!importTitle.trim()) {
+      const quickParsed = parseQuizInputText(text);
+      const hasFileHierarchy = quickParsed.cards.some(
+        (c) =>
+          c.folder ||
+          c.subfolder ||
+          c.hasExplicitSection ||
+          (c.section && c.section !== 'General')
+      );
+      if (!importTitle.trim() && !hasFileHierarchy) {
         setImportTitle(file.name.replace(/\.[^.]+$/, ''));
       }
       setErrorMsg(null);
@@ -1404,45 +1965,61 @@ export function PracticeView({
       const collected: PracticeItemInput[] = [];
       const seenKeys = new Set<string>();
 
+      const mcqEntries = entries.filter((e) => Boolean(e.mcqDeck));
+      const loadedCardsList = await Promise.all(
+        mcqEntries.map(async (entry) => ({
+          entry,
+          mcqCards: await loadMcqDeckCardsApi(backendMode, entry.mcqDeck!.id),
+        }))
+      );
+
+      const loadedByEntryKey = new Map(
+        loadedCardsList.map((row) => [row.entry.key, row.mcqCards])
+      );
+
+      const pendingFlashcardSyncs = loadedCardsList.filter(
+        ({ entry, mcqCards }) => mcqCards.length > 0 && entry.flashcards.length < mcqCards.length
+      );
+      if (pendingFlashcardSyncs.length > 0) {
+        onUpdateWorkspace((prev) => {
+          let nextWs = prev;
+          for (const { entry, mcqCards } of pendingFlashcardSyncs) {
+            nextWs = syncMcqToFlashcards(nextWs, {
+              subjectName: entry.subjectName,
+              deckTitle: entry.title,
+              cards: mcqCards.map((c) => ({ question: c.question, answer: c.answer })),
+            }).workspace;
+          }
+          return nextWs;
+        });
+      }
+
       for (const entry of entries) {
         const fcByLowerQ = new Map<string, StudyFlashcard>();
         for (const fc of entry.flashcards) {
           fcByLowerQ.set(fc.q.trim().toLowerCase(), fc);
         }
 
-        if (entry.mcqDeck) {
-          const mcqCards = await loadMcqDeckCardsApi(backendMode, entry.mcqDeck.id);
-          // Silently keep flashcards in sync with MCQ deck questions
-          if (mcqCards.length > 0 && entry.flashcards.length < mcqCards.length) {
-            onUpdateWorkspace((prev) =>
-              syncMcqToFlashcards(prev, {
-                subjectName: entry.subjectName,
-                deckTitle: entry.title,
-                cards: mcqCards.map((c) => ({ question: c.question, answer: c.answer })),
-              }).workspace
-            );
-          }
-
-          for (const mc of mcqCards) {
-            const qClean = String(mc.question || '').trim();
-            const aClean = String(mc.answer || '').trim();
-            if (!qClean || !aClean) continue;
-            const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qClean.toLowerCase()}`;
-            if (seenKeys.has(k)) continue;
-            seenKeys.add(k);
-            const matchedFc = fcByLowerQ.get(qClean.toLowerCase());
-            collected.push({
-              id: mc.id || `pr_${collected.length}`,
-              question: qClean,
-              answer: aClean,
-              section: entry.title,
-              subjectName: entry.subjectName,
-              subjectId: entry.subjectId,
-              options: Array.isArray(mc.options) ? mc.options : undefined,
-              flashcardBox: matchedFc?.box,
-              flashcardDueAt: matchedFc?.dueAt,
-            });
-          }
+        const mcqCards = loadedByEntryKey.get(entry.key) || [];
+        for (const mc of mcqCards) {
+          const qClean = String(mc.question || '').trim();
+          const aClean = String(mc.answer || '').trim();
+          if (!qClean || !aClean) continue;
+          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qClean.toLowerCase()}`;
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          const matchedFc = fcByLowerQ.get(qClean.toLowerCase());
+          collected.push({
+            id: mc.id || `pr_${collected.length}`,
+            question: qClean,
+            answer: aClean,
+            section: entry.title,
+            subjectName: entry.subjectName,
+            subjectId: entry.subjectId,
+            options: Array.isArray(mc.options) ? mc.options : undefined,
+            flashcardBox: matchedFc?.box,
+            flashcardDueAt: matchedFc?.dueAt,
+          });
         }
 
         // Add any flashcards not already added from MCQ cards
@@ -1595,6 +2172,9 @@ export function PracticeView({
     setBuilderFolderId('');
     setImportFolderId('');
     setFcDeckFolderId('');
+    setBuilderNewFolderName('');
+    setImportNewFolderName('');
+    setFcDeckNewFolderName('');
     setCreatorTab(defaultTab);
     setErrorMsg(null);
     setShowMcqCreator(true);
@@ -1644,8 +2224,10 @@ export function PracticeView({
           section: string;
           options?: string[];
         }> = [];
-        for (const md of sourceMcqs) {
-          const loaded = await loadMcqDeckCardsApi(backendMode, md.id);
+        const loadedSources = await Promise.all(
+          sourceMcqs.map((md) => loadMcqDeckCardsApi(backendMode, md.id))
+        );
+        for (const loaded of loadedSources) {
           for (const c of loaded) {
             rawMcqCards.push({
               question: c.question,
@@ -1660,15 +2242,22 @@ export function PracticeView({
 
         let nextMode = backendMode;
         if (dedupedMcq.kept.length > 0) {
-          const res = await persistMcqDeckApi(nextMode, targetTitle, {
-            subject: activeSubject.name,
-            cards: dedupedMcq.kept,
-          });
+          const res = await persistMcqDeckApi(
+            nextMode,
+            targetTitle,
+            {
+              subject: activeSubject.name,
+              cards: dedupedMcq.kept,
+            },
+            { suppressEvent: true }
+          );
           nextMode = res.mode;
         }
-        for (const md of sourceMcqs) {
-          nextMode = await deleteMcqDeckApi(nextMode, md.id);
-        }
+        const delModes = await Promise.all(
+          sourceMcqs.map((md) => deleteMcqDeckApi(nextMode, md.id))
+        );
+        if (delModes.length) nextMode = delModes[delModes.length - 1];
+        notifyMcqDecksUpdated();
         if (nextMode !== backendMode) setBackendMode(nextMode);
         await refreshMcqDecks(nextMode);
         setMcqRefreshNonce((n) => n + 1);
@@ -1945,7 +2534,7 @@ export function PracticeView({
                   setRenameEntryDraft(entry.title);
                 }}
                 title="Rename deck"
-                className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
+                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
               >
                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1953,7 +2542,7 @@ export function PracticeView({
                 type="button"
                 onClick={() => handleEditEntry(entry)}
                 title={entry.mcqDeck ? 'Edit questions' : 'Edit cards'}
-                className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
+                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
               >
                 <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1961,7 +2550,7 @@ export function PracticeView({
                 type="button"
                 onClick={() => void openExportModal([entry], entry.title)}
                 title="Export deck"
-                className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--e3)] group-hover:opacity-100 focus:opacity-100"
+                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--e3)] group-hover:opacity-100 focus:opacity-100"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1973,7 +2562,7 @@ export function PracticeView({
                   setMoveTargetFolderId(currentFolderId || '');
                 }}
                 title="Move to Folder or Subject"
-                className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
+                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
               >
                 <MoveRight className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1982,14 +2571,14 @@ export function PracticeView({
                   <button
                     type="button"
                     onClick={() => void handleDeleteEntry(entry)}
-                    className="cursor-pointer rounded bg-[var(--bad)] px-1.5 py-0.5 text-[10px] font-bold text-white"
+                    className="cursor-pointer rounded bg-[var(--bad)] px-2 py-1 text-[10px] font-bold text-white"
                   >
                     Delete
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteKey(null)}
-                    className="cursor-pointer text-[10px] text-[var(--mute)]"
+                    className="cursor-pointer px-1 text-[10px] text-[var(--mute)]"
                   >
                     No
                   </button>
@@ -1999,7 +2588,7 @@ export function PracticeView({
                   type="button"
                   onClick={() => setConfirmDeleteKey(entry.key)}
                   title="Delete deck"
-                  className="cursor-pointer rounded p-1 text-[var(--mute)] opacity-0 transition-opacity hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100"
+                  className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -3043,31 +3632,47 @@ export function PracticeView({
                     </label>
                   </div>
 
-                  {/* Folder selector matching selected subject */}
+                  {/* Folder selector matching selected subject + inline new folder */}
                   {(() => {
                     const matchedSubj = workspace.subjects.find(
                       (s) => s.name.trim().toLowerCase() === builderSubject.trim().toLowerCase()
                     );
-                    const availFolders = matchedSubj
-                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
-                      : [];
-                    if (!availFolders.length) return null;
+                    const availFolders = [
+                      ...(matchedSubj
+                        ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
+                        : []),
+                    ];
                     return (
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
-                        Folder (Optional)
-                        <select
-                          value={builderFolderId}
-                          onChange={(e) => setBuilderFolderId(e.target.value)}
-                          className="sd-input mt-1 text-xs"
-                        >
-                          <option value="">No folder (top-level deck)</option>
-                          {availFolders.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block text-xs font-semibold text-[var(--mute)]">
+                          Folder (Optional)
+                          <select
+                            value={builderFolderId}
+                            onChange={(e) => setBuilderFolderId(e.target.value)}
+                            className="sd-input mt-1 text-xs"
+                          >
+                            <option value="">No folder (top-level deck)</option>
+                            {availFolders.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name}
+                              </option>
+                            ))}
+                            <option value="__new__">+ Create new folder…</option>
+                          </select>
+                        </label>
+                        {builderFolderId === '__new__' && (
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            New Folder Name *
+                            <input
+                              type="text"
+                              value={builderNewFolderName}
+                              onChange={(e) => setBuilderNewFolderName(e.target.value)}
+                              placeholder="e.g. Paper 1: Cell Biology"
+                              className="sd-input mt-1 text-xs"
+                            />
+                          </label>
+                        )}
+                      </div>
                     );
                   })()}
 
@@ -3212,13 +3817,17 @@ export function PracticeView({
                 <form onSubmit={handleSaveFlashcardDeck} className="space-y-4">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Deck Title *
+                      {fcBatchParsed.hasStructure ? 'Default Deck Title (Optional)' : 'Deck Title *'}
                       <input
                         type="text"
-                        required
+                        required={!fcBatchParsed.hasStructure}
                         value={fcDeckTitle}
                         onChange={(e) => setFcDeckTitle(e.target.value)}
-                        placeholder="e.g. Organic Reactions"
+                        placeholder={
+                          fcBatchParsed.hasStructure
+                            ? 'Auto-detected from Folder / Deck lines'
+                            : 'e.g. Organic Reactions'
+                        }
                         className="sd-input mt-1 text-xs"
                       />
                     </label>
@@ -3251,23 +3860,41 @@ export function PracticeView({
                     const availFolders = matchedSubj
                       ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
                       : [];
-                    if (!availFolders.length) return null;
                     return (
-                      <label className="block text-xs font-semibold text-[var(--mute)]">
-                        Folder (Optional)
-                        <select
-                          value={fcDeckFolderId}
-                          onChange={(e) => setFcDeckFolderId(e.target.value)}
-                          className="sd-input mt-1 text-xs"
-                        >
-                          <option value="">No folder (top-level deck)</option>
-                          {availFolders.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block text-xs font-semibold text-[var(--mute)]">
+                          Folder (Optional)
+                          <select
+                            value={fcDeckFolderId}
+                            onChange={(e) => setFcDeckFolderId(e.target.value)}
+                            className="sd-input mt-1 text-xs"
+                          >
+                            <option value="">
+                              {fcBatchParsed.folders.length
+                                ? 'Use folders detected from text / CSV'
+                                : 'No folder (top-level deck)'}
                             </option>
-                          ))}
-                        </select>
-                      </label>
+                            {availFolders.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name}
+                              </option>
+                            ))}
+                            <option value="__new__">+ Create new folder…</option>
+                          </select>
+                        </label>
+                        {fcDeckFolderId === '__new__' && (
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            New Folder Name *
+                            <input
+                              type="text"
+                              value={fcDeckNewFolderName}
+                              onChange={(e) => setFcDeckNewFolderName(e.target.value)}
+                              placeholder="e.g. Unit 1: Biochemistry"
+                              className="sd-input mt-1 text-xs"
+                            />
+                          </label>
+                        )}
+                      </div>
                     );
                   })()}
 
@@ -3295,15 +3922,29 @@ export function PracticeView({
                   </div>
 
                   <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Or Paste Batch Lines (one per line, separated by |, ::, or Tab)
+                    Or Paste Batch Lines / CSV / Folders (supports Folder:, Deck:, CSV, |, ::, or Tab)
                     <textarea
                       rows={5}
                       value={fcBatchLines}
                       onChange={(e) => setFcBatchLines(e.target.value)}
-                      placeholder={'Mitochondria | Site of aerobic respiration\nRibosome | Site of protein synthesis'}
+                      placeholder={'Folder: Cell Biology\nDeck: Organelles\nMitochondria | Site of aerobic respiration\nRibosome | Site of protein synthesis'}
                       className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
                     />
                   </label>
+
+                  {fcBatchParsed.cards.length > 0 && (
+                    <div className="text-xs font-medium text-[var(--e3)]">
+                      Detected {fcBatchParsed.cards.length} card{fcBatchParsed.cards.length === 1 ? '' : 's'}
+                      {fcBatchParsed.folders.length > 0
+                        ? ` · Folders: ${fcBatchParsed.folders.slice(0, 3).join(', ')}${
+                            fcBatchParsed.folders.length > 3 ? ` +${fcBatchParsed.folders.length - 3}` : ''
+                          }`
+                        : ''}
+                      {fcBatchParsed.decks.length > 0
+                        ? ` · ${fcBatchParsed.decks.length} deck${fcBatchParsed.decks.length === 1 ? '' : 's'}`
+                        : ''}
+                    </div>
+                  )}
 
                   <div className="flex justify-end gap-2 border-t border-[var(--line)] pt-3">
                     <button
@@ -3323,13 +3964,19 @@ export function PracticeView({
                 <form onSubmit={(e) => void handleSavePaste(e)} className="space-y-4">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
-                      Deck Title *
+                      {csvStructure.hasStructure || importFolderId
+                        ? 'Default Deck Title (Optional)'
+                        : 'Deck Title *'}
                       <input
                         type="text"
-                        required
+                        required={!csvStructure.hasStructure && !importFolderId}
                         value={importTitle}
                         onChange={(e) => setImportTitle(e.target.value)}
-                        placeholder="e.g. Weimar Republic MCQ"
+                        placeholder={
+                          csvStructure.hasStructure
+                            ? 'Auto-detected from CSV / Folder headings'
+                            : 'e.g. Weimar Republic MCQ'
+                        }
                         className="sd-input mt-1 text-xs"
                       />
                     </label>
@@ -3337,7 +3984,10 @@ export function PracticeView({
                       Subject
                       <select
                         value={importSubject}
-                        onChange={(e) => setImportSubject(e.target.value)}
+                        onChange={(e) => {
+                          setImportSubject(e.target.value);
+                          setImportFolderId('');
+                        }}
                         className="sd-input mt-1 text-xs"
                       >
                         {subjectCatalog.map((s) => (
@@ -3352,14 +4002,64 @@ export function PracticeView({
                     </label>
                   </div>
 
+                  {(() => {
+                    const matchedSubj = workspace.subjects.find(
+                      (s) => s.name.trim().toLowerCase() === importSubject.trim().toLowerCase()
+                    );
+                    const fcFolders = matchedSubj
+                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
+                      : [];
+                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
+                      (mf) =>
+                        mf.subject.trim().toLowerCase() === importSubject.trim().toLowerCase() &&
+                        !fcFolders.some((g) => g.name.trim().toLowerCase() === mf.name.trim().toLowerCase())
+                    );
+                    const availFolders = [
+                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
+                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
+                    ];
+                    return (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block text-xs font-semibold text-[var(--mute)]">
+                          Folder (Optional)
+                          <select
+                            value={importFolderId}
+                            onChange={(e) => setImportFolderId(e.target.value)}
+                            className="sd-input mt-1 text-xs"
+                          >
+                            <option value="">
+                              {csvStructure.folders.length
+                                ? 'Use folders detected from CSV / text'
+                                : 'No folder (top-level deck)'}
+                            </option>
+                            {availFolders.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name}
+                              </option>
+                            ))}
+                            <option value="__new__">+ Create new folder…</option>
+                          </select>
+                        </label>
+                        {importFolderId === '__new__' && (
+                          <label className="block text-xs font-semibold text-[var(--mute)]">
+                            New Folder Name *
+                            <input
+                              type="text"
+                              value={importNewFolderName}
+                              onChange={(e) => setImportNewFolderName(e.target.value)}
+                              placeholder="e.g. Unit 2: Weimar Germany"
+                              className="sd-input mt-1 text-xs"
+                            />
+                          </label>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--mute)]">
-                        Wrap key terms in{' '}
-                        <code className="font-mono-num font-bold text-[var(--ink)]">**bold**</code>{' '}
-                        so Flashcards &amp; Fill-in-the-Blanks highlight them automatically. Mark answers with{' '}
-                        <code className="font-mono-num">*</code> or{' '}
-                        <code className="font-mono-num">Answer: B</code>.
+                        Supports CSV/TSV (with <code className="font-mono-num font-bold text-[var(--ink)]">Folder</code>, <code className="font-mono-num font-bold text-[var(--ink)]">Subfolder</code>, <code className="font-mono-num font-bold text-[var(--ink)]">Deck</code> columns), <code className="font-mono-num font-bold text-[var(--ink)]">Folder:</code> headings, or <code className="font-mono-num font-bold text-[var(--ink)]">*</code> / <code className="font-mono-num font-bold text-[var(--ink)]">Answer: B</code>.
                       </span>
                       <div className="flex flex-wrap gap-1.5">
                         <button
@@ -3415,7 +4115,7 @@ export function PracticeView({
                         <input
                           ref={csvFileRef}
                           type="file"
-                          accept=".csv,.txt,text/csv,text/plain"
+                          accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain,application/vnd.ms-excel"
                           className="hidden"
                           onChange={(e) => void handleCsvUpload(e)}
                         />
@@ -3427,7 +4127,7 @@ export function PracticeView({
                     rows={7}
                     value={csvText}
                     onChange={(e) => setCsvText(e.target.value)}
-                    placeholder={`Section: Biology\nQ: What is the powerhouse of the cell?\nA) Nucleus\nB) **Mitochondria** *\nC) Ribosome\nD) Vacuole`}
+                    placeholder={`Folder: Biology\nDeck: Cell Organelles\nQ: What is the powerhouse of the cell?\nA) Nucleus\nB) **Mitochondria** *\nC) Ribosome\nD) Vacuole`}
                     className="sd-input font-mono-num text-xs leading-relaxed"
                   />
 
@@ -3448,14 +4148,33 @@ export function PracticeView({
                     <span className="sd-sw-track" />
                   </label>
 
-                  <div className="flex items-center justify-between border-t border-[var(--line)] pt-3">
-                    <span className="font-mono-num text-xs font-semibold text-[var(--e3)] tabular-nums">
-                      Detected: {csvParsed.cards.length} MCQ question
-                      {csvParsed.cards.length === 1 ? '' : 's'}
-                      {autoConvertToFlashcards
-                        ? ` → ${csvParsed.cards.length} flashcard${csvParsed.cards.length === 1 ? '' : 's'}`
-                        : ' (MCQ only)'}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
+                    <div className="space-y-0.5">
+                      <span className="font-mono-num block text-xs font-semibold text-[var(--e3)] tabular-nums">
+                        Detected: {csvParsed.cards.length}{' '}
+                        {'mcqCount' in csvParsed && csvParsed.mcqCount > 0 ? 'MCQ question' : 'Q&A question'}
+                        {csvParsed.cards.length === 1 ? '' : 's'}
+                        {csvStructure.decks.length > 1
+                          ? ` across ${csvStructure.decks.length} decks`
+                          : ''}
+                        {autoConvertToFlashcards
+                          ? ` → ${csvParsed.cards.length} flashcard${csvParsed.cards.length === 1 ? '' : 's'}`
+                          : ' (MCQ only)'}
+                      </span>
+                      {(csvStructure.folders.length > 0 || csvStructure.subjects.length > 0) && (
+                        <span className="block text-[11px] text-[var(--mute)]">
+                          {csvStructure.folders.length > 0
+                            ? `Folders: ${csvStructure.folders.slice(0, 3).join(', ')}${
+                                csvStructure.folders.length > 3 ? ` +${csvStructure.folders.length - 3}` : ''
+                              }`
+                            : ''}
+                          {csvStructure.folders.length > 0 && csvStructure.subjects.length > 0 ? ' · ' : ''}
+                          {csvStructure.subjects.length > 0
+                            ? `Subjects: ${csvStructure.subjects.join(', ')}`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex gap-2">
                       <button
                         type="button"

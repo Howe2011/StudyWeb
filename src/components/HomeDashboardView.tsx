@@ -44,6 +44,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { renderRichInline } from '../lib/inlineRichText';
 import { isNoteEmpty } from '../lib/noteFormat';
 import { isExamOrTestTask } from '../lib/plannerGroups';
 import {
@@ -2198,7 +2199,7 @@ export function HomeDashboardView({
                   Open To-Do →
                 </button>
               </div>
-              <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+              <div className="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
                 <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2">
                   <div className="text-[10px] text-[var(--mute)]">Done</div>
                   <div className="font-mono-num text-sm font-bold text-[var(--ok)]">
@@ -2584,7 +2585,7 @@ export function HomeDashboardView({
                 </button>
               </div>
 
-              <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+              <div className="mt-3 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5">
                   <div className="text-[10px] font-semibold text-[var(--mute)]">Due now</div>
                   <div className="font-mono-num text-lg font-extrabold text-[var(--ink)]">
@@ -3775,14 +3776,14 @@ export function HomeDashboardView({
                   value={fullCalQuickTitle}
                   onChange={(e) => setFullCalQuickTitle(e.target.value)}
                   placeholder={`Schedule session on ${formatShortDate(fullCalSelectedDay)}…`}
-                  className="sd-input min-w-[170px] flex-1 py-1 text-xs"
+                  className="sd-input min-w-0 w-full sm:min-w-[170px] sm:flex-1 py-1.5 sm:py-1 text-xs"
                 />
                 {workspace.subjects.length > 0 && (
                   <select
                     aria-label="Session subject"
                     value={fullCalQuickSubjId}
                     onChange={(e) => setFullCalQuickSubjId(e.target.value)}
-                    className="sd-input w-auto max-w-[140px] py-1 text-xs"
+                    className="sd-input min-w-0 flex-1 sm:w-auto sm:max-w-[140px] sm:flex-none py-1.5 sm:py-1 text-xs"
                   >
                     <option value="">General</option>
                     {workspace.subjects.map((s) => (
@@ -3992,12 +3993,12 @@ export function HomeDashboardView({
                       {fcWidgetFlipped ? 'Answer' : 'Question · Click to flip'}
                     </div>
                     <div className="mt-1.5 text-sm font-semibold leading-snug text-[var(--ink)]">
-                      {fcWidgetFlipped ? card.a : card.q}
+                      {renderRichInline(fcWidgetFlipped ? card.a : card.q, { hideHighlights: true })}
                     </div>
                   </button>
 
                   {fcWidgetFlipped ? (
-                    <div className="grid grid-cols-4 gap-1.5">
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                       <button
                         type="button"
                         onClick={() => handleRateQuickFlashcard(card.id, 'again')}
@@ -4092,7 +4093,7 @@ export function HomeDashboardView({
               </div>
 
               <div className="mt-2.5 flex flex-wrap gap-2">
-                <div className="relative min-w-[150px] flex-1">
+                <div className="relative min-w-0 w-full sm:min-w-[150px] sm:flex-1">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
                     aria-hidden="true"
@@ -4102,14 +4103,14 @@ export function HomeDashboardView({
                     value={notesWidgetQuery}
                     onChange={(e) => setNotesWidgetQuery(e.target.value)}
                     placeholder="Search notes…"
-                    className="sd-input py-1 pl-8 text-xs"
+                    className="sd-input py-1.5 sm:py-1 pl-8 text-xs"
                   />
                 </div>
                 <select
                   aria-label="Filter notes by subject"
                   value={notesWidgetSubjId}
                   onChange={(e) => setNotesWidgetSubjId(e.target.value)}
-                  className="sd-input w-auto max-w-[140px] py-1 text-xs"
+                  className="sd-input w-full sm:w-auto sm:max-w-[150px] py-1.5 sm:py-1 text-xs"
                 >
                   <option value="ALL">All Subjects</option>
                   {workspace.subjects.map((s) => (
@@ -4539,7 +4540,7 @@ export function HomeDashboardView({
                   );
                 })}
               </div>
-              <div className="relative min-w-[190px]">
+              <div className="relative min-w-0 w-full sm:w-auto sm:min-w-[190px]">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
                   aria-hidden="true"

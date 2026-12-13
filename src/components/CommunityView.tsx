@@ -1005,7 +1005,7 @@ export function CommunityView({
               ))}
             </div>
 
-            <div className="flex min-w-[260px] flex-1 flex-wrap items-center gap-2 sm:max-w-xl sm:justify-end">
+            <div className="flex min-w-0 w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-1 sm:max-w-xl sm:justify-end">
               <select
                 aria-label="Search target"
                 value={searchScope}
@@ -1014,7 +1014,7 @@ export function CommunityView({
                     e.target.value as 'all' | 'title' | 'author' | 'subject' | 'code'
                   )
                 }
-                className="sd-input w-auto py-1.5 text-xs font-semibold"
+                className="sd-input w-full sm:w-auto py-1.5 text-xs font-semibold"
               >
                 <option value="all">Search: All</option>
                 <option value="title">Pack / Title</option>
@@ -1023,7 +1023,7 @@ export function CommunityView({
                 <option value="code">Share Code</option>
               </select>
 
-              <div className="relative min-w-[200px] flex-1">
+              <div className="relative min-w-0 w-full sm:min-w-[200px] sm:flex-1">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
                   aria-hidden="true"

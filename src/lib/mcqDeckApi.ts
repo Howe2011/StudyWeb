@@ -1,7 +1,9 @@
 import {
   CloudQuizCard,
   deleteCloudDeck,
+  getCachedCloudDeckCards,
   loadCloudDecks,
+  readCachedCloudDecks,
   saveCloudDeck,
   updateCloudDeckMeta,
 } from './liveQuizCloud';
@@ -9,6 +11,33 @@ import { parseQuizInputText } from './quizMcq';
 import { QuizDeckSummary } from '../types';
 
 export type McqBackendMode = 'server' | 'cloud';
+
+let serverBlockedUntil = 0;
+
+function isServerReachable(): boolean {
+  return Date.now() >= serverBlockedUntil;
+}
+
+function markServerUnavailable() {
+  serverBlockedUntil = Date.now() + 45_000;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 2500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function getStoredMcqBackendMode(): McqBackendMode {
   if (typeof window === 'undefined') return 'server';
@@ -21,20 +50,27 @@ export function getStoredMcqBackendMode(): McqBackendMode {
   return 'server';
 }
 
+export function notifyMcqDecksUpdated() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('studyweb:mcq-decks-updated'));
+  }
+}
+
 export async function fetchMcqDecksApi(
   preferredMode: McqBackendMode = 'server'
 ): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> {
-  if (preferredMode === 'cloud') {
+  if (preferredMode === 'cloud' || !isServerReachable()) {
     const cloudList = await loadCloudDecks();
     return { decks: cloudList, mode: 'cloud' };
   }
   try {
     const [res, cloudList] = await Promise.all([
-      fetch('/api/quiz/decks'),
-      loadCloudDecks().catch(() => [] as QuizDeckSummary[]),
+      fetchWithTimeout('/api/quiz/decks', {}, 2500),
+      loadCloudDecks().catch(() => readCachedCloudDecks()),
     ]);
     const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    if (!contentType.includes('application/json') || res.status >= 500 || res.status === 404) {
+      markServerUnavailable();
       return { decks: cloudList, mode: 'cloud' };
     }
     const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
@@ -52,14 +88,9 @@ export async function fetchMcqDecksApi(
     );
     return { decks: merged, mode: 'server' };
   } catch {
-    const cloudList = await loadCloudDecks();
+    markServerUnavailable();
+    const cloudList = await loadCloudDecks().catch(() => readCachedCloudDecks());
     return { decks: cloudList, mode: 'cloud' };
-  }
-}
-
-function notifyMcqDecksUpdated() {
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('studyweb:mcq-decks-updated'));
   }
 }
 
@@ -71,31 +102,45 @@ export async function persistMcqDeckApi(
     csvText?: string;
     rawText?: string;
     cards?: Array<{ question: string; answer: string; section: string; options?: string[] }>;
-  }
+  },
+  options?: { suppressEvent?: boolean }
 ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> {
   const cleanSubject = String(payload.subject || '').trim() || 'General';
-  if (mode === 'server') {
+  if (mode === 'server' && isServerReachable()) {
     try {
-      const res = await fetch('/api/quiz/decks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/quiz/decks',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
+        },
+        3000
+      );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (contentType.includes('application/json') && res.status < 500 && res.status !== 404) {
         const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
         if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save set.');
-        notifyMcqDecksUpdated();
+        if (!options?.suppressEvent) notifyMcqDecksUpdated();
         return { deck: data.deck, mode: 'server' };
       }
+      markServerUnavailable();
     } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
+      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
+        throw err;
+      }
+      markServerUnavailable();
     }
   }
   const rawSource = payload.rawText ?? payload.csvText;
-  const cards = rawSource ? parseQuizInputText(rawSource).cards : payload.cards || [];
+  const cards =
+    payload.cards && payload.cards.length > 0
+      ? payload.cards
+      : rawSource
+      ? parseQuizInputText(rawSource).cards
+      : [];
   const deck = await saveCloudDeck(title, cards, cleanSubject);
-  notifyMcqDecksUpdated();
+  if (!options?.suppressEvent) notifyMcqDecksUpdated();
   return { deck, mode: 'cloud' };
 }
 
@@ -104,15 +149,19 @@ export async function updateMcqDeckMetaApi(
   deckId: string,
   updates: { title?: string; subject?: string }
 ): Promise<McqBackendMode> {
-  if (mode === 'server') {
+  if (mode === 'server' && isServerReachable()) {
     try {
-      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates),
-      });
+      const res = await fetchWithTimeout(
+        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updates),
+        },
+        2500
+      );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (contentType.includes('application/json') && res.status < 500) {
         if (res.ok) {
           await updateCloudDeckMeta(deckId, updates).catch(() => null);
           notifyMcqDecksUpdated();
@@ -126,13 +175,12 @@ export async function updateMcqDeckMetaApi(
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'Failed to update set.');
       }
+      markServerUnavailable();
     } catch (err) {
-      if (err instanceof TypeError) {
-        await updateCloudDeckMeta(deckId, updates);
-        notifyMcqDecksUpdated();
-        return 'cloud';
+      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
+        throw err;
       }
-      throw err;
+      markServerUnavailable();
     }
   }
   await updateCloudDeckMeta(deckId, updates);
@@ -144,19 +192,31 @@ export async function loadMcqDeckCardsApi(
   mode: McqBackendMode,
   deckId: string
 ): Promise<CloudQuizCard[]> {
-  if (mode === 'server') {
-    try {
-      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`);
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { deck?: { cards?: CloudQuizCard[] } };
-        if (data.deck && Array.isArray(data.deck.cards)) {
-          return data.deck.cards;
-        }
+  // Fast local cache check (instant 0ms load when deck is cached locally)
+  const localCards = getCachedCloudDeckCards(deckId);
+  if (mode === 'cloud' || !isServerReachable()) {
+    if (localCards) return localCards;
+    const cloudList = await loadCloudDecks();
+    return cloudList.find((d) => d.id === deckId)?.cards || [];
+  }
+
+  if (localCards) {
+    return localCards;
+  }
+
+  try {
+    const res = await fetchWithTimeout(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {}, 2200);
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
+      const data = (await res.json()) as { deck?: { cards?: CloudQuizCard[] } };
+      if (data.deck && Array.isArray(data.deck.cards)) {
+        return data.deck.cards;
       }
-    } catch {
-      // fallback to cloud
+    } else if (res.status >= 500 || !contentType.includes('application/json')) {
+      markServerUnavailable();
     }
+  } catch {
+    markServerUnavailable();
   }
   const cloudList = await loadCloudDecks();
   const found = cloudList.find((d) => d.id === deckId);
@@ -167,11 +227,15 @@ export async function deleteMcqDeckApi(
   mode: McqBackendMode,
   deckId: string
 ): Promise<McqBackendMode> {
-  if (mode === 'server') {
+  if (mode === 'server' && isServerReachable()) {
     try {
-      const res = await fetch(`/api/quiz/decks/${encodeURIComponent(deckId)}`, { method: 'DELETE' });
+      const res = await fetchWithTimeout(
+        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
+        { method: 'DELETE' },
+        2500
+      );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (contentType.includes('application/json') && res.status < 500) {
         if (res.ok || res.status === 404) {
           await deleteCloudDeck(deckId);
           notifyMcqDecksUpdated();
@@ -179,8 +243,12 @@ export async function deleteMcqDeckApi(
         }
         throw new Error('Delete failed.');
       }
+      markServerUnavailable();
     } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
+      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
+        throw err;
+      }
+      markServerUnavailable();
     }
   }
   await deleteCloudDeck(deckId);

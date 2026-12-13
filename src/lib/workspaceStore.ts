@@ -1905,7 +1905,7 @@ export function buildDeckSnapshot(ws: WorkspaceData): DeckSnapshot {
 }
 
 /**
- * Clean SM-2 / Leitner spaced repetition updater.
+ * Adaptive FSRS / SM-2 hybrid spaced repetition updater.
  * Rating: 1=Again, 2=Hard, 3=Good, 4=Easy
  */
 export function applyFlashcardReview(
@@ -1915,23 +1915,70 @@ export function applyFlashcardReview(
   const now = Date.now();
   const HOUR = 3600 * 1000;
   const DAY = 24 * HOUR;
+
+  const baseEase = typeof card.ease === 'number' && Number.isFinite(card.ease) ? card.ease : 2.5;
+  const prevInterval =
+    typeof card.intervalDays === 'number' && Number.isFinite(card.intervalDays)
+      ? card.intervalDays
+      : [0, 1, 2, 4, 8][card.box - 1] ?? 1;
+  const prevReps = typeof card.reps === 'number' ? card.reps : card.box > 1 ? card.box : 0;
+  const prevLapses = typeof card.lapses === 'number' ? card.lapses : 0;
+  const elapsedDays = card.lastReviewedAt ? Math.max(0, (now - card.lastReviewedAt) / DAY) : 0;
+  const overdueBonus =
+    prevInterval > 0 && elapsedDays > prevInterval
+      ? Math.min(0.35, ((elapsedDays - prevInterval) / prevInterval) * 0.2)
+      : 0;
+
   let nextBox: 1 | 2 | 3 | 4 | 5 = card.box;
+  let nextEase = baseEase;
+  let nextIntervalDays = prevInterval;
+  let nextReps = prevReps;
+  let nextLapses = prevLapses;
   let nextDueAt = now;
 
   if (rating === 1) {
     nextBox = 1;
-    nextDueAt = now; // Immediately due / stay in session queue
+    nextEase = Math.max(1.3, Number((baseEase - 0.2).toFixed(2)));
+    nextIntervalDays = 0;
+    nextReps = 0;
+    nextLapses = prevLapses + 1;
+    nextDueAt = now; // Immediately due in current session queue
   } else if (rating === 2) {
     nextBox = Math.max(1, card.box) as 1 | 2 | 3 | 4 | 5;
-    nextDueAt = now + 12 * HOUR;
+    nextEase = Math.max(1.3, Number((baseEase - 0.14).toFixed(2)));
+    nextIntervalDays = prevInterval > 0 ? Math.min(60, Math.max(0.5, prevInterval * 1.2)) : 0.5;
+    nextReps = prevReps + 1;
+    nextDueAt = now + Math.round(nextIntervalDays * DAY);
   } else if (rating === 3) {
     nextBox = Math.min(5, card.box + 1) as 1 | 2 | 3 | 4 | 5;
-    const days = [1, 2, 4, 8, 16][nextBox - 1] || 2;
-    nextDueAt = now + days * DAY;
+    nextEase = Math.min(3.2, Number((baseEase + 0.02).toFixed(2)));
+    nextReps = prevReps + 1;
+    if (prevReps === 0) {
+      nextIntervalDays = 1;
+    } else if (prevReps === 1) {
+      nextIntervalDays = 3;
+    } else {
+      const effectiveBase = Math.max(prevInterval, elapsedDays * 0.75);
+      nextIntervalDays = Math.min(
+        180,
+        Math.max(prevInterval + 1, Math.round(effectiveBase * nextEase * (1 + overdueBonus) * 10) / 10)
+      );
+    }
+    nextDueAt = now + Math.round(nextIntervalDays * DAY);
   } else {
     nextBox = Math.min(5, card.box + 2) as 1 | 2 | 3 | 4 | 5;
-    const days = [2, 4, 7, 14, 30][nextBox - 1] || 7;
-    nextDueAt = now + days * DAY;
+    nextEase = Math.min(3.4, Number((baseEase + 0.15).toFixed(2)));
+    nextReps = prevReps + 1;
+    if (prevReps === 0) {
+      nextIntervalDays = 4;
+    } else {
+      const effectiveBase = Math.max(prevInterval, elapsedDays * 0.85);
+      nextIntervalDays = Math.min(
+        240,
+        Math.max(prevInterval + 2, Math.round(effectiveBase * nextEase * 1.3 * (1 + overdueBonus) * 10) / 10)
+      );
+    }
+    nextDueAt = now + Math.round(nextIntervalDays * DAY);
   }
 
   return {
@@ -1939,6 +1986,10 @@ export function applyFlashcardReview(
     box: nextBox,
     dueAt: nextDueAt,
     lastReviewedAt: now,
+    intervalDays: nextIntervalDays,
+    ease: nextEase,
+    lapses: nextLapses,
+    reps: nextReps,
   };
 }
 

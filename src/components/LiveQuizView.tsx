@@ -41,6 +41,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { getByokConfig, useByokConfig } from '../lib/byokStore';
+import { renderRichInline } from '../lib/inlineRichText';
 import {
   CloudPlayerDoc,
   CloudQuizCard,
@@ -3447,7 +3448,7 @@ export function LiveQuizView({
                 {/* Question Prompt */}
                 <div className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-7 sm:p-10">
                   <h2 className="font-display text-2xl font-bold leading-snug text-[var(--ink)] sm:text-3xl">
-                    {room.currentQuestion.question}
+                    {renderRichInline(room.currentQuestion.question, { hideHighlights: true })}
                   </h2>
                 </div>
 
@@ -3489,7 +3490,7 @@ export function LiveQuizView({
                                 {optionNum}
                               </span>
                               <span className="min-w-0 flex-1 text-base font-semibold leading-snug text-[var(--ink)] sm:text-lg">
-                                {choice}
+                                {renderRichInline(choice, { hideHighlights: true })}
                               </span>
                             </button>
                           );
@@ -3603,7 +3604,7 @@ export function LiveQuizView({
                 </div>
 
                 <h2 className="font-display mt-2 text-lg font-bold text-[var(--ink)]">
-                  {room.currentQuestion.question}
+                  {renderRichInline(room.currentQuestion.question, { hideHighlights: true })}
                 </h2>
 
                 <div className="mt-4 rounded-xl border border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--bg))] p-4">
@@ -3611,7 +3612,7 @@ export function LiveQuizView({
                     Official Answer
                   </div>
                   <div className="mt-1 text-base font-bold text-[var(--ink)]">
-                    {room.currentQuestion.officialAnswer}
+                    {renderRichInline(room.currentQuestion.officialAnswer || '', { hideHighlights: true })}
                   </div>
                 </div>
 
@@ -6115,7 +6116,7 @@ export function LiveQuizView({
                             <input
                               ref={csvFileRef}
                               type="file"
-                              accept=".csv,.txt,text/csv,text/plain"
+                              accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain,application/vnd.ms-excel"
                               className="hidden"
                               onChange={(e) => void handleCsvFileUpload(e)}
                             />

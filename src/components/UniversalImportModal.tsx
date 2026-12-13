@@ -50,6 +50,7 @@ import {
 import { saveByokConfig, useByokConfig } from '../lib/byokStore';
 import {
   downloadFlashcardsCsvTemplate,
+  downloadMcqCsvTemplate,
   downloadNotesMarkdownTemplate,
   downloadWorkspaceBackupTemplate,
 } from '../lib/backupTemplates';
@@ -64,7 +65,11 @@ import {
 } from '../lib/googleDocsImport';
 import { getTableSurfaceStyles, renderRichInline } from '../lib/inlineRichText';
 import { renderDocumentHtmlWithLatex, renderKatexToHtml } from '../lib/latexRenderer';
-import { getStoredMcqBackendMode, persistMcqDeckApi } from '../lib/mcqDeckApi';
+import {
+  getStoredMcqBackendMode,
+  notifyMcqDecksUpdated,
+  persistMcqDeckApi,
+} from '../lib/mcqDeckApi';
 import {
   applyVerifiedPartColors,
   NOTE_PART_ROLE_MAP,
@@ -80,7 +85,12 @@ import {
   NoteFormatPreset,
 } from '../lib/noteFormat';
 import { parsePdfFile } from '../lib/pdfImporter';
-import { BOLD_MCQ_TEMPLATE, ParsedQuizCardInput, SAMPLE_MCQ_TEXT } from '../lib/quizMcq';
+import {
+  BOLD_MCQ_TEMPLATE,
+  ParsedQuizCardInput,
+  SAMPLE_MCQ_CSV,
+  SAMPLE_MCQ_TEXT,
+} from '../lib/quizMcq';
 import { parseBackupJsonToWorkspace, parseDocxFile, parseUniversalStudyImport, QuizletDelimiterMode } from '../lib/smartImporter';
 import { ByokQuickModal } from './ByokQuickModal';
 import { FlowchartBlock } from './FlowchartBlock';
@@ -1086,39 +1096,96 @@ export function UniversalImportModal({
         : makeId('top')
       : '';
 
+    const formatFolderLabel = (folder?: string, subfolder?: string) => {
+      const f = (folder || '').trim();
+      const s = (subfolder || '').trim();
+      if (f && s && s.toLowerCase() !== f.toLowerCase()) return `${f} / ${s}`;
+      return f || s;
+    };
+
     // 1. If MCQ decks are to be saved in Practice Decks Hub and Live Quiz Arena
-    const savedMcqDecksInfo: Array<{ id: string; title: string; folder?: string }> = [];
+    const savedMcqDecksInfo: Array<{
+      id: string;
+      title: string;
+      subject: string;
+      folder?: string;
+    }> = [];
     let mcqPersistError: string | null = null;
     if (saveAsMcqDecks && effectiveMcqCards.length > 0) {
       setSavingMcqDecks(true);
       const backendMode = getStoredMcqBackendMode();
-      const grouped = new Map<string, ParsedQuizCardInput[]>();
+      const grouped = new Map<
+        string,
+        { subject: string; title: string; cards: ParsedQuizCardInput[] }
+      >();
       for (const mc of effectiveMcqCards) {
-        const sec = (mc.section || finalTopicName || 'Imported Quiz').trim();
-        if (!grouped.has(sec)) grouped.set(sec, []);
-        grouped.get(sec)!.push(mc);
-      }
-      for (const [deckTitle, cardsList] of grouped.entries()) {
-        try {
-          const res = await persistMcqDeckApi(backendMode, deckTitle, {
-            subject: resolvedSubjName,
-            cards: cardsList.map((c) => ({
-              question: c.question,
-              answer: c.answer,
-              section: deckTitle,
-              options: c.options,
-            })),
-          });
-          savedMcqDecksInfo.push({
-            id: res.deck.id,
-            title: deckTitle,
-            folder: cardsList[0]?.folder,
-          });
-        } catch (err) {
-          console.error('Failed to save MCQ deck:', err);
-          mcqPersistError =
-            err instanceof Error ? err.message : 'Could not save quiz deck to storage.';
+        const cardSubj = (mc.subject || '').trim() || resolvedSubjName;
+        const hasExplicitSec =
+          mc.hasExplicitSection !== undefined
+            ? mc.hasExplicitSection
+            : Boolean(mc.section && mc.section !== 'General');
+        const deckTitle = (
+          (hasExplicitSec ? mc.section : '') ||
+          finalTopicName ||
+          'Imported Quiz'
+        ).trim();
+        const groupKey = `${cardSubj.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+        if (!grouped.has(groupKey)) {
+          grouped.set(groupKey, { subject: cardSubj, title: deckTitle, cards: [] });
         }
+        grouped.get(groupKey)!.cards.push(mc);
+      }
+
+      const persistResults = await Promise.all(
+        Array.from(grouped.values()).map(async ({ subject: deckSubj, title: deckTitle, cards: cardsList }) => {
+          try {
+            const res = await persistMcqDeckApi(
+              backendMode,
+              deckTitle,
+              {
+                subject: deckSubj,
+                cards: cardsList.map((c) => ({
+                  question: c.question,
+                  answer: c.answer,
+                  section: deckTitle,
+                  options: c.options,
+                })),
+              },
+              { suppressEvent: true }
+            );
+            return {
+              ok: true as const,
+              info: {
+                id: res.deck.id,
+                title: deckTitle,
+                subject: deckSubj,
+                folder:
+                  formatFolderLabel(cardsList[0]?.folder, cardsList[0]?.subfolder) ||
+                  undefined,
+              },
+            };
+          } catch (err) {
+            return {
+              ok: false as const,
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Could not save quiz deck to storage.',
+            };
+          }
+        })
+      );
+
+      for (const r of persistResults) {
+        if (r.ok) {
+          savedMcqDecksInfo.push(r.info);
+        } else {
+          console.error('Failed to save MCQ deck:', r.error);
+          mcqPersistError = r.error;
+        }
+      }
+      if (savedMcqDecksInfo.length > 0) {
+        notifyMcqDecksUpdated();
       }
       setSavingMcqDecks(false);
     }
@@ -1169,29 +1236,37 @@ export function UniversalImportModal({
     onApplyImport(
       (prev) => {
         const nextSubjects = [...prev.subjects];
-        let subj: StudySubject | undefined =
-          nextSubjects.find((s) => s.id === resolvedSubjId) ||
-          (targetSubjectId !== '__new__'
-            ? nextSubjects.find((s) => s.id === targetSubjectId)
-            : nextSubjects.find(
-                (s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase()
-              ));
-
-        if (!subj) {
-          subj = {
-            id: resolvedSubjId,
-            name: resolvedSubjName,
+        const ensureSubj = (nameRaw: string, forceId?: string): StudySubject => {
+          const clean = (nameRaw || 'General').trim() || 'General';
+          const existing =
+            (forceId ? nextSubjects.find((s) => s.id === forceId) : undefined) ||
+            nextSubjects.find((s) => s.name.trim().toLowerCase() === clean.toLowerCase());
+          if (existing) return existing;
+          const created: StudySubject = {
+            id: forceId || makeId('subj'),
+            name: clean,
             examBoard: 'GCSE / Revision',
-            color: newSubjColor,
+            color:
+              SUBJECT_COLOR_SWATCHES[nextSubjects.length % SUBJECT_COLOR_SWATCHES.length] ||
+              newSubjColor,
             examDate: '',
             weight: 2,
-            hasTimeline:
-              validTimeline.length > 0 || /history/i.test(resolvedSubjName),
+            hasTimeline: validTimeline.length > 0 || /history/i.test(clean),
             createdAt: new Date().toISOString(),
           };
-          nextSubjects.push(subj);
-        } else if (validTimeline.length > 0 && !subj.hasTimeline) {
-          const sIdx = nextSubjects.findIndex((s) => s.id === subj!.id);
+          nextSubjects.push(created);
+          return created;
+        };
+
+        let subj =
+          (targetSubjectId !== '__new__'
+            ? nextSubjects.find((s) => s.id === targetSubjectId || s.id === resolvedSubjId)
+            : nextSubjects.find(
+                (s) => s.name.toLowerCase() === newSubjectName.trim().toLowerCase()
+              )) || ensureSubj(resolvedSubjName, resolvedSubjId);
+
+        if (validTimeline.length > 0 && !subj.hasTimeline) {
+          const sIdx = nextSubjects.findIndex((s) => s.id === subj.id);
           nextSubjects[sIdx] = { ...subj, hasTimeline: true };
           subj = nextSubjects[sIdx];
         }
@@ -1202,7 +1277,9 @@ export function UniversalImportModal({
         if (activePreview.detectedHierarchy?.folders.length) {
           for (const fol of activePreview.detectedHierarchy.folderSummaries) {
             let parentTopic = nextTopics.find(
-              (t) => t.subjectId === subj!.id && t.name.toLowerCase() === fol.folderName.toLowerCase()
+              (t) =>
+                t.subjectId === subj.id &&
+                t.name.toLowerCase() === fol.folderName.toLowerCase()
             );
             if (!parentTopic) {
               parentTopic = {
@@ -1217,7 +1294,10 @@ export function UniversalImportModal({
             }
             for (const sub of fol.subfolders) {
               const childExists = nextTopics.some(
-                (t) => t.subjectId === subj!.id && t.name.toLowerCase() === sub.toLowerCase() && t.parentTopicId === parentTopic!.id
+                (t) =>
+                  t.subjectId === subj.id &&
+                  t.name.toLowerCase() === sub.toLowerCase() &&
+                  t.parentTopicId === parentTopic!.id
               );
               if (!childExists) {
                 nextTopics.push({
@@ -1239,7 +1319,7 @@ export function UniversalImportModal({
           const topic = nextTopics.find(
             (t) =>
               t.id === resolvedTopicId ||
-              (t.subjectId === subj!.id &&
+              (t.subjectId === subj.id &&
                 t.name.toLowerCase() === finalTopicName.toLowerCase())
           );
 
@@ -1281,7 +1361,7 @@ export function UniversalImportModal({
           } else {
             const validParentId =
               targetParentTopicId &&
-              nextTopics.some((t) => t.id === targetParentTopicId && t.subjectId === subj!.id)
+              nextTopics.some((t) => t.id === targetParentTopicId && t.subjectId === subj.id)
                 ? targetParentTopicId
                 : undefined;
             finalTopicIdForCards = resolvedTopicId;
@@ -1307,39 +1387,67 @@ export function UniversalImportModal({
             ? finalTopicIdForCards
             : undefined
           : linkToTopicId &&
-            nextTopics.some((t) => t.id === linkToTopicId && t.subjectId === subj!.id)
+            nextTopics.some((t) => t.id === linkToTopicId && t.subjectId === subj.id)
           ? linkToTopicId
           : undefined;
 
-        // Flashcards insertion
+        // Flashcards insertion (supports per-card subject & folder/subfolder setups)
         const nextCards = [...prev.flashcards];
-        const folderDeckNamesMap = new Map<string, Set<string>>();
+        const folderDeckNamesMap = new Map<
+          string,
+          { subjectId: string; folderName: string; decks: Set<string> }
+        >();
+        const existingQBySubj = new Map<string, Set<string>>();
+        const getSubjQSet = (sId: string) => {
+          let set = existingQBySubj.get(sId);
+          if (!set) {
+            set = new Set(
+              nextCards
+                .filter((c) => c.subjectId === sId)
+                .map((c) => c.q.trim().toLowerCase())
+            );
+            existingQBySubj.set(sId, set);
+          }
+          return set;
+        };
+
+        const touchedSubjNames = new Set<string>([subj.name]);
 
         if (validCards.length > 0) {
-          const existingQ = new Set(
-            nextCards
-              .filter((c) => c.subjectId === subj!.id)
-              .map((c) => c.q.trim().toLowerCase())
-          );
           for (const c of validCards) {
+            const cardSubj = c.subject?.trim() ? ensureSubj(c.subject.trim()) : subj;
+            touchedSubjNames.add(cardSubj.name);
+
             const secName =
-              c.sectionName && c.sectionName !== 'Imported Deck'
+              c.sectionName &&
+              c.sectionName !== 'Imported Deck' &&
+              c.sectionName !== 'Imported Quiz' &&
+              c.sectionName !== 'General'
                 ? c.sectionName
                 : finalTopicName;
 
-            if (c.folder) {
-              if (!folderDeckNamesMap.has(c.folder)) {
-                folderDeckNamesMap.set(c.folder, new Set());
+            const folName = formatFolderLabel(c.folder, c.subfolder);
+            if (folName) {
+              const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
+              if (!folderDeckNamesMap.has(fKey)) {
+                folderDeckNamesMap.set(fKey, {
+                  subjectId: cardSubj.id,
+                  folderName: folName,
+                  decks: new Set(),
+                });
               }
-              folderDeckNamesMap.get(c.folder)!.add(secName);
+              folderDeckNamesMap.get(fKey)!.decks.add(secName);
             }
 
-            if (!c.q.trim() || !c.a.trim() || existingQ.has(c.q.trim().toLowerCase())) continue;
-            existingQ.add(c.q.trim().toLowerCase());
+            const qSet = getSubjQSet(cardSubj.id);
+            if (!c.q.trim() || !c.a.trim() || qSet.has(c.q.trim().toLowerCase())) continue;
+            qSet.add(c.q.trim().toLowerCase());
             const fc: StudyFlashcard = {
               id: makeId('fc'),
-              subjectId: subj.id,
-              ...(optionalLinkedTopicId ? { topicId: optionalLinkedTopicId } : {}),
+              subjectId: cardSubj.id,
+              ...(optionalLinkedTopicId && cardSubj.id === subj.id
+                ? { topicId: optionalLinkedTopicId }
+                : {}),
               sectionName: secName,
               q: c.q.trim(),
               a: c.a.trim(),
@@ -1352,41 +1460,59 @@ export function UniversalImportModal({
           }
         }
 
-        // Build or update DeckGroups from folderDeckNamesMap
+        // Build or update DeckGroups from folderDeckNamesMap (per subject + folder)
         let nextDeckGroups = prev.deckGroups ? [...prev.deckGroups] : [];
-        for (const [folName, deckSet] of folderDeckNamesMap.entries()) {
+        for (const { subjectId, folderName, decks: deckSet } of folderDeckNamesMap.values()) {
           const existingGroup = nextDeckGroups.find(
-            (g) => g.subjectId === subj!.id && g.name.toLowerCase() === folName.toLowerCase()
+            (g) =>
+              g.subjectId === subjectId &&
+              g.name.toLowerCase() === folderName.toLowerCase()
           );
           const deckArr = Array.from(deckSet);
           if (existingGroup) {
-            const mergedDecks = Array.from(new Set([...existingGroup.sectionNames, ...deckArr]));
+            const mergedDecks = Array.from(
+              new Set([...existingGroup.sectionNames, ...deckArr])
+            );
             nextDeckGroups = nextDeckGroups.map((g) =>
               g.id === existingGroup.id ? { ...g, sectionNames: mergedDecks } : g
             );
           } else {
             nextDeckGroups.push({
               id: makeId('grp'),
-              name: folName,
-              subjectId: subj.id,
+              name: folderName,
+              subjectId,
               sectionNames: deckArr,
               createdAt: new Date().toISOString(),
             });
           }
         }
 
-        // Build or update mcqFolders from savedMcqDecksInfo
+        // Build or update mcqFolders from savedMcqDecksInfo (per subject + folder)
         let nextMcqFolders = prev.mcqFolders ? [...prev.mcqFolders] : [];
-        const mcqFolderMap = new Map<string, string[]>();
+        const mcqFolderMap = new Map<
+          string,
+          { subjectName: string; folderName: string; ids: string[] }
+        >();
         for (const sm of savedMcqDecksInfo) {
+          const deckSubj = ensureSubj(sm.subject);
+          touchedSubjNames.add(deckSubj.name);
           if (sm.folder) {
-            if (!mcqFolderMap.has(sm.folder)) mcqFolderMap.set(sm.folder, []);
-            mcqFolderMap.get(sm.folder)!.push(sm.id);
+            const mfKey = `${deckSubj.name.toLowerCase()}:::${sm.folder.toLowerCase()}`;
+            if (!mcqFolderMap.has(mfKey)) {
+              mcqFolderMap.set(mfKey, {
+                subjectName: deckSubj.name,
+                folderName: sm.folder,
+                ids: [],
+              });
+            }
+            mcqFolderMap.get(mfKey)!.ids.push(sm.id);
           }
         }
-        for (const [folName, ids] of mcqFolderMap.entries()) {
+        for (const { subjectName, folderName, ids } of mcqFolderMap.values()) {
           const existingMcqFol = nextMcqFolders.find(
-            (f) => f.subject.toLowerCase() === subj!.name.toLowerCase() && f.name.toLowerCase() === folName.toLowerCase()
+            (f) =>
+              f.subject.toLowerCase() === subjectName.toLowerCase() &&
+              f.name.toLowerCase() === folderName.toLowerCase()
           );
           if (existingMcqFol) {
             const mergedIds = Array.from(new Set([...existingMcqFol.deckIds, ...ids]));
@@ -1396,18 +1522,23 @@ export function UniversalImportModal({
           } else {
             nextMcqFolders.push({
               id: makeId('mcq_fol'),
-              name: folName,
-              subject: subj.name,
+              name: folderName,
+              subject: subjectName,
               deckIds: ids,
               createdAt: new Date().toISOString(),
             });
           }
         }
 
+        const existingMcqSubsLower = new Set(
+          (prev.mcqSubjects || []).map((s) => s.toLowerCase())
+        );
+        const addedMcqSubs = Array.from(touchedSubjNames).filter(
+          (name) => name !== 'General' && !existingMcqSubsLower.has(name.toLowerCase())
+        );
         const nextMcqSubjects =
-          subj.name !== 'General' &&
-          !(prev.mcqSubjects || []).some((s) => s.toLowerCase() === subj!.name.toLowerCase())
-            ? [...(prev.mcqSubjects || []), subj.name]
+          addedMcqSubs.length > 0
+            ? [...(prev.mcqSubjects || []), ...addedMcqSubs]
             : prev.mcqSubjects;
 
         return {
@@ -1828,7 +1959,7 @@ export function UniversalImportModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 p-0 sm:items-center sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-labelledby="universal-import-title"
@@ -1836,14 +1967,13 @@ export function UniversalImportModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sd-card flex max-h-[94dvh] w-full max-w-4xl flex-col overflow-hidden">
+      <div className="sd-card flex max-h-[95dvh] w-full max-w-4xl flex-col overflow-hidden rounded-b-none sm:max-h-[94dvh] sm:rounded-b-2xl">
         {/* Header */}
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-3 sm:px-5 sm:py-3.5">
           <div className="min-w-0">
             <h2
               id="universal-import-title"
-              className="font-display text-lg font-bold text-[var(--ink)] sm:text-xl"
+              className="font-display text-base font-bold text-[var(--ink)] sm:text-xl"
             >
               Universal Importer
             </h2>
@@ -1855,14 +1985,14 @@ export function UniversalImportModal({
             type="button"
             onClick={onClose}
             aria-label="Close importer"
-            className="sd-btn h-8 w-8 shrink-0 p-0"
+            className="sd-btn h-10 w-10 shrink-0 p-0 sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 sm:px-5 sm:py-4">
           {errorMsg && (
             <div className="rounded-xl border border-[var(--bad)] bg-[var(--bg)] px-3.5 py-2.5 text-xs font-semibold text-[var(--bad)]">
               {errorMsg}
@@ -2012,6 +2142,28 @@ export function UniversalImportModal({
                       onClick={() => {
                         setSamplesMenuOpen(false);
                         setSourceTab('paste');
+                        setSourceLabel('MCQ Quiz CSV Sample');
+                        setLegacyHtml(undefined);
+                        setOriginalHtml(undefined);
+                        setPreviewNotesMode('visual');
+                        setPreExtractedCards(undefined);
+                        setRawTextImmediate(SAMPLE_MCQ_CSV);
+                        setTopicNameOverride('Mixed STEM & History MCQs');
+                        setTagsInput('MCQ, CSV');
+                        setErrorMsg(null);
+                        setStatusNote('Loaded MCQ CSV sample — parsed into Quiz Deck + Flashcards.');
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <span>MCQ Quiz CSV Sample</span>
+                      <span className="text-[10px] text-[var(--ok)]">CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        setSourceTab('paste');
                         setSourceLabel('Folders & Decks Hierarchy');
                         setLegacyHtml(undefined);
                         setOriginalHtml(undefined);
@@ -2085,6 +2237,18 @@ export function UniversalImportModal({
                     <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--mute)]">
                       Download Template
                     </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSamplesMenuOpen(false);
+                        downloadMcqCsvTemplate();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--e3)] hover:bg-[var(--bg)]"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>MCQ Quiz (.csv)</span>
+                    </button>
                     <button
                       type="button"
                       role="menuitem"
@@ -2272,7 +2436,7 @@ export function UniversalImportModal({
                 </div>
 
                 {/* Quizlet / Gizmo URL input */}
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     type="url"
                     value={quizletUrlInput}
@@ -2283,7 +2447,7 @@ export function UniversalImportModal({
                       }
                     }}
                     placeholder="https://quizlet.com/... or https://gizmo.ai/..."
-                    className="sd-input min-w-[230px] flex-1 text-xs"
+                    className="sd-input min-w-0 flex-1 text-xs"
                   />
                   <button
                     type="button"
@@ -2312,7 +2476,7 @@ export function UniversalImportModal({
                       setDeckDelimiter(e.target.value as QuizletDelimiterMode);
                       setPreExtractedCards(undefined);
                     }}
-                    className="sd-input w-auto flex-1 py-1.5 text-xs font-semibold text-[var(--ink)]"
+                    className="sd-input w-full min-w-0 flex-1 py-1.5 text-xs font-semibold text-[var(--ink)] sm:w-auto"
                   >
                     {QUIZLET_DELIMITERS.map((d) => (
                       <option key={d.id} value={d.id}>
@@ -2350,7 +2514,7 @@ export function UniversalImportModal({
                   </span>
                 </div>
 
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     type="url"
                     value={webUrlInput}
@@ -2361,7 +2525,7 @@ export function UniversalImportModal({
                       }
                     }}
                     placeholder="https://www.savemyexams.com/... or https://www.bbc.co.uk/bitesize/..."
-                    className="sd-input min-w-[240px] flex-1 text-xs"
+                    className="sd-input min-w-0 flex-1 text-xs"
                   />
                   <button
                     type="button"
@@ -2429,7 +2593,7 @@ export function UniversalImportModal({
                   <div className="text-xs font-semibold text-[var(--ink)]">
                     Import by Google Docs URL (works directly for link-shared docs):
                   </div>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-col gap-2 sm:flex-row">
                     <input
                       type="text"
                       value={gDocUrlInput}
@@ -2440,7 +2604,7 @@ export function UniversalImportModal({
                         }
                       }}
                       placeholder="https://docs.google.com/document/d/…"
-                      className="sd-input min-w-[240px] flex-1 text-xs"
+                      className="sd-input min-w-0 flex-1 text-xs"
                     />
                     <button
                       type="button"

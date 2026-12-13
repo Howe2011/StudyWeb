@@ -12,6 +12,7 @@ export interface ParsedQuizCardInput {
   folder?: string;
   subfolder?: string;
   subject?: string;
+  hasExplicitSection?: boolean;
 }
 
 export interface QuizParseResult {
@@ -67,21 +68,103 @@ export const SAMPLE_MCQ_CSV = `Question,A,B,C,D,Correct,Section
 "Which article allowed the Weimar President to **rule by decree**?","Article 21","**Article 48**","Article 79","Article 231","B","History"
 "What is the powerhouse organelle of **eukaryotic cells**?","Ribosome","**Mitochondrion**","Nucleolus","Vacuole","B","Biology"`;
 
+function cleanInvisibleChars(raw: string): string {
+  return String(raw || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ');
+}
+
+function detectCsvDelimiter(rawInput: string): { delimiter: string; body: string } {
+  const body = cleanInvisibleChars(rawInput);
+  const sepMatch = body.match(/^\s*sep=([,;\t|])\r?\n/i);
+  if (sepMatch) {
+    return {
+      delimiter: sepMatch[1],
+      body: body.slice(sepMatch[0].length),
+    };
+  }
+
+  const sampleLines = body
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 8);
+
+  if (sampleLines.length === 0) {
+    return { delimiter: ',', body };
+  }
+
+  const countOutsideQuotes = (line: string, delim: string) => {
+    let count = 0;
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') i++;
+        else inQuotes = !inQuotes;
+      } else if (!inQuotes && ch === delim) {
+        count++;
+      }
+    }
+    return count;
+  };
+
+  let tabLines = 0;
+  let semiLines = 0;
+  let pipeLines = 0;
+  let tabTotal = 0;
+  let semiTotal = 0;
+  let commaTotal = 0;
+  let pipeTotal = 0;
+
+  for (const l of sampleLines) {
+    const t = countOutsideQuotes(l, '\t');
+    const s = countOutsideQuotes(l, ';');
+    const c = countOutsideQuotes(l, ',');
+    const p = countOutsideQuotes(l, '|');
+    if (t > 0) tabLines++;
+    if (s > 0) semiLines++;
+    if (p > 0) pipeLines++;
+    tabTotal += t;
+    semiTotal += s;
+    commaTotal += c;
+    pipeTotal += p;
+  }
+
+  if (tabLines >= Math.min(2, sampleLines.length) && tabTotal > commaTotal && tabTotal >= semiTotal) {
+    return { delimiter: '\t', body };
+  }
+  if (semiLines >= Math.min(2, sampleLines.length) && semiTotal > commaTotal && semiTotal >= tabTotal) {
+    return { delimiter: ';', body };
+  }
+  if (
+    pipeLines >= Math.min(2, sampleLines.length) &&
+    pipeTotal >= Math.max(2, pipeLines * 2) &&
+    pipeTotal > commaTotal * 2
+  ) {
+    return { delimiter: '|', body };
+  }
+  return { delimiter: ',', body };
+}
+
 /**
- * RFC-4180 CSV parser handling quotes, escaped quotes (""), and multi-line fields.
+ * RFC-4180 CSV/TSV/semicolon parser handling `sep=`, quotes, escaped quotes (""), and multi-line fields.
  */
 export function parseRawCsvRows(rawText: string): string[][] {
-  const input = String(rawText || '').replace(/^\uFEFF/, '');
+  const { delimiter, body } = detectCsvDelimiter(rawText);
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
 
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (input[i + 1] === '"') {
+        if (body[i + 1] === '"') {
           field += '"';
           i++;
         } else {
@@ -91,12 +174,17 @@ export function parseRawCsvRows(rawText: string): string[][] {
         field += ch;
       }
     } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
+      if (field.trim() === '') {
+        field = '';
+        inQuotes = true;
+      } else {
+        field += ch;
+      }
+    } else if (ch === delimiter) {
       row.push(field);
       field = '';
     } else if (ch === '\r') {
-      if (input[i + 1] === '\n') i++;
+      if (body[i + 1] === '\n') i++;
       row.push(field);
       rows.push(row);
       row = [];
@@ -207,7 +295,9 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       return;
     }
 
-    const sec = (blockSection || currentSection || 'General').trim() || 'General';
+    const rawSec = (blockSection || (currentSection !== 'General' ? currentSection : '')).trim();
+    const sec = rawSec || 'General';
+    const hasExplicitSection = Boolean(rawSec);
     const fol = (blockFolder || currentFolder || '').trim();
     const subfol = (blockSubfolder || currentSubfolder || '').trim();
     const subj = (blockSubject || currentSubject || '').trim();
@@ -248,6 +338,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         question: q,
         answer: resolvedAnswer || uniqueOpts[0],
         section: sec,
+        hasExplicitSection,
         options: uniqueOpts,
         ...(fol ? { folder: fol } : {}),
         ...(subfol ? { subfolder: subfol } : {}),
@@ -258,6 +349,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         question: q,
         answer: explicitAnswer.trim(),
         section: sec,
+        hasExplicitSection,
         ...(fol ? { folder: fol } : {}),
         ...(subfol ? { subfolder: subfol } : {}),
         ...(subj ? { subject: subj } : {}),
@@ -371,14 +463,14 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       continue;
     }
 
-    // Option line: "A) foo", "A. bar", "(B) baz", "- [x] qux", "* C) foo" (never match **bold**)
+    // Option line: "A) foo", "A)foo", "A. bar", "(B) baz", "- [x] qux", "* C) foo" (never match **bold**)
     const optMatch = line.match(
-      /^(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\(([A-F])\)|([A-F])[.):])\s+(.+)$/i
+      /^(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\(([A-F])\)\s*|([A-F])[):]\s*|([A-F])\.\s+)(.+)$/i
     );
     if (optMatch && currentQuestion) {
       const prefixMarked = Boolean(optMatch[1] && optMatch[1] !== '[ ]');
-      const label = (optMatch[2] || optMatch[3] || '').toUpperCase();
-      const { cleanText, markedCorrect } = stripCorrectMarker(optMatch[4]);
+      const label = (optMatch[2] || optMatch[3] || optMatch[4] || '').toUpperCase();
+      const { cleanText, markedCorrect } = stripCorrectMarker(optMatch[5]);
       if (cleanText) {
         currentOptions.push({
           label,
@@ -405,7 +497,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     }
 
     // Question starter: "Q:", "Q1:", "1.", "1)"
-    const qPrefixMatch = line.match(/^(?:q(?:uestion)?\s*\d*\s*[:.)-]|\d{1,3}[.)])\s+(.+)$/i);
+    const qPrefixMatch = line.match(/^(?:q(?:uestion)?\s*\d*\s*[:.)-]\s*|\d{1,3}[.)]\s+)(.+)$/i);
     if (qPrefixMatch) {
       if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
         flushBlock();
@@ -431,6 +523,176 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
   return cards;
 }
 
+function trimTrailingEmptyCells(row: string[]): string[] {
+  const copy = row.map((c) => String(c || '').trim());
+  while (copy.length > 0 && !copy[copy.length - 1]) copy.pop();
+  return copy;
+}
+
+function normalizeCsvHeaderCell(raw: string): string {
+  return String(raw || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/["'“”‘’*]+/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\(s\)/gi, '')
+    .replace(/\s*\([^)]*\)/g, '')
+    .replace(/\s*[-–—]\s*(?:max|choose|only|enter|required|optional|up to).*$/gi, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanCsvOptionList(rawCells: string[]): { options: string[]; markedIndex: number } {
+  const cleaned = rawCells
+    .map((cell) => stripCorrectMarker(String(cell || '').trim()))
+    .filter((item) => item.cleanText.length > 0);
+
+  const labelMatches = cleaned.filter((item) =>
+    /^(?:\([A-F]\)|[A-F][.):])\s*/i.test(item.cleanText)
+  ).length;
+  const shouldStripLabel = labelMatches >= 2;
+
+  let markedIndex = -1;
+  const options = cleaned.map((item, idx) => {
+    if (item.markedCorrect && markedIndex === -1) markedIndex = idx;
+    return shouldStripLabel
+      ? item.cleanText.replace(/^(?:\([A-F]\)|[A-F][.):])\s*/i, '').trim()
+      : item.cleanText;
+  });
+
+  return { options, markedIndex };
+}
+
+function stripInlineMarkersForMatch(val: string): string {
+  return String(val || '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/==([^=\n]+)==/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .trim();
+}
+
+function resolveCsvMcqAnswer(
+  opts: string[],
+  corrRawInput: string,
+  markedIndex: number,
+  zeroBasedIndex = false
+): string {
+  if (markedIndex >= 0 && opts[markedIndex]) {
+    const cleanedCorr = stripCorrectMarker(corrRawInput).cleanText;
+    if (!cleanedCorr) return opts[markedIndex];
+  }
+
+  const corrRaw = stripCorrectMarker(corrRawInput).cleanText;
+  if (!corrRaw) {
+    return markedIndex >= 0 && opts[markedIndex] ? opts[markedIndex] : opts[0] || '';
+  }
+
+  const cleanCorrNoLabel = corrRaw.replace(/^(?:\([A-F]\)|[A-F][.):])\s+/i, '').trim();
+
+  // Letter key: "A", "B)", "(C)", "Option B", "Choice D", "Answer A", or "A, C"
+  const letterKeyMatch = corrRaw.match(
+    /^(?:(?:option|opt|choice|answer|ans)\s*)?(?:\(([A-F])\)|([A-F])(?:[.):])?)(?:\s*,\s*(?:[A-F]))*$/i
+  );
+  if (letterKeyMatch) {
+    const ch = (letterKeyMatch[1] || letterKeyMatch[2]).toUpperCase();
+    const idx = ch.charCodeAt(0) - 65;
+    if (opts[idx]) return opts[idx];
+  }
+
+  // Numeric key: "0".."5" (0-based) or "1".."6" (1-based), "Option 2", "1,3" (Kahoot-style index list)
+  const numKeyMatch = corrRaw.match(
+    /^(?:(?:option|opt|choice|answer|ans)\s*)?([0-6])(?:\s*,\s*[0-6])*$/i
+  );
+  if (numKeyMatch) {
+    const rawNum = Number(numKeyMatch[1]);
+    const idx = zeroBasedIndex || rawNum === 0 ? rawNum : rawNum - 1;
+    if (opts[idx]) return opts[idx];
+  }
+
+  // Exact or fuzzy match against the options (ignoring **bold** / ==mark== differences)
+  const plainCorr = stripInlineMarkersForMatch(corrRaw).toLowerCase();
+  const plainCorrNoLabel = stripInlineMarkersForMatch(cleanCorrNoLabel).toLowerCase();
+  const exactMatch = opts.find((o) => {
+    const plainOpt = stripInlineMarkersForMatch(o).toLowerCase();
+    return (
+      plainOpt === plainCorr ||
+      plainOpt === plainCorrNoLabel ||
+      fastLocalQuizCheck(plainCorr, plainOpt) ||
+      (plainCorrNoLabel !== plainCorr && fastLocalQuizCheck(plainCorrNoLabel, plainOpt))
+    );
+  });
+  if (exactMatch) return exactMatch;
+
+  if (markedIndex >= 0 && opts[markedIndex]) {
+    return opts[markedIndex];
+  }
+
+  return cleanCorrNoLabel || corrRaw || opts[0] || '';
+}
+
+function mapCsvColumns(rawHeaderRow: string[]) {
+  const header = rawHeaderRow.map(normalizeCsvHeaderCell);
+  const optMatchers = [
+    /^(?:a|opt\s*a|opt\s*1|option\s*a|option\s*1|choice\s*a|choice\s*1|answer\s*a|answer\s*1)$/,
+    /^(?:b|opt\s*b|opt\s*2|option\s*b|option\s*2|choice\s*b|choice\s*2|answer\s*b|answer\s*2)$/,
+    /^(?:c|opt\s*c|opt\s*3|option\s*c|option\s*3|choice\s*c|choice\s*3|answer\s*c|answer\s*3)$/,
+    /^(?:d|opt\s*d|opt\s*4|option\s*d|option\s*4|choice\s*d|choice\s*4|answer\s*d|answer\s*4)$/,
+    /^(?:e|opt\s*e|opt\s*5|option\s*e|option\s*5|choice\s*e|choice\s*5|answer\s*e|answer\s*5)$/,
+    /^(?:f|opt\s*f|opt\s*6|option\s*f|option\s*6|choice\s*f|choice\s*6|answer\s*f|answer\s*6)$/,
+  ];
+
+  const colIdx = {
+    folder: header.findIndex((h) => /^(folder|folder name|group|parent folder|unit|module)$/.test(h)),
+    subfolder: header.findIndex((h) => /^(subfolder|subfolder name|sub folder|subtopic|nested folder)$/.test(h)),
+    subject: header.findIndex((h) => /^(subject|subject name|course|class)$/.test(h)),
+    q: header.findIndex((h) =>
+      /^(q|q\d*|question|questions|question text|question prompt|prompt|stem|term|front|card front|side a|word|concept)$/.test(h)
+    ),
+    opts: optMatchers.map((re) => header.findIndex((h) => re.test(h))),
+    distractors: header
+      .map((h, idx) =>
+        /^(?:distractor|wrong(?:\s*(?:answer|option|choice))?|incorrect(?:\s*(?:answer|option|choice))?|decoy|false(?:\s*(?:answer|option))?)\s*\d*$/.test(h)
+          ? idx
+          : -1
+      )
+      .filter((idx) => idx >= 0),
+    correct: header.findIndex((h) =>
+      /^(?:correct(?:\s*(?:answer|answers|option|choice|index|letter|key))?|right\s*answer|answer\s*key|answer\s*index|correct\s*answer\s*index|solution|key)$/.test(
+        h
+      )
+    ),
+    answer: header.findIndex((h) =>
+      /^(?:a|ans|answer|response|definition|def|back|card back|side b|meaning|correct answer|correct|solution)$/.test(h)
+    ),
+    options: header.findIndex((h) => /^(?:options|choices|answers)$/.test(h)),
+    section: header.findIndex((h) => /^(?:section|deck|deck name|set|set name|topic|category|tag|chapter)$/.test(h)),
+  };
+
+  const hasOptColumns = colIdx.opts[0] >= 0 && colIdx.opts[1] >= 0;
+  const nonEmptyHeaderCount = header.filter(Boolean).length;
+  const isHeaderRow =
+    colIdx.q >= 0 ||
+    hasOptColumns ||
+    colIdx.distractors.length > 0 ||
+    colIdx.options >= 0 ||
+    colIdx.correct >= 0 ||
+    (colIdx.answer >= 0 && (colIdx.section >= 0 || colIdx.folder >= 0 || nonEmptyHeaderCount >= 2));
+
+  const score =
+    (colIdx.q >= 0 ? 3 : 0) +
+    (hasOptColumns ? 4 : 0) +
+    (colIdx.distractors.length > 0 ? 3 : 0) +
+    (colIdx.options >= 0 ? 2 : 0) +
+    (colIdx.correct >= 0 ? 2 : 0) +
+    (colIdx.answer >= 0 ? 2 : 0) +
+    (colIdx.section >= 0 ? 1 : 0) +
+    (colIdx.folder >= 0 ? 1 : 0);
+
+  return { header, colIdx, hasOptColumns, isHeaderRow, score };
+}
+
 function parseMcqOrStandardCsv(rawText: string): {
   cards: ParsedQuizCardInput[];
   isMcqCsv: boolean;
@@ -438,28 +700,33 @@ function parseMcqOrStandardCsv(rawText: string): {
   const rows = parseRawCsvRows(rawText);
   if (!rows.length) return { cards: [], isMcqCsv: false };
 
-  const header = rows[0].map((c) => c.trim().toLowerCase());
-  const isHeaderRow =
-    /^(q|question|prompt)$/.test(header[0] || '') ||
-    header.some((h) => /^(a|answer|option\s*a|correct|choices|options|deck|section|folder)$/.test(h));
+  // Scan top 5 rows to skip export template banners (e.g. Blooket/Kahoot sheet headers)
+  let headerRowIdx = -1;
+  let mapped = mapCsvColumns(rows[0]);
+  if (mapped.isHeaderRow && mapped.score >= 3) {
+    headerRowIdx = 0;
+  } else {
+    let bestIdx = mapped.isHeaderRow ? 0 : -1;
+    let bestScore = mapped.isHeaderRow ? mapped.score : 0;
+    const maxScan = Math.min(4, rows.length - 2);
+    for (let r = 1; r <= maxScan; r++) {
+      const cand = mapCsvColumns(rows[r]);
+      if (cand.isHeaderRow && cand.score > bestScore) {
+        bestScore = cand.score;
+        bestIdx = r;
+        mapped = cand;
+      }
+    }
+    if (bestIdx >= 0) {
+      headerRowIdx = bestIdx;
+    } else if (mapped.isHeaderRow) {
+      headerRowIdx = 0;
+    }
+  }
 
-  const dataRows = isHeaderRow ? rows.slice(1) : rows;
+  const { header, colIdx, hasOptColumns, isHeaderRow } = mapped;
+  const dataRows = headerRowIdx >= 0 ? rows.slice(headerRowIdx + 1) : rows;
   if (!dataRows.length) return { cards: [], isMcqCsv: false };
-
-  const colIdx = {
-    folder: header.findIndex((h) => /^(folder|group|category|unit|module)$/.test(h)),
-    subfolder: header.findIndex((h) => /^(subfolder|sub-folder|subtopic|sub_folder)$/.test(h)),
-    subject: header.findIndex((h) => /^(subject|course)$/.test(h)),
-    q: header.findIndex((h) => /^(q|question|prompt)$/.test(h)),
-    optA: header.findIndex((h) => /^(a|opt\s*a|option\s*a|option1|choice\s*a)$/.test(h)),
-    optB: header.findIndex((h) => /^(b|opt\s*b|option\s*b|option2|choice\s*b)$/.test(h)),
-    optC: header.findIndex((h) => /^(c|opt\s*c|option\s*c|option3|choice\s*c)$/.test(h)),
-    optD: header.findIndex((h) => /^(d|opt\s*d|option\s*d|option4|choice\s*d)$/.test(h)),
-    correct: header.findIndex((h) => /^(correct|correct\s*answer|ans|key)$/.test(h)),
-    answer: header.findIndex((h) => /^(a|answer|response|correct\s*answer)$/.test(h)),
-    options: header.findIndex((h) => /^(options|choices)$/.test(h)),
-    section: header.findIndex((h) => /^(section|deck|set|topic)$/.test(h)),
-  };
 
   const getRowHierarchy = (r: string[]) => {
     const fol = colIdx.folder >= 0 ? (r[colIdx.folder] || '').trim() : '';
@@ -472,34 +739,53 @@ function parseMcqOrStandardCsv(rawText: string): {
     };
   };
 
-  if (isHeaderRow && colIdx.optA >= 0 && colIdx.optB >= 0) {
+  // Pattern 1: Explicit Option A..F / Option 1..6 / Choice 1..6 / Answer 1..4 columns
+  if (isHeaderRow && hasOptColumns) {
     const qCol = colIdx.q >= 0 ? colIdx.q : 0;
+    const activeOptCols = colIdx.opts.filter((idx) => idx >= 0);
+    const maxOptCol = Math.max(...activeOptCols);
+    const ansCol =
+      colIdx.correct >= 0
+        ? colIdx.correct
+        : colIdx.answer >= 0 && !activeOptCols.includes(colIdx.answer)
+        ? colIdx.answer
+        : -1;
+    const ansHeader = ansCol >= 0 ? header[ansCol] || '' : '';
+    const zeroBased =
+      /\bindex\b/.test(ansHeader) ||
+      (ansCol >= 0 && dataRows.some((r) => /^\s*0\s*$/.test(r[ansCol] || '')));
+
     const cards: ParsedQuizCardInput[] = [];
     for (const r of dataRows) {
       const question = (r[qCol] || '').trim();
-      const opts = [r[colIdx.optA], r[colIdx.optB], r[colIdx.optC], r[colIdx.optD]]
-        .map((x) => String(x || '').trim())
-        .filter(Boolean);
-      const sec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() || 'General' : 'General';
-      const corrRaw =
-        (colIdx.correct >= 0 ? r[colIdx.correct] : r[colIdx.optD + 1])?.trim() || '';
+      const { options: opts, markedIndex } = cleanCsvOptionList(
+        activeOptCols.map((idx) => r[idx] || '')
+      );
       if (!question || opts.length < 2) continue;
 
-      let resolvedAns = '';
-      const letterM = corrRaw.match(/^([A-D])$/i);
-      if (letterM) {
-        resolvedAns = opts[letterM[1].toUpperCase().charCodeAt(0) - 65] || '';
-      } else if (/^[1-4]$/.test(corrRaw)) {
-        resolvedAns = opts[Number(corrRaw) - 1] || '';
-      } else if (corrRaw) {
-        resolvedAns = opts.find((o) => fastLocalQuizCheck(corrRaw, o)) || corrRaw;
-      }
-      if (!resolvedAns) resolvedAns = opts[0];
+      const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
+      let corrRaw = ansCol >= 0 ? (r[ansCol] || '').trim() : '';
 
+      // If no answer header matched and there is an unnamed trailing column after options (and not section/hierarchy)
+      if (
+        !corrRaw &&
+        ansCol < 0 &&
+        markedIndex < 0 &&
+        maxOptCol + 1 < r.length &&
+        maxOptCol + 1 !== colIdx.section &&
+        maxOptCol + 1 !== colIdx.folder &&
+        maxOptCol + 1 !== colIdx.subfolder &&
+        maxOptCol + 1 !== colIdx.subject
+      ) {
+        corrRaw = (r[maxOptCol + 1] || '').trim();
+      }
+
+      const resolvedAns = resolveCsvMcqAnswer(opts, corrRaw, markedIndex, zeroBased);
       cards.push({
         question,
         answer: resolvedAns,
-        section: sec,
+        section: rawSec || 'General',
+        hasExplicitSection: Boolean(rawSec),
         options: dedupeOptions(opts, resolvedAns),
         ...getRowHierarchy(r),
       });
@@ -507,95 +793,219 @@ function parseMcqOrStandardCsv(rawText: string): {
     return { cards, isMcqCsv: cards.length > 0 };
   }
 
-  // Pattern 2: Header or rows with pipe-separated Options column (Question, Answer, Options, Section)
+  // Pattern 1B: Explicit Question + Correct Answer + Distractor 1..N columns (in any column order)
+  if (isHeaderRow && colIdx.distractors.length >= 1) {
+    const qCol = colIdx.q >= 0 ? colIdx.q : 0;
+    const ansCol = colIdx.correct >= 0 ? colIdx.correct : colIdx.answer;
+    if (ansCol >= 0) {
+      const cards: ParsedQuizCardInput[] = [];
+      for (const r of dataRows) {
+        const question = (r[qCol] || '').trim();
+        const answer = stripCorrectMarker((r[ansCol] || '').trim()).cleanText;
+        const { options: distractors } = cleanCsvOptionList(
+          colIdx.distractors.map((idx) => r[idx] || '')
+        );
+        const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
+        if (!question || !answer) continue;
+        const allOpts = dedupeOptions([answer, ...distractors], answer);
+        cards.push({
+          question,
+          answer,
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          ...(allOpts.length >= 2 ? { options: allOpts } : {}),
+          ...getRowHierarchy(r),
+        });
+      }
+      if (cards.length > 0) {
+        return { cards, isMcqCsv: cards.some((c) => (c.options?.length || 0) >= 2) };
+      }
+    }
+  }
+
+  // Pattern 2: Options/Choices column (pipe, semicolon, or newline separated inside cell)
   if (isHeaderRow && colIdx.options >= 0) {
     const qCol = colIdx.q >= 0 ? colIdx.q : 0;
-    const aCol = colIdx.answer >= 0 ? colIdx.answer : 1;
+    const fallbackAnsCol = [0, 1, 2, 3].find(
+      (idx) =>
+        idx !== qCol &&
+        idx !== colIdx.options &&
+        idx !== colIdx.section &&
+        idx !== colIdx.folder &&
+        idx !== colIdx.subfolder &&
+        idx !== colIdx.subject
+    );
+    const aCol =
+      colIdx.correct >= 0
+        ? colIdx.correct
+        : colIdx.answer >= 0
+        ? colIdx.answer
+        : fallbackAnsCol ?? -1;
+    const ansHeader = aCol >= 0 ? header[aCol] || '' : '';
+    const zeroBased =
+      /\bindex\b/.test(ansHeader) ||
+      (aCol >= 0 && dataRows.some((r) => /^\s*0\s*$/.test(r[aCol] || '')));
+
     const cards: ParsedQuizCardInput[] = [];
     for (const r of dataRows) {
       const question = (r[qCol] || '').trim();
-      const answer = (r[aCol] || '').trim();
-      const rawOpts = (r[colIdx.options] || '')
-        .split(/\s*[|;]\s*/)
+      const splitOpts = (r[colIdx.options] || '')
+        .split(/\s*(?:\|\|?|[;\n])\s*/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const sec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() || 'General' : 'General';
-      if (!question || !answer) continue;
+      const { options: rawOpts, markedIndex } = cleanCsvOptionList(splitOpts);
+      const rawAnsCell = aCol >= 0 ? (r[aCol] || '').trim() : '';
+      const resolvedAns =
+        rawOpts.length >= 2
+          ? resolveCsvMcqAnswer(rawOpts, rawAnsCell, markedIndex, zeroBased)
+          : stripCorrectMarker(rawAnsCell).cleanText;
+      const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
+      if (!question || !resolvedAns) continue;
+
       cards.push({
         question,
-        answer,
-        section: sec,
-        options: rawOpts.length >= 2 ? dedupeOptions(rawOpts, answer) : undefined,
+        answer: resolvedAns,
+        section: rawSec || 'General',
+        hasExplicitSection: Boolean(rawSec),
+        options: rawOpts.length >= 2 ? dedupeOptions(rawOpts, resolvedAns) : undefined,
         ...getRowHierarchy(r),
       });
     }
     return { cards, isMcqCsv: cards.some((c) => (c.options?.length || 0) >= 2) };
   }
 
-  // Pattern 3: 6 or 7 column MCQ CSV without matching A/B/C/D header names
-  const looksLikeSixCol = dataRows.some((r) => r.length >= 5);
-  if (looksLikeSixCol && (!isHeaderRow || header.length >= 5)) {
+  // Pattern 3: Headerless (or custom multi-option) 4..8+ column MCQ CSV (ignore trailing empty Excel columns!)
+  const trimmedDataRows = dataRows.map(trimTrailingEmptyCells);
+  const nonEmptyHeaderCols = header.filter(Boolean).length;
+  const isStandardMappedNoMcq =
+    isHeaderRow &&
+    colIdx.q >= 0 &&
+    (colIdx.answer >= 0 || colIdx.correct >= 0) &&
+    nonEmptyHeaderCols <= 6 &&
+    !hasOptColumns &&
+    colIdx.distractors.length === 0 &&
+    colIdx.options < 0;
+
+  const looksLikeMultiCol = trimmedDataRows.some((r) => r.length >= 4);
+  if (looksLikeMultiCol && !isStandardMappedNoMcq && (!isHeaderRow || nonEmptyHeaderCols >= 5)) {
+    // Detect leading numeric question-number column (#, Question, Opt1, Opt2...)
+    const hasLeadingNumCol =
+      trimmedDataRows.length >= 2 &&
+      trimmedDataRows.every((r) => r.length >= 5 && /^\d{1,4}[.)]?$/.test(r[0] || ''));
+
     const cards: ParsedQuizCardInput[] = [];
-    for (const r of dataRows) {
+    for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
+      const rawRow = dataRows[rIdx];
+      const r = hasLeadingNumCol ? trimmedDataRows[rIdx].slice(1) : trimmedDataRows[rIdx];
       const question = (r[0] || '').trim();
       if (!question) continue;
-      const c1 = (r[1] || '').trim();
-      const c2 = (r[2] || '').trim();
-      const c3 = (r[3] || '').trim();
-      const c4 = (r[4] || '').trim();
-      const c5 = (r[5] || '').trim();
-      const c6 = (r[6] || '').trim();
+      const cells = r.slice(1).map((c) => String(c || '').trim());
+      const c1 = cells[0] || '';
+      const c2 = cells[1] || '';
 
-      // Check if c5 is an A-D / 1-4 answer key for choices c1..c4
-      if (r.length >= 6 && /^[A-D1-4]$/i.test(c5) && c1 && c2) {
-        const opts = [c1, c2, c3, c4].filter(Boolean);
-        const idx = /^[A-D]$/i.test(c5) ? c5.toUpperCase().charCodeAt(0) - 65 : Number(c5) - 1;
-        const ans = opts[idx] || opts[0];
+      // Check if col 1 has pipe-separated choices
+      if (c1.includes('|') && c2) {
+        const { options: opts, markedIndex } = cleanCsvOptionList(c1.split('|'));
+        const ans = opts.length >= 2 ? resolveCsvMcqAnswer(opts, c2, markedIndex) : c2;
+        const rawSec = cells[2] || '';
         cards.push({
           question,
           answer: ans,
-          section: c6 || 'General',
-          options: dedupeOptions(opts, ans),
-          ...getRowHierarchy(r),
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          ...(opts.length >= 2 ? { options: dedupeOptions(opts, ans) } : {}),
+          ...getRowHierarchy(rawRow),
         });
         continue;
       }
 
-      // Check if col 2 has pipe-separated choices
       if (c2.includes('|') && c1) {
-        const opts = c2
-          .split('|')
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const { options: opts, markedIndex } = cleanCsvOptionList(c2.split('|'));
+        const ans = opts.length >= 2 ? resolveCsvMcqAnswer(opts, c1, markedIndex) : c1;
+        const rawSec = cells[2] || '';
         cards.push({
           question,
-          answer: c1,
-          section: c3 || 'General',
-          options: dedupeOptions(opts, c1),
-          ...getRowHierarchy(r),
+          answer: ans,
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          ...(opts.length >= 2 ? { options: dedupeOptions(opts, ans) } : {}),
+          ...getRowHierarchy(rawRow),
         });
         continue;
       }
 
-      // Question, CorrectAnswer, Distractor1, Distractor2, Distractor3 [, Section]
-      if (r.length >= 5 && c1 && c2 && c3) {
-        const opts = [c1, c2, c3, c4].filter(Boolean);
+      // Detect trailing A-F / 0-6 answer key after 2..6 option columns
+      let keyPos = -1;
+      for (let idx = Math.min(cells.length - 1, 6); idx >= 2; idx--) {
+        const val = cells[idx];
+        if (!val) continue;
+        if (
+          /^(?:(?:option|opt|choice)\s*)?(?:\([A-F]\)|[A-F][.):]?|[0-6])$/i.test(val) &&
+          cells.slice(0, idx).filter(Boolean).length >= 2
+        ) {
+          keyPos = idx;
+          break;
+        }
+      }
+
+      if (keyPos >= 2) {
+        const { options: opts, markedIndex } = cleanCsvOptionList(cells.slice(0, keyPos));
+        if (opts.length >= 2) {
+          const ans = resolveCsvMcqAnswer(opts, cells[keyPos], markedIndex);
+          const rawSec = cells[keyPos + 1] || '';
+          cards.push({
+            question,
+            answer: ans,
+            section: rawSec || 'General',
+            hasExplicitSection: Boolean(rawSec),
+            options: dedupeOptions(opts, ans),
+            ...getRowHierarchy(rawRow),
+          });
+          continue;
+        }
+      }
+
+      // Check if an option cell itself carries * / ✓ / [correct]
+      const markedCheck = cleanCsvOptionList(cells.slice(0, 6));
+      if (markedCheck.options.length >= 3 && markedCheck.markedIndex >= 0) {
+        const ans = markedCheck.options[markedCheck.markedIndex];
+        const rawSec = cells[Math.min(cells.length - 1, markedCheck.options.length)] || '';
         cards.push({
           question,
-          answer: c1,
-          section: c5 || 'General',
-          options: dedupeOptions(opts, c1),
-          ...getRowHierarchy(r),
+          answer: ans,
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          options: dedupeOptions(markedCheck.options, ans),
+          ...getRowHierarchy(rawRow),
+        });
+        continue;
+      }
+
+      // Question, CorrectAnswer, Distractor1, Distractor2 [, Distractor3] [, Section]
+      const nonEmptyRest = cells.filter(Boolean);
+      if (nonEmptyRest.length >= 3 && c1 && c2 && (cells[2] || '')) {
+        const cleanAns = stripCorrectMarker(c1).cleanText;
+        const fourOpts = cleanCsvOptionList([c1, c2, cells[2], cells[3] || ''].filter(Boolean)).options;
+        const rawSec = cells[3] && !cells[4] ? '' : cells[4] || '';
+        cards.push({
+          question,
+          answer: cleanAns,
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          options: dedupeOptions(fourOpts, cleanAns),
+          ...getRowHierarchy(rawRow),
         });
         continue;
       }
 
       if (c1) {
+        const rawSec = c2;
         cards.push({
           question,
-          answer: c1,
-          section: c2 || 'General',
-          ...getRowHierarchy(r),
+          answer: stripCorrectMarker(c1).cleanText,
+          section: rawSec || 'General',
+          hasExplicitSection: Boolean(rawSec),
+          ...getRowHierarchy(rawRow),
         });
       }
     }
@@ -605,36 +1015,87 @@ function parseMcqOrStandardCsv(rawText: string): {
     }
   }
 
-  // Standard 2 or 3 column CSV: Question, Answer, Section
+  // Standard mapped or 2-3 column CSV
+  const qCol = isHeaderRow && colIdx.q >= 0 ? colIdx.q : 0;
+  const aCol =
+    isHeaderRow && colIdx.answer >= 0
+      ? colIdx.answer
+      : isHeaderRow && colIdx.correct >= 0
+      ? colIdx.correct
+      : qCol === 0
+      ? 1
+      : 0;
+  const sCol = isHeaderRow && colIdx.section >= 0 ? colIdx.section : isHeaderRow ? -1 : 2;
+
   const standardCards: ParsedQuizCardInput[] = dataRows
-    .map((r) => ({
-      question: (r[0] || '').trim(),
-      answer: (r[1] || '').trim(),
-      section: (r[2] || '').trim() || 'General',
-      ...getRowHierarchy(r),
-    }))
+    .map((r) => {
+      const rawSec = sCol >= 0 ? (r[sCol] || '').trim() : '';
+      return {
+        question: (r[qCol] || '').trim(),
+        answer: (r[aCol] || '').trim(),
+        section: rawSec || 'General',
+        hasExplicitSection: Boolean(rawSec),
+        ...getRowHierarchy(r),
+      };
+    })
     .filter((c) => c.question && c.answer);
 
   return { cards: standardCards, isMcqCsv: false };
 }
 
+function looksLikeStructuredDelimitedCsv(input: string): boolean {
+  const cleaned = cleanInvisibleChars(input).trimStart();
+  const firstLine = cleaned.split(/\r?\n/, 1)[0] || '';
+  if (/^\s*sep=[,;\t|]\s*$/i.test(firstLine)) return true;
+
+  const rows = parseRawCsvRows(cleaned);
+  if (rows.length < 2) return false;
+
+  // Check top 5 rows for recognized spreadsheet header columns
+  const scanLimit = Math.min(5, rows.length - 1);
+  for (let i = 0; i < scanLimit; i++) {
+    const m = mapCsvColumns(rows[i]);
+    if (m.isHeaderRow && m.score >= 3) return true;
+  }
+
+  // Headerless multi-column CSV/TSV with consistent trimmed column width (>= 3 non-empty cols)
+  const sample = rows.slice(0, Math.min(5, rows.length)).map(trimTrailingEmptyCells);
+  const widths = sample.map((r) => r.length);
+  const minW = Math.min(...widths);
+  const maxW = Math.max(...widths);
+  return minW >= 3 && maxW - minW <= 1;
+}
+
 /**
  * Unified parser supporting:
- * 1) Structured pasted MCQ blocks (`Q: ...`, `A) ... *`, `B) ...`, `Answer: B`, `Section: ...`)
- * 2) Multiple-choice CSV (`Question, A, B, C, D, Correct, Section` or `Question, CorrectAnswer, D1, D2, D3, Section` or pipe-delimited `Options`)
+ * 1) Multiple-choice CSV/TSV/semicolon (`Question, A, B, C, D, Correct, Section`, `Option 1..6`, Blooket/Kahoot/Quizizz, `Correct Answer + Distractor 1..4`, or `Options` cell)
+ * 2) Structured pasted MCQ blocks (`Q: ...`, `A) ... *`, `B) ...`, `Answer: B`, `Section: ...`)
  * 3) Standard flashcard CSV (`Question, Answer, Section`)
  */
 export function parseQuizInputText(rawText: string): QuizParseResult {
-  const input = String(rawText || '').trim();
+  const input = cleanInvisibleChars(rawText).trim();
   if (!input) {
     return { cards: [], formatDetected: 'empty', mcqCount: 0 };
   }
 
+  // Try structured CSV/TSV first when rows/headers match delimited tabular data
+  if (looksLikeStructuredDelimitedCsv(input)) {
+    const csvRes = parseMcqOrStandardCsv(input);
+    if (csvRes.cards.length > 0) {
+      const mcqCount = csvRes.cards.filter((c) => (c.options?.length || 0) >= 2).length;
+      return {
+        cards: csvRes.cards,
+        formatDetected: csvRes.isMcqCsv ? 'mcq-csv' : 'csv',
+        mcqCount,
+      };
+    }
+  }
+
   // Detect whether pasted input looks like structured MCQ text blocks
   const hasMcqTextMarkers =
-    /^(?:q(?:uestion)?\s*\d*\s*[:.)-]|\d{1,3}[.)])\s+/im.test(input) ||
-    /^(?:\*\s*)?(?:\([A-F]\)|[A-F][.):])\s+/im.test(input) ||
-    /^(?:answer|ans|correct(?:\s+answer)?)\s*[:=-]\s+/im.test(input);
+    /^(?:q(?:uestion)?\s*\d*\s*[:.)-]|\d{1,3}[.)])\s*\S+/im.test(input) ||
+    /^(?:\*\s*)?(?:\([A-F]\)\s*|[A-F][):]\s*|[A-F]\.\s+)\S+/im.test(input) ||
+    /^(?:answer|ans|correct(?:\s+answer)?)\s*[:=-]\s*\S+/im.test(input);
 
   if (hasMcqTextMarkers) {
     const textCards = parseMcqTextBlocks(input);
@@ -754,9 +1215,47 @@ function buildFallbackDistractors(officialAnswer: string): string[] {
   return distractors;
 }
 
+function scoreDistractorSimilarity(official: string, candidate: string, sameSection: boolean): number {
+  let score = sameSection ? 10 : 0;
+  const offPlain = stripInlineMarkersForMatch(official);
+  const candPlain = stripInlineMarkersForMatch(candidate);
+
+  const offYear = /\b(?:1\d{3}|20\d{2})\b/.test(offPlain);
+  const candYear = /\b(?:1\d{3}|20\d{2})\b/.test(candPlain);
+  if (offYear && candYear) score += 12;
+  else if (offYear !== candYear) score -= 4;
+
+  const offNum = /\d/.test(offPlain);
+  const candNum = /\d/.test(candPlain);
+  if (offNum && candNum) score += 7;
+  else if (offNum !== candNum) score -= 2;
+
+  const unitRe = /\b(?:%|kg|g|mg|m|cm|mm|km|s|ms|mol|j|kj|w|v|a|hz|°c|pa|atm|n)\b/i;
+  const offUnit = offPlain.match(unitRe)?.[0]?.toLowerCase();
+  const candUnit = candPlain.match(unitRe)?.[0]?.toLowerCase();
+  if (offUnit && candUnit && offUnit === candUnit) score += 5;
+
+  const offWords = offPlain.split(/\s+/).filter(Boolean).length;
+  const candWords = candPlain.split(/\s+/).filter(Boolean).length;
+  const wordDiff = Math.abs(offWords - candWords);
+  if (wordDiff === 0) score += 5;
+  else if (wordDiff === 1) score += 3;
+  else if (wordDiff >= 4) score -= 2;
+
+  const lenRatio =
+    Math.min(offPlain.length, candPlain.length) / Math.max(1, offPlain.length, candPlain.length);
+  score += Math.round(lenRatio * 4);
+
+  const offAcronym = /^[A-Z0-9]{2,8}$/.test(offPlain);
+  const candAcronym = /^[A-Z0-9]{2,8}$/.test(candPlain);
+  if (offAcronym && candAcronym) score += 4;
+
+  return score;
+}
+
 /**
  * Generates up to 4 shuffled unique multiple-choice options for a flashcard or explicit MCQ card.
- * Prioritizes explicit `card.options`, then answers from the same section, then other cards in the deck.
+ * Prioritizes explicit `card.options`, then similarity-ranked answers from the same section and deck.
  */
 export function buildMcqChoices(
   cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
@@ -790,34 +1289,36 @@ export function buildMcqChoices(
     }
   }
 
-  // 2. Pull plausible distractors from other cards in the same section first
-  const cardSec = (card.section || '').trim().toLowerCase();
+  // 2. Rank deck candidates by structural/domain similarity + section match (with controlled tie shuffle)
   if (distractors.length < 3) {
-    const sameSectionPool = cards
-      .filter((c, i) => i !== cardIndex && (c.section || '').trim().toLowerCase() === cardSec)
-      .map((c) => c.answer);
-    const orderedSecPool = seed
-      ? deterministicShuffle(sameSectionPool, `${seed}:sec`)
-      : cryptoShuffle(sameSectionPool);
-    for (const cand of orderedSecPool) {
-      tryAddDistractor(cand);
+    const cardSec = (card.section || '').trim().toLowerCase();
+    const rawCandidates = cards
+      .map((c, i) => ({
+        answer: c.answer,
+        sameSection: (c.section || '').trim().toLowerCase() === cardSec,
+        idx: i,
+      }))
+      .filter((entry) => entry.idx !== cardIndex && entry.answer?.trim());
+
+    const shuffled = seed
+      ? deterministicShuffle(rawCandidates, `${seed}:pool`)
+      : cryptoShuffle(rawCandidates);
+
+    const ranked = shuffled
+      .map((entry, tieOrder) => ({
+        answer: entry.answer,
+        score: scoreDistractorSimilarity(official, entry.answer, entry.sameSection),
+        tieOrder,
+      }))
+      .sort((a, b) => b.score - a.score || a.tieOrder - b.tieOrder);
+
+    for (const cand of ranked) {
+      tryAddDistractor(cand.answer);
       if (distractors.length >= 3) break;
     }
   }
 
-  // 3. Pull from anywhere else in the deck
-  if (distractors.length < 3) {
-    const otherPool = cards.filter((_, i) => i !== cardIndex).map((c) => c.answer);
-    const orderedOtherPool = seed
-      ? deterministicShuffle(otherPool, `${seed}:deck`)
-      : cryptoShuffle(otherPool);
-    for (const cand of orderedOtherPool) {
-      tryAddDistractor(cand);
-      if (distractors.length >= 3) break;
-    }
-  }
-
-  // 4. Clean fallback distractors if the deck has fewer than 4 cards
+  // 3. Clean fallback distractors if the deck has fewer than 4 distinct answers
   if (distractors.length < 3) {
     for (const cand of buildFallbackDistractors(official)) {
       tryAddDistractor(cand);

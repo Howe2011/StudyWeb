@@ -413,10 +413,17 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 3px;
+}
+
+.sd-seg::-webkit-scrollbar {
+  display: none;
 }
 
 .sd-seg-btn {
@@ -744,10 +751,10 @@
   border: 1px solid var(--line);
   border-radius: 14px;
   box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 5%, transparent);
-  padding: clamp(1.5rem, 4vw, 3rem);
+  padding: clamp(1rem, 3.8vw, 3rem);
   font-family: "Source Sans 3", Calibri, Arial, system-ui, sans-serif;
-  font-size: 16.5px;
-  line-height: 1.72;
+  font-size: clamp(15px, 3.6vw, 16.5px);
+  line-height: 1.7;
   overflow-x: auto;
   word-break: break-word;
 }
@@ -1316,3 +1323,37 @@ mark .sd-bold-term,
   }
 }
 
+/* Mobile & Tablet Ergonomics (< 640px) */
+@media (max-width: 639px) {
+  /* Prevent iOS Safari / Android auto-zoom on form field focus */
+  input.sd-input,
+  select.sd-input,
+  textarea.sd-input {
+    font-size: 16px;
+  }
+
+  .sd-seg-btn {
+    padding: 7px 11px;
+    font-size: 0.8125rem;
+    min-height: 36px;
+  }
+
+  .fc3 {
+    height: clamp(230px, 38dvh, 340px);
+  }
+
+  .fc3-face {
+    padding: 16px 18px 14px;
+    border-radius: 18px;
+  }
+
+  .sd-present-slide-stage {
+    padding: 0.75rem;
+    align-items: flex-start;
+  }
+
+  .sd-present-slide-card {
+    padding: 1.25rem;
+    border-radius: 16px;
+  }
+}

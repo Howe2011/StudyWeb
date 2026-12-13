@@ -27,6 +27,7 @@ import {
   computeBrawlScale,
   normalizeBrawlDifficulty,
 } from '../lib/brawlDifficulty';
+import { renderRichInline } from '../lib/inlineRichText';
 import { cryptoShuffle, shuffleMcqChoices } from '../lib/quizMcq';
 import {
   LoadedMonsterAssetPack,
@@ -11233,7 +11234,7 @@ export function MonsterBrawlArena({
 
                 <div className="mt-3 rounded-2xl border border-slate-700 bg-slate-950 p-4 sm:p-5">
                   <h3 className="font-display text-lg font-bold leading-snug text-white sm:text-2xl">
-                    {activeQuestion.question}
+                    {renderRichInline(activeQuestion.question, { hideHighlights: true })}
                   </h3>
                 </div>
 
@@ -11263,7 +11264,7 @@ export function MonsterBrawlArena({
                               <span className="font-mono-num flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                                 {optionNum}
                               </span>
-                              <span className="flex-1 text-sm leading-snug sm:text-base">{choice}</span>
+                              <span className="flex-1 text-sm leading-snug sm:text-base">{renderRichInline(choice, { hideHighlights: true })}</span>
                             </button>
                           );
                         })}
@@ -11319,7 +11320,7 @@ export function MonsterBrawlArena({
                           <span className="font-extrabold text-amber-300">
                             {questionFormat === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
                           </span>
-                          <span>{answerFeedback.officialAnswer}</span>
+                          <span>{renderRichInline(answerFeedback.officialAnswer, { hideHighlights: true })}</span>
                         </div>
                       )}
                     </div>

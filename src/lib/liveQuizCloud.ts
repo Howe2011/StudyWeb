@@ -192,23 +192,77 @@ export async function ensureQuizAuthUid(): Promise<string> {
   }
 }
 
+let memoryDecksCache: CloudQuizDeck[] | null = null;
+let inflightLoadCloudDecks: Promise<CloudQuizDeck[]> | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(fallback);
+            }
+          }, ms)
+        : setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(fallback);
+            }
+          }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 function readLocalDecks(): CloudQuizDeck[] {
+  if (memoryDecksCache) return memoryDecksCache;
   try {
     const raw = localStorage.getItem(LOCAL_DECKS_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      memoryDecksCache = [];
+      return [];
+    }
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as CloudQuizDeck[]) : [];
+    const list = Array.isArray(parsed) ? (parsed as CloudQuizDeck[]) : [];
+    memoryDecksCache = list;
+    return list;
   } catch {
     return [];
   }
 }
 
 function writeLocalDecks(decks: CloudQuizDeck[]): void {
+  memoryDecksCache = decks;
   try {
     localStorage.setItem(LOCAL_DECKS_KEY, JSON.stringify(decks));
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function readCachedCloudDecks(): CloudQuizDeck[] {
+  return readLocalDecks();
+}
+
+export function getCachedCloudDeckCards(deckId: string): CloudQuizCard[] | null {
+  const found = readLocalDecks().find((d) => d.id === deckId);
+  return found && Array.isArray(found.cards) ? found.cards : null;
 }
 
 function buildSectionsFromCards(cards: CloudQuizCard[]): Array<{ name: string; count: number }> {
@@ -274,65 +328,97 @@ function parseFirestoreDeckDoc(docId: string, d: Record<string, unknown>): Cloud
 }
 
 export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
-  await auth.authStateReady();
-  const byId = new Map<string, CloudQuizDeck>();
-  for (const d of readLocalDecks()) {
-    if (d && d.id) {
-      byId.set(d.id, {
-        ...d,
-        subject: String(d.subject || 'General').trim() || 'General',
-      });
-    }
-  }
+  if (inflightLoadCloudDecks) return inflightLoadCloudDecks;
 
-  const uid = auth.currentUser?.uid;
-  if (uid) {
-    try {
-      const q = query(collection(db, 'quizDecks'), where('ownerId', '==', uid));
-      const snap = await getDocs(q);
-      const remoteIds = new Set<string>();
-      snap.forEach((docSnap) => {
-        remoteIds.add(docSnap.id);
-        const parsed = parseFirestoreDeckDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
-        if (!parsed) return;
-        const localExisting = byId.get(docSnap.id);
-        // Preserve pending local edits until synced so an offline/failed sync never reverts a Move
-        if (localExisting?.pendingSync) {
-          return;
-        }
-        byId.set(docSnap.id, parsed);
-      });
-
-      // Push any local-only or pendingSync decks up to Firestore cleanly
-      const toSync = Array.from(byId.values()).filter(
-        (d) => d.pendingSync || !remoteIds.has(d.id)
-      );
-      for (const localDeck of toSync) {
-        try {
-          if (remoteIds.has(localDeck.id)) {
-            await updateDoc(doc(db, 'quizDecks', localDeck.id), {
-              title: String(localDeck.title || 'Untitled Deck').trim().slice(0, 140) || 'Untitled Deck',
-              subject: String(localDeck.subject || 'General').trim().slice(0, 100) || 'General',
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            await setDoc(doc(db, 'quizDecks', localDeck.id), buildFirestoreDeckPayload(uid, localDeck));
-          }
-          byId.set(localDeck.id, { ...localDeck, pendingSync: false });
-        } catch {
-          // keep pendingSync flag if Firestore write still fails
-        }
+  inflightLoadCloudDecks = (async () => {
+    await withTimeout(auth.authStateReady().catch(() => undefined), 1800, undefined);
+    const byId = new Map<string, CloudQuizDeck>();
+    for (const d of readLocalDecks()) {
+      if (d && d.id) {
+        byId.set(d.id, {
+          ...d,
+          subject: String(d.subject || 'General').trim() || 'General',
+        });
       }
-    } catch {
-      // ignore if offline or unauthenticated
     }
-  }
 
-  const merged = Array.from(byId.values()).sort((a, b) =>
-    a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
-  );
-  writeLocalDecks(merged);
-  return merged;
+    const uid = auth.currentUser?.uid;
+    if (uid) {
+      try {
+        const q = query(collection(db, 'quizDecks'), where('ownerId', '==', uid));
+        const snap = await withTimeout(getDocs(q), 4500, null);
+        if (snap) {
+          const remoteIds = new Set<string>();
+          snap.forEach((docSnap) => {
+            remoteIds.add(docSnap.id);
+            const parsed = parseFirestoreDeckDoc(
+              docSnap.id,
+              docSnap.data() as Record<string, unknown>
+            );
+            if (!parsed) return;
+            const localExisting = byId.get(docSnap.id);
+            if (localExisting?.pendingSync) {
+              return;
+            }
+            byId.set(docSnap.id, parsed);
+          });
+
+          // Sync any pending/local-only decks in background via batched writes so list returns immediately
+          const toSync = Array.from(byId.values()).filter(
+            (d) => d.pendingSync || !remoteIds.has(d.id)
+          );
+          if (toSync.length > 0) {
+            void (async () => {
+              try {
+                const batch = writeBatch(db);
+                let count = 0;
+                for (const localDeck of toSync) {
+                  if (remoteIds.has(localDeck.id)) {
+                    batch.update(doc(db, 'quizDecks', localDeck.id), {
+                      title:
+                        String(localDeck.title || 'Untitled Deck').trim().slice(0, 140) ||
+                        'Untitled Deck',
+                      subject:
+                        String(localDeck.subject || 'General').trim().slice(0, 100) || 'General',
+                      updatedAt: serverTimestamp(),
+                    });
+                  } else {
+                    batch.set(
+                      doc(db, 'quizDecks', localDeck.id),
+                      buildFirestoreDeckPayload(uid, localDeck)
+                    );
+                  }
+                  count++;
+                  if (count >= 400) break;
+                }
+                if (count > 0) {
+                  await batch.commit();
+                  const updated = readLocalDecks().map((d) =>
+                    toSync.some((s) => s.id === d.id) ? { ...d, pendingSync: false } : d
+                  );
+                  writeLocalDecks(updated);
+                }
+              } catch {
+                // keep pendingSync flag if background Firestore write fails
+              }
+            })();
+          }
+        }
+      } catch {
+        // ignore if offline or unauthenticated
+      }
+    }
+
+    const merged = Array.from(byId.values()).sort((a, b) =>
+      a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
+    );
+    writeLocalDecks(merged);
+    return merged;
+  })().finally(() => {
+    inflightLoadCloudDecks = null;
+  });
+
+  return inflightLoadCloudDecks;
 }
 
 export async function saveCloudDeck(
@@ -340,7 +426,6 @@ export async function saveCloudDeck(
   rawCards: Array<{ question: string; answer: string; section: string; options?: string[] }>,
   subject = 'General'
 ): Promise<CloudQuizDeck> {
-  await auth.authStateReady();
   const cleanTitle = title.trim().slice(0, 140);
   const cleanSubject = String(subject || '').trim().slice(0, 100) || 'General';
   const deckId = makeId('deck');
@@ -371,21 +456,27 @@ export async function saveCloudDeck(
     cards,
     createdAt: nowIso,
     updatedAt: nowIso,
+    pendingSync: true,
   };
 
   const existing = readLocalDecks();
   writeLocalDecks([deck, ...existing]);
 
-  if (auth.currentUser) {
+  // Persist to Firestore in background (with quick timeout check) so import completes immediately
+  void (async () => {
     try {
-      await setDoc(doc(db, 'quizDecks', deckId), buildFirestoreDeckPayload(auth.currentUser.uid, deck));
+      await withTimeout(auth.authStateReady().catch(() => undefined), 1500, undefined);
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
+      await setDoc(doc(db, 'quizDecks', deckId), buildFirestoreDeckPayload(uid, deck));
+      const latest = readLocalDecks().map((d) =>
+        d.id === deckId ? { ...d, pendingSync: false } : d
+      );
+      writeLocalDecks(latest);
     } catch {
-      // Keep local deck marked pendingSync so next online load won't overwrite it
-      const pendingDeck: CloudQuizDeck = { ...deck, pendingSync: true };
-      writeLocalDecks([pendingDeck, ...existing]);
-      return pendingDeck;
+      // pendingSync remains true so next online load syncs cleanly
     }
-  }
+  })();
 
   return deck;
 }
@@ -394,7 +485,6 @@ export async function updateCloudDeckMeta(
   deckId: string,
   updates: { title?: string; subject?: string }
 ): Promise<CloudQuizDeck | null> {
-  await auth.authStateReady();
   const existing = readLocalDecks();
   let updatedDeck: CloudQuizDeck | null = null;
   const nowIso = new Date().toISOString();
@@ -409,15 +499,14 @@ export async function updateCloudDeckMeta(
       typeof updates.subject === 'string'
         ? updates.subject.trim().slice(0, 100) || 'General'
         : d.subject || 'General';
-    updatedDeck = { ...d, title: nextTitle, subject: nextSubject, updatedAt: nowIso };
+    updatedDeck = { ...d, title: nextTitle, subject: nextSubject, updatedAt: nowIso, pendingSync: true };
     return updatedDeck;
   });
 
-  // If the deck wasn't in localStorage yet (e.g. only in Firestore), fetch it first
   if (!updatedDeck && auth.currentUser) {
     try {
-      const snap = await getDoc(doc(db, 'quizDecks', deckId));
-      if (snap.exists()) {
+      const snap = await withTimeout(getDoc(doc(db, 'quizDecks', deckId)), 3000, null);
+      if (snap && snap.exists()) {
         const parsed = parseFirestoreDeckDoc(snap.id, snap.data() as Record<string, unknown>);
         if (parsed) {
           const nextTitle =
@@ -428,7 +517,13 @@ export async function updateCloudDeckMeta(
             typeof updates.subject === 'string'
               ? updates.subject.trim().slice(0, 100) || 'General'
               : parsed.subject || 'General';
-          updatedDeck = { ...parsed, title: nextTitle, subject: nextSubject, updatedAt: nowIso };
+          updatedDeck = {
+            ...parsed,
+            title: nextTitle,
+            subject: nextSubject,
+            updatedAt: nowIso,
+            pendingSync: true,
+          };
           nextList = [updatedDeck, ...existing.filter((d) => d.id !== deckId)];
         }
       }
@@ -441,7 +536,9 @@ export async function updateCloudDeckMeta(
     writeLocalDecks(nextList);
   }
 
-  if (auth.currentUser) {
+  void (async () => {
+    await withTimeout(auth.authStateReady().catch(() => undefined), 1500, undefined);
+    if (!auth.currentUser) return;
     const uid = auth.currentUser.uid;
     const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
     if (typeof updates.title === 'string' && updates.title.trim()) {
@@ -450,13 +547,11 @@ export async function updateCloudDeckMeta(
     if (typeof updates.subject === 'string') {
       payload.subject = updates.subject.trim().slice(0, 100) || 'General';
     }
-
     let synced = false;
     try {
       await updateDoc(doc(db, 'quizDecks', deckId), payload);
       synced = true;
     } catch {
-      // If document wasn't created in Firestore yet (e.g. created offline or under older rules), upsert full doc
       if (updatedDeck) {
         try {
           await setDoc(doc(db, 'quizDecks', deckId), buildFirestoreDeckPayload(uid, updatedDeck));
@@ -466,29 +561,30 @@ export async function updateCloudDeckMeta(
         }
       }
     }
-
-    if (updatedDeck) {
-      const finalDeck: CloudQuizDeck = { ...updatedDeck, pendingSync: !synced };
-      writeLocalDecks(nextList.map((d) => (d.id === deckId ? finalDeck : d)));
-      return finalDeck;
+    if (synced) {
+      writeLocalDecks(
+        readLocalDecks().map((d) => (d.id === deckId ? { ...d, pendingSync: false } : d))
+      );
     }
-  }
+  })();
 
   return updatedDeck;
 }
 
 export async function deleteCloudDeck(deckId: string): Promise<void> {
-  await auth.authStateReady();
   const remaining = readLocalDecks().filter((d) => d.id !== deckId);
   writeLocalDecks(remaining);
 
-  if (auth.currentUser) {
-    try {
-      await deleteDoc(doc(db, 'quizDecks', deckId));
-    } catch {
-      // local deletion already succeeded
+  void (async () => {
+    await withTimeout(auth.authStateReady().catch(() => undefined), 1500, undefined);
+    if (auth.currentUser) {
+      try {
+        await deleteDoc(doc(db, 'quizDecks', deckId));
+      } catch {
+        // local deletion already succeeded
+      }
     }
-  }
+  })();
 }
 
 export async function createCloudRoom(params: {

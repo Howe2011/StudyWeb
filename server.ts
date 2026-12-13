@@ -114,9 +114,7 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
 
     const rawInput = typeof body.rawText === 'string' ? body.rawText : body.csvText;
     let cards: ParsedCsvCard[] = [];
-    if (typeof rawInput === 'string' && rawInput.trim()) {
-      cards = parseCsvCards(rawInput);
-    } else if (Array.isArray(body.cards)) {
+    if (Array.isArray(body.cards) && body.cards.length > 0) {
       cards = body.cards
         .map((c) => {
           const opts = Array.isArray(c.options)
@@ -130,6 +128,8 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
           };
         })
         .filter((c) => c.question && c.answer);
+    } else if (typeof rawInput === 'string' && rawInput.trim()) {
+      cards = parseCsvCards(rawInput);
     }
 
     if (!cards.length) {

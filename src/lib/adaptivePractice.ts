@@ -107,21 +107,22 @@ export function resetAdaptiveDeckProgress(items: PracticeItemInput[]): void {
 }
 
 /**
- * Estimates initial FSRS-inspired retrievability R(t) = exp(-t / S) in [0, 1].
- * Lower retrievability => higher study urgency.
+ * Computes FSRS power-law retrievability R(t) = (1 + t / (9 * S))^-1 in (0, 1].
+ * Accurately models spaced long-tail memory decay; lower R => higher study urgency.
  */
 export function computeRetrievability(rec: AdaptiveMemoryRecord | undefined, nowMs = Date.now()): number {
   if (!rec || !rec.lastSeenAt) return 0;
   const elapsedHours = Math.max(0.05, (nowMs - rec.lastSeenAt) / 3600000);
   const stability = Math.max(1, rec.stabilityHours || 6);
-  return Math.exp(-elapsedHours / stability);
+  return Math.pow(1 + elapsedHours / (9 * stability), -1);
 }
 
 /**
- * Updates memory stability, difficulty, and next stage using scientific spacing + retrieval effort:
- * - Successful unassisted recall promotes stage (1 -> 2 -> 3 -> 4) & grows stability by difficulty factor.
+ * Updates memory stability, difficulty, and next stage using FSRS-calibrated spacing + retrieval effort:
+ * - Successful unassisted recall gains more stability when retrievability had faded (desirable difficulty).
+ * - Fast zero-lapse Stage 1 recognition can advance straight to Stage 2/3 cleanly.
  * - Assisted (hint) holds stage steady with modest stability gain.
- * - Lapse demotes stage by 1 (minimum 1), increases difficulty, and cuts stability to force near-term re-encoding.
+ * - Lapse demotes stage by 1 (minimum 1), increases difficulty, and decays stability cleanly.
  */
 export function updateAdaptiveRecord(
   prev: AdaptiveMemoryRecord | undefined,
@@ -141,12 +142,15 @@ export function updateAdaptiveRecord(
     (outcome.flashcardBox && outcome.flashcardBox >= 4 ? 72 : outcome.flashcardBox === 3 ? 24 : 4);
 
   const latencySec = Math.max(0.5, Math.min(45, outcome.latencyMs / 1000));
-  const speedBonus = latencySec <= 5 ? 1.2 : latencySec <= 12 ? 1.0 : 0.85;
+  const speedBonus = latencySec <= 3.5 ? 1.28 : latencySec <= 6 ? 1.14 : latencySec <= 13 ? 1.0 : 0.85;
+  const prevR = prev ? computeRetrievability(prev, now) : 0.4;
+  // Desirable difficulty: recalling an item near its threshold boosts memory trace up to +45%
+  const desirableDifficultyBoost = 1 + Math.max(0, 1 - prevR) * 0.45;
 
   if (!outcome.correct) {
     const nextStage = Math.max(1, outcome.stageTested - 1) as AdaptiveStage;
     const nextDifficulty = Math.min(0.95, baseDifficulty + 0.14);
-    const nextStability = Math.max(1, baseStability * 0.35);
+    const nextStability = Math.max(1, Math.pow(baseStability, 0.45) * 0.75);
     return {
       key,
       stage: nextStage,
@@ -156,7 +160,7 @@ export function updateAdaptiveRecord(
       lapses: (prev?.lapses || 0) + 1,
       reps: (prev?.reps || 0) + 1,
       lastSeenAt: now,
-      nextDueAt: now + 5 * 60 * 1000, // short micro-spacing re-test
+      nextDueAt: now + 4 * 60 * 1000,
       avgLatencyMs: prev?.avgLatencyMs
         ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
         : outcome.latencyMs,
@@ -169,7 +173,7 @@ export function updateAdaptiveRecord(
       key,
       stage: outcome.stageTested,
       stabilityHours: nextStability,
-      difficulty: Math.min(0.95, baseDifficulty + 0.04),
+      difficulty: Math.min(0.95, baseDifficulty + 0.03),
       streak: prev?.streak || 0,
       lapses: prev?.lapses || 0,
       reps: (prev?.reps || 0) + 1,
@@ -181,16 +185,27 @@ export function updateAdaptiveRecord(
     };
   }
 
-  // Effort multiplier: free recall (Stage 3) generates ~1.6x stronger memory trace than recognition (Stage 1)
   const stageMultiplier =
-    outcome.stageTested >= 3 ? 2.4 : outcome.stageTested === 2 ? 1.75 : 1.35;
-  const difficultyDamping = 1.25 - baseDifficulty * 0.6;
+    outcome.stageTested >= 3 ? 2.45 : outcome.stageTested === 2 ? 1.8 : 1.4;
+  const difficultyDamping = 1.28 - baseDifficulty * 0.58;
   const nextStability = Math.min(
-    24 * 90,
-    Math.max(4, baseStability * stageMultiplier * difficultyDamping * speedBonus)
+    24 * 120,
+    Math.max(
+      4,
+      baseStability * stageMultiplier * difficultyDamping * speedBonus * desirableDifficultyBoost
+    )
   );
-  const nextStage = Math.min(4, outcome.stageTested + 1) as AdaptiveStage;
-  const nextDifficulty = Math.max(0.15, baseDifficulty - (latencySec <= 6 ? 0.07 : 0.03));
+  // Fast confident mastery jump: instant recall on Stage 1 with existing streak >= 1 & 0 lapses jumps to Stage 3
+  const fastTrackStage3 =
+    outcome.stageTested === 1 &&
+    latencySec <= 3.2 &&
+    (prev?.lapses || 0) === 0 &&
+    (prev?.streak || 0) >= 1;
+  const nextStage = Math.min(
+    4,
+    fastTrackStage3 ? 3 : outcome.stageTested + 1
+  ) as AdaptiveStage;
+  const nextDifficulty = Math.max(0.15, baseDifficulty - (latencySec <= 6 ? 0.08 : 0.03));
 
   return {
     key,
@@ -563,7 +578,23 @@ export function buildAdaptiveWaveQueue(
   const picked = options.mode === 'cram' && ordered.length <= 15 ? ordered : ordered.slice(0, waveSize);
   const remainingItemCount = Math.max(0, ordered.length - picked.length);
 
-  // Build MCQ choices against full deck pool so even Flashcard-only decks get real distractors
+  // Interleave selected cards across sections (round-robin) to eliminate topic clustering
+  const bucketsBySec = new Map<string, typeof picked>();
+  for (const entry of cryptoShuffle(picked)) {
+    const secKey = (entry.item.section || 'General').trim().toLowerCase();
+    if (!bucketsBySec.has(secKey)) bucketsBySec.set(secKey, []);
+    bucketsBySec.get(secKey)!.push(entry);
+  }
+  const interleaved: typeof picked = [];
+  const bucketQueues = cryptoShuffle(Array.from(bucketsBySec.values()));
+  while (bucketQueues.some((b) => b.length > 0)) {
+    for (const bucket of bucketQueues) {
+      const nextItem = bucket.shift();
+      if (nextItem) interleaved.push(nextItem);
+    }
+  }
+
+  // Build MCQ choices against full deck pool with similarity-matched distractors
   const choicePool = allItems.map((i) => ({
     question: i.question,
     answer: i.answer,
@@ -573,7 +604,7 @@ export function buildAdaptiveWaveQueue(
   const indexById = new Map<string, number>();
   allItems.forEach((it, idx) => indexById.set(it.id, idx));
 
-  const queueItems: AdaptiveQueueItem[] = cryptoShuffle(picked).map((entry) => {
+  const queueItems: AdaptiveQueueItem[] = interleaved.map((entry) => {
     const poolIdx = indexById.get(entry.item.id) ?? 0;
     const rawChoices = buildMcqChoices(choicePool, poolIdx);
     const sessionStage: AdaptiveStage =
@@ -603,7 +634,7 @@ export function buildAdaptiveWaveQueue(
 
 /**
  * Inserts a re-queued card back into the queue with scientifically spaced micro-interleaving
- * (3 to 4 positions ahead—never back-to-back) so retrieval occurs after working-memory interference.
+ * (2..6 positions ahead depending on lapse vs verification—never back-to-back).
  */
 export function reinsertWithMicroSpacing(
   restQueue: AdaptiveQueueItem[],
@@ -611,7 +642,9 @@ export function reinsertWithMicroSpacing(
   wasWrong: boolean
 ): AdaptiveQueueItem[] {
   if (restQueue.length === 0) return [updatedCard];
-  const targetOffset = wasWrong ? 3 : 4;
+  const targetOffset = wasWrong
+    ? Math.min(3, Math.max(1, restQueue.length >= 4 ? 3 : 2))
+    : Math.min(5, Math.max(2, restQueue.length >= 6 ? 5 : 4));
   const insertIdx = Math.min(restQueue.length, Math.max(1, targetOffset));
   const next = [...restQueue];
   next.splice(insertIdx, 0, updatedCard);

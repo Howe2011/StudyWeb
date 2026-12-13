@@ -16,6 +16,7 @@ import { DailyBriefingModal } from './components/DailyBriefingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
 import { HomeDashboardView } from './components/HomeDashboardView';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { NotesStudioView } from './components/NotesStudioView';
 import { PlannerView } from './components/PlannerView';
 import { PracticeSubMode, PracticeView } from './components/PracticeView';
@@ -2504,7 +2505,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="relative min-h-0 flex-1 overflow-hidden">
+        <main className="relative min-h-0 flex-1 overflow-hidden pb-[52px] md:pb-0">
           {activeTab !== 'practice' && (
           <ErrorBoundary
             key={activeTab}
@@ -3005,7 +3006,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 left-1/2 z-50 flex max-w-md -translate-x-1/2 items-center gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--ok)_42%,var(--line))] bg-[var(--card)] px-3.5 py-2.5 text-xs font-medium text-[var(--ink)] shadow-lg"
+          className="fixed bottom-16 left-1/2 z-50 flex w-[calc(100vw-1.5rem)] max-w-md -translate-x-1/2 items-center gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--ok)_42%,var(--line))] bg-[var(--card)] px-3.5 py-2.5 text-xs font-medium text-[var(--ink)] shadow-lg md:bottom-4"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
           <span className="min-w-0 flex-1">{importToast}</span>
@@ -3013,12 +3014,14 @@ export default function App() {
             type="button"
             aria-label="Dismiss notification"
             onClick={() => setImportToast(null)}
-            className="sd-btn h-6 w-6 shrink-0 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+            className="sd-btn h-7 w-7 sm:h-6 sm:w-6 shrink-0 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
+
+      <MobileBottomNav activeTab={activeTab} onSelectTab={(tab) => handleNavigate(tab)} />
 
       <OfflineIndicator />
     </div>

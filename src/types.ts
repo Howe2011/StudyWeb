@@ -256,6 +256,10 @@ export interface StudyFlashcard {
   box: 1 | 2 | 3 | 4 | 5;
   dueAt: number;
   lastReviewedAt?: number;
+  intervalDays?: number;
+  ease?: number;
+  lapses?: number;
+  reps?: number;
   flagged: boolean;
   createdAt: string;
 }

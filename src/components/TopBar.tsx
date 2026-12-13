@@ -176,9 +176,9 @@ export function TopBar({
     : 'Encrypted sync active';
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--card)] px-3 sm:px-5">
+    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--card)] px-2.5 sm:gap-3 sm:px-5">
       {/* Left: Page Drop-In Sidebar Toggle (only on pages with a sidebar) + Mobile Workspace Nav */}
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
         {hasPageSidebar && onTogglePageSidebar && (
           <button
             type="button"
@@ -186,7 +186,7 @@ export function TopBar({
             aria-expanded={pageSidebarOpen}
             aria-label={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
             title={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            className={`h-9 w-9 shrink-0 cursor-pointer inline-flex items-center justify-center rounded-lg border transition-all duration-200 ${
+            className={`h-10 w-10 sm:h-9 sm:w-9 shrink-0 cursor-pointer inline-flex items-center justify-center rounded-lg border transition-all duration-200 ${
               pageSidebarOpen
                 ? 'border-[var(--e3)]/50 bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--e3)]'
                 : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--mute)] hover:bg-[var(--bg)]'
@@ -199,7 +199,7 @@ export function TopBar({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open workspace navigation"
-          className="font-display inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-base font-extrabold tracking-tight text-[var(--ink)] transition-colors hover:bg-[var(--bg)] lg:hidden"
+          className="font-display inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors hover:bg-[var(--bg)] sm:h-9 sm:text-base lg:hidden"
         >
           <span>StudyWeb</span>
           <ChevronDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
@@ -210,13 +210,13 @@ export function TopBar({
       </div>
 
       {/* Right: Timer, Quick Import, Theme Toggle, Customize, and Google Profile Avatar Menu */}
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         {liveTimer.active && activeTab !== 'timer' && (
           <button
             type="button"
             onClick={() => onSelectTab('timer')}
             title={`Active ${liveTimer.mode} session: ${liveTimer.subject}`}
-            className="sd-btn font-mono-num hidden px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--e3)] sm:inline-flex"
+            className="sd-btn font-mono-num hidden h-10 sm:h-9 px-2.5 text-xs whitespace-nowrap text-[var(--e3)] sm:inline-flex"
           >
             <Timer className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{liveTimer.text}</span>
@@ -230,10 +230,11 @@ export function TopBar({
             type="button"
             onClick={onOpenImport}
             title="Import notes or flashcards"
-            className="sd-btn hidden h-9 px-2.5 text-xs whitespace-nowrap md:inline-flex"
+            aria-label="Import notes, flashcards, or quizzes"
+            className="sd-btn inline-flex h-10 w-10 p-0 text-xs whitespace-nowrap sm:h-9 sm:w-9 md:w-auto md:px-2.5"
           >
-            <Upload className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-            <span>Import</span>
+            <Upload className="h-4 w-4 text-[var(--e3)] md:h-3.5 md:w-3.5" aria-hidden="true" />
+            <span className="hidden md:inline">Import</span>
           </button>
         )}
 
@@ -242,7 +243,7 @@ export function TopBar({
           onClick={onToggleLightDark}
           title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
           aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-          className="sd-btn h-9 px-2.5 text-xs whitespace-nowrap sm:px-3"
+          className="sd-btn h-10 w-10 p-0 text-xs whitespace-nowrap sm:h-9 sm:w-auto sm:px-3"
         >
           {isDark ? (
             <Sun className="h-4 w-4 text-[var(--e2)]" aria-hidden="true" />
@@ -257,7 +258,7 @@ export function TopBar({
           onClick={onOpenCustomize}
           aria-expanded={customizeOpen}
           title="Appearance & Customize"
-          className={`h-9 cursor-pointer rounded-lg border px-2.5 text-xs font-semibold whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] ${
+          className={`h-10 sm:h-9 cursor-pointer rounded-lg border px-2.5 text-xs font-semibold whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] ${
             customizeOpen
               ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
               : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
@@ -274,7 +275,7 @@ export function TopBar({
             aria-expanded={menuOpen}
             aria-haspopup="dialog"
             aria-label={firebaseUser ? `Account menu for ${displayName}` : 'Account and sign in'}
-            className="flex h-9 cursor-pointer items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--bg)] p-0.5 pr-2 transition-colors hover:border-[var(--mute)]"
+            className="flex h-10 sm:h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--bg)] p-0.5 pr-1.5 sm:gap-2 sm:pr-2 transition-colors hover:border-[var(--mute)]"
           >
             {photoUrl ? (
               <img
@@ -282,14 +283,14 @@ export function TopBar({
                 alt={displayName}
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}
-                className="h-7 w-7 rounded-full object-cover"
+                className="h-8 w-8 sm:h-7 sm:w-7 rounded-full object-cover"
               />
             ) : firebaseUser ? (
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--e3)] text-xs font-bold text-white">
+              <span className="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-full bg-[var(--e3)] text-xs font-bold text-white">
                 {initials}
               </span>
             ) : (
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--card)] text-[var(--mute)]">
+              <span className="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-full bg-[var(--card)] text-[var(--mute)]">
                 <UserIcon className="h-4 w-4" aria-hidden="true" />
               </span>
             )}
@@ -303,7 +304,7 @@ export function TopBar({
             <div
               role="dialog"
               aria-label="Account details"
-              className="sd-card absolute right-0 top-[calc(100%+8px)] z-50 w-80 overflow-hidden sm:w-96"
+              className="sd-card absolute right-0 top-[calc(100%+8px)] z-50 w-80 max-w-[calc(100vw-1.25rem)] overflow-hidden sm:w-96"
             >
               <div className="flex items-center gap-3 border-b border-[var(--line)] bg-[var(--bg)] p-4">
                 {photoUrl ? (

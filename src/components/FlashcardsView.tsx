@@ -1221,7 +1221,18 @@ export function FlashcardsView({
       if (optShuffle) {
         ids = shuffleIds(ids);
       } else if (studyAlgo === 'smart') {
-        const sorted = [...cards].sort((a, b) => a.box - b.box);
+        const now = Date.now();
+        const DAY = 24 * 3600 * 1000;
+        const urgencyOf = (c: StudyFlashcard) => {
+          const intervalMs = Math.max(DAY * 0.5, (c.intervalDays ?? [0.5, 1, 2, 4, 8][c.box - 1] ?? 1) * DAY);
+          const overdueRatio = Math.max(-0.5, (now - c.dueAt) / intervalMs);
+          const lapseWeight = (c.lapses || 0) * 1.1;
+          const easePenalty = Math.max(0, 2.5 - (c.ease ?? 2.5)) * 1.4;
+          const boxWeight = (6 - c.box) * 0.7;
+          const flagWeight = c.flagged ? 0.6 : 0;
+          return overdueRatio * 2.2 + lapseWeight + easePenalty + boxWeight + flagWeight;
+        };
+        const sorted = [...cards].sort((a, b) => urgencyOf(b) - urgencyOf(a));
         ids = sorted.map((c) => c.id);
       }
       if (sessionLimit > 0) {
@@ -3982,7 +3993,7 @@ export function FlashcardsView({
 
                   {clozeParts ? (
                     <div className="my-auto py-3 text-center">
-                      <p className="mb-2 text-sm text-[var(--mute)]">{renderRichInline(currentCard.q)}</p>
+                      <p className="mb-2 text-sm text-[var(--mute)]">{renderRichInline(currentCard.q, { hideHighlights: true })}</p>
                       <div className="font-display text-lg font-semibold leading-relaxed text-[var(--ink)] sm:text-xl">
                         {clozeParts.map((part, idx) =>
                           part.isBlank ? (
@@ -3996,7 +4007,7 @@ export function FlashcardsView({
                               {showHint ? part.text[0] : '\u00a0'}
                             </span>
                           ) : (
-                            <span key={idx}>{renderRichInline(part.text)}</span>
+                            <span key={idx}>{renderRichInline(part.text, { hideHighlights: true })}</span>
                           )
                         )}
                       </div>
@@ -4004,7 +4015,7 @@ export function FlashcardsView({
                   ) : (
                     <div className="my-auto py-4 text-center">
                       <div className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
-                        {renderRichInline(optReverse ? currentCard.a : currentCard.q)}
+                        {renderRichInline(optReverse ? currentCard.a : currentCard.q, { hideHighlights: true })}
                       </div>
                       {showHint && (
                         <p className="mt-3 font-display text-sm tracking-wider text-[var(--mute)]">
@@ -4038,7 +4049,7 @@ export function FlashcardsView({
                   </div>
 
                   <p className="mt-3 text-center text-sm text-[var(--mute)]">
-                    {renderRichInline(optReverse ? currentCard.a : currentCard.q)}
+                    {renderRichInline(optReverse ? currentCard.a : currentCard.q, { hideHighlights: true })}
                   </p>
 
                   <div className="my-auto py-3 text-center">
@@ -4046,17 +4057,20 @@ export function FlashcardsView({
                       <div className="font-display text-lg font-bold leading-relaxed text-[var(--ink)] sm:text-xl">
                         {clozeParts.map((part, idx) =>
                           part.isBlank ? (
-                            <mark key={idx} className="sd-cloze-fill">
+                            <span
+                              key={idx}
+                              className="underline decoration-2 underline-offset-4 decoration-[var(--fc-accent)] font-extrabold"
+                            >
                               {part.text}
-                            </mark>
+                            </span>
                           ) : (
-                            <span key={idx}>{renderRichInline(part.text)}</span>
+                            <span key={idx}>{renderRichInline(part.text, { hideHighlights: true })}</span>
                           )
                         )}
                       </div>
                     ) : (
                       <div className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
-                        {renderRichInline(optReverse ? currentCard.q : currentCard.a)}
+                        {renderRichInline(optReverse ? currentCard.q : currentCard.a, { hideHighlights: true })}
                       </div>
                     )}
 

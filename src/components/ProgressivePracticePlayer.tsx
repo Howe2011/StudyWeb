@@ -276,12 +276,14 @@ export function ProgressivePracticePlayer({
         });
       } else {
         nextAction = 'promote';
-        const nextStage = (currentEntry.sessionStage + 1) as AdaptiveStage;
+        const nextStage = Math.min(3, nextRec.stage) as AdaptiveStage;
         headline =
           nextStage === 2
-            ? 'Leveled Up · Next Session: Key Phrase'
-            : 'Leveled Up · Next Session: Type Full Answer';
-        detail = 'Progress saved across sessions — this concept advances in your next session.';
+            ? 'Leveled Up · Next: Key Phrase'
+            : 'Leveled Up · Next: Type Full Answer';
+        detail = currentEntry.missedInSession && currentEntry.attemptsInSession < 4
+          ? 'Passed! Re-queued shortly to confirm recall cleanly.'
+          : 'Progress saved across sessions — this concept advances in your next session.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
@@ -307,8 +309,15 @@ export function ProgressivePracticePlayer({
   const handleAdvanceNext = useCallback(() => {
     if (!currentEntry || !feedback) return;
     const rest = queue.slice(1);
+    const needsReverifyAfterLapse =
+      feedback.nextAction === 'promote' &&
+      currentEntry.missedInSession &&
+      currentEntry.attemptsInSession < 4;
 
-    if (feedback.nextAction === 'graduate' || feedback.nextAction === 'promote') {
+    if (
+      feedback.nextAction === 'graduate' ||
+      (feedback.nextAction === 'promote' && !needsReverifyAfterLapse)
+    ) {
       setLeveledUpKeys((prev) => {
         const next = new Set(prev);
         next.add(currentEntry.key);
@@ -328,9 +337,12 @@ export function ProgressivePracticePlayer({
       return;
     }
 
+    const savedStage = memoryMap[currentEntry.key]?.stage;
     const nextStage: AdaptiveStage =
       feedback.nextAction === 'demote'
         ? (Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage)
+        : needsReverifyAfterLapse
+        ? ((savedStage && savedStage <= 3 ? savedStage : Math.min(3, currentEntry.sessionStage + 1)) as AdaptiveStage)
         : currentEntry.sessionStage;
 
     const updatedItem: AdaptiveQueueItem = {
@@ -341,12 +353,12 @@ export function ProgressivePracticePlayer({
           ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
           : currentEntry.mcqChoices,
       attemptsInSession: currentEntry.attemptsInSession + 1,
-      missedInSession: currentEntry.missedInSession || feedback.nextAction === 'demote',
+      missedInSession: feedback.nextAction === 'demote' ? true : false,
     };
 
     const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
     setQueue(nextQueue);
-  }, [currentEntry, feedback, queue]);
+  }, [currentEntry, feedback, queue, memoryMap]);
 
   // Override false negative on Stage 2 / Stage 3
   const handleOverrideAsCorrect = () => {
@@ -703,8 +715,8 @@ export function ProgressivePracticePlayer({
                 <ul className="mt-2 space-y-1.5 text-xs">
                   {Array.from(lapsedItemsMap.values()).map((it) => (
                     <li key={it.id} className="flex flex-col gap-0.5 border-t border-[var(--line)]/50 pt-1.5 first:border-t-0 first:pt-0">
-                      <span className="font-semibold text-[var(--ink)]">{renderRichInline(it.question)}</span>
-                      <span className="text-[var(--ok)]">{renderRichInline(it.answer)}</span>
+                      <span className="font-semibold text-[var(--ink)]">{renderRichInline(it.question, { hideHighlights: true })}</span>
+                      <span className="text-[var(--ok)]">{renderRichInline(it.answer, { hideHighlights: true })}</span>
                     </li>
                   ))}
                 </ul>
@@ -769,7 +781,7 @@ export function ProgressivePracticePlayer({
           </div>
         ) : currentEntry ? (
           /* Active Question Stage Card */
-          <div className="sd-card space-y-6 p-6 sm:p-7">
+          <div className="sd-card space-y-5 p-4 sm:space-y-6 sm:p-7">
             {/* Quiet Typographic Stage Header (zero pill enclosures) */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 text-xs">
               <div className="flex items-center gap-2 font-semibold text-[var(--e3)]">
@@ -790,7 +802,7 @@ export function ProgressivePracticePlayer({
             {/* Question Stem */}
             <div>
               <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
-                {renderRichInline(currentEntry.item.question)}
+                {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
               </h3>
             </div>
 
@@ -833,7 +845,7 @@ export function ProgressivePracticePlayer({
                       >
                         {idx + 1}
                       </span>
-                      <span className="flex-1 leading-snug">{renderRichInline(choice)}</span>
+                      <span className="flex-1 leading-snug">{renderRichInline(choice, { hideHighlights: true })}</span>
                       {feedback && isRightOpt && (
                         <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
                       )}
@@ -853,7 +865,7 @@ export function ProgressivePracticePlayer({
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4 text-base leading-loose text-[var(--ink)] sm:text-lg">
                     {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
                       if (!seg.isBlank) {
-                        return <span key={idx}>{renderRichInline(seg.text)}</span>;
+                        return <span key={idx}>{renderRichInline(seg.text, { hideHighlights: true })}</span>;
                       }
                       const bIdx = seg.blankIndex ?? 0;
                       const expected = seg.expected || seg.text;
@@ -928,7 +940,7 @@ export function ProgressivePracticePlayer({
                       <button
                         type="button"
                         onClick={handleTriggerHint}
-                        className="sd-btn px-3 py-2 text-xs"
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs"
                       >
                         <Lightbulb className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
                         <span>Hint</span>
@@ -936,7 +948,7 @@ export function ProgressivePracticePlayer({
                       <button
                         type="button"
                         onClick={handleRevealGiveUp}
-                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)]"
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)]"
                       >
                         <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Show Answer</span>
@@ -945,7 +957,7 @@ export function ProgressivePracticePlayer({
                     <button
                       type="submit"
                       disabled={phraseInputs.every((v) => !v.trim())}
-                      className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
+                      className="sd-btn-pri min-h-[42px] sm:min-h-0 px-5 py-2 text-xs disabled:opacity-45"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Check Answer</span>
@@ -1077,7 +1089,7 @@ export function ProgressivePracticePlayer({
                   <div className="border-t border-[var(--line)]/60 pt-2.5 text-xs">
                     <span className="font-semibold text-[var(--mute)]">Official Answer: </span>
                     <span className="font-bold text-[var(--ink)]">
-                      {renderRichInline(currentEntry.item.answer)}
+                      {renderRichInline(currentEntry.item.answer, { hideHighlights: true })}
                     </span>
                   </div>
                 )}

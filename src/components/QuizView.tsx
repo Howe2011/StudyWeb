@@ -1551,7 +1551,7 @@ export function QuizView({
                 <input
                   ref={csvFileRef}
                   type="file"
-                  accept=".csv,.txt,text/csv,text/plain"
+                  accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain,application/vnd.ms-excel"
                   className="hidden"
                   onChange={(e) => void handleCsvFileUpload(e)}
                 />
@@ -1886,7 +1886,7 @@ D) Vacuole`}
                       {subjName !== 'General' && (
                         <div
                           className={`flex shrink-0 items-center gap-0.5 ${
-                            isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                            isActive ? 'opacity-100' : 'sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100'
                           }`}
                         >
                           <button

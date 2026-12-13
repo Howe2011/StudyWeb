@@ -963,7 +963,7 @@ export function CalendarView({
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 rounded-lg border border-[var(--line)] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[var(--bg)] shadow-lg"
+          className="fixed bottom-16 right-3 z-50 rounded-lg border border-[var(--line)] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[var(--bg)] shadow-lg md:bottom-5 md:right-5"
         >
           {toastMsg}
         </div>
@@ -1686,7 +1686,7 @@ export function CalendarView({
                       setRefDate(iso);
                       setCalMode('day');
                     }}
-                    className={`group flex min-h-[116px] cursor-pointer flex-col gap-1.5 rounded-lg border p-2 transition-colors ${
+                    className={`group flex min-h-[70px] cursor-pointer flex-col gap-1 rounded-lg border p-1 sm:min-h-[116px] sm:gap-1.5 sm:p-2 transition-colors ${
                       isDropHere
                         ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))]'
                         : isToday
@@ -1696,7 +1696,7 @@ export function CalendarView({
                   >
                     <div className="flex items-center justify-between">
                       <span
-                        className={`font-mono-num text-[13px] font-bold tabular-nums ${
+                        className={`font-mono-num text-xs sm:text-[13px] font-bold tabular-nums ${
                           isToday ? 'text-[var(--e3)]' : 'text-[var(--ink)]'
                         }`}
                       >
@@ -1710,7 +1710,7 @@ export function CalendarView({
                         }}
                         title={`Add to ${formatShortExamDate(iso)}`}
                         aria-label={`Add to ${formatShortExamDate(iso)}`}
-                        className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-0 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] group-hover:opacity-100"
+                        className="flex h-6 w-6 sm:h-5 sm:w-5 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-75 sm:opacity-0 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] group-hover:opacity-100"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>

@@ -140,7 +140,12 @@ function isOpaqueLightColor(color: string): boolean {
 const INLINE_TOKEN_RE =
   /(<span\s+style="color:\s*([^";]+)\s*">([\s\S]*?)<\/span>|<mark(?:\s+style="background-color:\s*([^";]+)\s*")?>([\s\S]*?)<\/mark>|==([^=\n]+)==|<u>([\s\S]*?)<\/u>|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|`([^`\n]+)`|~~([^~\n]+)~~|<(?:del|s)>([\s\S]*?)<\/(?:del|s)>|<sup>([\s\S]*?)<\/sup>|\^([^^ \t\n]+)\^|<sub>([\s\S]*?)<\/sub>|~([^~ \t\n]+)~|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)|<kbd>([\s\S]*?)<\/kbd>)/i;
 
-function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNode[] {
+function parseInlineNodes(
+  input: string,
+  keyPrefix: string,
+  depth = 0,
+  hideHighlights = false
+): ReactNode[] {
   if (!input) return [];
   if (depth > 6) return [<Fragment key={`${keyPrefix}_end`}>{input}</Fragment>];
 
@@ -166,9 +171,9 @@ function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNod
     const tokenKey = `${keyPrefix}_m_${idx++}`;
     if (match[2] !== undefined && match[3] !== undefined) {
       const safeColor = sanitizeCssColor(match[2]);
-      const inner = parseInlineNodes(match[3], tokenKey, depth + 1);
+      const inner = parseInlineNodes(match[3], tokenKey, depth + 1, hideHighlights);
       out.push(
-        safeColor ? (
+        !hideHighlights && safeColor ? (
           <span key={tokenKey} style={{ color: safeColor }}>
             {inner}
           </span>
@@ -179,35 +184,44 @@ function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNod
     } else if ((match[4] !== undefined && match[5] !== undefined) || match[6] !== undefined) {
       const bgVal = match[4] ? sanitizeCssColor(match[4]) : '#FDE047';
       const rawInner = match[5] ?? match[6] ?? '';
-      const inner = parseInlineNodes(rawInner, tokenKey, depth + 1);
+      const inner = parseInlineNodes(rawInner, tokenKey, depth + 1, hideHighlights);
       out.push(
-        <mark
-          key={tokenKey}
-          className="sd-mark-term rounded-[5px] px-1.5 py-0.5 font-bold"
-          style={{
-            backgroundColor: bgVal || '#FDE047',
-            color: bgVal && isOpaqueLightColor(bgVal) ? '#111827' : 'inherit',
-          }}
-        >
-          {inner}
-        </mark>
+        hideHighlights ? (
+          <Fragment key={tokenKey}>{inner}</Fragment>
+        ) : (
+          <mark
+            key={tokenKey}
+            className="sd-mark-term rounded-[5px] px-1.5 py-0.5 font-bold"
+            style={{
+              backgroundColor: bgVal || '#FDE047',
+              color: bgVal && isOpaqueLightColor(bgVal) ? '#111827' : 'inherit',
+            }}
+          >
+            {inner}
+          </mark>
+        )
       );
     } else if (match[7] !== undefined) {
       out.push(
         <u key={tokenKey} className="decoration-[var(--note-accent,var(--e3))] decoration-2 underline-offset-2">
-          {parseInlineNodes(match[7], tokenKey, depth + 1)}
+          {parseInlineNodes(match[7], tokenKey, depth + 1, hideHighlights)}
         </u>
       );
     } else if (match[8] !== undefined) {
+      const inner = parseInlineNodes(match[8], tokenKey, depth + 1, hideHighlights);
       out.push(
-        <strong key={tokenKey} className="sd-bold-term font-extrabold">
-          {parseInlineNodes(match[8], tokenKey, depth + 1)}
-        </strong>
+        hideHighlights ? (
+          <Fragment key={tokenKey}>{inner}</Fragment>
+        ) : (
+          <strong key={tokenKey} className="sd-bold-term font-extrabold">
+            {inner}
+          </strong>
+        )
       );
     } else if (match[9] !== undefined) {
       out.push(
         <em key={tokenKey} className="italic">
-          {parseInlineNodes(match[9], tokenKey, depth + 1)}
+          {parseInlineNodes(match[9], tokenKey, depth + 1, hideHighlights)}
         </em>
       );
     } else if (match[10] !== undefined) {
@@ -223,21 +237,21 @@ function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNod
       const content = match[11] ?? match[12] ?? '';
       out.push(
         <del key={tokenKey} className="line-through opacity-75 decoration-current">
-          {parseInlineNodes(content, tokenKey, depth + 1)}
+          {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </del>
       );
     } else if (match[13] !== undefined || match[14] !== undefined) {
       const content = match[13] ?? match[14] ?? '';
       out.push(
         <sup key={tokenKey} className="text-[0.78em] font-semibold">
-          {parseInlineNodes(content, tokenKey, depth + 1)}
+          {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </sup>
       );
     } else if (match[15] !== undefined || match[16] !== undefined) {
       const content = match[15] ?? match[16] ?? '';
       out.push(
         <sub key={tokenKey} className="text-[0.78em]">
-          {parseInlineNodes(content, tokenKey, depth + 1)}
+          {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </sub>
       );
     } else if (match[17] !== undefined && match[18] !== undefined) {
@@ -251,7 +265,7 @@ function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNod
           rel="noopener noreferrer"
           className="font-semibold text-[var(--note-accent,var(--e3))] underline decoration-1 underline-offset-2 hover:opacity-80"
         >
-          {parseInlineNodes(label, tokenKey, depth + 1)}
+          {parseInlineNodes(label, tokenKey, depth + 1, hideHighlights)}
         </a>
       );
     } else if (match[19] !== undefined) {
@@ -279,15 +293,20 @@ function parseInlineNodes(input: string, keyPrefix: string, depth = 0): ReactNod
  * - **bold**, *italic*, `code`, <u>underline</u>, ~~strike~~, ==highlight==
  * - <sub>/<sup>, [links](url), <kbd>
  * - <span style="color:...">, <mark style="background-color:...">
+ * Pass `{ hideHighlights: true }` during active quiz / flashcard recall to omit bold/highlight boxes.
  */
-export function renderRichInline(text: string): ReactNode {
+export function renderRichInline(
+  text: string,
+  opts?: { hideHighlights?: boolean }
+): ReactNode {
+  const hideHighlights = Boolean(opts?.hideHighlights);
   const src = normalizeStudySymbols(String(text || ''), { preserveLeadingFlowMarker: true });
   if (!src) return null;
 
   // First tokenize LaTeX math expressions so math syntax ($x$, \frac, ^, _) is never treated as markdown
   const mathSegments = parseMathSegments(src);
   if (mathSegments.length === 1 && mathSegments[0].type === 'text') {
-    return parseInlineNodes(src, 'rich');
+    return parseInlineNodes(src, 'rich', 0, hideHighlights);
   }
 
   return (
@@ -296,7 +315,7 @@ export function renderRichInline(text: string): ReactNode {
         if (seg.type === 'text') {
           return (
             <Fragment key={`seg_t_${idx}`}>
-              {parseInlineNodes(seg.content, `rich_${idx}`)}
+              {parseInlineNodes(seg.content, `rich_${idx}`, 0, hideHighlights)}
             </Fragment>
           );
         }

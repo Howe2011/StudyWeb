@@ -68,7 +68,7 @@ export function FloatingStopwatchTab({
   if (toastMessage && !stopwatch.running && stopwatch.elapsedSec === 0) {
     return (
       <div
-        className="fixed bottom-4 right-4 z-40 flex items-center gap-2 rounded-xl border border-[var(--ok)] bg-[var(--card)] px-3.5 py-2 text-xs font-semibold text-[var(--ok)] shadow-lg"
+        className="fixed bottom-16 right-3 z-40 flex items-center gap-2 rounded-xl border border-[var(--ok)] bg-[var(--card)] px-3.5 py-2 text-xs font-semibold text-[var(--ok)] shadow-lg md:bottom-4 md:right-4"
         role="status"
       >
         <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -80,7 +80,7 @@ export function FloatingStopwatchTab({
   return (
     <aside
       aria-label="Active study stopwatch"
-      className="fixed bottom-4 right-4 z-40 max-w-[calc(100vw-2rem)]"
+      className="fixed bottom-16 right-3 z-40 max-w-[calc(100vw-1.5rem)] md:bottom-4 md:right-4 md:max-w-[calc(100vw-2rem)]"
     >
       {expanded ? (
         <div

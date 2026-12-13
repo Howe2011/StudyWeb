@@ -1020,46 +1020,84 @@ export function parseUniversalStudyImport(
   }
 
   let detectedMcqCards: ParsedQuizCardInput[] = [];
+  let handledTabularCsv = false;
+  const looksLikeCsvFile = /\.(?:csv|tsv)$/i.test(opts?.sourceLabel || '');
 
-  // 1. Detect if input contains Multiple Choice Questions (instant Zero-AI conversion to flashcards)
+  // 1. Detect Multiple Choice Questions OR structured tabular CSV/TSV spreadsheets (with optional Folder/Subfolder/Subject/Deck columns)
   if (
     !opts?.originalHtml &&
     !opts?.preExtractedCards?.length &&
     (opts?.deckDelimiter === undefined || opts?.deckDelimiter === 'auto')
   ) {
     const quizCheck = parseQuizInputText(cleanText);
+    const csvRowsCheck =
+      quizCheck.formatDetected === 'csv' &&
+      (looksLikeCsvFile || cleanText.includes(',') || cleanText.includes('\t') || cleanText.includes(';'))
+        ? parseRawCsvRows(cleanText)
+        : [];
+    const isTabularFlashcardCsv =
+      quizCheck.formatDetected === 'csv' &&
+      quizCheck.cards.length > 0 &&
+      csvRowsCheck.length >= 2 &&
+      csvRowsCheck.slice(0, 5).every((r) => r.length >= 2);
+
     if (
       quizCheck.cards.length > 0 &&
       (quizCheck.mcqCount > 0 ||
         quizCheck.formatDetected === 'mcq-text' ||
-        quizCheck.formatDetected === 'mcq-csv')
+        quizCheck.formatDetected === 'mcq-csv' ||
+        isTabularFlashcardCsv)
     ) {
-      detectedMcqCards = quizCheck.cards;
+      const isActualMcq =
+        quizCheck.mcqCount > 0 ||
+        quizCheck.formatDetected === 'mcq-text' ||
+        quizCheck.formatDetected === 'mcq-csv';
+
+      if (isActualMcq) {
+        detectedMcqCards = quizCheck.cards;
+      } else {
+        handledTabularCsv = true;
+      }
+
       for (const mc of quizCheck.cards) {
+        const hasSec =
+          mc.hasExplicitSection !== undefined
+            ? mc.hasExplicitSection
+            : Boolean(mc.section && mc.section !== 'General');
+        const resolvedSec = hasSec && mc.section ? mc.section : explicitDeckHeading || defaultDeckSection;
         cards.push({
           q: mc.question,
           a: mc.answer,
-          sectionName: mc.section || explicitDeckHeading || defaultDeckSection,
+          sectionName: resolvedSec,
           ...(mc.folder ? { folder: mc.folder } : {}),
           ...(mc.subfolder ? { subfolder: mc.subfolder } : {}),
           ...(mc.subject ? { subject: mc.subject } : {}),
         });
         detectedPureFlashcards++;
       }
-      if (quizCheck.cards[0]?.section) {
-        explicitDeckHeading = quizCheck.cards[0].section;
+      const firstMc = quizCheck.cards[0];
+      const firstHasSec = firstMc
+        ? firstMc.hasExplicitSection !== undefined
+          ? firstMc.hasExplicitSection
+          : Boolean(firstMc.section && firstMc.section !== 'General')
+        : false;
+      if (firstHasSec && firstMc?.section) {
+        explicitDeckHeading = firstMc.section;
       }
-      if (quizCheck.cards[0]?.folder) {
-        currentFolder = quizCheck.cards[0].folder;
+      if (firstMc?.folder) {
+        currentFolder = firstMc.folder;
       }
-      if (quizCheck.cards[0]?.subfolder) {
-        currentSubfolder = quizCheck.cards[0].subfolder;
+      if (firstMc?.subfolder) {
+        currentSubfolder = firstMc.subfolder;
+      }
+      if (firstMc?.subject) {
+        currentSubject = firstMc.subject;
       }
     }
   }
 
   // If explicit Quizlet/Gizmo delimiter mode chosen (alternating / blank-line / semicolon / etc.)
-  if (detectedMcqCards.length === 0 && opts?.deckDelimiter && opts.deckDelimiter !== 'auto') {
+  if (detectedMcqCards.length === 0 && !handledTabularCsv && opts?.deckDelimiter && opts.deckDelimiter !== 'auto') {
     const deckCards = parseQuizletOrGizmoCards(cleanText, opts.deckDelimiter, defaultDeckSection);
     const seen = new Set(cards.map((c) => c.q.toLowerCase()));
     for (const c of deckCards) {
@@ -1069,12 +1107,11 @@ export function parseUniversalStudyImport(
         detectedPureFlashcards++;
       }
     }
-  } else if (detectedMcqCards.length === 0) {
+  } else if (detectedMcqCards.length === 0 && !handledTabularCsv) {
     // 2. Scan explicitly for Q:/A: blocks, Quizlet tab-separated, pipe, ::, Gizmo cloze, or CSV rows
-    const looksLikeCsvFile = /\.(?:csv|tsv)$/i.test(opts?.sourceLabel || '');
     const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
     const csvHeaderRe =
-      /^(?:question|q|term|front|prompt|word|concept)\s*[,;\t|]\s*(?:answer|a|definition|def|back|response|meaning)(?:\s*[,;\t|]\s*(?:section|deck|topic|category|tag))?$/i;
+      /^(?:(?:folder|subfolder|sub folder|subject|course|deck|section|topic|q|question|questions|term|front|prompt|word|concept)\s*[,;\t|]\s*)+(?:a|answer|answers|definition|def|back|response|meaning)(?:\s*[,;\t|]\s*[\w\s#()/-]+)*$/i;
 
     let hasCsvHeader = false;
     let pendingQ = '';
@@ -1460,10 +1497,12 @@ export function parseUniversalStudyImport(
   }
 
   const seenQ = new Set(cards.map((c) => c.q.toLowerCase()));
-  for (const ec of extractedCards) {
-    if (!seenQ.has(ec.q.toLowerCase())) {
-      cards.push(ec);
-      seenQ.add(ec.q.toLowerCase());
+  if (detectedMcqCards.length === 0 && !handledTabularCsv) {
+    for (const ec of extractedCards) {
+      if (!seenQ.has(ec.q.toLowerCase())) {
+        cards.push(ec);
+        seenQ.add(ec.q.toLowerCase());
+      }
     }
   }
 
