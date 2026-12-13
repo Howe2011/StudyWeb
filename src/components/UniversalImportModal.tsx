@@ -1116,10 +1116,11 @@ export function UniversalImportModal({
       const backendMode = getStoredMcqBackendMode();
       const grouped = new Map<
         string,
-        { subject: string; title: string; cards: ParsedQuizCardInput[] }
+        { subject: string; folder: string; title: string; cards: ParsedQuizCardInput[] }
       >();
       for (const mc of effectiveMcqCards) {
         const cardSubj = (mc.subject || '').trim() || resolvedSubjName;
+        const folderLabel = formatFolderLabel(mc.folder, mc.subfolder);
         const hasExplicitSec =
           mc.hasExplicitSection !== undefined
             ? mc.hasExplicitSection
@@ -1127,17 +1128,23 @@ export function UniversalImportModal({
         const deckTitle = (
           (hasExplicitSec ? mc.section : '') ||
           finalTopicName ||
+          folderLabel ||
           'Imported Quiz'
         ).trim();
-        const groupKey = `${cardSubj.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+        const groupKey = `${cardSubj.toLowerCase()}:::${folderLabel.toLowerCase()}:::${deckTitle.toLowerCase()}`;
         if (!grouped.has(groupKey)) {
-          grouped.set(groupKey, { subject: cardSubj, title: deckTitle, cards: [] });
+          grouped.set(groupKey, {
+            subject: cardSubj,
+            folder: folderLabel,
+            title: deckTitle,
+            cards: [],
+          });
         }
         grouped.get(groupKey)!.cards.push(mc);
       }
 
       const persistResults = await Promise.all(
-        Array.from(grouped.values()).map(async ({ subject: deckSubj, title: deckTitle, cards: cardsList }) => {
+        Array.from(grouped.values()).map(async ({ subject: deckSubj, folder: deckFolder, title: deckTitle, cards: cardsList }) => {
           try {
             const res = await persistMcqDeckApi(
               backendMode,
@@ -1159,9 +1166,7 @@ export function UniversalImportModal({
                 id: res.deck.id,
                 title: deckTitle,
                 subject: deckSubj,
-                folder:
-                  formatFolderLabel(cardsList[0]?.folder, cardsList[0]?.subfolder) ||
-                  undefined,
+                folder: deckFolder || undefined,
               },
             };
           } catch (err) {
@@ -1273,8 +1278,8 @@ export function UniversalImportModal({
 
         const nextTopics = [...prev.topics];
 
-        // Folder hierarchy topics creation (parent folder topics + child subfolder topics)
-        if (activePreview.detectedHierarchy?.folders.length) {
+        // Folder hierarchy topics creation (only when saving Notes / Timeline into Topics tree)
+        if (willSaveNoteTopic && activePreview.detectedHierarchy?.folders.length) {
           for (const fol of activePreview.detectedHierarchy.folderSummaries) {
             let parentTopic = nextTopics.find(
               (t) =>

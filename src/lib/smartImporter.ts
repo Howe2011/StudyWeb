@@ -1030,6 +1030,15 @@ export function parseUniversalStudyImport(
     (opts?.deckDelimiter === undefined || opts?.deckDelimiter === 'auto')
   ) {
     const quizCheck = parseQuizInputText(cleanText);
+    const hasRealMcqTextSignal =
+      quizCheck.formatDetected !== 'mcq-text' ||
+      /\?/.test(cleanText) ||
+      /^(?:q(?:uestion)?\s*\d*\s*[:.)-]|answer|ans|correct(?:\s*(?:answer|option|choice))?)\s*[:=-]/im.test(
+        cleanText
+      ) ||
+      /(?:^|\s)(?:\*(?!\*)|✓|\[x\]|\[(?:correct|ans|answer)\])/im.test(cleanText) ||
+      quizCheck.cards.some((c) => (c.options?.length || 0) >= 3);
+
     const csvRowsCheck =
       quizCheck.formatDetected === 'csv' &&
       (looksLikeCsvFile || cleanText.includes(',') || cleanText.includes('\t') || cleanText.includes(';'))
@@ -1039,19 +1048,21 @@ export function parseUniversalStudyImport(
       quizCheck.formatDetected === 'csv' &&
       quizCheck.cards.length > 0 &&
       csvRowsCheck.length >= 2 &&
-      csvRowsCheck.slice(0, 5).every((r) => r.length >= 2);
+      csvRowsCheck.some((r) => r.length >= 2);
 
     if (
       quizCheck.cards.length > 0 &&
-      (quizCheck.mcqCount > 0 ||
-        quizCheck.formatDetected === 'mcq-text' ||
-        quizCheck.formatDetected === 'mcq-csv' ||
+      ((hasRealMcqTextSignal &&
+        (quizCheck.mcqCount > 0 ||
+          quizCheck.formatDetected === 'mcq-text' ||
+          quizCheck.formatDetected === 'mcq-csv')) ||
         isTabularFlashcardCsv)
     ) {
       const isActualMcq =
-        quizCheck.mcqCount > 0 ||
-        quizCheck.formatDetected === 'mcq-text' ||
-        quizCheck.formatDetected === 'mcq-csv';
+        hasRealMcqTextSignal &&
+        (quizCheck.mcqCount > 0 ||
+          quizCheck.formatDetected === 'mcq-text' ||
+          quizCheck.formatDetected === 'mcq-csv');
 
       if (isActualMcq) {
         detectedMcqCards = quizCheck.cards;
@@ -1059,12 +1070,14 @@ export function parseUniversalStudyImport(
         handledTabularCsv = true;
       }
 
+      const distinctSections = new Set<string>();
       for (const mc of quizCheck.cards) {
         const hasSec =
           mc.hasExplicitSection !== undefined
             ? mc.hasExplicitSection
             : Boolean(mc.section && mc.section !== 'General');
         const resolvedSec = hasSec && mc.section ? mc.section : explicitDeckHeading || defaultDeckSection;
+        if (hasSec && mc.section) distinctSections.add(mc.section.trim());
         cards.push({
           q: mc.question,
           a: mc.answer,
@@ -1076,13 +1089,8 @@ export function parseUniversalStudyImport(
         detectedPureFlashcards++;
       }
       const firstMc = quizCheck.cards[0];
-      const firstHasSec = firstMc
-        ? firstMc.hasExplicitSection !== undefined
-          ? firstMc.hasExplicitSection
-          : Boolean(firstMc.section && firstMc.section !== 'General')
-        : false;
-      if (firstHasSec && firstMc?.section) {
-        explicitDeckHeading = firstMc.section;
+      if (distinctSections.size === 1) {
+        explicitDeckHeading = Array.from(distinctSections)[0];
       }
       if (firstMc?.folder) {
         currentFolder = firstMc.folder;
@@ -1309,7 +1317,7 @@ export function parseUniversalStudyImport(
         }
       }
 
-      if (looksLikeCsvFile || hasCsvHeader || (t.startsWith('"') && t.includes('","'))) {
+      if (!hasCsvHeader && !looksLikeCsvFile && t.startsWith('"') && t.includes('","')) {
         const csvRow = parseCsvLine(t);
         if (csvRow) {
           cards.push({
@@ -1328,38 +1336,24 @@ export function parseUniversalStudyImport(
       }
     }
 
-    // Advanced CSV parsing if text has Folder/Subfolder/Deck columns
+    // Header-aware CSV parsing if text has Folder/Subfolder/Deck/Subject/Question/Answer columns
     if (cards.length === 0 && (looksLikeCsvFile || hasCsvHeader || cleanText.includes(','))) {
-      const csvRows = parseRawCsvRows(cleanText);
-      if (csvRows.length >= 2) {
-        const hdr = csvRows[0].map((c) => c.trim().toLowerCase());
-        const qIdx = hdr.findIndex((h) => /^(q|question|prompt|term|front|concept)$/.test(h));
-        const aIdx = hdr.findIndex((h) => /^(a|answer|definition|def|back|response)$/.test(h));
-        const deckIdx = hdr.findIndex((h) => /^(deck|section|topic|set)$/.test(h));
-        const folderIdx = hdr.findIndex((h) => /^(folder|group|category|unit)$/.test(h));
-        const subfolderIdx = hdr.findIndex((h) => /^(subfolder|sub-folder|subtopic)$/.test(h));
-        const subjIdx = hdr.findIndex((h) => /^(subject|course)$/.test(h));
-
-        if (qIdx >= 0 && aIdx >= 0) {
-          for (let r = 1; r < csvRows.length; r++) {
-            const row = csvRows[r];
-            const q = (row[qIdx] || '').trim();
-            const a = (row[aIdx] || '').trim();
-            if (!q || !a) continue;
-            const sec = deckIdx >= 0 ? (row[deckIdx] || '').trim() || defaultDeckSection : defaultDeckSection;
-            const fol = folderIdx >= 0 ? (row[folderIdx] || '').trim() : '';
-            const subfol = subfolderIdx >= 0 ? (row[subfolderIdx] || '').trim() : '';
-            const subj = subjIdx >= 0 ? (row[subjIdx] || '').trim() : '';
-            cards.push({
-              q,
-              a,
-              sectionName: sec,
-              ...(fol ? { folder: fol } : {}),
-              ...(subfol ? { subfolder: subfol } : {}),
-              ...(subj ? { subject: subj } : {}),
-            });
-            detectedPureFlashcards++;
-          }
+      const headerQuizRes = parseQuizInputText(cleanText);
+      if (headerQuizRes.cards.length > 0) {
+        for (const hc of headerQuizRes.cards) {
+          const hasSec =
+            hc.hasExplicitSection !== undefined
+              ? hc.hasExplicitSection
+              : Boolean(hc.section && hc.section !== 'General');
+          cards.push({
+            q: hc.question,
+            a: hc.answer,
+            sectionName: hasSec && hc.section ? hc.section : defaultDeckSection,
+            ...(hc.folder ? { folder: hc.folder } : {}),
+            ...(hc.subfolder ? { subfolder: hc.subfolder } : {}),
+            ...(hc.subject ? { subject: hc.subject } : {}),
+          });
+          detectedPureFlashcards++;
         }
       }
     }

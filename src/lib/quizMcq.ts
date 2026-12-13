@@ -358,25 +358,43 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       if (markedOpt) {
         resolvedAnswer = markedOpt.text;
       } else if (explicitAnswer) {
-        const cleanAns = explicitAnswer.trim();
-        const letterMatch = cleanAns.match(/^([A-F])(?:[.):\s]|$)/i);
-        if (letterMatch && cleanAns.length <= 3) {
-          const idx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+        const cleanAns = explicitAnswer
+          .trim()
+          .replace(/^\*\*([^*]+)\*\*$/, '$1')
+          .trim();
+        const letterMatch = cleanAns.match(
+          /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice|answer))?)\s*[:=-]?\s*)?(?:\(([A-F])\)|([A-F])(?=$|[.):]|\s+[-–—]\s+))/i
+        );
+        if (letterMatch) {
+          const ch = (letterMatch[1] || letterMatch[2]).toUpperCase();
+          const idx = ch.charCodeAt(0) - 65;
           resolvedAnswer = currentOptions[idx]?.text || '';
         }
         if (!resolvedAnswer) {
-          const numMatch = cleanAns.match(/^([1-6])$/);
+          const numMatch = cleanAns.match(
+            /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice|answer))?)\s*[:=-]?\s*)?([1-6])(?=$|[.):]|\s+[-–—]\s+)/i
+          );
           if (numMatch) {
             resolvedAnswer = currentOptions[Number(numMatch[1]) - 1]?.text || '';
           }
         }
         if (!resolvedAnswer) {
-          const byExact = currentOptions.find(
-            (o) =>
+          const strippedLabelAns = cleanAns
+            .replace(
+              /^(?:(?:option|opt|choice)\s*[A-F1-6]\s*[:.)-]?|\([A-F1-6]\)|[A-F1-6][.):]|(?:[A-F1-6])\s+[-–—])\s*/i,
+              ''
+            )
+            .trim();
+          const plainTarget = stripInlineMarkersForMatch(strippedLabelAns || cleanAns).toLowerCase();
+          const byExact = currentOptions.find((o) => {
+            const plainOpt = stripInlineMarkersForMatch(o.text).toLowerCase();
+            return (
               o.label.toUpperCase() === cleanAns.toUpperCase() ||
-              fastLocalQuizCheck(cleanAns, o.text)
-          );
-          resolvedAnswer = byExact ? byExact.text : cleanAns;
+              plainOpt === plainTarget ||
+              fastLocalQuizCheck(strippedLabelAns || cleanAns, o.text)
+            );
+          });
+          resolvedAnswer = byExact ? byExact.text : strippedLabelAns || cleanAns;
         }
       }
 
@@ -418,14 +436,23 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     blockSection = '';
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  const peekNextNonEmptyLine = (startIdx: number): string => {
+    for (let k = startIdx + 1; k < lines.length; k++) {
+      const nxt = lines[k].trim();
+      if (nxt) return nxt;
+    }
+    return '';
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line) {
       if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
         flushBlock();
       }
       continue;
     }
+    if (/^```/.test(line)) continue;
 
     // Directives: Subject: ...
     const subjMatch = line.match(/^(?:subject|course)\s*:\s*(.+)$/i);
@@ -493,31 +520,70 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
 
     // Markdown hierarchy headings (# Folder, ## Subfolder, ### Deck)
     const h1Match = line.match(/^#\s+(.+)$/);
-    if (h1Match && !currentQuestion) {
-      currentFolder = h1Match[1].trim() || 'General';
-      currentSubfolder = '';
-      continue;
+    if (h1Match) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      if (!currentQuestion) {
+        currentFolder = h1Match[1].trim() || 'General';
+        currentSubfolder = '';
+        continue;
+      }
     }
     const h2Match = line.match(/^##\s+(.+)$/);
-    if (h2Match && !currentQuestion) {
-      currentSubfolder = h2Match[1].trim();
-      continue;
+    if (h2Match) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      if (!currentQuestion) {
+        currentSubfolder = h2Match[1].trim();
+        continue;
+      }
     }
     const h3Match = line.match(/^###\s+(.+)$/);
-    if (h3Match && !currentQuestion) {
-      currentSection = h3Match[1].trim() || 'General';
+    if (h3Match) {
+      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+      }
+      if (!currentQuestion) {
+        currentSection = h3Match[1].trim() || 'General';
+        continue;
+      }
+    }
+
+    // Explicit Answer line: "Answer: B", "Ans: Mitochondrion", "Correct: C", "**Answer:** B"
+    // Note: single-letter "A: ..." is treated as Answer ONLY when NOT followed by an Option B line!
+    const cleanMarkerLine = line
+      .replace(/^[-•]\s+/, '')
+      .replace(/^\*\*([^*]+)\*\*/, '$1')
+      .trim();
+
+    const explicitAnsMatch = cleanMarkerLine.match(
+      /^(?:answer|ans|correct(?:\s*(?:answer|option|choice))?|key|solution)\s*[:=-]\s*(.+)$/i
+    );
+    if (explicitAnsMatch && currentQuestion) {
+      explicitAnswer = explicitAnsMatch[1].trim();
       continue;
     }
 
-    // Answer line: "Answer: B", "Ans: Mitochondrion", "Correct: C"
-    const ansMatch = line.match(/^(?:answer|ans|correct(?:\s+answer)?|a)\s*[:=-]\s*(.+)$/i);
-    if (ansMatch && currentQuestion) {
-      explicitAnswer = ansMatch[1].trim();
-      continue;
+    const singleALetterMatch = cleanMarkerLine.match(/^a\s*[:=-]\s*(.+)$/i);
+    if (singleALetterMatch && currentQuestion) {
+      const nextNonEmpty = peekNextNonEmptyLine(i);
+      const nextIsOptionB = /^(?:[-•]\s+)?(?:\*\*)?(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\(B\)|B[.):=-])\s*\S/i.test(
+        nextNonEmpty
+      );
+      if (!nextIsOptionB && currentOptions.length === 0) {
+        explicitAnswer = singleALetterMatch[1].trim();
+        continue;
+      }
     }
 
-    // Option line: "A) foo", "A)foo", "A. bar", "(B) baz", "- [x] qux", "* C) foo" (never match **bold**)
-    const optMatch = line.match(
+    // Option line: "A) foo", "A: foo", "A. bar", "(B) baz", "- A) foo", "**B)** bar", "* C) foo" (never match **bold** text)
+    const normalizedOptLine = line
+      .replace(/^[-•]\s+/, '')
+      .replace(/^\*\*(\(?[A-F]\)?[.):]?)\*\*\s*/i, '$1 ')
+      .trim();
+    const optMatch = normalizedOptLine.match(
       /^(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\(([A-F])\)\s*|([A-F])[):]\s*|([A-F])\.\s+)(.+)$/i
     );
     if (optMatch && currentQuestion) {
@@ -549,12 +615,16 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       continue;
     }
 
-    // Question starter: "Q:", "Q1:", "1.", "1)"
-    const qPrefixMatch = line.match(/^(?:q(?:uestion)?\s*\d*\s*[:.)-]\s*|\d{1,3}[.)]\s+)(.+)$/i);
+    // Question starter: "Q:", "Q1:", "1.", "1)", "**Q1:**", "- 1."
+    const normalizedQLine = line
+      .replace(/^[-•]\s+/, '')
+      .replace(/^\*\*((?:q(?:uestion)?\s*\d*|\d{1,3})[.):-])\*\*\s*/i, '$1 ')
+      .trim();
+    const qPrefixMatch = normalizedQLine.match(
+      /^(?:q(?:uestion)?\s*\d*\s*[:.)-]\s*|\d{1,3}[.)]\s+)(.+)$/i
+    );
     if (qPrefixMatch) {
-      if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
-        flushBlock();
-      } else if (currentQuestion) {
+      if (currentQuestion) {
         flushBlock();
       }
       currentQuestion = qPrefixMatch[1].trim();
@@ -637,16 +707,23 @@ function resolveCsvMcqAnswer(
     if (!cleanedCorr) return opts[markedIndex];
   }
 
-  const corrRaw = stripCorrectMarker(corrRawInput).cleanText;
+  const corrRaw = stripCorrectMarker(corrRawInput)
+    .cleanText.replace(/^\*\*([^*]+)\*\*$/, '$1')
+    .trim();
   if (!corrRaw) {
     return markedIndex >= 0 && opts[markedIndex] ? opts[markedIndex] : opts[0] || '';
   }
 
-  const cleanCorrNoLabel = corrRaw.replace(/^(?:\([A-F]\)|[A-F][.):])\s+/i, '').trim();
+  const cleanCorrNoLabel = corrRaw
+    .replace(
+      /^(?:(?:option|opt|choice|answer|ans)\s*[A-F0-6]\s*[:.)-]?|\([A-F0-6]\)|[A-F0-6][.):]|[A-F0-6]\s+[-–—])\s*/i,
+      ''
+    )
+    .trim();
 
-  // Letter key: "A", "B)", "(C)", "Option B", "Choice D", "Answer A", or "A, C"
+  // Letter key: "A", "B)", "(C)", "Option B", "Choice D", "B) Text", "B - Text", or "A, C"
   const letterKeyMatch = corrRaw.match(
-    /^(?:(?:option|opt|choice|answer|ans)\s*)?(?:\(([A-F])\)|([A-F])(?:[.):])?)(?:\s*,\s*(?:[A-F]))*$/i
+    /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice))?)\s*[:=-]?\s*)?(?:\(([A-F])\)|([A-F])(?=$|[.):]|\s+[-–—]\s+|\s*,\s*[A-F]))/i
   );
   if (letterKeyMatch) {
     const ch = (letterKeyMatch[1] || letterKeyMatch[2]).toUpperCase();
@@ -654,14 +731,22 @@ function resolveCsvMcqAnswer(
     if (opts[idx]) return opts[idx];
   }
 
-  // Numeric key: "0".."5" (0-based) or "1".."6" (1-based), "Option 2", "2)", "1,3" (Kahoot-style index list)
+  // Numeric key: "0".."5" (0-based) or "1".."6" (1-based), "Option 2", "2)", "2 - Text", "1,3"
   const numKeyMatch = corrRaw.match(
-    /^(?:(?:option|opt|choice|answer|ans)\s*)?([0-6])(?:[.)])?(?:\s*,\s*[0-6])*$/i
+    /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice))?)\s*[:=-]?\s*)?([0-6])(?=$|[.):]|\s+[-–—]\s+|\s*,\s*[0-6])/i
   );
   if (numKeyMatch) {
     const rawNum = Number(numKeyMatch[1]);
     const idx = zeroBasedIndex || rawNum === 0 ? rawNum : rawNum - 1;
     if (opts[idx]) return opts[idx];
+  }
+
+  // True/False shorthand ("T" / "F")
+  if (/^(?:t|f)$/i.test(corrRaw) && opts.length === 2) {
+    const tfMatch = opts.find((o) =>
+      corrRaw.toLowerCase() === 't' ? /^true$/i.test(o.trim()) : /^false$/i.test(o.trim())
+    );
+    if (tfMatch) return tfMatch;
   }
 
   // Exact or fuzzy match against the options (ignoring **bold** / ==mark== differences)
@@ -712,7 +797,7 @@ function mapCsvColumns(rawHeaderRow: string[]) {
       )
       .filter((idx) => idx >= 0),
     correct: header.findIndex((h) =>
-      /^(?:correct(?:\s*(?:answer|answers|option|choice|index|letter|key))?|right\s*answer|answer\s*key|answer\s*index|correct\s*answer\s*index|solution|key)$/.test(
+      /^(?:correct(?:\s*(?:answer|answers|opt|option|choice|index|letter|key))?|right\s*(?:answer|option|choice)|answer\s*key|ans\s*key|answer\s*index|correct\s*answer\s*index|solution|key)$/.test(
         h
       )
     ),
@@ -811,9 +896,8 @@ function parseMcqOrStandardCsv(rawText: string): {
     const cards: ParsedQuizCardInput[] = [];
     for (const r of dataRows) {
       const question = (r[qCol] || '').trim();
-      const { options: opts, markedIndex } = cleanCsvOptionList(
-        activeOptCols.map((idx) => r[idx] || '')
-      );
+      const rawOptCells = activeOptCols.map((idx) => r[idx] || '');
+      const { options: opts, markedIndex } = cleanCsvOptionList(rawOptCells);
       if (!question || opts.length < 2) continue;
 
       const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
@@ -833,7 +917,33 @@ function parseMcqOrStandardCsv(rawText: string): {
         corrRaw = (r[maxOptCol + 1] || '').trim();
       }
 
-      const resolvedAns = resolveCsvMcqAnswer(opts, corrRaw, markedIndex, zeroBased).trim();
+      // Preserve positional letter/index lookup against raw option columns when sparse cells leave blanks
+      let resolvedAns = '';
+      if (corrRaw) {
+        const cleanPosCorr = stripCorrectMarker(corrRaw).cleanText;
+        const posLetter = cleanPosCorr.match(
+          /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice))?)\s*[:=-]?\s*)?(?:\(([A-F])\)|([A-F])(?=$|[.):]|\s+[-–—]\s+))/i
+        );
+        if (posLetter) {
+          const pIdx = (posLetter[1] || posLetter[2]).toUpperCase().charCodeAt(0) - 65;
+          const rawCellVal = stripCorrectMarker(rawOptCells[pIdx] || '').cleanText;
+          if (rawCellVal) resolvedAns = rawCellVal;
+        }
+        if (!resolvedAns) {
+          const posNum = cleanPosCorr.match(
+            /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice))?)\s*[:=-]?\s*)?([0-6])(?=$|[.):]|\s+[-–—]\s+)/i
+          );
+          if (posNum) {
+            const rawNum = Number(posNum[1]);
+            const pIdx = zeroBased || rawNum === 0 ? rawNum : rawNum - 1;
+            const rawCellVal = stripCorrectMarker(rawOptCells[pIdx] || '').cleanText;
+            if (rawCellVal) resolvedAns = rawCellVal;
+          }
+        }
+      }
+      if (!resolvedAns) {
+        resolvedAns = resolveCsvMcqAnswer(opts, corrRaw, markedIndex, zeroBased).trim();
+      }
       if (!resolvedAns) continue;
       cards.push({
         question,
@@ -1355,8 +1465,13 @@ export function buildMcqChoices(
     }
   }
 
+  const hasBinaryAuthoredOpts =
+    Array.isArray(card.options) &&
+    card.options.length === 2 &&
+    card.options.every((o) => /^(?:true|false|yes|no|t|f)$/i.test(stripInlineMarkersForMatch(o)));
+
   // 2. Rank deck candidates by structural/domain similarity + section match (with controlled tie shuffle)
-  if (distractors.length < 3) {
+  if (distractors.length < 3 && !hasBinaryAuthoredOpts) {
     const cardSec = (card.section || '').trim().toLowerCase();
     const rawCandidates = cards
       .map((c, i) => ({
@@ -1385,7 +1500,7 @@ export function buildMcqChoices(
   }
 
   // 3. Clean fallback distractors if the deck has fewer than 4 distinct answers
-  if (distractors.length < 3) {
+  if (distractors.length < 3 && !hasBinaryAuthoredOpts) {
     for (const cand of buildFallbackDistractors(official)) {
       tryAddDistractor(cand);
       if (distractors.length >= 3) break;

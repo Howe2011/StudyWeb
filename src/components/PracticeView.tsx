@@ -1352,6 +1352,7 @@ export function PracticeView({
     }
 
     if (fcBatchLines.trim()) {
+      const seenBatchQs = new Set<string>();
       for (const c of fcBatchParsed.cards) {
         const f = (c.folder || '').trim();
         const sf = (c.subfolder || '').trim();
@@ -1367,17 +1368,22 @@ export function PracticeView({
           defaultTitle ||
           combinedFolder ||
           'Core Deck';
-        parsedCards.push({
-          q: c.q.trim(),
-          a: c.a.trim(),
-          sectionName: resolvedSec,
-          ...(combinedFolder ? { folder: combinedFolder } : {}),
-          ...(c.subject?.trim() ? { subject: c.subject.trim() } : {}),
-        });
+        const qClean = c.q.trim();
+        const aClean = c.a.trim();
+        if (qClean && aClean) {
+          seenBatchQs.add(qClean.toLowerCase());
+          parsedCards.push({
+            q: qClean,
+            a: aClean,
+            sectionName: resolvedSec,
+            ...(combinedFolder ? { folder: combinedFolder } : {}),
+            ...(c.subject?.trim() ? { subject: c.subject.trim() } : {}),
+          });
+        }
       }
 
-      // Fallback line splitter if universal parser didn't extract plain delimiter lines
-      if (fcBatchParsed.cards.length === 0) {
+      // Catch remaining simple delimiter lines (e.g. "Term - Def", "Term -> Def") without skipping mixed pastes
+      if (fcBatchParsed.cards.length === 0 || /(?:->|→|\s-\s)/.test(fcBatchLines)) {
         const lines = fcBatchLines
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -1398,7 +1404,7 @@ export function PracticeView({
             curSubfolder = '';
             continue;
           }
-          const sfm = line.match(/^(?:subfolder|sub-folder|sub\s*folder|subtopic)\s*:\s*(.+)$/i);
+          const sfm = line.match(/^(?:subfolder|sub-folder|sub\s*folder|subtopic|nested\s*folder)\s*:\s*(.+)$/i);
           if (sfm) {
             curSubfolder = sfm[1].trim();
             continue;
@@ -1413,15 +1419,17 @@ export function PracticeView({
           else if (line.includes('::')) parts = line.split('::');
           else if (line.includes('|')) parts = line.split('|');
           else if (line.includes('→')) parts = line.split('→');
+          else if (line.includes('->')) parts = line.split('->');
           else if (line.includes(' - ')) parts = line.split(' - ');
           if (parts.length >= 2) {
-            const q = parts[0].trim();
+            const q = parts[0].replace(/^(?:[-*•]\s*)/, '').trim();
             const a = parts.slice(1).join(' ').trim();
             const combinedFolder =
               curFolder && curSubfolder && curSubfolder.toLowerCase() !== curFolder.toLowerCase()
                 ? `${curFolder} / ${curSubfolder}`
                 : curFolder || curSubfolder;
-            if (q && a) {
+            if (q && a && !seenBatchQs.has(q.toLowerCase())) {
+              seenBatchQs.add(q.toLowerCase());
               parsedCards.push({
                 q,
                 a,
@@ -1632,7 +1640,7 @@ export function PracticeView({
           manualTitle ||
           resolvedFolder ||
           'Imported Quiz';
-        const gKey = `${cardSubj.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+        const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
         if (!grouped.has(gKey)) {
           grouped.set(gKey, {
             subject: cardSubj,
