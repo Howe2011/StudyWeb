@@ -143,7 +143,7 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
     const deck = createDeck(title, cards, body.subject);
     res.status(201).json({ deck });
   } catch (err) {
-    res.status(400).json({
+    res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to create deck.',
     });
   }

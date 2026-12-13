@@ -1128,17 +1128,20 @@ export function PracticeView({
     if (savedMode !== backendMode) setBackendMode(savedMode);
 
     let syncedCount = 0;
-    const resolvedSubjId = shouldConvertToFlashcards
-      ? ensureWorkspaceSubjectId(cleanSubject)
-      : workspace.subjects.find(
-          (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
-        )?.id || '';
+    let resolvedSubjId =
+      workspace.subjects.find(
+        (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+      )?.id || '';
 
     const cleanNewFol = (newFolderName || '').trim();
 
     onUpdateWorkspace((prev) => {
       let nextWorkspace = prev;
-      let nextSubjId = resolvedSubjId;
+      let nextSubjId =
+        prev.subjects.find(
+          (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+        )?.id || '';
+      const nowIso = new Date().toISOString();
 
       if (shouldConvertToFlashcards) {
         const synced = syncMcqToFlashcards(prev, {
@@ -1149,9 +1152,27 @@ export function PracticeView({
         syncedCount = synced.addedCount;
         nextSubjId = synced.subjectId;
         nextWorkspace = synced.workspace;
+      } else if (!nextSubjId) {
+        const createdSubj: StudySubject = {
+          id: makeId('subj'),
+          name: cleanSubject,
+          examBoard: 'Revision',
+          color: SUBJECT_PALETTE[prev.subjects.length % SUBJECT_PALETTE.length],
+          examDate: '',
+          weight: 2,
+          createdAt: nowIso,
+        };
+        nextSubjId = createdSubj.id;
+        nextWorkspace = {
+          ...prev,
+          subjects: [...prev.subjects, createdSubj],
+        };
       }
 
-      const nowIso = new Date().toISOString();
+      if (nextSubjId) {
+        resolvedSubjId = nextSubjId;
+      }
+
       let nextDeckGroups = [...(nextWorkspace.deckGroups || [])];
       let nextMcqFolders = [...(nextWorkspace.mcqFolders || [])];
 
@@ -1167,11 +1188,11 @@ export function PracticeView({
             (g) =>
               g.id === folderId ||
               (g.subjectId === nextSubjId &&
-                g.name.trim().toLowerCase() === resolvedFolderName.toLowerCase())
+                (g.name || '').trim().toLowerCase() === resolvedFolderName.toLowerCase())
           );
           if (existingFcGroup) {
             const exists = existingFcGroup.sectionNames.some(
-              (n) => n.trim().toLowerCase() === cleanTitle.toLowerCase()
+              (n) => (n || '').trim().toLowerCase() === cleanTitle.toLowerCase()
             );
             if (!exists) {
               nextDeckGroups = nextDeckGroups.map((g) =>
@@ -1194,8 +1215,8 @@ export function PracticeView({
         const existingMcqFol = nextMcqFolders.find(
           (f) =>
             f.id === folderId ||
-            (f.subject.trim().toLowerCase() === cleanSubject.toLowerCase() &&
-              f.name.trim().toLowerCase() === resolvedFolderName.toLowerCase())
+            (((f.subject || 'General').trim() || 'General').toLowerCase() === cleanSubject.toLowerCase() &&
+              (f.name || '').trim().toLowerCase() === resolvedFolderName.toLowerCase())
         );
         if (existingMcqFol) {
           nextMcqFolders = nextMcqFolders.map((f) =>
@@ -1736,11 +1757,11 @@ export function PracticeView({
             const existingFcGroup = nextDeckGroups.find(
               (g) =>
                 g.subjectId === subj.id &&
-                g.name.trim().toLowerCase() === sd.folder.toLowerCase()
+                (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
             );
             if (existingFcGroup) {
               const hasDeck = existingFcGroup.sectionNames.some(
-                (n) => n.trim().toLowerCase() === sd.title.toLowerCase()
+                (n) => (n || '').trim().toLowerCase() === sd.title.toLowerCase()
               );
               if (!hasDeck) {
                 nextDeckGroups = nextDeckGroups.map((g) =>
@@ -1761,8 +1782,8 @@ export function PracticeView({
 
             const existingMcqFol = nextMcqFolders.find(
               (f) =>
-                f.subject.trim().toLowerCase() === subj.name.toLowerCase() &&
-                f.name.trim().toLowerCase() === sd.folder.toLowerCase()
+                ((f.subject || 'General').trim() || 'General').toLowerCase() === subj.name.toLowerCase() &&
+                (f.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
             );
             if (existingMcqFol) {
               nextMcqFolders = nextMcqFolders.map((f) =>
@@ -3569,11 +3590,29 @@ export function PracticeView({
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3.5 py-2.5 text-xs font-medium text-[var(--bad)]"
+                >
+                  <div className="flex items-center gap-2">
+                    <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  <button type="button" onClick={() => setErrorMsg(null)} className="p-0.5">
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               <div className="sd-seg w-fit">
                 <button
                   type="button"
                   aria-pressed={creatorTab === 'builder'}
-                  onClick={() => setCreatorTab('builder')}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setCreatorTab('builder');
+                  }}
                   className="sd-seg-btn"
                 >
                   MCQ Quiz
@@ -3581,7 +3620,10 @@ export function PracticeView({
                 <button
                   type="button"
                   aria-pressed={creatorTab === 'flashcards'}
-                  onClick={() => setCreatorTab('flashcards')}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setCreatorTab('flashcards');
+                  }}
                   className="sd-seg-btn"
                 >
                   Flashcards
@@ -3589,7 +3631,10 @@ export function PracticeView({
                 <button
                   type="button"
                   aria-pressed={creatorTab === 'paste'}
-                  onClick={() => setCreatorTab('paste')}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setCreatorTab('paste');
+                  }}
                   className="sd-seg-btn"
                 >
                   Paste / CSV
@@ -3637,10 +3682,20 @@ export function PracticeView({
                     const matchedSubj = workspace.subjects.find(
                       (s) => s.name.trim().toLowerCase() === builderSubject.trim().toLowerCase()
                     );
+                    const fcFolders = matchedSubj
+                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
+                      : [];
+                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
+                      (mf) =>
+                        ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
+                          builderSubject.trim().toLowerCase() &&
+                        !fcFolders.some(
+                          (g) => (g.name || '').trim().toLowerCase() === (mf.name || '').trim().toLowerCase()
+                        )
+                    );
                     const availFolders = [
-                      ...(matchedSubj
-                        ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
-                        : []),
+                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
+                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
                     ];
                     return (
                       <div className="grid gap-3 sm:grid-cols-2">
@@ -3857,9 +3912,21 @@ export function PracticeView({
                     const matchedSubj = workspace.subjects.find(
                       (s) => s.name.trim().toLowerCase() === fcDeckSubject.trim().toLowerCase()
                     );
-                    const availFolders = matchedSubj
+                    const fcFolders = matchedSubj
                       ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
                       : [];
+                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
+                      (mf) =>
+                        ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
+                          fcDeckSubject.trim().toLowerCase() &&
+                        !fcFolders.some(
+                          (g) => (g.name || '').trim().toLowerCase() === (mf.name || '').trim().toLowerCase()
+                        )
+                    );
+                    const availFolders = [
+                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
+                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
+                    ];
                     return (
                       <div className="grid gap-3 sm:grid-cols-2">
                         <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -4244,6 +4311,20 @@ export function PracticeView({
             ) : (
               <>
                 <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
+                  {errorMsg && (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3.5 py-2.5 text-xs font-medium text-[var(--bad)]"
+                    >
+                      <div className="flex items-center gap-2">
+                        <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{errorMsg}</span>
+                      </div>
+                      <button type="button" onClick={() => setErrorMsg(null)} className="p-0.5">
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
                       Deck Title

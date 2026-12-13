@@ -105,7 +105,39 @@ export async function persistMcqDeckApi(
   },
   options?: { suppressEvent?: boolean }
 ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    throw new Error('Deck title is required.');
+  }
   const cleanSubject = String(payload.subject || '').trim() || 'General';
+  const rawSource = payload.rawText ?? payload.csvText;
+  const rawCards =
+    payload.cards && payload.cards.length > 0
+      ? payload.cards
+      : rawSource
+      ? parseQuizInputText(rawSource).cards
+      : [];
+
+  const cleanCards = rawCards
+    .map((c) => {
+      const opts = Array.isArray(c.options)
+        ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+        : undefined;
+      return {
+        question: String(c.question || '').trim(),
+        answer: String(c.answer || '').trim(),
+        section: String(c.section || '').trim() || 'General',
+        ...(opts && opts.length >= 2 ? { options: opts } : {}),
+      };
+    })
+    .filter((c) => c.question && c.answer);
+
+  if (!cleanCards.length) {
+    throw new Error(
+      'No valid questions found. Add or paste at least 1 question with an answer.'
+    );
+  }
+
   if (mode === 'server' && isServerReachable()) {
     try {
       const res = await fetchWithTimeout(
@@ -113,33 +145,29 @@ export async function persistMcqDeckApi(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title, ...payload, subject: cleanSubject }),
+          body: JSON.stringify({
+            title: cleanTitle,
+            subject: cleanSubject,
+            cards: cleanCards,
+          }),
         },
         3000
       );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && res.status < 500 && res.status !== 404) {
-        const data = (await res.json()) as { deck?: QuizDeckSummary; error?: string };
-        if (!res.ok || !data.deck) throw new Error(data.error || 'Failed to save set.');
-        if (!options?.suppressEvent) notifyMcqDecksUpdated();
-        return { deck: data.deck, mode: 'server' };
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as { deck?: QuizDeckSummary };
+        if (data.deck) {
+          if (!options?.suppressEvent) notifyMcqDecksUpdated();
+          return { deck: data.deck, mode: 'server' };
+        }
       }
       markServerUnavailable();
-    } catch (err) {
-      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
-        throw err;
-      }
+    } catch {
       markServerUnavailable();
     }
   }
-  const rawSource = payload.rawText ?? payload.csvText;
-  const cards =
-    payload.cards && payload.cards.length > 0
-      ? payload.cards
-      : rawSource
-      ? parseQuizInputText(rawSource).cards
-      : [];
-  const deck = await saveCloudDeck(title, cards, cleanSubject);
+
+  const deck = await saveCloudDeck(cleanTitle, cleanCards, cleanSubject);
   if (!options?.suppressEvent) notifyMcqDecksUpdated();
   return { deck, mode: 'cloud' };
 }
@@ -161,25 +189,13 @@ export async function updateMcqDeckMetaApi(
         2500
       );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && res.status < 500) {
-        if (res.ok) {
-          await updateCloudDeckMeta(deckId, updates).catch(() => null);
-          notifyMcqDecksUpdated();
-          return 'server';
-        }
-        if (res.status === 404) {
-          await updateCloudDeckMeta(deckId, updates);
-          notifyMcqDecksUpdated();
-          return 'server';
-        }
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error || 'Failed to update set.');
+      if (contentType.includes('application/json') && (res.ok || res.status === 404)) {
+        await updateCloudDeckMeta(deckId, updates).catch(() => null);
+        notifyMcqDecksUpdated();
+        return 'server';
       }
       markServerUnavailable();
-    } catch (err) {
-      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
-        throw err;
-      }
+    } catch {
       markServerUnavailable();
     }
   }
@@ -235,19 +251,13 @@ export async function deleteMcqDeckApi(
         2500
       );
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && res.status < 500) {
-        if (res.ok || res.status === 404) {
-          await deleteCloudDeck(deckId);
-          notifyMcqDecksUpdated();
-          return 'server';
-        }
-        throw new Error('Delete failed.');
+      if (contentType.includes('application/json') && (res.ok || res.status === 404)) {
+        await deleteCloudDeck(deckId);
+        notifyMcqDecksUpdated();
+        return 'server';
       }
       markServerUnavailable();
-    } catch (err) {
-      if (err instanceof Error && err.name !== 'AbortError' && !(err instanceof TypeError)) {
-        throw err;
-      }
+    } catch {
       markServerUnavailable();
     }
   }
