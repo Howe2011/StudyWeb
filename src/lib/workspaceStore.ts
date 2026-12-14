@@ -2266,6 +2266,68 @@ export function addLoggedStudyMinutes(
   };
 }
 
+export function upsertActiveStudyMinute(
+  ws: WorkspaceData,
+  sessionId: string,
+  addMinutes: number,
+  opts?: { subjectId?: string; kind?: 'timer' | 'pomo' | 'manual' | 'recall'; note?: string }
+): WorkspaceData {
+  const wholeAdd = Math.round(addMinutes);
+  if (wholeAdd <= 0 || !sessionId.trim()) return ws;
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const time = now.toTimeString().slice(0, 5);
+  const yesterday = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+
+  let nextStreak = ws.studyStreakDays || 0;
+  if (ws.lastStudyDate === today) {
+    nextStreak = Math.max(1, nextStreak);
+  } else if (ws.lastStudyDate === yesterday) {
+    nextStreak += 1;
+  } else {
+    nextStreak = 1;
+  }
+
+  const entryId = `${sessionId.trim()}::${today}`;
+  const existingLog = Array.isArray(ws.studyLog) ? ws.studyLog : [];
+  const existingIdx = existingLog.findIndex((l) => l.id === entryId);
+
+  const nextLog =
+    existingIdx >= 0
+      ? existingLog.map((l, idx) =>
+          idx === existingIdx
+            ? {
+                ...l,
+                time,
+                mins: (Number(l.mins) || 0) + wholeAdd,
+                ...(opts?.subjectId ? { subjectId: opts.subjectId } : {}),
+                ...(opts?.note ? { note: opts.note } : {}),
+              }
+            : l
+        )
+      : [
+          ...existingLog,
+          {
+            id: entryId,
+            date: today,
+            time,
+            mins: wholeAdd,
+            subjectId: opts?.subjectId,
+            kind: opts?.kind || 'recall',
+            note: opts?.note,
+          },
+        ];
+
+  return {
+    ...ws,
+    studyMinutesLogged: (ws.studyMinutesLogged || 0) + wholeAdd,
+    studyStreakDays: nextStreak,
+    lastStudyDate: today,
+    studyLog: nextLog,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export interface UnifiedExamItem {
   id: string;
   date: string;

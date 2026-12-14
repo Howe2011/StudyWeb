@@ -23,6 +23,7 @@ import {
   GripVertical,
   Layers,
   MoreHorizontal,
+  MoveRight,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -33,7 +34,6 @@ import {
   Search,
   Share2,
   Shuffle,
-  SlidersHorizontal,
   Square,
   Trash2,
   Upload,
@@ -46,7 +46,8 @@ import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
 import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
 import { convertFlashcardsToMcqViaApi, dedupeSimilarFlashcards, isByokRequiredError } from '../lib/practiceSync';
-import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
+import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
+import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
   DeckGroup,
   SharedStudyItem,
@@ -92,6 +93,7 @@ interface FlashcardsViewProps {
   onLaunchProgressive?: (sectionNames: string[], label?: string) => void;
   onLaunchLiveArena?: (sectionNames: string[], subjectName?: string, subjectId?: string) => void;
   embedded?: boolean;
+  isActiveTab?: boolean;
   onNavigate: (tab: WorkspaceTab) => void;
 }
 
@@ -259,6 +261,7 @@ export function FlashcardsView({
   onLaunchProgressive,
   onLaunchLiveArena,
   embedded = false,
+  isActiveTab = true,
   onNavigate,
 }: FlashcardsViewProps) {
   const [screen, setScreen] = useState<ViewScreen>('setup');
@@ -335,13 +338,11 @@ export function FlashcardsView({
     text: string;
   } | null>(null);
 
-  // Folder / Deck Group management state
-  const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
-  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
-  const [folderNameDraft, setFolderNameDraft] = useState<string>('');
-  const [folderSubjectIdDraft, setFolderSubjectIdDraft] = useState<string>('');
-  const [folderSelectedDecksDraft, setFolderSelectedDecksDraft] = useState<Set<string>>(new Set());
-  const [folderSelectedTopicsDraft, setFolderSelectedTopicsDraft] = useState<Set<string>>(new Set());
+  // Folder / Deck Group management state (inline creation & drag-and-drop)
+  const [inlineNewFolderOpen, setInlineNewFolderOpen] = useState<boolean>(false);
+  const [inlineNewFolderName, setInlineNewFolderName] = useState<string>('');
+  const [inlineNewFolderSubjectId, setInlineNewFolderSubjectId] = useState<string>('');
+  const [quickMoveDeckKey, setQuickMoveDeckKey] = useState<string | null>(null);
   const [manageFolderFilter, setManageFolderFilter] = useState<string>('ALL');
   const [expandedSetupFolders, setExpandedSetupFolders] = useState<Set<string>>(() => new Set());
   const [collapsedManageFolders, setCollapsedManageFolders] = useState<Set<string>>(() => new Set());
@@ -625,119 +626,51 @@ export function FlashcardsView({
     return all.filter((g) => g.subjectId === effectiveSubjectId);
   }, [workspace.deckGroups, effectiveSubjectId]);
 
-  const folderAvailableDecks = useMemo(() => {
-    if (!folderSubjectIdDraft) return [];
-    const set = new Set<string>();
-    for (const c of workspace.flashcards) {
-      if (c.subjectId === folderSubjectIdDraft) {
-        set.add((c.sectionName || 'Core Deck').trim() || 'Core Deck');
-      }
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [workspace.flashcards, folderSubjectIdDraft]);
-
-  const folderAvailableTopics = useMemo(() => {
-    if (!folderSubjectIdDraft) return [];
-    return workspace.topics.filter((t) => t.subjectId === folderSubjectIdDraft);
-  }, [workspace.topics, folderSubjectIdDraft]);
-
   const handleOpenCreateFolder = (presetSubjectId?: string) => {
     const sId =
       presetSubjectId ||
       (selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
         : workspace.subjects[0]?.id || '');
-    setEditingFolderId(null);
-    setFolderNameDraft('');
-    setFolderSubjectIdDraft(sId);
-    setFolderSelectedDecksDraft(new Set());
-    setFolderSelectedTopicsDraft(new Set());
-    setFolderModalOpen(true);
+    setInlineNewFolderSubjectId(sId);
+    setInlineNewFolderName('');
+    setInlineNewFolderOpen(true);
   };
 
-  const handleOpenEditFolder = (folder: DeckGroup) => {
-    setEditingFolderId(folder.id);
-    setFolderNameDraft(folder.name);
-    setFolderSubjectIdDraft(folder.subjectId);
-    setFolderSelectedDecksDraft(new Set(folder.sectionNames));
-    setFolderSelectedTopicsDraft(new Set(folder.linkedTopicIds || []));
-    setFolderModalOpen(true);
-  };
-
-  const handleSaveDeckFolder = (e: FormEvent) => {
+  const handleQuickCreateFolder = (e: FormEvent) => {
     e.preventDefault();
-    const cleanName = folderNameDraft.trim();
-    if (!cleanName || !folderSubjectIdDraft) return;
+    const cleanName = inlineNewFolderName.trim();
+    const targetSubjId =
+      inlineNewFolderSubjectId ||
+      (selectedSubjectId && selectedSubjectId !== 'ALL'
+        ? selectedSubjectId
+        : workspace.subjects[0]?.id || '');
+    if (!cleanName || !targetSubjId) return;
 
-    onUpdateWorkspace((prev) => {
-      const existingGroups = prev.deckGroups || [];
-      const deckNames = Array.from(folderSelectedDecksDraft);
-      const topicIds = Array.from(folderSelectedTopicsDraft);
-      const prevFolder = editingFolderId
-        ? existingGroups.find((g) => g.id === editingFolderId)
-        : undefined;
-      const prevTopics = new Set(prevFolder?.linkedTopicIds || []);
-      const nextTopicSet = new Set(topicIds);
-      const removedTopics = Array.from(prevTopics).filter((id) => !nextTopicSet.has(id));
-      const addedTopics = topicIds.filter((id) => !prevTopics.has(id));
-      const secSet = new Set(deckNames);
-
-      let nextGroups: DeckGroup[];
-      if (editingFolderId) {
-        nextGroups = existingGroups.map((g) =>
-          g.id === editingFolderId
-            ? {
-                ...g,
-                name: cleanName,
-                subjectId: folderSubjectIdDraft,
-                sectionNames: deckNames,
-                linkedTopicIds: topicIds,
-              }
-            : g
-        );
-      } else {
-        const newGroup: DeckGroup = {
-          id: makeId('grp'),
+    const newId = makeId('grp');
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      deckGroups: [
+        ...(prev.deckGroups || []),
+        {
+          id: newId,
           name: cleanName,
-          subjectId: folderSubjectIdDraft,
-          sectionNames: deckNames,
-          linkedTopicIds: topicIds,
+          subjectId: targetSubjId,
+          sectionNames: [],
           createdAt: new Date().toISOString(),
-        };
-        nextGroups = [...existingGroups, newGroup];
-      }
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    }));
 
-      let nextCards = prev.flashcards;
-      if (deckNames.length > 0 && (addedTopics.length > 0 || removedTopics.length > 0)) {
-        const primaryTopic = addedTopics[0] || topicIds[0];
-        nextCards = prev.flashcards.map((c) => {
-          if (c.subjectId !== folderSubjectIdDraft) return c;
-          const sec = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
-          if (!secSet.has(sec)) return c;
-          if (addedTopics.length > 0 && primaryTopic) {
-            return { ...c, topicId: primaryTopic };
-          }
-          if (c.topicId && removedTopics.includes(c.topicId)) {
-            return { ...c, topicId: primaryTopic || undefined };
-          }
-          return c;
-        });
-      }
-
-      return {
-        ...prev,
-        deckGroups: nextGroups,
-        flashcards: nextCards,
-        updatedAt: new Date().toISOString(),
-      };
+    setExpandedSetupFolders((prev) => {
+      const next = new Set(prev);
+      next.add(newId);
+      return next;
     });
-
-    setFolderModalOpen(false);
-    setMoveFeedback(
-      editingFolderId
-        ? `Folder "${cleanName}" updated with ${folderSelectedDecksDraft.size} deck(s).`
-        : `Created folder "${cleanName}" with ${folderSelectedDecksDraft.size} deck(s).`
-    );
+    setInlineNewFolderOpen(false);
+    setInlineNewFolderName('');
+    setMoveFeedback(`Created folder "${cleanName}". Drag decks into it anytime.`);
   };
 
   const handleRenameFolder = (folderId: string, nextName: string) => {
@@ -800,7 +733,6 @@ export function FlashcardsView({
       updatedAt: new Date().toISOString(),
     }));
     if (manageFolderFilter === folderId) setManageFolderFilter('ALL');
-    setFolderModalOpen(false);
     setMoveFeedback('Folder removed (cards and decks remain safe).');
   };
 
@@ -1191,6 +1123,29 @@ export function FlashcardsView({
   const currentCard: StudyFlashcard | null =
     queue.length > 0 ? cardById.get(queue[0]) || null : null;
 
+  const commitFlashcardStudyMinute = useCallback(
+    (sessionId: string, minutes: number, meta: { subjectId?: string; note?: string }) => {
+      onUpdateWorkspace((prev) =>
+        upsertActiveStudyMinute(prev, sessionId, minutes, {
+          subjectId: meta.subjectId,
+          kind: 'recall',
+          note: meta.note,
+        })
+      );
+    },
+    [onUpdateWorkspace]
+  );
+
+  const studyTracker = useActiveStudyTracker({
+    enabled: Boolean(isActiveTab && screen === 'play' && currentCard),
+    sessionKey: `fc_${effectiveSubjectId}_${selectedSections.slice().sort().join('|')}`,
+    subjectId:
+      currentCard?.subjectId ||
+      (effectiveSubjectId && effectiveSubjectId !== 'ALL' ? effectiveSubjectId : undefined),
+    note: `Flashcards · ${currentCard?.sectionName || activeSubjectObj?.name || 'Study'}`,
+    onCommitMinutes: commitFlashcardStudyMinute,
+  });
+
   // Close dropdown menu on outside click or Escape
   useEffect(() => {
     if (!menuOpen) return;
@@ -1390,6 +1345,7 @@ export function FlashcardsView({
 
   const flipCard = useCallback(() => {
     if (screen !== 'play' || busy || !currentCard) return;
+    studyTracker.pingActivity();
     setFlipped((prevFlipped) => {
       const next = !prevFlipped;
       if (next && !seenAnswer) {
@@ -1431,11 +1387,12 @@ export function FlashcardsView({
       }
       return next;
     });
-  }, [screen, busy, currentCard, seenAnswer, typedAnswer, optTypeFirst, optReverse]);
+  }, [screen, busy, currentCard, seenAnswer, typedAnswer, optTypeFirst, optReverse, studyTracker]);
 
   const stepCard = useCallback(
     (dir: 1 | -1) => {
       if (screen !== 'play' || busy || queue.length < 2) return;
+      studyTracker.pingActivity();
       setBusy(true);
       setAnimPhase(dir > 0 ? 'out-l' : 'out-r');
       window.setTimeout(() => {
@@ -1449,12 +1406,13 @@ export function FlashcardsView({
         setBusy(false);
       }, 240);
     },
-    [screen, busy, queue.length, resetCardFaceForCurrent]
+    [screen, busy, queue.length, resetCardFaceForCurrent, studyTracker]
   );
 
   const rateCurrentCard = useCallback(
     (rating: 1 | 2 | 3 | 4) => {
       if (screen !== 'play' || !seenAnswer || busy || !currentCard) return;
+      studyTracker.pingActivity();
       setBusy(true);
 
       const updated = applyFlashcardReview(currentCard, rating);
@@ -1498,7 +1456,7 @@ export function FlashcardsView({
         setBusy(false);
       }, 250);
     },
-    [screen, seenAnswer, busy, currentCard, subjById, onUpdateWorkspace, resetCardFaceForCurrent]
+    [screen, seenAnswer, busy, currentCard, subjById, onUpdateWorkspace, resetCardFaceForCurrent, studyTracker]
   );
 
   // Keyboard shortcuts matching original revision.html
@@ -3129,16 +3087,14 @@ export function FlashcardsView({
                               </button>
                             </>
                           )}
-                          {!embedded && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
-                              className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                            >
-                              <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                              <span>New Folder</span>
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                          >
+                            <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                            <span>+ Folder</span>
+                          </button>
                           {selectedSections.length >= 2 && (
                             <button
                               type="button"
@@ -3204,6 +3160,40 @@ export function FlashcardsView({
                           )}
                         </div>
                       </div>
+
+                      {inlineNewFolderOpen && (
+                        <form
+                          onSubmit={handleQuickCreateFolder}
+                          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/45 bg-[var(--bg)] p-2.5"
+                        >
+                          <FolderPlus className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                          <input
+                            type="text"
+                            autoFocus
+                            value={inlineNewFolderName}
+                            onChange={(e) => setInlineNewFolderName(e.target.value)}
+                            placeholder="New folder name…"
+                            className="sd-input min-w-[160px] flex-1 py-1.5 text-xs"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!inlineNewFolderName.trim()}
+                            className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-45"
+                          >
+                            Create
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInlineNewFolderOpen(false);
+                              setInlineNewFolderName('');
+                            }}
+                            className="sd-btn px-2.5 py-1.5 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      )}
 
                       {moveFeedback && (
                         <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-3 py-2 text-xs font-medium text-[var(--ink)]">
@@ -3370,9 +3360,21 @@ export function FlashcardsView({
                                     }}
                                     title={`Create MCQ Quiz set from ${b.name}`}
                                     aria-label={`Create MCQ Quiz set from ${b.name}`}
-                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] opacity-0 transition-opacity hover:border-[var(--e2)] hover:text-[var(--e2)] group-hover:opacity-100 focus:opacity-100"
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] sm:opacity-0 transition-opacity hover:border-[var(--e2)] hover:text-[var(--e2)] group-hover:opacity-100 focus:opacity-100"
                                   >
                                     <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setQuickMoveDeckKey((prev) => (prev === b.key ? null : b.key));
+                                    }}
+                                    title={`Move ${b.name} to a folder`}
+                                    aria-label={`Move ${b.name} to a folder`}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] sm:opacity-0 transition-opacity hover:border-[var(--e3)] hover:text-[var(--e3)] group-hover:opacity-100 focus:opacity-100"
+                                  >
+                                    <MoveRight className="h-3 w-3" aria-hidden="true" />
                                   </button>
                                   <button
                                     type="button"
@@ -3383,7 +3385,7 @@ export function FlashcardsView({
                                     }}
                                     title={`Rename deck ${b.name}`}
                                     aria-label={`Rename deck ${b.name}`}
-                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] opacity-0 transition-opacity hover:border-[var(--e3)] hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] sm:opacity-0 transition-opacity hover:border-[var(--e3)] hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
                                   >
                                     <Edit3 className="h-3 w-3" aria-hidden="true" />
                                   </button>
@@ -3396,6 +3398,55 @@ export function FlashcardsView({
                                     </span>
                                   )}
                                 </div>
+                                {quickMoveDeckKey === b.key && (
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs"
+                                  >
+                                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[var(--mute)]">
+                                      <span>Move to folder</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setQuickMoveDeckKey(null)}
+                                        className="cursor-pointer hover:text-[var(--ink)]"
+                                      >
+                                        <X className="h-3 w-3" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          handleMoveDeckToFolder(b.subjectId, b.name, null);
+                                          setQuickMoveDeckKey(null);
+                                        }}
+                                        className="cursor-pointer rounded-md border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--mute)] hover:border-[var(--mute)] hover:text-[var(--ink)]"
+                                      >
+                                        Unfoldered
+                                      </button>
+                                      {activeSubjectDeckGroups.map((f) => {
+                                        const isMember = f.sectionNames.includes(b.name);
+                                        return (
+                                          <button
+                                            key={f.id}
+                                            type="button"
+                                            onClick={() => {
+                                              handleMoveDeckToFolder(b.subjectId, b.name, f.id);
+                                              setQuickMoveDeckKey(null);
+                                            }}
+                                            className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                                              isMember
+                                                ? 'border-[var(--e3)] bg-[var(--e3)] font-semibold text-white'
+                                                : 'border-[var(--line)] text-[var(--ink)] hover:border-[var(--e3)]'
+                                            }`}
+                                          >
+                                            {f.name}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                                 <div className="absolute inset-x-0 bottom-0 h-1 bg-[var(--line)]">
                                   <div
                                     className="h-full bg-[var(--ok)] transition-[width] duration-300"
@@ -3591,15 +3642,6 @@ export function FlashcardsView({
                                       <div className="flex shrink-0 items-center gap-1.5">
                                         {renamingFolderId !== folder.id && (
                                           <>
-                                            <button
-                                              type="button"
-                                              onClick={() => handleOpenEditFolder(folder)}
-                                              title={`Edit folder ${folder.name}`}
-                                              aria-label={`Edit folder ${folder.name}`}
-                                              className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
-                                            >
-                                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                                            </button>
                                             <button
                                               type="button"
                                               onClick={() => {
@@ -3816,10 +3858,18 @@ export function FlashcardsView({
                 {studyAlgo === 'smart' ? 'Smart review' : 'Cram'}
               </span>
 
-              <div className="font-mono-num flex-1 text-center text-sm font-semibold text-[var(--mute)]">
+              <div className="font-mono-num flex-1 text-center text-sm font-semibold text-[var(--mute)] tabular-nums">
                 {shuffleToast
                   ? 'Shuffled!'
                   : `${Math.min(doneCount + 1, totalInRound)} of ${totalInRound}`}
+                {!shuffleToast && studyTracker.activeSeconds > 0 && (
+                  <span className="ml-2 text-xs font-normal text-[var(--mute)]">
+                    ·{' '}
+                    {studyTracker.pausedReason === 'idle'
+                      ? 'Paused (idle)'
+                      : `Studied ${formatStudyDurationShort(studyTracker.activeSeconds)}`}
+                  </span>
+                )}
               </div>
 
               {/* Three-dots Actions Dropdown (.menuw) */}
@@ -4162,7 +4212,10 @@ export function FlashcardsView({
                 <textarea
                   rows={2}
                   value={typedAnswer}
-                  onChange={(e) => setTypedAnswer(e.target.value)}
+                  onChange={(e) => {
+                    studyTracker.pingActivity();
+                    setTypedAnswer(e.target.value);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
@@ -4655,6 +4708,54 @@ export function FlashcardsView({
                   )}
                 </div>
               </div>
+
+              {inlineNewFolderOpen && (
+                <form
+                  onSubmit={handleQuickCreateFolder}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/45 bg-[var(--card)] p-3"
+                >
+                  <FolderPlus className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                  {sortedSubjects.length > 1 && (
+                    <select
+                      aria-label="Folder subject"
+                      value={inlineNewFolderSubjectId || activeAddSubjId}
+                      onChange={(e) => setInlineNewFolderSubjectId(e.target.value)}
+                      className="sd-input w-auto max-w-[180px] py-1.5 text-xs font-semibold"
+                    >
+                      {sortedSubjects.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    type="text"
+                    autoFocus
+                    value={inlineNewFolderName}
+                    onChange={(e) => setInlineNewFolderName(e.target.value)}
+                    placeholder="New folder name…"
+                    className="sd-input min-w-[180px] flex-1 py-1.5 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!inlineNewFolderName.trim()}
+                    className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap disabled:opacity-45"
+                  >
+                    Create Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineNewFolderOpen(false);
+                      setInlineNewFolderName('');
+                    }}
+                    className="sd-btn px-3 py-1.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              )}
 
               {moveFeedback && (
                 <div
@@ -5643,190 +5744,6 @@ export function FlashcardsView({
               </button>
             </div>
           </form>
-        </div>
-      )}
-
-      {/* Create / Edit Folder Modal */}
-      {folderModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="folder-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setFolderModalOpen(false);
-          }}
-        >
-          <div className="sd-card flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <Folder className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                  <h2 id="folder-modal-title" className="font-display text-lg font-bold text-[var(--ink)]">
-                    {editingFolderId ? 'Edit Deck Folder' : 'Create Deck Folder'}
-                  </h2>
-                </div>
-                <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Store and organize decks into a folder for quick filtering and 1-click study sessions.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setFolderModalOpen(false)}
-                className="sd-btn h-8 w-8 rounded-full p-0"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveDeckFolder} className="flex min-h-0 flex-1 flex-col">
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
-                {/* Subject selector */}
-                <div>
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Subject
-                    <select
-                      value={folderSubjectIdDraft}
-                      onChange={(e) => {
-                        setFolderSubjectIdDraft(e.target.value);
-                        setFolderSelectedDecksDraft(new Set());
-                        setFolderSelectedTopicsDraft(new Set());
-                      }}
-                      className="sd-input mt-1 text-xs"
-                    >
-                      {workspace.subjects.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                {/* Folder Name */}
-                <div>
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Folder Name *
-                    <input
-                      type="text"
-                      required
-                      value={folderNameDraft}
-                      onChange={(e) => setFolderNameDraft(e.target.value)}
-                      placeholder="e.g. Paper 1 Revision, Genetics & Cells, Unit 2..."
-                      className="sd-input mt-1 text-xs"
-                    />
-                  </label>
-                </div>
-
-                {/* Decks Selection */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[var(--ink)]">
-                      Select Current Decks to Store in this Folder ({folderSelectedDecksDraft.size}/{folderAvailableDecks.length})
-                    </span>
-                    {folderAvailableDecks.length > 0 && (
-                      <div className="flex items-center gap-1.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setFolderSelectedDecksDraft(new Set(folderAvailableDecks))}
-                          className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
-                        >
-                          Select All
-                        </button>
-                        <span className="text-[var(--line)]">·</span>
-                        <button
-                          type="button"
-                          onClick={() => setFolderSelectedDecksDraft(new Set())}
-                          className="cursor-pointer font-semibold text-[var(--mute)] hover:text-[var(--ink)]"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {folderAvailableDecks.length === 0 ? (
-                    <p className="rounded-xl border border-dashed border-[var(--line)] p-4 text-center text-xs text-[var(--mute)]">
-                      No decks found in this subject yet. Add some flashcards first or import a deck.
-                    </p>
-                  ) : (
-                    <div className="max-h-60 space-y-1.5 overflow-y-auto rounded-xl border border-[var(--line)] p-2">
-                      {folderAvailableDecks.map((secName) => {
-                        const isChecked = folderSelectedDecksDraft.has(secName);
-                        const cardsInSec = workspace.flashcards.filter(
-                          (c) =>
-                            c.subjectId === folderSubjectIdDraft &&
-                            (c.sectionName || 'Core Deck').trim() === secName
-                        ).length;
-
-                        return (
-                          <label
-                            key={secName}
-                            className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-xs transition-colors ${
-                              isChecked
-                                ? 'bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] text-[var(--ink)] font-semibold'
-                                : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={isChecked}
-                                onChange={(e) => {
-                                  const next = new Set(folderSelectedDecksDraft);
-                                  if (e.target.checked) next.add(secName);
-                                  else next.delete(secName);
-                                  setFolderSelectedDecksDraft(next);
-                                }}
-                                className="h-4 w-4 rounded accent-[var(--e3)]"
-                              />
-                              <span className="truncate">{secName}</span>
-                            </div>
-                            <span className="font-mono-num text-[11px] text-[var(--mute)]">
-                              {cardsInSec} card{cardsInSec === 1 ? '' : 's'}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-              </div>
-
-              <div className="flex items-center justify-between border-t border-[var(--line)] bg-[var(--bg)] px-5 py-3 text-xs">
-                {editingFolderId ? (
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteDeckFolder(editingFolderId)}
-                    className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Delete Folder</span>
-                  </button>
-                ) : (
-                  <div />
-                )}
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFolderModalOpen(false)}
-                    className="sd-btn px-3.5 py-1.5 text-xs"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="sd-btn-pri px-4 py-1.5 text-xs font-bold"
-                  >
-                    {editingFolderId ? 'Save Changes' : 'Create Folder'}
-                  </button>
-                </div>
-              </div>
-            </form>
-          </div>
         </div>
       )}
 

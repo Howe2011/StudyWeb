@@ -77,8 +77,15 @@ import {
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
+import {
+  assignDeckInWorkspaceFolders,
+  isSameOrDescendantPath,
+  nestFolderIntoTargetPath,
+  normalizeFolderPath,
+  renameFolderPathInWorkspace,
+} from '../lib/folderTreeOps';
 import { parseUniversalStudyImport } from '../lib/smartImporter';
-import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
+import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
   DeckGroup,
   DeckSnapshot,
@@ -614,15 +621,13 @@ export function PracticeView({
   const [renamingSubjectId, setRenamingSubjectId] = useState<string | null>(null);
   const [renameSubjectDraft, setRenameSubjectDraft] = useState('');
 
-  const [showFolderModal, setShowFolderModal] = useState(false);
-  const [editingFolder, setEditingFolder] = useState<{ id: string; source: 'fc' | 'mcq' } | null>(null);
-  const [folderNameDraft, setFolderNameDraft] = useState('');
-  const [folderSelectedTitles, setFolderSelectedTitles] = useState<string[]>([]);
+  const [inlineNewFolderOpen, setInlineNewFolderOpen] = useState(false);
+  const [inlineNewFolderName, setInlineNewFolderName] = useState('');
+  const [renamingFolderKey, setRenamingFolderKey] = useState<string | null>(null);
+  const [renameFolderDraft, setRenameFolderDraft] = useState('');
 
-  // Deck Modals: Move / Delete / Rename
-  const [movingEntry, setMovingEntry] = useState<UnifiedDeckEntry | null>(null);
-  const [moveTargetSubjId, setMoveTargetSubjId] = useState('');
-  const [moveTargetFolderId, setMoveTargetFolderId] = useState('');
+  // Deck Actions: Quick Move Popover / Delete / Rename
+  const [quickMoveEntryKey, setQuickMoveEntryKey] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [renamingEntryKey, setRenamingEntryKey] = useState<string | null>(null);
   const [renameEntryDraft, setRenameEntryDraft] = useState('');
@@ -795,7 +800,14 @@ export function PracticeView({
   // Drag & drop state
   const [dragPayload, setDragPayload] = useState<
     | { type: 'deck'; entry: UnifiedDeckEntry }
-    | { type: 'folder'; folderId: string; source: 'fc' | 'mcq'; subjectId: string; subjectName: string }
+    | {
+        type: 'folder';
+        folderId?: string;
+        source?: 'fc' | 'mcq';
+        fullPath: string;
+        subjectId: string;
+        subjectName: string;
+      }
     | null
   >(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
@@ -857,75 +869,96 @@ export function PracticeView({
     }
   };
 
-  const handleSaveFolder = (e: FormEvent) => {
+  const handleQuickCreateFolder = (e: FormEvent) => {
     e.preventDefault();
     if (!activeSubject) return;
-    const cleanName = folderNameDraft.trim();
+    const cleanName = normalizeFolderPath(inlineNewFolderName);
     if (!cleanName) return;
 
     const resolvedSubjId = activeSubject.isRegisteredSubject
       ? activeSubject.id
       : ensureWorkspaceSubjectId(activeSubject.name);
 
-    const selectedTitleSet = new Set(folderSelectedTitles.map((t) => t.toLowerCase()));
-    const selectedMcqIds = unifiedSubjectDecks
-      .filter((d) => selectedTitleSet.has(d.title.toLowerCase()) && d.mcqDeck)
-      .map((d) => d.mcqDeck!.id);
+    const existing = (workspace.deckGroups || []).find(
+      (g) =>
+        g.subjectId === resolvedSubjId &&
+        normalizeFolderPath(g.name).toLowerCase() === cleanName.toLowerCase()
+    );
+    if (existing) {
+      setInlineNewFolderOpen(false);
+      setInlineNewFolderName('');
+      setCollapsedFolders((prev) => {
+        const next = new Set(prev);
+        next.delete(existing.id);
+        return next;
+      });
+      setInfoMsg(`Folder "${cleanName}" is ready — drag decks into it anytime.`);
+      return;
+    }
 
-    onUpdateWorkspace((prev) => {
-      const nextDeckGroups = [...(prev.deckGroups || [])];
-      const nextMcqFolders = [...(prev.mcqFolders || [])];
+    const grp: DeckGroup = {
+      id: makeId('grp'),
+      name: cleanName,
+      subjectId: resolvedSubjId,
+      sectionNames: [],
+      createdAt: new Date().toISOString(),
+    };
 
-      if (editingFolder?.source === 'fc') {
-        const idx = nextDeckGroups.findIndex((g) => g.id === editingFolder.id);
-        if (idx >= 0) {
-          nextDeckGroups[idx] = {
-            ...nextDeckGroups[idx],
-            name: cleanName,
-            sectionNames: folderSelectedTitles,
-          };
-        }
-      } else if (editingFolder?.source === 'mcq') {
-        const idx = nextMcqFolders.findIndex((f) => f.id === editingFolder.id);
-        if (idx >= 0) {
-          nextMcqFolders[idx] = {
-            ...nextMcqFolders[idx],
-            name: cleanName,
-            deckIds: selectedMcqIds,
-          };
-        }
-        // Promote into deckGroups so flashcard decks also stay grouped together
-        nextDeckGroups.push({
-          id: makeId('grp'),
-          name: cleanName,
-          subjectId: resolvedSubjId,
-          sectionNames: folderSelectedTitles,
-          createdAt: new Date().toISOString(),
-        });
-      } else {
-        const grp: DeckGroup = {
-          id: makeId('grp'),
-          name: cleanName,
-          subjectId: resolvedSubjId,
-          sectionNames: folderSelectedTitles,
-          createdAt: new Date().toISOString(),
-        };
-        nextDeckGroups.push(grp);
-      }
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      deckGroups: [...(prev.deckGroups || []), grp],
+      updatedAt: new Date().toISOString(),
+    }));
 
-      return {
-        ...prev,
-        deckGroups: nextDeckGroups,
-        mcqFolders: nextMcqFolders,
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    setInlineNewFolderOpen(false);
+    setInlineNewFolderName('');
+    setInfoMsg(`Created folder "${cleanName}". Drag decks into it anytime.`);
+  };
 
-    setShowFolderModal(false);
-    setEditingFolder(null);
-    setFolderNameDraft('');
-    setFolderSelectedTitles([]);
-    setInfoMsg(`Saved folder "${cleanName}".`);
+  const handleInlineRenameFolder = (oldFullPath: string, nextRaw: string) => {
+    setRenamingFolderKey(null);
+    if (!activeSubject) return;
+    const nextNorm = normalizeFolderPath(nextRaw);
+    if (!nextNorm || nextNorm.toLowerCase() === normalizeFolderPath(oldFullPath).toLowerCase()) {
+      return;
+    }
+    const resolvedSubjId = activeSubject.isRegisteredSubject
+      ? activeSubject.id
+      : ensureWorkspaceSubjectId(activeSubject.name);
+
+    onUpdateWorkspace((prev) =>
+      renameFolderPathInWorkspace(prev, {
+        subjectId: resolvedSubjId,
+        subjectName: activeSubject.name,
+        oldPath: oldFullPath,
+        newPath: nextNorm,
+      })
+    );
+    setInfoMsg(`Renamed folder to "${nextNorm}".`);
+  };
+
+  const handleNestFolder = (sourcePath: string, targetParentPath: string | null) => {
+    if (!activeSubject) return;
+    const resolvedSubjId = activeSubject.isRegisteredSubject
+      ? activeSubject.id
+      : ensureWorkspaceSubjectId(activeSubject.name);
+    if (targetParentPath && isSameOrDescendantPath(targetParentPath, sourcePath)) {
+      return;
+    }
+    onUpdateWorkspace((prev) =>
+      nestFolderIntoTargetPath(prev, {
+        subjectId: resolvedSubjId,
+        subjectName: activeSubject.name,
+        sourcePath,
+        targetParentPath,
+      })
+    );
+    const leaf = sourcePath.split(/\s*\/\s*/).pop() || sourcePath;
+    setInfoMsg(
+      targetParentPath
+        ? `Moved folder "${leaf}" inside "${targetParentPath}".`
+        : `Moved folder "${leaf}" to top level.`
+    );
   };
 
   const handleDeleteFolder = (folderId: string, source: 'fc' | 'mcq') => {
@@ -941,7 +974,8 @@ export function PracticeView({
   const assignEntryToFolder = async (
     entry: UnifiedDeckEntry,
     targetFolderId: string | null,
-    targetSubj?: SubjectOptionItem
+    targetSubj?: SubjectOptionItem,
+    targetFolderPath?: string | null
   ) => {
     const destSubj = targetSubj || activeSubject;
     if (!destSubj) return;
@@ -964,56 +998,25 @@ export function PracticeView({
         setMcqRefreshNonce((n) => n + 1);
       }
 
-      // 2. Move Flashcards + update Folders in workspace
-      onUpdateWorkspace((prev) => {
-        const nextCards = sameSubject
-          ? prev.flashcards
-          : prev.flashcards.map((c) => {
-              if (
-                c.subjectId === entry.subjectId &&
-                ((c.sectionName || 'Core Deck').trim() || 'Core Deck') === entry.title
-              ) {
-                return { ...c, subjectId: destSubjId };
-              }
-              return c;
-            });
-
-        const nextDeckGroups = (prev.deckGroups || []).map((g) => {
-          const without = g.sectionNames.filter(
-            (n) => n.trim().toLowerCase() !== entry.title.toLowerCase()
-          );
-          if (targetFolderId && g.id === targetFolderId && g.subjectId === destSubjId) {
-            return { ...g, sectionNames: [...without, entry.title] };
-          }
-          if (g.subjectId === entry.subjectId || g.subjectId === destSubjId) {
-            return { ...g, sectionNames: without };
-          }
-          return g;
-        });
-
-        const nextMcqFolders = entry.mcqDeck
-          ? (prev.mcqFolders || []).map((f) => {
-              const without = (f.deckIds || []).filter((id) => id !== entry.mcqDeck!.id);
-              if (targetFolderId && f.id === targetFolderId) {
-                return { ...f, deckIds: [...without, entry.mcqDeck!.id] };
-              }
-              return { ...f, deckIds: without };
-            })
-          : prev.mcqFolders;
-
-        return {
-          ...prev,
-          flashcards: nextCards,
-          deckGroups: nextDeckGroups,
-          mcqFolders: nextMcqFolders,
-          updatedAt: new Date().toISOString(),
-        };
-      });
+      // 2. Move Flashcards + update Folders cleanly in workspace
+      onUpdateWorkspace((prev) =>
+        assignDeckInWorkspaceFolders(prev, {
+          entryTitle: entry.title,
+          entrySubjectId: entry.subjectId,
+          entryMcqId: entry.mcqDeck?.id,
+          destSubjectId: destSubjId,
+          destSubjectName: destSubj.name,
+          targetFolderId,
+          targetFolderPath,
+        })
+      );
 
       if (!sameSubject) {
         setInfoMsg(`Moved "${entry.title}" to ${destSubj.name}.`);
-      } else if (targetFolderId) {
-        const fName = subjectFolderBundles.folders.find((f) => f.id === targetFolderId)?.name;
+      } else if (targetFolderId || targetFolderPath) {
+        const fName =
+          targetFolderPath ||
+          subjectFolderBundles.folders.find((f) => f.id === targetFolderId)?.name;
         setInfoMsg(`Moved "${entry.title}" into "${fName || 'folder'}".`);
       } else {
         setInfoMsg(`Removed "${entry.title}" from folder.`);
@@ -1024,8 +1027,7 @@ export function PracticeView({
   };
 
   const moveFolderToSubject = async (
-    folderId: string,
-    source: 'fc' | 'mcq',
+    folderPath: string,
     fromSubjId: string,
     fromSubjName: string,
     destSubj: SubjectOptionItem
@@ -1035,10 +1037,17 @@ export function PracticeView({
       ? destSubj.id
       : ensureWorkspaceSubjectId(destSubj.name);
 
-    const bundle = subjectFolderBundles.folders.find((f) => f.id === folderId);
-    const memberEntries = bundle?.decks || [];
+    const normPathLower = normalizeFolderPath(folderPath).toLowerCase();
+    const prefixLower = `${normPathLower} / `;
+    const matchingBundles = subjectFolderBundles.folders.filter((b) => {
+      const bLower = normalizeFolderPath(b.name).toLowerCase();
+      return bLower === normPathLower || bLower.startsWith(prefixLower);
+    });
+    const memberEntries = matchingBundles.flatMap((b) => b.decks);
     const memberTitlesLower = new Set(memberEntries.map((d) => d.title.toLowerCase()));
-    const memberMcqIds = memberEntries.map((d) => d.mcqDeck?.id).filter(Boolean) as string[];
+    const memberMcqIds = Array.from(
+      new Set(memberEntries.map((d) => d.mcqDeck?.id).filter(Boolean) as string[])
+    );
 
     try {
       let latestMode = backendMode;
@@ -1049,6 +1058,7 @@ export function PracticeView({
       await refreshMcqDecks(latestMode);
       setMcqRefreshNonce((n) => n + 1);
 
+      const fromSubjLower = fromSubjName.trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.map((c) => {
@@ -1060,23 +1070,26 @@ export function PracticeView({
           }
           return c;
         }),
-        deckGroups:
-          source === 'fc'
-            ? (prev.deckGroups || []).map((g) =>
-                g.id === folderId ? { ...g, subjectId: destSubjId, linkedTopicIds: [] } : g
-              )
-            : prev.deckGroups,
-        mcqFolders:
-          source === 'mcq'
-            ? (prev.mcqFolders || []).map((f) =>
-                f.id === folderId ? { ...f, subject: destSubj.name } : f
-              )
-            : prev.mcqFolders,
+        deckGroups: (prev.deckGroups || []).map((g) => {
+          if (g.subjectId !== fromSubjId) return g;
+          const gLower = normalizeFolderPath(g.name).toLowerCase();
+          if (gLower === normPathLower || gLower.startsWith(prefixLower)) {
+            return { ...g, subjectId: destSubjId, linkedTopicIds: [] };
+          }
+          return g;
+        }),
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          if (fSubjLower !== fromSubjLower) return f;
+          const fLower = normalizeFolderPath(f.name).toLowerCase();
+          if (fLower === normPathLower || fLower.startsWith(prefixLower)) {
+            return { ...f, subject: destSubj.name };
+          }
+          return f;
+        }),
         updatedAt: new Date().toISOString(),
       }));
-      setInfoMsg(
-        `Moved folder "${bundle?.name || 'Folder'}" from ${fromSubjName} to ${destSubj.name}.`
-      );
+      setInfoMsg(`Moved folder "${folderPath}" from ${fromSubjName} to ${destSubj.name}.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not move folder.');
     }
@@ -3028,13 +3041,15 @@ export function PracticeView({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setMovingEntry(entry);
-                  setMoveTargetSubjId(entry.subjectId);
-                  setMoveTargetFolderId(currentFolderId || '');
-                }}
-                title="Move to Folder or Subject"
-                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
+                onClick={() =>
+                  setQuickMoveEntryKey((prev) => (prev === entry.key ? null : entry.key))
+                }
+                title="Quick-move to folder or subject"
+                className={`cursor-pointer rounded p-1.5 sm:p-1 transition-opacity ${
+                  quickMoveEntryKey === entry.key
+                    ? 'text-[var(--e3)] opacity-100'
+                    : 'text-[var(--mute)] sm:opacity-0 hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100'
+                }`}
               >
                 <MoveRight className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -3077,6 +3092,82 @@ export function PracticeView({
                   backgroundColor: entry.subjectColor || 'var(--ok)',
                 }}
               />
+            </div>
+          )}
+
+          {/* Inline 1-Tap Quick Move Drawer (replaces rigid Move Modal & supports touch devices) */}
+          {quickMoveEntryKey === entry.key && (
+            <div className="mt-3 space-y-2 rounded-xl border border-[var(--e3)]/35 bg-[var(--bg)] p-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[var(--ink)]">Move to folder</span>
+                <button
+                  type="button"
+                  onClick={() => setQuickMoveEntryKey(null)}
+                  className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
+                  aria-label="Close move menu"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void assignEntryToFolder(entry, null);
+                    setQuickMoveEntryKey(null);
+                  }}
+                  className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                    !currentFolderId
+                      ? 'border-[var(--e3)] bg-[var(--e3)] font-semibold text-white'
+                      : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:border-[var(--mute)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  Unfoldered
+                </button>
+                {subjectFolderBundles.folders.map((f) => {
+                  const isHere = currentFolderId === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        void assignEntryToFolder(entry, f.id);
+                        setQuickMoveEntryKey(null);
+                      }}
+                      className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                        isHere
+                          ? 'border-[var(--e3)] bg-[var(--e3)] font-semibold text-white'
+                          : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--e3)]'
+                      }`}
+                    >
+                      {f.name}
+                    </button>
+                  );
+                })}
+              </div>
+              {subjectCatalog.length > 1 && (
+                <div className="flex items-center gap-2 border-t border-[var(--line)]/60 pt-2">
+                  <span className="shrink-0 text-[11px] text-[var(--mute)]">Subject:</span>
+                  <select
+                    aria-label={`Move ${entry.title} to subject`}
+                    value={entry.subjectId}
+                    onChange={(e) => {
+                      const dest = subjectCatalog.find((s) => s.id === e.target.value);
+                      if (dest && dest.id !== entry.subjectId) {
+                        void assignEntryToFolder(entry, null, dest);
+                        setQuickMoveEntryKey(null);
+                      }
+                    }}
+                    className="sd-input py-1 text-[11px]"
+                  >
+                    {subjectCatalog.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -3277,6 +3368,17 @@ export function PracticeView({
         <ProgressivePracticePlayer
           title={progressiveSession.title}
           items={progressiveSession.items}
+          isActive={Boolean(isActiveTab && mode === 'library' && progressiveSession)}
+          subjectId={activeSubject?.id}
+          onRecordStudyMinute={(sessionId, minutes, meta) => {
+            onUpdateWorkspace((prev) =>
+              upsertActiveStudyMinute(prev, sessionId, minutes, {
+                subjectId: meta.subjectId || activeSubject?.id,
+                kind: 'recall',
+                note: meta.note,
+              })
+            );
+          }}
           onClose={() => setProgressiveSession(null)}
           onOpenFlashcards={() => handleStudyFlashcardsEntries(progressiveSession.entries)}
           onOpenLiveArena={() => handleLaunchLiveForEntries(progressiveSession.entries, 'classic')}
@@ -3394,8 +3496,7 @@ export function PracticeView({
                               void assignEntryToFolder(dragPayload.entry, null, s);
                             } else if (dragPayload.type === 'folder') {
                               void moveFolderToSubject(
-                                dragPayload.folderId,
-                                dragPayload.source,
+                                dragPayload.fullPath,
                                 dragPayload.subjectId,
                                 dragPayload.subjectName,
                                 s
@@ -3494,10 +3595,8 @@ export function PracticeView({
                     <button
                       type="button"
                       onClick={() => {
-                        setEditingFolder(null);
-                        setFolderNameDraft('');
-                        setFolderSelectedTitles([]);
-                        setShowFolderModal(true);
+                        setInlineNewFolderOpen((v) => !v);
+                        setInlineNewFolderName('');
                       }}
                       className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
                     >
@@ -3692,6 +3791,41 @@ export function PracticeView({
                   </div>
                 ) : null}
 
+                {/* Inline Quick-Create Folder Bar (zero modal, drag decks straight in) */}
+                {inlineNewFolderOpen && (
+                  <form
+                    onSubmit={handleQuickCreateFolder}
+                    className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/45 bg-[var(--card)] p-3"
+                  >
+                    <FolderPlus className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                    <input
+                      type="text"
+                      autoFocus
+                      value={inlineNewFolderName}
+                      onChange={(e) => setInlineNewFolderName(e.target.value)}
+                      placeholder="Folder name (or Folder / Subfolder)…"
+                      className="sd-input min-w-[180px] flex-1 py-1.5 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!inlineNewFolderName.trim()}
+                      className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap disabled:opacity-45"
+                    >
+                      Create Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineNewFolderOpen(false);
+                        setInlineNewFolderName('');
+                      }}
+                      className="sd-btn px-2.5 py-1.5 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                )}
+
                 {/* Empty state if subject has no decks */}
                 {unifiedSubjectDecks.length === 0 && subjectFolderBundles.folders.length === 0 ? (
                   <div className="sd-card p-8 text-center">
@@ -3723,7 +3857,7 @@ export function PracticeView({
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    {/* Structured Nested Folders */}
+                    {/* Structured Nested Folders with Universal Drag & Drop */}
                     {(() => {
                       const renderFolderNode = (
                         node: PracticeFolderTreeNode,
@@ -3732,161 +3866,227 @@ export function PracticeView({
                         const folder = node.bundle;
                         const collapseKey = folder?.id || `tree:${node.nodeKey}`;
                         const isCollapsed = collapsedFolders.has(collapseKey);
-                        const folderDropKey = folder ? `folder:${folder.id}` : '';
-                        const isFolderDrop = Boolean(folder && dropTargetKey === folderDropKey);
+                        const folderDropKey = `folder:${node.nodeKey}`;
+                        const canAcceptDeck = dragPayload?.type === 'deck';
+                        const canAcceptFolder =
+                          dragPayload?.type === 'folder' &&
+                          !isSameOrDescendantPath(node.fullPath, dragPayload.fullPath);
+                        const isFolderDrop =
+                          dropTargetKey === folderDropKey && (canAcceptDeck || canAcceptFolder);
+                        const isThisFolderDragging =
+                          dragPayload?.type === 'folder' &&
+                          normalizeFolderPath(dragPayload.fullPath).toLowerCase() ===
+                            normalizeFolderPath(node.fullPath).toLowerCase();
+                        const isRenamingThis = renamingFolderKey === node.nodeKey;
 
                         return (
                           <div
                             key={node.nodeKey}
-                            draggable={Boolean(folder)}
+                            draggable={!isRenamingThis}
                             onDragStart={(e) => {
-                              if (!activeSubject || !folder) return;
+                              if (!activeSubject || isRenamingThis) return;
                               e.stopPropagation();
                               setDragPayload({
                                 type: 'folder',
-                                folderId: folder.id,
-                                source: folder.source,
+                                folderId: folder?.id,
+                                source: folder?.source,
+                                fullPath: node.fullPath,
                                 subjectId: activeSubject.id,
                                 subjectName: activeSubject.name,
                               });
                               e.dataTransfer.effectAllowed = 'move';
-                              e.dataTransfer.setData('text/plain', folder.name);
+                              e.dataTransfer.setData('text/plain', node.fullPath);
                             }}
                             onDragEnd={() => {
                               setDragPayload(null);
                               setDropTargetKey(null);
                             }}
                             onDragOver={(e) => {
-                              if (!folder || dragPayload?.type !== 'deck') return;
+                              if (!canAcceptDeck && !canAcceptFolder) return;
                               e.preventDefault();
                               e.stopPropagation();
                               if (dropTargetKey !== folderDropKey) setDropTargetKey(folderDropKey);
                             }}
-                            onDragLeave={() => {
-                              if (folder && dropTargetKey === folderDropKey) setDropTargetKey(null);
+                            onDragLeave={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                if (dropTargetKey === folderDropKey) setDropTargetKey(null);
+                              }
                             }}
                             onDrop={(e) => {
-                              if (!folder) return;
                               e.preventDefault();
                               e.stopPropagation();
                               setDropTargetKey(null);
                               if (dragPayload?.type === 'deck') {
-                                void assignEntryToFolder(dragPayload.entry, folder.id);
+                                void assignEntryToFolder(
+                                  dragPayload.entry,
+                                  folder?.id || null,
+                                  undefined,
+                                  folder ? undefined : node.fullPath
+                                );
+                                if (isCollapsed) toggleFolder(collapseKey);
+                              } else if (dragPayload?.type === 'folder' && canAcceptFolder) {
+                                handleNestFolder(dragPayload.fullPath, node.fullPath);
+                                if (isCollapsed) toggleFolder(collapseKey);
                               }
                               setDragPayload(null);
                             }}
                             className={`rounded-2xl border p-4 transition-colors ${
-                              depth > 0
+                              isThisFolderDragging ? 'opacity-45' : ''
+                            } ${
+                              isFolderDrop
+                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))] ring-2 ring-[var(--e3)]'
+                                : depth > 0
                                 ? 'border-[var(--line)] bg-[var(--card)]/75'
-                                : isFolderDrop
-                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
                                 : 'border-[var(--line)] bg-[var(--bg)]/60'
-                            } ${isFolderDrop && depth > 0 ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]' : ''}`}
+                            }`}
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => toggleFolder(collapseKey)}
-                                className="flex cursor-pointer items-center gap-2 text-left"
-                              >
-                                {isCollapsed ? (
-                                  <ChevronRight className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                                ) : (
-                                  <ChevronDown className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                                )}
-                                <Folder className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                                <span className="font-display text-sm font-bold text-[var(--ink)]">
-                                  {node.segment}
-                                </span>
-                                <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
-                                  {node.allDecks.length} deck{node.allDecks.length === 1 ? '' : 's'}
-                                  {node.children.length > 0
-                                    ? ` · ${node.children.length} subfolder${node.children.length === 1 ? '' : 's'}`
-                                    : ''}
-                                  {node.totalCards > 0 ? ` · ${node.totalCards} cards` : ''}
-                                </span>
-                              </button>
-
-                              <div className="flex items-center gap-1.5">
-                                {node.allDecks.length > 0 && (
+                              {isRenamingThis ? (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleInlineRenameFolder(node.fullPath, renameFolderDraft);
+                                  }}
+                                  className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+                                >
+                                  <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={renameFolderDraft}
+                                    onChange={(e) => setRenameFolderDraft(e.target.value)}
+                                    placeholder="Folder path…"
+                                    className="sd-input min-w-[160px] flex-1 py-1 text-xs font-bold"
+                                  />
+                                  <button type="submit" className="sd-btn-pri px-2.5 py-1 text-[11px]">
+                                    Save
+                                  </button>
                                   <button
                                     type="button"
-                                    disabled={loadingProgressiveKey === collapseKey}
-                                    onClick={() =>
-                                      void handleStartProgressivePractice(
-                                        node.allDecks,
-                                        node.fullPath,
-                                        collapseKey
-                                      )
-                                    }
-                                    className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                    onClick={() => setRenamingFolderKey(null)}
+                                    className="sd-btn px-2 py-1 text-[11px]"
                                   >
-                                    <Brain className="h-3 w-3" aria-hidden="true" />
-                                    <span>
-                                      {loadingProgressiveKey === collapseKey
-                                        ? 'Loading…'
-                                        : 'Practice Folder'}
+                                    Cancel
+                                  </button>
+                                </form>
+                              ) : (
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <GripVertical
+                                    className="h-4 w-4 shrink-0 cursor-grab text-[var(--mute)]/50 hover:text-[var(--ink)] active:cursor-grabbing"
+                                    aria-hidden="true"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleFolder(collapseKey)}
+                                    className="flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                                  >
+                                    {isCollapsed ? (
+                                      <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                                    ) : (
+                                      <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                                    )}
+                                    <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                    <span className="truncate font-display text-sm font-bold text-[var(--ink)]">
+                                      {node.segment}
                                     </span>
+                                    <span className="font-mono-num shrink-0 text-xs text-[var(--mute)] tabular-nums">
+                                      {node.allDecks.length} deck{node.allDecks.length === 1 ? '' : 's'}
+                                      {node.children.length > 0
+                                        ? ` · ${node.children.length} subfolder${node.children.length === 1 ? '' : 's'}`
+                                        : ''}
+                                      {node.totalCards > 0 ? ` · ${node.totalCards} cards` : ''}
+                                    </span>
+                                    {isFolderDrop && (
+                                      <span className="shrink-0 text-xs font-bold text-[var(--e3)]">
+                                        {dragPayload?.type === 'folder'
+                                          ? `· Nest inside ${node.segment}`
+                                          : '· Drop deck here'}
+                                      </span>
+                                    )}
                                   </button>
-                                )}
-                                {node.allMcqIds.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleLaunchLive(
-                                        node.allMcqIds,
-                                        'classic',
-                                        activeSubject?.name
-                                      )
-                                    }
-                                    className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
-                                  >
-                                    <Gamepad2 className="h-3 w-3" aria-hidden="true" />
-                                    <span>Live</span>
-                                  </button>
-                                )}
-                                {node.allDecks.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void openExportModal(node.allDecks, node.fullPath)}
-                                    title="Export Folder Decks"
-                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
-                                  >
-                                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                )}
-                                {folder && (
-                                  <>
+                                </div>
+                              )}
+
+                              {!isRenamingThis && (
+                                <div className="flex items-center gap-1.5">
+                                  {node.allDecks.length > 0 && (
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        setEditingFolder({ id: folder.id, source: folder.source });
-                                        setFolderNameDraft(folder.name);
-                                        setFolderSelectedTitles(folder.decks.map((d) => d.title));
-                                        setShowFolderModal(true);
-                                      }}
-                                      title="Edit Folder"
-                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                      disabled={loadingProgressiveKey === collapseKey}
+                                      onClick={() =>
+                                        void handleStartProgressivePractice(
+                                          node.allDecks,
+                                          node.fullPath,
+                                          collapseKey
+                                        )
+                                      }
+                                      className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
                                     >
-                                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <Brain className="h-3 w-3" aria-hidden="true" />
+                                      <span>
+                                        {loadingProgressiveKey === collapseKey
+                                          ? 'Loading…'
+                                          : 'Practice Folder'}
+                                      </span>
                                     </button>
+                                  )}
+                                  {node.allMcqIds.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleLaunchLive(
+                                          node.allMcqIds,
+                                          'classic',
+                                          activeSubject?.name
+                                        )
+                                      }
+                                      className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
+                                    >
+                                      <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                      <span>Live</span>
+                                    </button>
+                                  )}
+                                  {node.allDecks.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void openExportModal(node.allDecks, node.fullPath)}
+                                      title="Export Folder Decks"
+                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
+                                    >
+                                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRenamingFolderKey(node.nodeKey);
+                                      setRenameFolderDraft(node.fullPath);
+                                    }}
+                                    title="Rename Folder"
+                                    aria-label={`Rename folder ${node.segment}`}
+                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                  {folder && (
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteFolder(folder.id, folder.source)}
                                       title="Remove Folder (keeps decks)"
+                                      aria-label={`Remove folder ${node.segment}`}
                                       className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
                                     >
                                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                     </button>
-                                  </>
-                                )}
-                              </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
                             {!isCollapsed && (
                               <div className="mt-3 space-y-3">
                                 {node.children.length > 0 && (
-                                  <div className="space-y-3 pl-3 border-l-2 border-[var(--line)]">
+                                  <div className="space-y-3 pl-4">
                                     {node.children.map((child) => renderFolderNode(child, depth + 1))}
                                   </div>
                                 )}
@@ -3895,9 +4095,9 @@ export function PracticeView({
                                     {folder.decks.map((d) => renderDeckCard(d, folder.id))}
                                   </div>
                                 )}
-                                {folder && folder.decks.length === 0 && node.children.length === 0 && (
+                                {(!folder || folder.decks.length === 0) && node.children.length === 0 && (
                                   <div className="rounded-xl border border-dashed border-[var(--line)] px-4 py-5 text-center text-xs text-[var(--mute)]">
-                                    Drag any deck here to add it to &ldquo;{folder.name}&rdquo;.
+                                    Drag any deck or folder here to add it to &ldquo;{node.segment}&rdquo;.
                                   </div>
                                 )}
                               </div>
@@ -3909,46 +4109,65 @@ export function PracticeView({
                       return folderTreeNodes.map((rootNode) => renderFolderNode(rootNode, 0));
                     })()}
 
-                    {/* Unfoldered Decks */}
-                    <div
-                      onDragOver={(e) => {
-                        if (dragPayload?.type !== 'deck') return;
-                        e.preventDefault();
-                        if (dropTargetKey !== 'unfoldered') setDropTargetKey('unfoldered');
-                      }}
-                      onDragLeave={() => {
-                        if (dropTargetKey === 'unfoldered') setDropTargetKey(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setDropTargetKey(null);
-                        if (dragPayload?.type === 'deck') {
-                          void assignEntryToFolder(dragPayload.entry, null);
-                        }
-                        setDragPayload(null);
-                      }}
-                      className={`space-y-3 rounded-2xl transition-colors ${
-                        dropTargetKey === 'unfoldered'
-                          ? 'bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] p-2 ring-1 ring-[var(--e3)]'
-                          : ''
-                      }`}
-                    >
-                      {subjectFolderBundles.folders.length > 0 && (
-                        <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
-                          <span>Unfoldered Decks ({subjectFolderBundles.unfoldered.length})</span>
-                          {dragPayload?.type === 'deck' && (
-                            <span className="text-[11px] font-medium normal-case text-[var(--e3)]">
-                              Drop here to remove from folder
-                            </span>
+                    {/* Unfoldered Decks & Top-Level Folder Drop Zone */}
+                    {(() => {
+                      const draggingNestedFolder =
+                        dragPayload?.type === 'folder' && dragPayload.fullPath.includes(' / ');
+                      const canDropUnfoldered =
+                        dragPayload?.type === 'deck' || draggingNestedFolder;
+                      return (
+                        <div
+                          onDragOver={(e) => {
+                            if (!canDropUnfoldered) return;
+                            e.preventDefault();
+                            if (dropTargetKey !== 'unfoldered') setDropTargetKey('unfoldered');
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                              if (dropTargetKey === 'unfoldered') setDropTargetKey(null);
+                            }
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setDropTargetKey(null);
+                            if (dragPayload?.type === 'deck') {
+                              void assignEntryToFolder(dragPayload.entry, null);
+                            } else if (draggingNestedFolder && dragPayload?.type === 'folder') {
+                              handleNestFolder(dragPayload.fullPath, null);
+                            }
+                            setDragPayload(null);
+                          }}
+                          className={`space-y-3 rounded-2xl transition-colors ${
+                            dropTargetKey === 'unfoldered'
+                              ? 'bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] p-3 ring-2 ring-[var(--e3)]'
+                              : draggingNestedFolder
+                              ? 'border border-dashed border-[var(--line)] p-3'
+                              : ''
+                          }`}
+                        >
+                          {(subjectFolderBundles.folders.length > 0 || draggingNestedFolder) && (
+                            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
+                              <span>Unfoldered Decks ({subjectFolderBundles.unfoldered.length})</span>
+                              {dragPayload?.type === 'deck' && (
+                                <span className="text-[11px] font-medium normal-case text-[var(--e3)]">
+                                  Drop here to remove from folder
+                                </span>
+                              )}
+                              {draggingNestedFolder && (
+                                <span className="text-[11px] font-medium normal-case text-[var(--e3)]">
+                                  Drop here to move folder to top level
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {subjectFolderBundles.unfoldered.length > 0 && (
+                            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                              {subjectFolderBundles.unfoldered.map((d) => renderDeckCard(d, null))}
+                            </div>
                           )}
                         </div>
-                      )}
-                      {subjectFolderBundles.unfoldered.length > 0 && (
-                        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                          {subjectFolderBundles.unfoldered.map((d) => renderDeckCard(d, null))}
-                        </div>
-                      )}
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -4000,6 +4219,7 @@ export function PracticeView({
               );
             }}
             embedded
+            isActiveTab={Boolean(isActiveTab && mode === 'flashcards')}
             onNavigate={(tab) => {
               if (tab === 'mcq') {
                 setProgressiveSession(null);
@@ -5139,192 +5359,6 @@ export function PracticeView({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Create / Edit Folder */}
-      {showFolderModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label={editingFolder ? 'Edit Folder' : 'New Folder'}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShowFolderModal(false);
-          }}
-        >
-          <div className="sd-card w-full max-w-md space-y-4 p-5">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-bold text-[var(--ink)]">
-                {editingFolder ? 'Edit Folder' : 'New Folder'} in {activeSubject?.name}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowFolderModal(false)}
-                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveFolder} className="space-y-3">
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Folder Name *
-                <input
-                  type="text"
-                  autoFocus
-                  value={folderNameDraft}
-                  onChange={(e) => setFolderNameDraft(e.target.value)}
-                  placeholder="e.g. Paper 1, Unit 3 Genetics"
-                  className="sd-input mt-1 text-xs"
-                />
-              </label>
-
-              {unifiedSubjectDecks.length > 0 && (
-                <div>
-                  <span className="text-xs font-semibold text-[var(--mute)]">
-                    Include Decks ({folderSelectedTitles.length})
-                  </span>
-                  <div className="mt-1.5 max-h-44 space-y-1 overflow-y-auto rounded-xl border border-[var(--line)] p-2">
-                    {unifiedSubjectDecks.map((d) => {
-                      const checked = folderSelectedTitles.some(
-                        (t) => t.toLowerCase() === d.title.toLowerCase()
-                      );
-                      return (
-                        <label
-                          key={d.key}
-                          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-[var(--bg)]"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setFolderSelectedTitles((prev) =>
-                                checked
-                                  ? prev.filter((t) => t.toLowerCase() !== d.title.toLowerCase())
-                                  : [...prev, d.title]
-                              )
-                            }
-                            className="accent-[var(--e3)]"
-                          />
-                          <span className="truncate font-medium text-[var(--ink)]">{d.title}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowFolderModal(false)}
-                  className="sd-btn px-3 py-1.5 text-xs"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!folderNameDraft.trim()}
-                  className="sd-btn-pri px-4 py-1.5 text-xs"
-                >
-                  {editingFolder ? 'Save Folder' : 'Create Folder'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Move Deck to Subject / Folder */}
-      {movingEntry && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Move Deck"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setMovingEntry(null);
-          }}
-        >
-          <div className="sd-card w-full max-w-sm space-y-4 p-5">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-bold text-[var(--ink)]">
-                Move &ldquo;{movingEntry.title}&rdquo;
-              </h3>
-              <button
-                type="button"
-                onClick={() => setMovingEntry(null)}
-                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Destination Subject
-                <select
-                  value={moveTargetSubjId}
-                  onChange={(e) => {
-                    setMoveTargetSubjId(e.target.value);
-                    setMoveTargetFolderId('');
-                  }}
-                  className="sd-input mt-1 text-xs"
-                >
-                  {subjectCatalog.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              {(() => {
-                const targetFolders = (workspace.deckGroups || []).filter(
-                  (g) => g.subjectId === moveTargetSubjId
-                );
-                return (
-                  <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Destination Folder
-                    <select
-                      value={moveTargetFolderId}
-                      onChange={(e) => setMoveTargetFolderId(e.target.value)}
-                      className="sd-input mt-1 text-xs"
-                    >
-                      <option value="">No Folder (Unfoldered)</option>
-                      {targetFolders.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {f.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                );
-              })()}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setMovingEntry(null)}
-                  className="sd-btn px-3 py-1.5 text-xs"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const dest = subjectCatalog.find((s) => s.id === moveTargetSubjId);
-                    void assignEntryToFolder(movingEntry, moveTargetFolderId || null, dest);
-                    setMovingEntry(null);
-                  }}
-                  className="sd-btn-pri px-4 py-1.5 text-xs"
-                >
-                  Move Deck
-                </button>
-              </div>
-            </div>
           </div>
         </div>
       )}

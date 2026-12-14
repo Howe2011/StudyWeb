@@ -36,10 +36,18 @@ import { useByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
 import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
+import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 
 interface ProgressivePracticePlayerProps {
   title: string;
   items: PracticeItemInput[];
+  isActive?: boolean;
+  subjectId?: string;
+  onRecordStudyMinute?: (
+    sessionId: string,
+    minutes: number,
+    meta: { subjectId?: string; note?: string }
+  ) => void;
   onClose: () => void;
   onOpenFlashcards?: (itemsToStudy: PracticeItemInput[]) => void;
   onOpenLiveArena?: () => void;
@@ -87,6 +95,9 @@ const STAGE_LABEL: Record<AdaptiveStage, string> = {
 export function ProgressivePracticePlayer({
   title,
   items,
+  isActive = true,
+  subjectId,
+  onRecordStudyMinute,
   onClose,
   onOpenFlashcards,
   onOpenLiveArena,
@@ -168,6 +179,21 @@ export function ProgressivePracticePlayer({
   }, [title, items, filterMode, startNewWave]);
 
   const currentEntry = queue[0] || null;
+
+  const commitStudyMinute = useCallback(
+    (sid: string, mins: number, meta: { subjectId?: string; note?: string }) => {
+      onRecordStudyMinute?.(sid, mins, meta);
+    },
+    [onRecordStudyMinute]
+  );
+
+  const studyTracker = useActiveStudyTracker({
+    enabled: Boolean(isActive && !waveComplete && currentEntry),
+    sessionKey: `mcq_${title}_${subjectId || items[0]?.subjectId || ''}`,
+    subjectId: currentEntry?.item.subjectId || subjectId || items[0]?.subjectId,
+    note: `MCQ Practice · ${title}`,
+    onCommitMinutes: commitStudyMinute,
+  });
 
   // Reset per-card inputs & focus whenever top card shifts
   useEffect(() => {
@@ -316,6 +342,7 @@ export function ProgressivePracticePlayer({
 
   const handleAdvanceNext = useCallback(() => {
     if (!currentEntry || !feedback) return;
+    studyTracker.pingActivity();
     const rest = queue.slice(1);
     const needsReverifyAfterLapse =
       feedback.nextAction === 'promote' &&
@@ -429,6 +456,7 @@ export function ProgressivePracticePlayer({
   const handlePickMcq = useCallback(
     (choice: string) => {
       if (!currentEntry || currentEntry.sessionStage !== 1 || feedback) return;
+      studyTracker.pingActivity();
       const isRight = isMcqSelectionCorrect(choice, currentEntry.item.answer);
       setMcqPicked(choice);
       recordOutcomeAndShowFeedback({
@@ -437,13 +465,14 @@ export function ProgressivePracticePlayer({
         selectedChoice: choice,
       });
     },
-    [currentEntry, feedback, recordOutcomeAndShowFeedback]
+    [currentEntry, feedback, recordOutcomeAndShowFeedback, studyTracker]
   );
 
   // Stage 2: Submit Key-Phrase Completion
   const handleSubmitKeyPhrase = (e?: FormEvent) => {
     e?.preventDefault();
     if (!currentEntry || currentEntry.sessionStage !== 2 || feedback) return;
+    studyTracker.pingActivity();
     const filled = phraseInputs.map((v) => v.trim());
     if (filled.every((v) => !v)) return;
     const passed = gradeKeyPhraseAttempt(filled, currentEntry.keyPhraseChallenge);
@@ -459,6 +488,7 @@ export function ProgressivePracticePlayer({
   const handleSubmitFreeRecall = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!currentEntry || currentEntry.sessionStage !== 3 || feedback || checkingAi) return;
+    studyTracker.pingActivity();
     const val = freeRecallText.trim();
     if (!val) return;
 
@@ -506,6 +536,7 @@ export function ProgressivePracticePlayer({
   // Show hint helper for Stage 2 & 3
   const handleTriggerHint = () => {
     if (!currentEntry || feedback) return;
+    studyTracker.pingActivity();
     const nextHintLevel = hintRevealedCount + 1;
     setHintRevealedCount(nextHintLevel);
 
@@ -532,6 +563,7 @@ export function ProgressivePracticePlayer({
   // Reveal answer ("I don't know") cleanly without guessing
   const handleRevealGiveUp = () => {
     if (!currentEntry || feedback) return;
+    studyTracker.pingActivity();
     recordOutcomeAndShowFeedback({
       correct: false,
       usedHint: false,
@@ -596,6 +628,14 @@ export function ProgressivePracticePlayer({
               </h2>
               <p className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
                 {leveledUpKeys.size}/{waveTotalItems} completed this session · {deckStats.masteryPct}% deck mastery
+                {studyTracker.activeSeconds > 0 && (
+                  <>
+                    {' · '}
+                    {studyTracker.pausedReason === 'idle'
+                      ? 'Paused (idle)'
+                      : `Studied ${formatStudyDurationShort(studyTracker.activeSeconds)}`}
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -898,6 +938,7 @@ export function ProgressivePracticePlayer({
                               disabled={Boolean(feedback)}
                               value={val}
                               onChange={(e) => {
+                                studyTracker.pingActivity();
                                 const nextVal = e.target.value;
                                 setPhraseInputs((prev) => {
                                   const copy = [...prev];
@@ -951,7 +992,10 @@ export function ProgressivePracticePlayer({
                       type="text"
                       disabled={Boolean(feedback)}
                       value={phraseInputs[0] || ''}
-                      onChange={(e) => setPhraseInputs([e.target.value])}
+                      onChange={(e) => {
+                        studyTracker.pingActivity();
+                        setPhraseInputs([e.target.value]);
+                      }}
                       placeholder={
                         currentEntry.keyPhraseChallenge.isNumeric
                           ? 'Type the whole number…'
@@ -1004,7 +1048,10 @@ export function ProgressivePracticePlayer({
                     rows={2}
                     disabled={Boolean(feedback) || checkingAi}
                     value={freeRecallText}
-                    onChange={(e) => setFreeRecallText(e.target.value)}
+                    onChange={(e) => {
+                      studyTracker.pingActivity();
+                      setFreeRecallText(e.target.value);
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
