@@ -1088,6 +1088,7 @@ export function parseUniversalStudyImport(
         if (hasSec && mc.section) distinctSections.add(mc.section.trim());
       }
 
+      const hasMultiSectionSubDecks = distinctDecks.size === 0 && distinctSections.size >= 2;
       const firstMc = quizCheck.cards[0];
       if (distinctDecks.size === 1) {
         explicitDeckHeading = Array.from(distinctDecks)[0];
@@ -1115,22 +1116,29 @@ export function parseUniversalStudyImport(
           mc.hasExplicitSection !== undefined
             ? mc.hasExplicitSection
             : Boolean(mc.section && mc.section !== 'General');
-        const resolvedSec = isActualMcq
-          ? mc.hasExplicitDeck && mc.deck?.trim()
+        const resolvedSec =
+          mc.hasExplicitDeck && mc.deck?.trim()
             ? mc.deck.trim()
-            : sharedMcqDeckName
-          : mc.hasExplicitDeck && mc.deck?.trim()
-          ? mc.deck.trim()
-          : hasSec && mc.section
-          ? mc.section
-          : explicitDeckHeading || defaultDeckSection;
+            : hasMultiSectionSubDecks && hasSec && mc.section
+            ? mc.section.trim()
+            : isActualMcq
+            ? sharedMcqDeckName
+            : hasSec && mc.section
+            ? mc.section
+            : explicitDeckHeading || defaultDeckSection;
 
         cards.push({
           q: mc.question,
           a: mc.answer,
           sectionName: resolvedSec,
-          ...(mc.deck ? { deck: mc.deck } : {}),
-          ...(mc.hasExplicitDeck ? { hasExplicitDeck: true } : {}),
+          ...(mc.deck
+            ? { deck: mc.deck }
+            : hasMultiSectionSubDecks && hasSec && mc.section
+            ? { deck: mc.section.trim() }
+            : {}),
+          ...(mc.hasExplicitDeck || (hasMultiSectionSubDecks && hasSec && mc.section)
+            ? { hasExplicitDeck: true }
+            : {}),
           ...(mc.folder ? { folder: mc.folder } : {}),
           ...(mc.subfolder ? { subfolder: mc.subfolder } : {}),
           ...(mc.subject ? { subject: mc.subject } : {}),
@@ -1570,8 +1578,19 @@ export function parseUniversalStudyImport(
     }
   }
 
+  const mcqDistinctSections = new Set(
+    detectedMcqCards
+      .filter((m) => (m.hasExplicitSection ?? (m.section && m.section !== 'General')) && m.section)
+      .map((m) => m.section.trim())
+  );
+  const splitMcqBySec = mcqDistinctSections.size >= 2;
   for (const m of detectedMcqCards) {
-    const deckLabel = m.hasExplicitDeck && m.deck?.trim() ? m.deck.trim() : '';
+    const deckLabel =
+      m.hasExplicitDeck && m.deck?.trim()
+        ? m.deck.trim()
+        : splitMcqBySec && m.section && m.section !== 'General'
+        ? m.section.trim()
+        : '';
     if (deckLabel) allDecks.add(deckLabel);
     if (m.folder) {
       allFolders.add(m.folder);

@@ -87,6 +87,7 @@ import {
 import { parsePdfFile } from '../lib/pdfImporter';
 import {
   BOLD_MCQ_TEMPLATE,
+  groupImportedMcqDecks,
   ParsedQuizCardInput,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
@@ -1095,6 +1096,16 @@ export function UniversalImportModal({
       return f || s;
     };
 
+    const manualMcqTitle = topicNameOverride.trim();
+    const mcqImportPlan =
+      effectiveMcqCards.length > 0
+        ? groupImportedMcqDecks({
+            cards: effectiveMcqCards,
+            defaultSubject: resolvedSubjName,
+            importTitle: manualMcqTitle,
+          })
+        : null;
+
     // 1. If MCQ decks are to be saved in Practice Decks Hub and Live Quiz Arena
     const savedMcqDecksInfo: Array<{
       id: string;
@@ -1103,40 +1114,12 @@ export function UniversalImportModal({
       folder?: string;
     }> = [];
     let mcqPersistError: string | null = null;
-    if (saveAsMcqDecks && effectiveMcqCards.length > 0) {
+    if (saveAsMcqDecks && effectiveMcqCards.length > 0 && mcqImportPlan) {
       setSavingMcqDecks(true);
       const backendMode = getStoredMcqBackendMode();
-      const grouped = new Map<
-        string,
-        { subject: string; folder: string; title: string; cards: ParsedQuizCardInput[] }
-      >();
-      for (const mc of effectiveMcqCards) {
-        const cardSubj = (mc.subject || '').trim() || resolvedSubjName;
-        const folderLabel = formatFolderLabel(mc.folder, mc.subfolder);
-        const explicitDeck =
-          mc.hasExplicitDeck && mc.deck?.trim()
-            ? mc.deck.trim()
-            : '';
-        const deckTitle = (
-          explicitDeck ||
-          finalTopicName ||
-          folderLabel ||
-          'Imported Quiz'
-        ).trim();
-        const groupKey = `${cardSubj.toLowerCase()}:::${folderLabel.toLowerCase()}:::${deckTitle.toLowerCase()}`;
-        if (!grouped.has(groupKey)) {
-          grouped.set(groupKey, {
-            subject: cardSubj,
-            folder: folderLabel,
-            title: deckTitle,
-            cards: [],
-          });
-        }
-        grouped.get(groupKey)!.cards.push(mc);
-      }
 
       const persistResults = await Promise.all(
-        Array.from(grouped.values()).map(async ({ subject: deckSubj, folder: deckFolder, title: deckTitle, cards: cardsList }) => {
+        mcqImportPlan.groups.map(async ({ subject: deckSubj, folder: deckFolder, title: deckTitle, cards: cardsList }) => {
           try {
             const res = await persistMcqDeckApi(
               backendMode,
@@ -1418,23 +1401,41 @@ export function UniversalImportModal({
         const touchedSubjNames = new Set<string>([subj.name]);
 
         if (validCards.length > 0) {
+          const mcqCardTargetMap = new Map<string, { title: string; folder: string }>();
+          if (mcqImportPlan) {
+            for (const grp of mcqImportPlan.groups) {
+              for (const mc of grp.cards) {
+                mcqCardTargetMap.set(mc.question.trim().toLowerCase(), {
+                  title: grp.title,
+                  folder: grp.folder,
+                });
+              }
+            }
+          }
+
           for (const c of validCards) {
             const cardSubj = c.subject?.trim() ? ensureSubj(c.subject.trim()) : subj;
             touchedSubjNames.add(cardSubj.name);
 
-            const folName = formatFolderLabel(c.folder, c.subfolder);
-            const secName =
+            const matchedMcqTarget =
               effectiveMcqCards.length > 0
-                ? c.hasExplicitDeck && c.deck?.trim()
-                  ? c.deck.trim()
-                  : finalTopicName
-                : c.sectionName &&
-                  c.sectionName !== 'Imported Deck' &&
-                  c.sectionName !== 'Imported MCQ Quiz' &&
-                  c.sectionName !== 'Imported Quiz' &&
-                  c.sectionName !== 'General'
-                ? c.sectionName
-                : finalTopicName;
+                ? mcqCardTargetMap.get(c.q.trim().toLowerCase())
+                : undefined;
+
+            const folName = matchedMcqTarget
+              ? matchedMcqTarget.folder
+              : formatFolderLabel(c.folder, c.subfolder);
+            const secName = matchedMcqTarget
+              ? matchedMcqTarget.title
+              : effectiveMcqCards.length > 0
+              ? (c.hasExplicitDeck && c.deck?.trim()) || finalTopicName
+              : c.sectionName &&
+                c.sectionName !== 'Imported Deck' &&
+                c.sectionName !== 'Imported MCQ Quiz' &&
+                c.sectionName !== 'Imported Quiz' &&
+                c.sectionName !== 'General'
+              ? c.sectionName
+              : finalTopicName;
             if (folName) {
               const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
               if (!folderDeckNamesMap.has(fKey)) {
@@ -2156,10 +2157,10 @@ export function UniversalImportModal({
                         setPreviewNotesMode('visual');
                         setPreExtractedCards(undefined);
                         setRawTextImmediate(SAMPLE_MCQ_CSV);
-                        setTopicNameOverride('Mixed STEM & History MCQs');
+                        setTopicNameOverride('');
                         setTagsInput('MCQ, CSV');
                         setErrorMsg(null);
-                        setStatusNote('Loaded MCQ CSV sample — parsed into Quiz Deck + Flashcards.');
+                        setStatusNote('Loaded MCQ CSV sample — detected Folder, Subfolder & Sub-deck hierarchy.');
                       }}
                       className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
                     >

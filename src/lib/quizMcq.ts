@@ -66,10 +66,10 @@ D) Last distractor
 Answer: B`;
 
 export const SAMPLE_MCQ_CSV = `Question,A,B,C,D,Correct,Section
-"Which gas makes up roughly **78%** of Earth's atmosphere?","Oxygen","**Nitrogen**","Carbon Dioxide","Argon","B","Chemistry"
-"What is the SI unit of **electrical resistance**?","Volt","Ampere","**Ohm**","Watt","C","Physics"
-"Which article allowed the Weimar President to **rule by decree**?","Article 21","**Article 48**","Article 79","Article 231","B","History"
-"What is the powerhouse organelle of **eukaryotic cells**?","Ribosome","**Mitochondrion**","Nucleolus","Vacuole","B","Biology"`;
+"What is the powerhouse organelle of **eukaryotic cells**?","Ribosome","**Mitochondrion**","Nucleolus","Vacuole","B","Science","Biology","Cell Biology"
+"Which process moves water across a **partially permeable membrane**?","Active transport","Exocytosis","**Osmosis**","Phagocytosis","C","Science","Biology","Cell Biology"
+"What is the SI unit of **electrical resistance**?","Volt","Ampere","**Ohm**","Watt","C","Science","Electricity"
+"Which gas makes up roughly **78%** of Earth's atmosphere?","Oxygen","**Nitrogen**","Carbon Dioxide","Argon","B","Chemistry"`;
 
 function cleanInvisibleChars(raw: string): string {
   let clean = String(raw || '')
@@ -345,9 +345,13 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
 
   const splitHierarchyPath = (rawPath: string) => {
     const clean = rawPath.trim();
-    const parts = clean.split(/\s*[/|>]\s*/).map((p) => p.trim()).filter(Boolean);
+    const parts = clean.split(/\s*>\s*|\s+[/|]\s+/).map((p) => p.trim()).filter(Boolean);
     if (parts.length >= 3) {
-      return { folder: parts[0], subfolder: parts[1], deck: parts.slice(2).join(' - ') };
+      return {
+        folder: parts[0],
+        subfolder: parts.slice(1, -1).join(' / '),
+        deck: parts[parts.length - 1],
+      };
     }
     if (parts.length === 2) {
       return { folder: parts[0], subfolder: '', deck: parts[1] };
@@ -874,6 +878,12 @@ function mapCsvColumns(rawHeaderRow: string[]) {
     /^(?:f|opt\s*f|opt\s*6|option\s*f|option\s*6|choice\s*f|choice\s*6|answer\s*f|answer\s*6)(?:\s*text)?$/,
   ];
 
+  const sections = header
+    .map((h, idx) =>
+      /^(?:section|sub\s*section|topic|category|tag|chapter)(?:\s*\d+)?$/.test(h) ? idx : -1
+    )
+    .filter((idx) => idx >= 0);
+
   const colIdx = {
     folder: header.findIndex((h) => /^(folder|folder name|folder path|folders|group|parent folder|topic folder|unit|module)$/.test(h)),
     subfolder: header.findIndex((h) => /^(subfolder|subfolder name|sub folder|subtopic|sub category|subcategory|sub unit|child folder|nested folder)$/.test(h)),
@@ -899,8 +909,24 @@ function mapCsvColumns(rawHeaderRow: string[]) {
     ),
     options: header.findIndex((h) => /^(?:options|choices|answers)$/.test(h)),
     deck: header.findIndex((h) => /^(?:deck|deck name|deck title|set|set name|set title|quiz|quiz name|title)$/.test(h)),
-    section: header.findIndex((h) => /^(?:section|topic|category|tag|chapter)$/.test(h)),
+    section: sections[0] ?? -1,
+    sections,
   };
+
+  const mappedIndices = [
+    colIdx.folder,
+    colIdx.subfolder,
+    colIdx.subject,
+    colIdx.q,
+    ...colIdx.opts,
+    ...colIdx.distractors,
+    colIdx.correct,
+    colIdx.answer,
+    colIdx.options,
+    colIdx.deck,
+    ...colIdx.sections,
+  ].filter((idx) => idx >= 0);
+  const lastMappedCol = mappedIndices.length > 0 ? Math.max(...mappedIndices) : -1;
 
   const hasOptColumns = colIdx.opts[0] >= 0 && colIdx.opts[1] >= 0;
   const nonEmptyHeaderCount = header.filter(Boolean).length;
@@ -924,7 +950,149 @@ function mapCsvColumns(rawHeaderRow: string[]) {
     (colIdx.section >= 0 ? 1 : 0) +
     (colIdx.folder >= 0 ? 1 : 0);
 
-  return { header, colIdx, hasOptColumns, isHeaderRow, score };
+  return { header, colIdx, lastMappedCol, hasOptColumns, isHeaderRow, score };
+}
+
+function expandHierarchySegments(rawSegments: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of rawSegments) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const parts = trimmed
+      .split(/\s*>\s*|\s+[/|]\s+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const p of parts) {
+      if (p.toLowerCase() === 'general' && rawSegments.length === 1 && parts.length === 1) continue;
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function resolveCsvSectionHierarchy(params: {
+  rawSegments: string[];
+  explicitFolder?: string;
+  explicitSubfolder?: string;
+  explicitDeck?: string;
+  subject?: string;
+}): {
+  section: string;
+  hasExplicitSection: boolean;
+  deck?: string;
+  hasExplicitDeck?: boolean;
+  folder?: string;
+  subfolder?: string;
+  subject?: string;
+} {
+  const expFol = (params.explicitFolder || '').trim();
+  const expSub = (params.explicitSubfolder || '').trim();
+  const expDeck = (params.explicitDeck || '').trim();
+  const subj = (params.subject || '').trim();
+  const segs = expandHierarchySegments(params.rawSegments);
+
+  if (expDeck) {
+    const subParts = [
+      ...expandHierarchySegments(expSub ? [expSub] : []),
+      ...segs,
+    ].filter(
+      (p) => p.toLowerCase() !== expFol.toLowerCase() && p.toLowerCase() !== expDeck.toLowerCase()
+    );
+    const resolvedFol = expFol || (subParts.length > 1 ? subParts[0] : '');
+    const resolvedSub = expFol
+      ? subParts.join(' / ')
+      : subParts.length > 1
+      ? subParts.slice(1).join(' / ')
+      : '';
+    return {
+      section: expDeck,
+      hasExplicitSection: true,
+      deck: expDeck,
+      hasExplicitDeck: true,
+      ...(resolvedFol ? { folder: resolvedFol } : {}),
+      ...(resolvedSub ? { subfolder: resolvedSub } : {}),
+      ...(subj ? { subject: subj } : {}),
+    };
+  }
+
+  if (expFol) {
+    const extra = segs.filter((p) => p.toLowerCase() !== expFol.toLowerCase());
+    if (extra.length >= 2) {
+      const deck = extra[extra.length - 1];
+      const sub = [
+        ...expandHierarchySegments(expSub ? [expSub] : []),
+        ...extra.slice(0, -1),
+      ]
+        .filter((p) => p.toLowerCase() !== expFol.toLowerCase())
+        .join(' / ');
+      return {
+        section: deck,
+        hasExplicitSection: true,
+        deck,
+        hasExplicitDeck: true,
+        folder: expFol,
+        ...(sub ? { subfolder: sub } : {}),
+        ...(subj ? { subject: subj } : {}),
+      };
+    }
+    if (extra.length === 1) {
+      const deck = extra[0];
+      return {
+        section: deck,
+        hasExplicitSection: true,
+        deck,
+        hasExplicitDeck: true,
+        folder: expFol,
+        ...(expSub ? { subfolder: expSub } : {}),
+        ...(subj ? { subject: subj } : {}),
+      };
+    }
+    return {
+      section: expSub || expFol,
+      hasExplicitSection: Boolean(expSub || expFol),
+      folder: expFol,
+      ...(expSub ? { subfolder: expSub } : {}),
+      ...(subj ? { subject: subj } : {}),
+    };
+  }
+
+  if (segs.length === 1) {
+    const deck = segs[0];
+    return {
+      section: deck,
+      hasExplicitSection: true,
+      deck,
+      hasExplicitDeck: true,
+      ...(subj ? { subject: subj } : {}),
+    };
+  }
+  if (segs.length === 2) {
+    return {
+      section: segs[1],
+      hasExplicitSection: true,
+      deck: segs[1],
+      hasExplicitDeck: true,
+      folder: segs[0],
+      ...(subj ? { subject: subj } : {}),
+    };
+  }
+  if (segs.length >= 3) {
+    return {
+      section: segs[segs.length - 1],
+      hasExplicitSection: true,
+      deck: segs[segs.length - 1],
+      hasExplicitDeck: true,
+      folder: segs[0],
+      subfolder: segs.slice(1, -1).join(' / '),
+      ...(subj ? { subject: subj } : {}),
+    };
+  }
+
+  return {
+    section: 'General',
+    hasExplicitSection: false,
+    ...(subj ? { subject: subj } : {}),
+  };
 }
 
 function parseMcqOrStandardCsv(rawText: string): {
@@ -958,21 +1126,34 @@ function parseMcqOrStandardCsv(rawText: string): {
     }
   }
 
-  const { header, colIdx, hasOptColumns, isHeaderRow } = mapped;
+  const { header, colIdx, lastMappedCol, hasOptColumns, isHeaderRow } = mapped;
   const dataRows = headerRowIdx >= 0 ? rows.slice(headerRowIdx + 1) : rows;
   if (!dataRows.length) return { cards: [], isMcqCsv: false };
 
-  const getRowHierarchy = (r: string[]) => {
+  const collectMappedSectionSegments = (r: string[]): string[] => {
+    const explicit = colIdx.sections.map((i) => (r[i] || '').trim());
+    const lastSecIdx =
+      colIdx.sections.length > 0 ? colIdx.sections[colIdx.sections.length - 1] : -1;
+    const tailStart =
+      lastSecIdx >= 0 && lastSecIdx === lastMappedCol ? lastSecIdx + 1 : r.length;
+    const overflow = tailStart < r.length ? r.slice(tailStart).map((c) => (c || '').trim()) : [];
+    return [...explicit, ...overflow].filter(Boolean);
+  };
+
+  const getRowHierarchy = (r: string[], extraTrailingSegments: string[] = []) => {
     const fol = colIdx.folder >= 0 ? (r[colIdx.folder] || '').trim() : '';
     const subfol = colIdx.subfolder >= 0 ? (r[colIdx.subfolder] || '').trim() : '';
     const subj = colIdx.subject >= 0 ? (r[colIdx.subject] || '').trim() : '';
     const deckVal = colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '';
-    return {
-      ...(fol ? { folder: fol } : {}),
-      ...(subfol ? { subfolder: subfol } : {}),
-      ...(subj ? { subject: subj } : {}),
-      ...(deckVal ? { deck: deckVal, hasExplicitDeck: true } : {}),
-    };
+    const rawSegments =
+      colIdx.sections.length > 0 ? collectMappedSectionSegments(r) : extraTrailingSegments;
+    return resolveCsvSectionHierarchy({
+      rawSegments,
+      explicitFolder: fol,
+      explicitSubfolder: subfol,
+      explicitDeck: deckVal,
+      subject: subj,
+    });
   };
 
   // Pattern 1: Explicit Option A..F / Option 1..6 / Choice 1..6 / Answer 1..4 columns
@@ -998,9 +1179,6 @@ function parseMcqOrStandardCsv(rawText: string): {
       const { options: opts, markedIndex } = cleanCsvOptionList(rawOptCells);
       if (!question || opts.length < 2) continue;
 
-      const rawSec =
-        (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
-        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
       let corrRaw = ansCol >= 0 ? (r[ansCol] || '').trim() : '';
 
       // If no answer header matched and there is an unnamed trailing column after options (and not section/hierarchy)
@@ -1010,7 +1188,7 @@ function parseMcqOrStandardCsv(rawText: string): {
         markedIndex < 0 &&
         maxOptCol + 1 < r.length &&
         maxOptCol + 1 !== colIdx.deck &&
-        maxOptCol + 1 !== colIdx.section &&
+        !colIdx.sections.includes(maxOptCol + 1) &&
         maxOptCol + 1 !== colIdx.folder &&
         maxOptCol + 1 !== colIdx.subfolder &&
         maxOptCol + 1 !== colIdx.subject
@@ -1059,14 +1237,13 @@ function parseMcqOrStandardCsv(rawText: string): {
       if (!resolvedAns) continue;
       const finalOpts = preserveExactOptions(opts);
       const finalIdx = resolvedIdx >= 0 && resolvedIdx < finalOpts.length ? resolvedIdx : 0;
+      const hierarchy = getRowHierarchy(r);
       cards.push({
         question,
         answer: finalOpts[finalIdx] || resolvedAns,
-        section: rawSec || 'General',
-        hasExplicitSection: Boolean(rawSec),
         options: finalOpts,
         correctIndex: finalIdx,
-        ...getRowHierarchy(r),
+        ...hierarchy,
       });
     }
     return { cards, isMcqCsv: cards.length > 0 };
@@ -1084,9 +1261,6 @@ function parseMcqOrStandardCsv(rawText: string): {
         const { options: distractors } = cleanCsvOptionList(
           colIdx.distractors.map((idx) => r[idx] || '')
         );
-        const rawSec =
-          (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
-          (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
         if (!question || !answer) continue;
         const deduped = dedupeOptions([answer, ...distractors], answer);
         const arranged =
@@ -1094,15 +1268,14 @@ function parseMcqOrStandardCsv(rawText: string): {
             ? deterministicShuffle(deduped, `${question}::${answer}`)
             : deduped;
         const correctIdx = arranged.findIndex((o) => o === answer);
+        const hierarchy = getRowHierarchy(r);
         cards.push({
           question,
           answer,
-          section: rawSec || 'General',
-          hasExplicitSection: Boolean(rawSec),
           ...(arranged.length >= 2
             ? { options: arranged, correctIndex: correctIdx >= 0 ? correctIdx : 0 }
             : {}),
-          ...getRowHierarchy(r),
+          ...hierarchy,
         });
       }
       if (cards.length > 0) {
@@ -1119,7 +1292,7 @@ function parseMcqOrStandardCsv(rawText: string): {
         idx !== qCol &&
         idx !== colIdx.options &&
         idx !== colIdx.deck &&
-        idx !== colIdx.section &&
+        !colIdx.sections.includes(idx) &&
         idx !== colIdx.folder &&
         idx !== colIdx.subfolder &&
         idx !== colIdx.subject
@@ -1148,9 +1321,6 @@ function parseMcqOrStandardCsv(rawText: string): {
         rawOpts.length >= 2
           ? resolveCsvMcqAnswerWithIndex(rawOpts, rawAnsCell, markedIndex, zeroBased)
           : { answer: stripCorrectMarker(rawAnsCell).cleanText, correctIndex: -1 };
-      const rawSec =
-        (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
-        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
       if (!question || !resolved.answer) continue;
 
       const finalOpts = rawOpts.length >= 2 ? preserveExactOptions(rawOpts) : undefined;
@@ -1160,14 +1330,13 @@ function parseMcqOrStandardCsv(rawText: string): {
           : finalOpts
           ? 0
           : undefined;
+      const hierarchy = getRowHierarchy(r);
       cards.push({
         question,
         answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
-        section: rawSec || 'General',
-        hasExplicitSection: Boolean(rawSec),
         options: finalOpts,
         ...(typeof finalIdx === 'number' ? { correctIndex: finalIdx } : {}),
-        ...getRowHierarchy(r),
+        ...hierarchy,
       });
     }
     return { cards, isMcqCsv: cards.some((c) => (c.options?.length || 0) >= 2) };
@@ -1208,18 +1377,16 @@ function parseMcqOrStandardCsv(rawText: string): {
           opts.length >= 2
             ? resolveCsvMcqAnswerWithIndex(opts, c2, markedIndex)
             : { answer: stripCorrectMarker(c2).cleanText, correctIndex: -1 };
-        const rawSec = cells[2] || '';
         if (resolved.answer) {
           const finalOpts = opts.length >= 2 ? preserveExactOptions(opts) : undefined;
           const finalIdx =
             finalOpts && resolved.correctIndex >= 0 ? resolved.correctIndex : finalOpts ? 0 : undefined;
+          const hierarchy = getRowHierarchy(rawRow, cells.slice(2));
           cards.push({
             question,
             answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
-            section: rawSec || 'General',
-            hasExplicitSection: Boolean(rawSec),
             ...(finalOpts ? { options: finalOpts, correctIndex: finalIdx } : {}),
-            ...getRowHierarchy(rawRow),
+            ...hierarchy,
           });
         }
         continue;
@@ -1231,18 +1398,16 @@ function parseMcqOrStandardCsv(rawText: string): {
           opts.length >= 2
             ? resolveCsvMcqAnswerWithIndex(opts, c1, markedIndex)
             : { answer: stripCorrectMarker(c1).cleanText, correctIndex: -1 };
-        const rawSec = cells[2] || '';
         if (resolved.answer) {
           const finalOpts = opts.length >= 2 ? preserveExactOptions(opts) : undefined;
           const finalIdx =
             finalOpts && resolved.correctIndex >= 0 ? resolved.correctIndex : finalOpts ? 0 : undefined;
+          const hierarchy = getRowHierarchy(rawRow, cells.slice(2));
           cards.push({
             question,
             answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
-            section: rawSec || 'General',
-            hasExplicitSection: Boolean(rawSec),
             ...(finalOpts ? { options: finalOpts, correctIndex: finalIdx } : {}),
-            ...getRowHierarchy(rawRow),
+            ...hierarchy,
           });
         }
         continue;
@@ -1268,16 +1433,14 @@ function parseMcqOrStandardCsv(rawText: string): {
           const resolved = resolveCsvMcqAnswerWithIndex(opts, cells[keyPos], markedIndex);
           const finalOpts = preserveExactOptions(opts);
           const finalIdx = resolved.correctIndex >= 0 ? resolved.correctIndex : 0;
-          const rawSec = cells[keyPos + 1] || '';
+          const hierarchy = getRowHierarchy(rawRow, cells.slice(keyPos + 1));
           if (finalOpts[finalIdx]) {
             cards.push({
               question,
               answer: finalOpts[finalIdx],
-              section: rawSec || 'General',
-              hasExplicitSection: Boolean(rawSec),
               options: finalOpts,
               correctIndex: finalIdx,
-              ...getRowHierarchy(rawRow),
+              ...hierarchy,
             });
           }
           continue;
@@ -1289,22 +1452,20 @@ function parseMcqOrStandardCsv(rawText: string): {
       if (markedCheck.options.length >= 2 && markedCheck.markedIndex >= 0) {
         const finalOpts = preserveExactOptions(markedCheck.options);
         const ans = finalOpts[markedCheck.markedIndex]?.trim() || '';
-        const rawSec = cells[Math.min(cells.length - 1, markedCheck.options.length)] || '';
+        const hierarchy = getRowHierarchy(rawRow, cells.slice(markedCheck.options.length));
         if (ans) {
           cards.push({
             question,
             answer: ans,
-            section: rawSec || 'General',
-            hasExplicitSection: Boolean(rawSec),
             options: finalOpts,
             correctIndex: markedCheck.markedIndex,
-            ...getRowHierarchy(rawRow),
+            ...hierarchy,
           });
         }
         continue;
       }
 
-      // Question, CorrectAnswer, Distractor1, Distractor2 [, Distractor3] [, Section]
+      // Question, CorrectAnswer, Distractor1, Distractor2 [, Distractor3] [, Section...]
       const nonEmptyRest = cells.filter(Boolean);
       if (nonEmptyRest.length >= 3 && c1 && c2 && (cells[2] || '')) {
         const cleanAns = stripCorrectMarker(c1).cleanText.trim();
@@ -1315,16 +1476,15 @@ function parseMcqOrStandardCsv(rawText: string): {
             ? deterministicShuffle(deduped, `${question}::${cleanAns}`)
             : deduped;
         const correctIdx = arranged.findIndex((o) => o === cleanAns);
-        const rawSec = cells[3] && !cells[4] ? '' : cells[4] || '';
+        const trailingSegs = cells[3] && !cells[4] ? [] : cells.slice(4);
+        const hierarchy = getRowHierarchy(rawRow, trailingSegs);
         if (cleanAns) {
           cards.push({
             question,
             answer: cleanAns,
-            section: rawSec || 'General',
-            hasExplicitSection: Boolean(rawSec),
             options: arranged,
             correctIndex: correctIdx >= 0 ? correctIdx : 0,
-            ...getRowHierarchy(rawRow),
+            ...hierarchy,
           });
         }
         continue;
@@ -1332,14 +1492,12 @@ function parseMcqOrStandardCsv(rawText: string): {
 
       if (c1) {
         const cleanAns = stripCorrectMarker(c1).cleanText.trim();
-        const rawSec = c2;
+        const hierarchy = getRowHierarchy(rawRow, cells.slice(1));
         if (cleanAns) {
           cards.push({
             question,
             answer: cleanAns,
-            section: rawSec || 'General',
-            hasExplicitSection: Boolean(rawSec),
-            ...getRowHierarchy(rawRow),
+            ...hierarchy,
           });
         }
       }
@@ -1350,7 +1508,7 @@ function parseMcqOrStandardCsv(rawText: string): {
     }
   }
 
-  // Standard mapped or 2-3 column CSV
+  // Standard mapped or 2-3+ column CSV
   const qCol = isHeaderRow && colIdx.q >= 0 ? colIdx.q : 0;
   const aCol =
     isHeaderRow && colIdx.answer >= 0
@@ -1360,26 +1518,15 @@ function parseMcqOrStandardCsv(rawText: string): {
       : qCol === 0
       ? 1
       : 0;
-  const sCol =
-    isHeaderRow && colIdx.section >= 0
-      ? colIdx.section
-      : isHeaderRow && colIdx.deck >= 0
-      ? colIdx.deck
-      : isHeaderRow
-      ? -1
-      : 2;
 
   const standardCards: ParsedQuizCardInput[] = dataRows
     .map((r) => {
-      const rawSec =
-        (sCol >= 0 ? (r[sCol] || '').trim() : '') ||
-        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
+      const extraSegs = !isHeaderRow ? r.slice(2).map((c) => (c || '').trim()).filter(Boolean) : [];
+      const hierarchy = getRowHierarchy(r, extraSegs);
       return {
         question: (r[qCol] || '').trim(),
         answer: (r[aCol] || '').trim(),
-        section: rawSec || 'General',
-        hasExplicitSection: Boolean(rawSec),
-        ...getRowHierarchy(r),
+        ...hierarchy,
       };
     })
     .filter((c) => c.question && c.answer);
@@ -1410,12 +1557,12 @@ function looksLikeStructuredDelimitedCsv(input: string): boolean {
   const rows = parseRawCsvRows(cleaned);
   if (rows.length < 2) return false;
 
-  // Headerless multi-column CSV/TSV with consistent trimmed column width (>= 3 non-empty cols)
-  const sample = rows.slice(0, Math.min(5, rows.length)).map(trimTrailingEmptyCells);
+  // Headerless multi-column CSV/TSV with consistent trimmed column width (>= 3 non-empty cols; allows variable trailing Section hierarchy columns)
+  const sample = rows.slice(0, Math.min(6, rows.length)).map(trimTrailingEmptyCells);
   const widths = sample.map((r) => r.length);
   const minW = Math.min(...widths);
   const maxW = Math.max(...widths);
-  return minW >= 3 && maxW - minW <= 1;
+  return minW >= 3 && maxW - minW <= 4;
 }
 
 /**
@@ -1733,3 +1880,137 @@ export function isMcqSelectionCorrect(selectedAnswer: string, officialAnswer: st
   if (s.toLowerCase() === o.toLowerCase()) return true;
   return fastLocalQuizCheck(s, o);
 }
+
+export interface McqDeckImportGroup {
+  subject: string;
+  folder: string;
+  title: string;
+  cards: ParsedQuizCardInput[];
+}
+
+function dedupeFolderSegments(segments: string[]): string[] {
+  const result: string[] = [];
+  const seenLower = new Set<string>();
+  for (const seg of segments) {
+    const clean = seg.trim();
+    if (!clean) continue;
+    const low = clean.toLowerCase();
+    if (seenLower.has(low)) continue;
+    seenLower.add(low);
+    result.push(clean);
+  }
+  return result;
+}
+
+/**
+ * Groups parsed MCQ/Q&A cards into separate sub-decks when sub-decks are detected
+ * (explicit `Deck:` / CSV `Deck` or `Section` sub-decks, or 2+ distinct `Section:` headings).
+ * When sub-decks are detected and `importTitle` is provided, `importTitle` acts as the parent Folder.
+ */
+export function groupImportedMcqDecks(params: {
+  cards: ParsedQuizCardInput[];
+  defaultSubject?: string;
+  importTitle?: string;
+  manualFolder?: string;
+}): {
+  groups: McqDeckImportGroup[];
+  hasSubDecks: boolean;
+  distinctDecks: string[];
+  distinctFolders: string[];
+  distinctSubjects: string[];
+} {
+  const defaultSubj = (params.defaultSubject || 'General').trim() || 'General';
+  const cleanImportTitle = (params.importTitle || '').trim();
+  const cleanManualFolder = (params.manualFolder || '').trim();
+
+  const hasExplicitDeckCards = params.cards.some((c) => Boolean(c.hasExplicitDeck && c.deck?.trim()));
+  const explicitSectionSet = new Set<string>();
+  for (const c of params.cards) {
+    const sec = (c.section || '').trim();
+    const hasSec =
+      c.hasExplicitSection !== undefined ? c.hasExplicitSection : Boolean(sec && sec !== 'General');
+    if (hasSec && sec && sec.toLowerCase() !== 'general') {
+      explicitSectionSet.add(sec.toLowerCase());
+    }
+  }
+  const hasSubDecks = hasExplicitDeckCards || explicitSectionSet.size >= 2;
+
+  const grouped = new Map<string, McqDeckImportGroup>();
+
+  for (const c of params.cards) {
+    const cardSubj = (c.subject || '').trim() || defaultSubj;
+    const rawSec = (c.section || '').trim();
+    const hasSec =
+      c.hasExplicitSection !== undefined
+        ? c.hasExplicitSection
+        : Boolean(rawSec && rawSec.toLowerCase() !== 'general');
+
+    const rowFolderSegments = [
+      ...(c.folder ? c.folder.split(/\s*\/\s*/) : []),
+      ...(c.subfolder ? c.subfolder.split(/\s*\/\s*/) : []),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const manualFolderSegments = cleanManualFolder
+      ? cleanManualFolder
+          .split(/\s*\/\s*/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    let deckTitle = '';
+    let folderSegments: string[] = [];
+
+    if (hasSubDecks) {
+      deckTitle =
+        (c.hasExplicitDeck && c.deck?.trim()) ||
+        (hasSec ? rawSec : '') ||
+        cleanImportTitle ||
+        rowFolderSegments[rowFolderSegments.length - 1] ||
+        'Imported Quiz';
+
+      folderSegments = dedupeFolderSegments([
+        ...manualFolderSegments,
+        ...(cleanImportTitle && cleanImportTitle.toLowerCase() !== deckTitle.toLowerCase()
+          ? [cleanImportTitle]
+          : []),
+        ...rowFolderSegments,
+      ]);
+    } else {
+      const fallbackTitle =
+        cleanImportTitle ||
+        (rowFolderSegments.length ? rowFolderSegments[rowFolderSegments.length - 1] : '') ||
+        (hasSec ? rawSec : '') ||
+        'Imported Quiz';
+      deckTitle = fallbackTitle;
+      folderSegments = dedupeFolderSegments([...manualFolderSegments, ...rowFolderSegments]);
+    }
+
+    const resolvedFolder = folderSegments.join(' / ');
+    const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+    if (!grouped.has(gKey)) {
+      grouped.set(gKey, {
+        subject: cardSubj,
+        folder: resolvedFolder,
+        title: deckTitle,
+        cards: [],
+      });
+    }
+    grouped.get(gKey)!.cards.push(c);
+  }
+
+  const groups = Array.from(grouped.values());
+  const distinctDecks = Array.from(new Set(groups.map((g) => g.title).filter(Boolean)));
+  const distinctFolders = Array.from(new Set(groups.map((g) => g.folder).filter(Boolean)));
+  const distinctSubjects = Array.from(new Set(groups.map((g) => g.subject).filter(Boolean)));
+
+  return {
+    groups,
+    hasSubDecks,
+    distinctDecks,
+    distinctFolders,
+    distinctSubjects,
+  };
+}
+

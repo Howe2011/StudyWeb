@@ -35,11 +35,13 @@ import {
   fetchMcqDecksApi,
   loadMcqDeckCardsApi,
   McqBackendMode,
+  notifyMcqDecksUpdated,
   persistMcqDeckApi,
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
+  groupImportedMcqDecks,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
@@ -252,9 +254,17 @@ export function QuizView({
     [onUpdateWorkspace]
   );
 
-  // Parse preview cards from CSV
+  // Parse preview cards and sub-deck structure from CSV / pasted text
   const csvParsed = useMemo(() => {
-    if (!csvText.trim()) return { cards: [], sections: [] };
+    if (!csvText.trim()) {
+      return {
+        cards: [],
+        sections: [],
+        groups: [],
+        folders: [],
+        hasSubDecks: false,
+      };
+    }
     const res = parseQuizInputText(csvText);
     const secMap = new Map<string, number>();
     res.cards.forEach((c) => {
@@ -262,8 +272,19 @@ export function QuizView({
       secMap.set(s, (secMap.get(s) || 0) + 1);
     });
     const sections = Array.from(secMap.entries()).map(([name, count]) => ({ name, count }));
-    return { cards: res.cards, sections };
-  }, [csvText]);
+    const plan = groupImportedMcqDecks({
+      cards: res.cards,
+      defaultSubject: importSubject,
+      importTitle,
+    });
+    return {
+      cards: res.cards,
+      sections,
+      groups: plan.groups,
+      folders: plan.distinctFolders,
+      hasSubDecks: plan.hasSubDecks,
+    };
+  }, [csvText, importSubject, importTitle]);
 
   // Resolve valid dedicated subject (never 'ALL')
   const effectiveSubjectFilter = useMemo(() => {
@@ -903,58 +924,177 @@ export function QuizView({
     }
   };
 
-  // Action: Save set from Paste / CSV
+  // Action: Save set(s) from Paste / CSV (splits sub-decks automatically; Title becomes Folder)
   const handleSavePaste = async (e: FormEvent) => {
     e.preventDefault();
-    const title = importTitle.trim();
-    if (!title) {
-      setErrorMsg('Enter a Set Title.');
-      return;
-    }
     if (!csvParsed.cards.length) {
       setErrorMsg('Paste questions or upload a CSV first.');
       return;
     }
+    const title = importTitle.trim();
+    const defaultSub = importSubject.trim() || 'General';
+    const plan = groupImportedMcqDecks({
+      cards: csvParsed.cards,
+      defaultSubject: defaultSub,
+      importTitle: title,
+    });
+    if (!title && !plan.hasSubDecks && plan.distinctFolders.length === 0) {
+      setErrorMsg('Enter a Set Title (or include Section / Folder sub-decks in your import).');
+      return;
+    }
+
     setSavingDeck(true);
     setErrorMsg(null);
     try {
-      const sub = importSubject.trim() || 'General';
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
-        subject: sub,
-        rawText: csvText,
-        cards: csvParsed.cards.map((c) => ({
-          question: c.question,
-          answer: c.answer,
-          section: c.section,
-          ...(c.options?.length ? { options: c.options } : {}),
-          ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
-        })),
-      });
-      if (savedMode !== backendMode) setBackendMode(savedMode);
-      let syncedCount = 0;
-      onUpdateWorkspace((prev) => {
-        const res = syncMcqToFlashcards(prev, {
-          subjectName: sub,
-          deckTitle: title,
-          cards: csvParsed.cards.map((c) => ({
-            question: c.question,
-            answer: c.answer,
-            options: c.options,
-            correctIndex: c.correctIndex,
-          })),
+      let savedMode = backendMode;
+      const savedDecks: Array<{
+        id: string;
+        title: string;
+        subject: string;
+        folder: string;
+        cardCount: number;
+        cards: typeof plan.groups[number]['cards'];
+      }> = [];
+
+      const results = await Promise.all(
+        plan.groups.map(async (g) => {
+          const res = await persistMcqDeckApi(
+            backendMode,
+            g.title,
+            {
+              subject: g.subject,
+              ...(plan.groups.length === 1 && csvText ? { rawText: csvText } : {}),
+              cards: g.cards.map((c) => ({
+                question: c.question,
+                answer: c.answer,
+                section:
+                  (c.section && c.section !== 'General' ? c.section : '') ||
+                  g.title ||
+                  'General',
+                ...(c.options?.length ? { options: c.options } : {}),
+                ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+              })),
+            },
+            { suppressEvent: true }
+          );
+          return { ...g, deck: res.deck, mode: res.mode };
+        })
+      );
+
+      for (const r of results) {
+        savedMode = r.mode;
+        savedDecks.push({
+          id: r.deck.id,
+          title: r.deck.title,
+          subject: r.subject,
+          folder: r.folder,
+          cardCount: r.deck.cardCount,
+          cards: r.cards,
         });
-        syncedCount = res.addedCount;
-        return res.workspace;
+      }
+      if (savedMode !== backendMode) setBackendMode(savedMode);
+      notifyMcqDecksUpdated();
+
+      let syncedCount = 0;
+      const nowIso = new Date().toISOString();
+      onUpdateWorkspace((prev) => {
+        let nextWorkspace = prev;
+        let nextDeckGroups = [...(prev.deckGroups || [])];
+        let nextMcqFolders = [...(prev.mcqFolders || [])];
+        const touchedSubjects = new Set<string>();
+
+        for (const sd of savedDecks) {
+          touchedSubjects.add(sd.subject);
+          const res = syncMcqToFlashcards(nextWorkspace, {
+            subjectName: sd.subject,
+            deckTitle: sd.title,
+            cards: sd.cards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              options: c.options,
+              correctIndex: c.correctIndex,
+            })),
+          });
+          syncedCount += res.addedCount;
+          nextWorkspace = res.workspace;
+
+          if (sd.folder) {
+            const existingFcGroup = nextDeckGroups.find(
+              (g) =>
+                g.subjectId === res.subjectId &&
+                (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingFcGroup) {
+              if (!existingFcGroup.sectionNames.some((n) => n.trim().toLowerCase() === sd.title.toLowerCase())) {
+                nextDeckGroups = nextDeckGroups.map((g) =>
+                  g.id === existingFcGroup.id
+                    ? { ...g, sectionNames: [...g.sectionNames, sd.title] }
+                    : g
+                );
+              }
+            } else {
+              nextDeckGroups.push({
+                id: makeId('grp'),
+                name: sd.folder,
+                subjectId: res.subjectId,
+                sectionNames: [sd.title],
+                createdAt: nowIso,
+              });
+            }
+
+            const existingMcqFol = nextMcqFolders.find(
+              (f) =>
+                ((f.subject || 'General').trim() || 'General').toLowerCase() === sd.subject.toLowerCase() &&
+                (f.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingMcqFol) {
+              nextMcqFolders = nextMcqFolders.map((f) =>
+                f.id === existingMcqFol.id
+                  ? { ...f, deckIds: Array.from(new Set([...(f.deckIds || []), sd.id])) }
+                  : f
+              );
+            } else {
+              nextMcqFolders.push({
+                id: makeId('mcq_fol'),
+                name: sd.folder,
+                subject: sd.subject,
+                deckIds: [sd.id],
+                createdAt: nowIso,
+              });
+            }
+          }
+        }
+
+        const existingMcqSubsLower = new Set((nextWorkspace.mcqSubjects || []).map((s) => s.toLowerCase()));
+        const addedMcqSubs = Array.from(touchedSubjects).filter(
+          (n) => n !== 'General' && !existingMcqSubsLower.has(n.toLowerCase())
+        );
+
+        return {
+          ...nextWorkspace,
+          deckGroups: nextDeckGroups,
+          mcqFolders: nextMcqFolders,
+          ...(addedMcqSubs.length
+            ? { mcqSubjects: [...(nextWorkspace.mcqSubjects || []), ...addedMcqSubs] }
+            : {}),
+          updatedAt: nowIso,
+        };
       });
+
       await refreshDecks(savedMode);
       setShowCreator(false);
       setImportTitle('');
       setCsvText('');
       setInfoActionTab('flashcards');
+      const totalQs = savedDecks.reduce((acc, d) => acc + d.cardCount, 0);
       setInfoMsg(
-        `Saved "${newDeck.title}" (${newDeck.cardCount} questions)${
-          syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
-        }.`
+        savedDecks.length === 1
+          ? `Saved "${savedDecks[0].title}" (${totalQs} questions)${
+              syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+            }.`
+          : `Saved ${savedDecks.length} sub-decks (${totalQs} questions)${
+              plan.distinctFolders.length > 0 ? ` in ${plan.distinctFolders.length} folder(s)` : ''
+            }${syncedCount > 0 ? ` + synced ${syncedCount} Flashcards` : ''}.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Import failed.');
@@ -1606,7 +1746,6 @@ export function QuizView({
                 <button
                   type="button"
                   onClick={() => {
-                    if (!importTitle.trim()) setImportTitle('Sample Stem MCQ CSV');
                     setCsvText(SAMPLE_MCQ_CSV);
                   }}
                   className="sd-btn px-2.5 py-1.5 text-xs"
@@ -1638,10 +1777,12 @@ D) Vacuole`}
                     </pre>
                   </div>
                   <div>
-                    <div className="font-bold text-[var(--ink)]">2. CSV Columns</div>
+                    <div className="font-bold text-[var(--ink)]">2. CSV Hierarchy Columns</div>
                     <pre className="font-mono-num mt-1 whitespace-pre-wrap text-[var(--mute)]">
 {`Question,A,B,C,D,Correct,Section
-"Which gas ~78% air?","O2","N2","CO2","Ar",B,Chem`}
+"ATP organelle?","Ribosome","Mitochondrion","Lysosome","Vacuole",B,"Science","Biology","Cell Biology"
+"Unit of resistance?","Volt","Ampere","Ohm","Watt",C,"Science","Electricity"
+"78% of air?","O2","N2","CO2","Ar",B,"Chemistry"`}
                     </pre>
                   </div>
                 </div>
@@ -1649,12 +1790,18 @@ D) Vacuole`}
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Set Title *
+                  {csvParsed.hasSubDecks
+                    ? 'Folder Title (contains sub-decks)'
+                    : 'Set Title *'}
                   <input
                     type="text"
                     value={importTitle}
                     onChange={(e) => setImportTitle(e.target.value)}
-                    placeholder="e.g. Plant Biology Practice"
+                    placeholder={
+                      csvParsed.hasSubDecks
+                        ? 'Optional — becomes parent Folder for sub-decks'
+                        : 'e.g. Plant Biology Practice'
+                    }
                     className="sd-input mt-1 text-xs"
                   />
                 </label>
@@ -1677,7 +1824,7 @@ D) Vacuole`}
                   rows={6}
                   value={csvText}
                   onChange={(e) => setCsvText(e.target.value)}
-                  placeholder="Paste text blocks with Q: and A) B) C) D) or standard CSV..."
+                  placeholder="Paste text blocks with Q: and A) B) C) D) or CSV: Question,A,B,C,D,Correct,Section"
                   className="sd-input font-mono-num mt-1 text-xs leading-relaxed"
                 />
               </label>
@@ -1685,7 +1832,11 @@ D) Vacuole`}
               {csvParsed.cards.length > 0 && (
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs">
                   <div className="font-bold text-[var(--ink)]">
-                    Parsed: {csvParsed.cards.length} questions across {csvParsed.sections.length} section(s)
+                    Parsed: {csvParsed.cards.length} questions across{' '}
+                    {csvParsed.groups.length > 1
+                      ? `${csvParsed.groups.length} sub-decks`
+                      : `${csvParsed.sections.length} section(s)`}
+                    {csvParsed.folders.length > 0 ? ` · Folders: ${csvParsed.folders.join(', ')}` : ''}
                   </div>
                 </div>
               )}

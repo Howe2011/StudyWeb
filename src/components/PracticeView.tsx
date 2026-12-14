@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
@@ -71,6 +71,7 @@ import {
 } from '../lib/practiceExport';
 import {
   BOLD_MCQ_TEMPLATE,
+  groupImportedMcqDecks,
   ParsedQuizCardInput,
   parseQuizInputText,
   SAMPLE_MCQ_CSV,
@@ -514,6 +515,75 @@ export function PracticeView({
     return { folders: bundles, unfoldered };
   }, [activeSubject, workspace.deckGroups, workspace.mcqFolders, unifiedSubjectDecks]);
 
+  interface PracticeFolderTreeNode {
+    nodeKey: string;
+    segment: string;
+    fullPath: string;
+    bundle?: { id: string; name: string; source: 'fc' | 'mcq'; decks: UnifiedDeckEntry[] };
+    children: PracticeFolderTreeNode[];
+    allDecks: UnifiedDeckEntry[];
+    allMcqIds: string[];
+    totalCards: number;
+  }
+
+  const folderTreeNodes = useMemo<PracticeFolderTreeNode[]>(() => {
+    const roots: PracticeFolderTreeNode[] = [];
+    const nodeByKey = new Map<string, PracticeFolderTreeNode>();
+
+    for (const bundle of subjectFolderBundles.folders) {
+      const segments = bundle.name
+        .split(/\s*\/\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const effectiveSegs = segments.length ? segments : [bundle.name.trim() || 'Folder'];
+      let parentChildren = roots;
+      let pathParts: string[] = [];
+
+      effectiveSegs.forEach((seg, idx) => {
+        pathParts = [...pathParts, seg];
+        const fullPath = pathParts.join(' / ');
+        const nodeKey = fullPath.toLowerCase();
+        let node = nodeByKey.get(nodeKey);
+        if (!node) {
+          node = {
+            nodeKey,
+            segment: seg,
+            fullPath,
+            children: [],
+            allDecks: [],
+            allMcqIds: [],
+            totalCards: 0,
+          };
+          nodeByKey.set(nodeKey, node);
+          parentChildren.push(node);
+        }
+        if (idx === effectiveSegs.length - 1) {
+          node.bundle = bundle;
+        }
+        parentChildren = node.children;
+      });
+    }
+
+    const finalize = (node: PracticeFolderTreeNode) => {
+      const deckMap = new Map<string, UnifiedDeckEntry>();
+      for (const d of node.bundle?.decks || []) {
+        deckMap.set(d.key, d);
+      }
+      for (const child of node.children) {
+        finalize(child);
+        for (const d of child.allDecks) {
+          deckMap.set(d.key, d);
+        }
+      }
+      node.allDecks = Array.from(deckMap.values());
+      node.allMcqIds = node.allDecks.map((d) => d.mcqDeck?.id).filter(Boolean) as string[];
+      node.totalCards = node.allDecks.reduce((sum, d) => sum + d.flashcards.length, 0);
+    };
+
+    roots.forEach(finalize);
+    return roots;
+  }, [subjectFolderBundles.folders]);
+
   // Subject counts helper for sidebar
   const subjectStatsMap = useMemo(() => {
     const map = new Map<string, { decks: number; cards: number; mcqs: number }>();
@@ -603,19 +673,13 @@ export function PracticeView({
   }, [csvText]);
 
   const csvStructure = useMemo(() => {
-    const folders = new Set<string>();
-    const decks = new Set<string>();
+    const plan = groupImportedMcqDecks({
+      cards: csvParsed.cards,
+      defaultSubject: importSubject,
+      importTitle,
+    });
     const sections = new Set<string>();
-    const subjects = new Set<string>();
     for (const c of csvParsed.cards) {
-      const f = (c.folder || '').trim();
-      const sf = (c.subfolder || '').trim();
-      const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
-      if (fol) folders.add(fol);
-      if (c.subject?.trim()) subjects.add(c.subject.trim());
-      if (c.hasExplicitDeck && c.deck?.trim()) {
-        decks.add(c.deck.trim());
-      }
       const hasSec =
         c.hasExplicitSection !== undefined
           ? c.hasExplicitSection
@@ -623,13 +687,17 @@ export function PracticeView({
       if (hasSec && c.section?.trim()) sections.add(c.section.trim());
     }
     return {
-      folders: Array.from(folders),
-      decks: Array.from(decks),
+      folders: plan.distinctFolders,
+      decks: plan.distinctDecks,
       sections: Array.from(sections),
-      subjects: Array.from(subjects),
-      hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
+      subjects: plan.distinctSubjects.filter((s) => s !== 'General'),
+      hasSubDecks: plan.hasSubDecks,
+      hasStructure:
+        plan.hasSubDecks ||
+        plan.distinctFolders.length > 0 ||
+        plan.distinctSubjects.some((s) => s !== (importSubject.trim() || 'General')),
     };
-  }, [csvParsed.cards]);
+  }, [csvParsed.cards, importSubject, importTitle]);
 
   const fcBatchParsed = useMemo(() => {
     if (!fcBatchLines.trim()) {
@@ -649,6 +717,7 @@ export function PracticeView({
         decks: [] as string[],
         sections: [] as string[],
         subjects: [] as string[],
+        hasSubDecks: false,
         hasStructure: false,
       };
     }
@@ -659,16 +728,18 @@ export function PracticeView({
     const decks = new Set<string>();
     const sections = new Set<string>();
     const subjects = new Set<string>();
+    let hasSubDecks = false;
     if (mcqCards.length > 0) {
+      const plan = groupImportedMcqDecks({
+        cards: mcqCards,
+        defaultSubject: fcDeckSubject,
+        importTitle: fcDeckTitle,
+      });
+      hasSubDecks = plan.hasSubDecks;
+      plan.distinctFolders.forEach((f) => folders.add(f));
+      plan.distinctDecks.forEach((d) => decks.add(d));
+      plan.distinctSubjects.filter((s) => s !== 'General').forEach((s) => subjects.add(s));
       for (const m of mcqCards) {
-        const f = (m.folder || '').trim();
-        const sf = (m.subfolder || '').trim();
-        const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
-        if (fol) folders.add(fol);
-        if (m.subject?.trim()) subjects.add(m.subject.trim());
-        if (m.hasExplicitDeck && m.deck?.trim()) {
-          decks.add(m.deck.trim());
-        }
         if (m.section && m.section !== 'General') {
           sections.add(m.section.trim());
         }
@@ -690,6 +761,7 @@ export function PracticeView({
           decks.add(c.sectionName);
         }
       }
+      hasSubDecks = decks.size >= 2;
     }
     return {
       cards,
@@ -698,9 +770,10 @@ export function PracticeView({
       decks: Array.from(decks),
       sections: Array.from(sections),
       subjects: Array.from(subjects),
-      hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
+      hasSubDecks,
+      hasStructure: hasSubDecks || folders.size > 0 || decks.size > 0 || subjects.size > 0,
     };
-  }, [fcBatchLines]);
+  }, [fcBatchLines, fcDeckSubject, fcDeckTitle]);
 
   // Inline Edit MCQ Deck Modal
   const [editingMcqDeck, setEditingMcqDeck] = useState<QuizDeckSummary | null>(null);
@@ -1465,37 +1538,12 @@ export function PracticeView({
       setSavingMcq(true);
       setErrorMsg(null);
       try {
-        const grouped = new Map<
-          string,
-          { subject: string; folder: string; title: string; cards: ParsedQuizCardInput[] }
-        >();
-        for (const c of fcBatchParsed.mcqCards) {
-          const cardSubj = (c.subject || '').trim() || defaultSubjName;
-          const f = (c.folder || '').trim();
-          const sf = (c.subfolder || '').trim();
-          const explicitFolder =
-            f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
-          const resolvedFolder = explicitFolder || manualFolderName;
-          const explicitDeck =
-            c.hasExplicitDeck && c.deck?.trim()
-              ? c.deck.trim()
-              : '';
-          const deckTitle = explicitDeck || defaultTitle || resolvedFolder || 'Imported Quiz';
-          const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
-          if (!grouped.has(gKey)) {
-            grouped.set(gKey, {
-              subject: cardSubj,
-              folder: resolvedFolder,
-              title: deckTitle,
-              cards: [],
-            });
-          } else if (!grouped.get(gKey)!.folder && resolvedFolder) {
-            grouped.get(gKey)!.folder = resolvedFolder;
-          }
-          grouped.get(gKey)!.cards.push(c);
-        }
-
-        const groups = Array.from(grouped.values());
+        const { groups } = groupImportedMcqDecks({
+          cards: fcBatchParsed.mcqCards,
+          defaultSubject: defaultSubjName,
+          importTitle: defaultTitle,
+          manualFolder: manualFolderName,
+        });
         let latestMode = backendMode;
         const savedDecks: Array<{
           id: string;
@@ -1992,43 +2040,12 @@ export function PracticeView({
     setSavingMcq(true);
     setErrorMsg(null);
     try {
-      const grouped = new Map<
-        string,
-        {
-          subject: string;
-          folder: string;
-          title: string;
-          cards: ParsedQuizCardInput[];
-        }
-      >();
-
-      for (const c of csvParsed.cards) {
-        const cardSubj = (c.subject || '').trim() || defaultSubj;
-        const f = (c.folder || '').trim();
-        const sf = (c.subfolder || '').trim();
-        const explicitFolder =
-          f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
-        const resolvedFolder = explicitFolder || manualFolderName;
-        const explicitDeck =
-          c.hasExplicitDeck && c.deck?.trim()
-            ? c.deck.trim()
-            : '';
-        const deckTitle = explicitDeck || manualTitle || resolvedFolder || 'Imported Quiz';
-        const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
-        if (!grouped.has(gKey)) {
-          grouped.set(gKey, {
-            subject: cardSubj,
-            folder: resolvedFolder,
-            title: deckTitle,
-            cards: [],
-          });
-        } else if (!grouped.get(gKey)!.folder && resolvedFolder) {
-          grouped.get(gKey)!.folder = resolvedFolder;
-        }
-        grouped.get(gKey)!.cards.push(c);
-      }
-
-      const groups = Array.from(grouped.values());
+      const { groups } = groupImportedMcqDecks({
+        cards: csvParsed.cards,
+        defaultSubject: defaultSubj,
+        importTitle: manualTitle,
+        manualFolder: manualFolderName,
+      });
 
       // Fast path for single flat deck with no hierarchy overrides
       if (groups.length === 1 && !groups[0].folder && groups[0].subject === defaultSubj) {
@@ -3706,170 +3723,191 @@ export function PracticeView({
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    {/* Structured Folders */}
-                    {subjectFolderBundles.folders.map((folder) => {
-                      const isCollapsed = collapsedFolders.has(folder.id);
-                      const folderDropKey = `folder:${folder.id}`;
-                      const isFolderDrop = dropTargetKey === folderDropKey;
-                      const folderMcqIds = folder.decks
-                        .map((d) => d.mcqDeck?.id)
-                        .filter(Boolean) as string[];
-                      const totalCards = folder.decks.reduce(
-                        (sum, d) => sum + d.flashcards.length,
-                        0
-                      );
+                    {/* Structured Nested Folders */}
+                    {(() => {
+                      const renderFolderNode = (
+                        node: PracticeFolderTreeNode,
+                        depth = 0
+                      ): ReactNode => {
+                        const folder = node.bundle;
+                        const collapseKey = folder?.id || `tree:${node.nodeKey}`;
+                        const isCollapsed = collapsedFolders.has(collapseKey);
+                        const folderDropKey = folder ? `folder:${folder.id}` : '';
+                        const isFolderDrop = Boolean(folder && dropTargetKey === folderDropKey);
 
-                      return (
-                        <div
-                          key={folder.id}
-                          draggable
-                          onDragStart={(e) => {
-                            if (!activeSubject) return;
-                            setDragPayload({
-                              type: 'folder',
-                              folderId: folder.id,
-                              source: folder.source,
-                              subjectId: activeSubject.id,
-                              subjectName: activeSubject.name,
-                            });
-                            e.dataTransfer.effectAllowed = 'move';
-                            e.dataTransfer.setData('text/plain', folder.name);
-                          }}
-                          onDragEnd={() => {
-                            setDragPayload(null);
-                            setDropTargetKey(null);
-                          }}
-                          onDragOver={(e) => {
-                            if (dragPayload?.type !== 'deck') return;
-                            e.preventDefault();
-                            if (dropTargetKey !== folderDropKey) setDropTargetKey(folderDropKey);
-                          }}
-                          onDragLeave={() => {
-                            if (dropTargetKey === folderDropKey) setDropTargetKey(null);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            setDropTargetKey(null);
-                            if (dragPayload?.type === 'deck') {
-                              void assignEntryToFolder(dragPayload.entry, folder.id);
-                            }
-                            setDragPayload(null);
-                          }}
-                          className={`rounded-2xl border p-4 transition-colors ${
-                            isFolderDrop
-                              ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
-                              : 'border-[var(--line)] bg-[var(--bg)]/60'
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => toggleFolder(folder.id)}
-                              className="flex cursor-pointer items-center gap-2 text-left"
-                            >
-                              {isCollapsed ? (
-                                <ChevronRight className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                              ) : (
-                                <ChevronDown className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
-                              )}
-                              <Folder className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                              <span className="font-display text-sm font-bold text-[var(--ink)]">
-                                {folder.name}
-                              </span>
-                              <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
-                                {folder.decks.length} deck{folder.decks.length === 1 ? '' : 's'}
-                                {totalCards > 0 ? ` · ${totalCards} cards` : ''}
-                              </span>
-                            </button>
-
-                            <div className="flex items-center gap-1.5">
-                              {folder.decks.length > 0 && (
-                                <button
-                                  type="button"
-                                  disabled={loadingProgressiveKey === folder.id}
-                                  onClick={() =>
-                                    void handleStartProgressivePractice(
-                                      folder.decks,
-                                      folder.name,
-                                      folder.id
-                                    )
-                                  }
-                                  className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
-                                >
-                                  <Brain className="h-3 w-3" aria-hidden="true" />
-                                  <span>
-                                    {loadingProgressiveKey === folder.id
-                                      ? 'Loading…'
-                                      : 'Practice Folder'}
-                                  </span>
-                                </button>
-                              )}
-                              {folderMcqIds.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleLaunchLive(
-                                      folderMcqIds,
-                                      'classic',
-                                      activeSubject?.name
-                                    )
-                                  }
-                                  className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
-                                >
-                                  <Gamepad2 className="h-3 w-3" aria-hidden="true" />
-                                  <span>Live</span>
-                                </button>
-                              )}
-                              {folder.decks.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => void openExportModal(folder.decks, folder.name)}
-                                  title="Export Folder Decks"
-                                  className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
-                                >
-                                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                              )}
+                        return (
+                          <div
+                            key={node.nodeKey}
+                            draggable={Boolean(folder)}
+                            onDragStart={(e) => {
+                              if (!activeSubject || !folder) return;
+                              e.stopPropagation();
+                              setDragPayload({
+                                type: 'folder',
+                                folderId: folder.id,
+                                source: folder.source,
+                                subjectId: activeSubject.id,
+                                subjectName: activeSubject.name,
+                              });
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', folder.name);
+                            }}
+                            onDragEnd={() => {
+                              setDragPayload(null);
+                              setDropTargetKey(null);
+                            }}
+                            onDragOver={(e) => {
+                              if (!folder || dragPayload?.type !== 'deck') return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (dropTargetKey !== folderDropKey) setDropTargetKey(folderDropKey);
+                            }}
+                            onDragLeave={() => {
+                              if (folder && dropTargetKey === folderDropKey) setDropTargetKey(null);
+                            }}
+                            onDrop={(e) => {
+                              if (!folder) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDropTargetKey(null);
+                              if (dragPayload?.type === 'deck') {
+                                void assignEntryToFolder(dragPayload.entry, folder.id);
+                              }
+                              setDragPayload(null);
+                            }}
+                            className={`rounded-2xl border p-4 transition-colors ${
+                              depth > 0
+                                ? 'border-[var(--line)] bg-[var(--card)]/75'
+                                : isFolderDrop
+                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
+                                : 'border-[var(--line)] bg-[var(--bg)]/60'
+                            } ${isFolderDrop && depth > 0 ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]' : ''}`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setEditingFolder({ id: folder.id, source: folder.source });
-                                  setFolderNameDraft(folder.name);
-                                  setFolderSelectedTitles(folder.decks.map((d) => d.title));
-                                  setShowFolderModal(true);
-                                }}
-                                title="Edit Folder"
-                                className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                onClick={() => toggleFolder(collapseKey)}
+                                className="flex cursor-pointer items-center gap-2 text-left"
                               >
-                                <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                {isCollapsed ? (
+                                  <ChevronRight className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
+                                ) : (
+                                  <ChevronDown className="h-4 w-4 text-[var(--mute)]" aria-hidden="true" />
+                                )}
+                                <Folder className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+                                <span className="font-display text-sm font-bold text-[var(--ink)]">
+                                  {node.segment}
+                                </span>
+                                <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                                  {node.allDecks.length} deck{node.allDecks.length === 1 ? '' : 's'}
+                                  {node.children.length > 0
+                                    ? ` · ${node.children.length} subfolder${node.children.length === 1 ? '' : 's'}`
+                                    : ''}
+                                  {node.totalCards > 0 ? ` · ${node.totalCards} cards` : ''}
+                                </span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteFolder(folder.id, folder.source)}
-                                title="Remove Folder (keeps decks)"
-                                className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
+
+                              <div className="flex items-center gap-1.5">
+                                {node.allDecks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={loadingProgressiveKey === collapseKey}
+                                    onClick={() =>
+                                      void handleStartProgressivePractice(
+                                        node.allDecks,
+                                        node.fullPath,
+                                        collapseKey
+                                      )
+                                    }
+                                    className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                  >
+                                    <Brain className="h-3 w-3" aria-hidden="true" />
+                                    <span>
+                                      {loadingProgressiveKey === collapseKey
+                                        ? 'Loading…'
+                                        : 'Practice Folder'}
+                                    </span>
+                                  </button>
+                                )}
+                                {node.allMcqIds.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleLaunchLive(
+                                        node.allMcqIds,
+                                        'classic',
+                                        activeSubject?.name
+                                      )
+                                    }
+                                    className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
+                                  >
+                                    <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                    <span>Live</span>
+                                  </button>
+                                )}
+                                {node.allDecks.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openExportModal(node.allDecks, node.fullPath)}
+                                    title="Export Folder Decks"
+                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
+                                  >
+                                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
+                                {folder && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingFolder({ id: folder.id, source: folder.source });
+                                        setFolderNameDraft(folder.name);
+                                        setFolderSelectedTitles(folder.decks.map((d) => d.title));
+                                        setShowFolderModal(true);
+                                      }}
+                                      title="Edit Folder"
+                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                    >
+                                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteFolder(folder.id, folder.source)}
+                                      title="Remove Folder (keeps decks)"
+                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
+
+                            {!isCollapsed && (
+                              <div className="mt-3 space-y-3">
+                                {node.children.length > 0 && (
+                                  <div className="space-y-3 pl-3 border-l-2 border-[var(--line)]">
+                                    {node.children.map((child) => renderFolderNode(child, depth + 1))}
+                                  </div>
+                                )}
+                                {folder && folder.decks.length > 0 && (
+                                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                                    {folder.decks.map((d) => renderDeckCard(d, folder.id))}
+                                  </div>
+                                )}
+                                {folder && folder.decks.length === 0 && node.children.length === 0 && (
+                                  <div className="rounded-xl border border-dashed border-[var(--line)] px-4 py-5 text-center text-xs text-[var(--mute)]">
+                                    Drag any deck here to add it to &ldquo;{folder.name}&rdquo;.
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
+                        );
+                      };
 
-                          {!isCollapsed && (
-                            <div className="mt-3">
-                              {folder.decks.length === 0 ? (
-                                <div className="rounded-xl border border-dashed border-[var(--line)] px-4 py-5 text-center text-xs text-[var(--mute)]">
-                                  Drag any deck here to add it to &ldquo;{folder.name}&rdquo;.
-                                </div>
-                              ) : (
-                                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                                  {folder.decks.map((d) => renderDeckCard(d, folder.id))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                      return folderTreeNodes.map((rootNode) => renderFolderNode(rootNode, 0));
+                    })()}
 
                     {/* Unfoldered Decks */}
                     <div
@@ -4543,7 +4581,9 @@ export function PracticeView({
                 <form onSubmit={(e) => void handleSavePaste(e)} className="space-y-4">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
-                      {csvStructure.hasStructure || importFolderId
+                      {csvStructure.hasSubDecks
+                        ? 'Folder Title (contains imported sub-decks)'
+                        : csvStructure.hasStructure || importFolderId
                         ? 'Default Deck Title (Optional)'
                         : 'Deck Title *'}
                       <input
@@ -4552,7 +4592,9 @@ export function PracticeView({
                         value={importTitle}
                         onChange={(e) => setImportTitle(e.target.value)}
                         placeholder={
-                          csvStructure.hasStructure
+                          csvStructure.hasSubDecks
+                            ? 'Optional — becomes parent Folder for sub-decks'
+                            : csvStructure.hasStructure
                             ? 'Auto-detected from CSV / Folder headings'
                             : 'e.g. Weimar Republic MCQ'
                         }
@@ -4638,7 +4680,7 @@ export function PracticeView({
                   <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--mute)]">
-                        Supports CSV/TSV (with <code className="font-mono-num font-bold text-[var(--ink)]">Folder</code>, <code className="font-mono-num font-bold text-[var(--ink)]">Subfolder</code>, <code className="font-mono-num font-bold text-[var(--ink)]">Deck</code> columns), <code className="font-mono-num font-bold text-[var(--ink)]">Folder:</code> headings, or <code className="font-mono-num font-bold text-[var(--ink)]">*</code> / <code className="font-mono-num font-bold text-[var(--ink)]">Answer: B</code>.
+                        CSV template: <code className="font-mono-num font-bold text-[var(--ink)]">Question,A,B,C,D,Correct,Section</code> — add trailing <code className="font-mono-num font-bold text-[var(--ink)]">folder,subfolder,deck</code> cells under <code className="font-mono-num font-bold text-[var(--ink)]">Section</code> (last cell = sub-deck; Title becomes parent folder).
                       </span>
                       <div className="flex flex-wrap gap-1.5">
                         <button
@@ -4667,7 +4709,6 @@ export function PracticeView({
                           type="button"
                           onClick={() => {
                             setCsvText(SAMPLE_MCQ_TEXT);
-                            if (!importTitle.trim()) setImportTitle('Sample MCQ Pack');
                           }}
                           className="sd-btn px-2 py-1 text-[11px]"
                         >
@@ -4677,7 +4718,6 @@ export function PracticeView({
                           type="button"
                           onClick={() => {
                             setCsvText(SAMPLE_MCQ_CSV);
-                            if (!importTitle.trim()) setImportTitle('Sample CSV Pack');
                           }}
                           className="sd-btn px-2 py-1 text-[11px]"
                         >
@@ -4706,7 +4746,7 @@ export function PracticeView({
                     rows={7}
                     value={csvText}
                     onChange={(e) => setCsvText(e.target.value)}
-                    placeholder={`Folder: Biology\nDeck: Cell Organelles\nQ: What is the powerhouse of the cell?\nA) Nucleus\nB) **Mitochondria** *\nC) Ribosome\nD) Vacuole`}
+                    placeholder={`Question,A,B,C,D,Correct,Section\n"Powerhouse of eukaryotic cells?","Ribosome","Mitochondrion","Nucleolus","Vacuole",B,"Science","Biology","Cell Biology"`}
                     className="sd-input font-mono-num text-xs leading-relaxed"
                   />
 
