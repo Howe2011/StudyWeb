@@ -724,6 +724,9 @@ function serializeRoomForPlayer(
               question: q.question,
               section: q.section,
               ...(isMcqCard ? { answer: q.answer } : {}),
+              ...(Array.isArray(q.options) && q.options.length >= 2
+                ? { hasAuthoredOptions: true }
+                : {}),
               ...(room.questionFormat === 'mcq'
                 ? {
                     choices:

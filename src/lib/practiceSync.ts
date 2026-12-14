@@ -35,7 +35,7 @@ export function syncMcqToFlashcards(
   params: {
     subjectName: string;
     deckTitle: string;
-    cards: Array<{ question: string; answer: string }>;
+    cards: Array<{ question: string; answer: string; options?: string[]; correctIndex?: number }>;
   }
 ): { workspace: WorkspaceData; addedCount: number; subjectId: string } {
   const cleanSubjectName = (params.subjectName || 'General').trim() || 'General';
@@ -75,7 +75,16 @@ export function syncMcqToFlashcards(
   const created: StudyFlashcard[] = [];
   for (const c of params.cards) {
     const q = String(c.question || '').trim();
-    const a = String(c.answer || '').trim();
+    const resolvedCorrect =
+      Array.isArray(c.options) &&
+      c.options.length >= 2 &&
+      typeof c.correctIndex === 'number' &&
+      Number.isInteger(c.correctIndex) &&
+      c.correctIndex >= 0 &&
+      c.correctIndex < c.options.length
+        ? String(c.options[c.correctIndex] || '').trim()
+        : String(c.answer || '').trim();
+    const a = resolvedCorrect;
     if (!q || !a) continue;
     const key = q.toLowerCase();
     if (existingQuestionKeys.has(key)) continue;

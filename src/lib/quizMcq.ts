@@ -8,11 +8,14 @@ export interface ParsedQuizCardInput {
   question: string;
   answer: string;
   section: string;
+  deck?: string;
   options?: string[];
+  correctIndex?: number;
   folder?: string;
   subfolder?: string;
   subject?: string;
   hasExplicitSection?: boolean;
+  hasExplicitDeck?: boolean;
 }
 
 export interface QuizParseResult {
@@ -255,6 +258,10 @@ export function parseRawCsvRows(rawText: string): string[][] {
   return filtered;
 }
 
+function preserveExactOptions(rawOptions: string[]): string[] {
+  return rawOptions.map((o) => String(o || '').trim()).filter(Boolean);
+}
+
 function dedupeOptions(rawOptions: string[], officialAnswer?: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -290,10 +297,22 @@ function stripCorrectMarker(text: string): { cleanText: string; markedCorrect: b
     /\s*\[(correct|ans|answer)\]\s*$/i,
     /\s*\((correct|ans|answer)\)\s*$/i,
   ];
-  for (const re of patterns) {
-    if (re.test(clean)) {
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const re of patterns) {
+      if (re.test(clean)) {
+        marked = true;
+        clean = clean.replace(re, '').trim();
+        changed = true;
+      }
+    }
+    // Handle `**November 1917***` (closing `**` immediately followed by marker `*`)
+    if (/^\*\*[^*]+\*\*\*$/.test(clean)) {
       marked = true;
-      clean = clean.replace(re, '').trim();
+      clean = clean.slice(0, -1).trim();
+      changed = true;
     }
   }
   return { cleanText: clean, markedCorrect: marked };
@@ -302,6 +321,8 @@ function stripCorrectMarker(text: string): { cleanText: string; markedCorrect: b
 function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
   const lines = String(rawText || '')
     .replace(/^\uFEFF/, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .split('\n');
@@ -309,6 +330,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
   let currentSubject = '';
   let currentFolder = '';
   let currentSubfolder = '';
+  let currentDeck = '';
   let currentSection = 'General';
 
   let currentQuestion = '';
@@ -317,6 +339,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
   let blockSubject = '';
   let blockFolder = '';
   let blockSubfolder = '';
+  let blockDeck = '';
   let blockSection = '';
   const cards: ParsedQuizCardInput[] = [];
 
@@ -341,12 +364,15 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       blockSubject = '';
       blockFolder = '';
       blockSubfolder = '';
+      blockDeck = '';
       blockSection = '';
       return;
     }
 
+    const rawDeck = (blockDeck || currentDeck || '').trim();
+    const hasExplicitDeck = Boolean(rawDeck);
     const rawSec = (blockSection || (currentSection !== 'General' ? currentSection : '')).trim();
-    const sec = rawSec || 'General';
+    const sec = rawSec || rawDeck || 'General';
     const hasExplicitSection = Boolean(rawSec);
     const fol = (blockFolder || currentFolder || '').trim();
     const subfol = (blockSubfolder || currentSubfolder || '').trim();
@@ -354,9 +380,11 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     let resolvedAnswer = '';
 
     if (currentOptions.length >= 2) {
-      const markedOpt = currentOptions.find((o) => o.marked);
-      if (markedOpt) {
-        resolvedAnswer = markedOpt.text;
+      const exactOpts = preserveExactOptions(currentOptions.map((o) => o.text));
+      let resolvedIdx = -1;
+      const markedIdx = currentOptions.findIndex((o) => o.marked);
+      if (markedIdx >= 0 && exactOpts[markedIdx]) {
+        resolvedIdx = markedIdx;
       } else if (explicitAnswer) {
         const cleanAns = explicitAnswer
           .trim()
@@ -368,17 +396,22 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         if (letterMatch) {
           const ch = (letterMatch[1] || letterMatch[2]).toUpperCase();
           const idx = ch.charCodeAt(0) - 65;
-          resolvedAnswer = currentOptions[idx]?.text || '';
+          if (idx >= 0 && idx < exactOpts.length) {
+            resolvedIdx = idx;
+          }
         }
-        if (!resolvedAnswer) {
+        if (resolvedIdx < 0) {
           const numMatch = cleanAns.match(
             /^(?:(?:option|opt|choice|answer|ans|correct(?:\s*(?:option|choice|answer))?)\s*[:=-]?\s*)?([1-6])(?=$|[.):]|\s+[-–—]\s+)/i
           );
           if (numMatch) {
-            resolvedAnswer = currentOptions[Number(numMatch[1]) - 1]?.text || '';
+            const idx = Number(numMatch[1]) - 1;
+            if (idx >= 0 && idx < exactOpts.length) {
+              resolvedIdx = idx;
+            }
           }
         }
-        if (!resolvedAnswer) {
+        if (resolvedIdx < 0) {
           const strippedLabelAns = cleanAns
             .replace(
               /^(?:(?:option|opt|choice)\s*[A-F1-6]\s*[:.)-]?|\([A-F1-6]\)|[A-F1-6][.):]|(?:[A-F1-6])\s+[-–—])\s*/i,
@@ -386,7 +419,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
             )
             .trim();
           const plainTarget = stripInlineMarkersForMatch(strippedLabelAns || cleanAns).toLowerCase();
-          const byExact = currentOptions.find((o) => {
+          const idxMatch = currentOptions.findIndex((o) => {
             const plainOpt = stripInlineMarkersForMatch(o.text).toLowerCase();
             return (
               o.label.toUpperCase() === cleanAns.toUpperCase() ||
@@ -394,22 +427,25 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
               fastLocalQuizCheck(strippedLabelAns || cleanAns, o.text)
             );
           });
-          resolvedAnswer = byExact ? byExact.text : strippedLabelAns || cleanAns;
+          if (idxMatch >= 0) {
+            resolvedIdx = idxMatch;
+          }
         }
       }
 
-      const uniqueOpts = dedupeOptions(
-        currentOptions.map((o) => o.text),
-        resolvedAnswer || currentOptions[0].text
-      );
-      const finalAns = (resolvedAnswer || uniqueOpts[0] || '').trim();
-      if (q && finalAns) {
+      if (resolvedIdx < 0) {
+        resolvedIdx = 0;
+      }
+      const finalAns = (exactOpts[resolvedIdx] || exactOpts[0] || '').trim();
+      if (q && finalAns && exactOpts.length >= 2) {
         cards.push({
           question: q,
           answer: finalAns,
           section: sec,
           hasExplicitSection,
-          options: uniqueOpts,
+          ...(hasExplicitDeck ? { deck: rawDeck, hasExplicitDeck: true } : {}),
+          options: exactOpts,
+          correctIndex: resolvedIdx,
           ...(fol ? { folder: fol } : {}),
           ...(subfol ? { subfolder: subfol } : {}),
           ...(subj ? { subject: subj } : {}),
@@ -421,6 +457,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         answer: explicitAnswer.trim(),
         section: sec,
         hasExplicitSection,
+        ...(hasExplicitDeck ? { deck: rawDeck, hasExplicitDeck: true } : {}),
         ...(fol ? { folder: fol } : {}),
         ...(subfol ? { subfolder: subfol } : {}),
         ...(subj ? { subject: subj } : {}),
@@ -433,6 +470,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     blockSubject = '';
     blockFolder = '';
     blockSubfolder = '';
+    blockDeck = '';
     blockSection = '';
   };
 
@@ -448,7 +486,18 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
     const line = lines[i].trim();
     if (!line) {
       if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
-        flushBlock();
+        const nextLine = peekNextNonEmptyLine(i);
+        const nextIsContinuation =
+          /^(?:[-•]\s+)?(?:\*\*)?(?:answer|ans|correct(?:\s*(?:answer|option|choice))?|key|solution)\s*[:=-]/i.test(
+            nextLine
+          ) ||
+          (currentOptions.length < 6 &&
+            /^(?:[-•]\s+)?(?:\*\*)?(?:(\*(?!\*)|✓|\[x\]|\[ \])\s*)?(?:\([A-F]\)|[A-F][):]|[A-F]\.\s)\s*\S/i.test(
+              nextLine
+            ));
+        if (!nextIsContinuation) {
+          flushBlock();
+        }
       }
       continue;
     }
@@ -475,6 +524,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       if (hp.folder && hp.deck) {
         currentFolder = hp.folder;
         currentSubfolder = hp.subfolder || '';
+        currentDeck = hp.deck;
         currentSection = hp.deck;
       } else {
         currentFolder = rawVal;
@@ -493,8 +543,37 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
       continue;
     }
 
-    // Section/Deck directive: "Section: ...", "Topic: ...", "Deck: ...", "Set: ..."
-    const secMatch = line.match(/^(?:section|topic|deck|set|category)\s*:\s*(.+)$/i);
+    // Explicit Deck directive: "Deck: ...", "Set: ..." (splits decks cleanly)
+    const deckMatch = line.match(/^(?:deck|set)\s*:\s*(.+)$/i);
+    if (deckMatch) {
+      const deckVal = deckMatch[1].trim();
+      const hp = splitHierarchyPath(deckVal);
+      if (hp.folder && hp.deck) {
+        if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+          flushBlock();
+        }
+        currentFolder = hp.folder;
+        currentSubfolder = hp.subfolder || currentSubfolder;
+        currentDeck = hp.deck;
+        currentSection = hp.deck;
+        continue;
+      }
+      if (currentQuestion && currentOptions.length === 0 && !explicitAnswer) {
+        blockDeck = deckVal;
+        blockSection = blockSection || deckVal;
+      } else if (currentQuestion && (currentOptions.length > 0 || explicitAnswer)) {
+        flushBlock();
+        currentDeck = deckVal;
+        currentSection = deckVal || 'General';
+      } else {
+        currentDeck = deckVal;
+        currentSection = deckVal || 'General';
+      }
+      continue;
+    }
+
+    // Section directive within a quiz: "Section: ...", "Topic: ...", "Category: ...", "Chapter: ..."
+    const secMatch = line.match(/^(?:section|topic|category|chapter)\s*:\s*(.+)$/i);
     if (secMatch) {
       const secVal = secMatch[1].trim();
       const hp = splitHierarchyPath(secVal);
@@ -504,6 +583,7 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         }
         currentFolder = hp.folder;
         currentSubfolder = hp.subfolder || currentSubfolder;
+        currentDeck = hp.deck;
         currentSection = hp.deck;
         continue;
       }
@@ -546,7 +626,9 @@ function parseMcqTextBlocks(rawText: string): ParsedQuizCardInput[] {
         flushBlock();
       }
       if (!currentQuestion) {
-        currentSection = h3Match[1].trim() || 'General';
+        const headingVal = h3Match[1].trim() || 'General';
+        currentDeck = headingVal;
+        currentSection = headingVal;
         continue;
       }
     }
@@ -696,22 +778,23 @@ function stripInlineMarkersForMatch(val: string): string {
     .trim();
 }
 
-function resolveCsvMcqAnswer(
+function resolveCsvMcqAnswerWithIndex(
   opts: string[],
   corrRawInput: string,
   markedIndex: number,
   zeroBasedIndex = false
-): string {
+): { answer: string; correctIndex: number } {
   if (markedIndex >= 0 && opts[markedIndex]) {
     const cleanedCorr = stripCorrectMarker(corrRawInput).cleanText;
-    if (!cleanedCorr) return opts[markedIndex];
+    if (!cleanedCorr) return { answer: opts[markedIndex], correctIndex: markedIndex };
   }
 
   const corrRaw = stripCorrectMarker(corrRawInput)
     .cleanText.replace(/^\*\*([^*]+)\*\*$/, '$1')
     .trim();
   if (!corrRaw) {
-    return markedIndex >= 0 && opts[markedIndex] ? opts[markedIndex] : opts[0] || '';
+    const idx = markedIndex >= 0 && opts[markedIndex] ? markedIndex : 0;
+    return { answer: opts[idx] || '', correctIndex: opts[idx] ? idx : -1 };
   }
 
   const cleanCorrNoLabel = corrRaw
@@ -728,7 +811,7 @@ function resolveCsvMcqAnswer(
   if (letterKeyMatch) {
     const ch = (letterKeyMatch[1] || letterKeyMatch[2]).toUpperCase();
     const idx = ch.charCodeAt(0) - 65;
-    if (opts[idx]) return opts[idx];
+    if (opts[idx]) return { answer: opts[idx], correctIndex: idx };
   }
 
   // Numeric key: "0".."5" (0-based) or "1".."6" (1-based), "Option 2", "2)", "2 - Text", "1,3"
@@ -738,21 +821,21 @@ function resolveCsvMcqAnswer(
   if (numKeyMatch) {
     const rawNum = Number(numKeyMatch[1]);
     const idx = zeroBasedIndex || rawNum === 0 ? rawNum : rawNum - 1;
-    if (opts[idx]) return opts[idx];
+    if (opts[idx]) return { answer: opts[idx], correctIndex: idx };
   }
 
   // True/False shorthand ("T" / "F")
   if (/^(?:t|f)$/i.test(corrRaw) && opts.length === 2) {
-    const tfMatch = opts.find((o) =>
+    const tfIdx = opts.findIndex((o) =>
       corrRaw.toLowerCase() === 't' ? /^true$/i.test(o.trim()) : /^false$/i.test(o.trim())
     );
-    if (tfMatch) return tfMatch;
+    if (tfIdx >= 0) return { answer: opts[tfIdx], correctIndex: tfIdx };
   }
 
   // Exact or fuzzy match against the options (ignoring **bold** / ==mark== differences)
   const plainCorr = stripInlineMarkersForMatch(corrRaw).toLowerCase();
   const plainCorrNoLabel = stripInlineMarkersForMatch(cleanCorrNoLabel).toLowerCase();
-  const exactMatch = opts.find((o) => {
+  const exactIdx = opts.findIndex((o) => {
     const plainOpt = stripInlineMarkersForMatch(o).toLowerCase();
     return (
       plainOpt === plainCorr ||
@@ -761,13 +844,23 @@ function resolveCsvMcqAnswer(
       (plainCorrNoLabel !== plainCorr && fastLocalQuizCheck(plainCorrNoLabel, plainOpt))
     );
   });
-  if (exactMatch) return exactMatch;
+  if (exactIdx >= 0) return { answer: opts[exactIdx], correctIndex: exactIdx };
 
   if (markedIndex >= 0 && opts[markedIndex]) {
-    return opts[markedIndex];
+    return { answer: opts[markedIndex], correctIndex: markedIndex };
   }
 
-  return cleanCorrNoLabel || corrRaw || opts[0] || '';
+  const fallbackText = cleanCorrNoLabel || corrRaw || opts[0] || '';
+  return { answer: fallbackText, correctIndex: opts[0] ? 0 : -1 };
+}
+
+function resolveCsvMcqAnswer(
+  opts: string[],
+  corrRawInput: string,
+  markedIndex: number,
+  zeroBasedIndex = false
+): string {
+  return resolveCsvMcqAnswerWithIndex(opts, corrRawInput, markedIndex, zeroBasedIndex).answer;
 }
 
 function mapCsvColumns(rawHeaderRow: string[]) {
@@ -805,7 +898,8 @@ function mapCsvColumns(rawHeaderRow: string[]) {
       /^(?:a|ans|answer|response|definition|def|back|card back|side b|meaning|correct answer|correct|solution)$/.test(h)
     ),
     options: header.findIndex((h) => /^(?:options|choices|answers)$/.test(h)),
-    section: header.findIndex((h) => /^(?:section|deck|deck name|deck title|set|set name|set title|quiz|quiz name|title|topic|category|tag|chapter)$/.test(h)),
+    deck: header.findIndex((h) => /^(?:deck|deck name|deck title|set|set name|set title|quiz|quiz name|title)$/.test(h)),
+    section: header.findIndex((h) => /^(?:section|topic|category|tag|chapter)$/.test(h)),
   };
 
   const hasOptColumns = colIdx.opts[0] >= 0 && colIdx.opts[1] >= 0;
@@ -816,7 +910,8 @@ function mapCsvColumns(rawHeaderRow: string[]) {
     colIdx.distractors.length > 0 ||
     colIdx.options >= 0 ||
     colIdx.correct >= 0 ||
-    (colIdx.answer >= 0 && (colIdx.section >= 0 || colIdx.folder >= 0 || nonEmptyHeaderCount >= 2));
+    (colIdx.answer >= 0 &&
+      (colIdx.deck >= 0 || colIdx.section >= 0 || colIdx.folder >= 0 || nonEmptyHeaderCount >= 2));
 
   const score =
     (colIdx.q >= 0 ? 3 : 0) +
@@ -825,6 +920,7 @@ function mapCsvColumns(rawHeaderRow: string[]) {
     (colIdx.options >= 0 ? 2 : 0) +
     (colIdx.correct >= 0 ? 2 : 0) +
     (colIdx.answer >= 0 ? 2 : 0) +
+    (colIdx.deck >= 0 ? 1 : 0) +
     (colIdx.section >= 0 ? 1 : 0) +
     (colIdx.folder >= 0 ? 1 : 0);
 
@@ -870,10 +966,12 @@ function parseMcqOrStandardCsv(rawText: string): {
     const fol = colIdx.folder >= 0 ? (r[colIdx.folder] || '').trim() : '';
     const subfol = colIdx.subfolder >= 0 ? (r[colIdx.subfolder] || '').trim() : '';
     const subj = colIdx.subject >= 0 ? (r[colIdx.subject] || '').trim() : '';
+    const deckVal = colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '';
     return {
       ...(fol ? { folder: fol } : {}),
       ...(subfol ? { subfolder: subfol } : {}),
       ...(subj ? { subject: subj } : {}),
+      ...(deckVal ? { deck: deckVal, hasExplicitDeck: true } : {}),
     };
   };
 
@@ -900,7 +998,9 @@ function parseMcqOrStandardCsv(rawText: string): {
       const { options: opts, markedIndex } = cleanCsvOptionList(rawOptCells);
       if (!question || opts.length < 2) continue;
 
-      const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
+      const rawSec =
+        (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
+        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
       let corrRaw = ansCol >= 0 ? (r[ansCol] || '').trim() : '';
 
       // If no answer header matched and there is an unnamed trailing column after options (and not section/hierarchy)
@@ -909,6 +1009,7 @@ function parseMcqOrStandardCsv(rawText: string): {
         ansCol < 0 &&
         markedIndex < 0 &&
         maxOptCol + 1 < r.length &&
+        maxOptCol + 1 !== colIdx.deck &&
         maxOptCol + 1 !== colIdx.section &&
         maxOptCol + 1 !== colIdx.folder &&
         maxOptCol + 1 !== colIdx.subfolder &&
@@ -918,6 +1019,7 @@ function parseMcqOrStandardCsv(rawText: string): {
       }
 
       // Preserve positional letter/index lookup against raw option columns when sparse cells leave blanks
+      let resolvedIdx = -1;
       let resolvedAns = '';
       if (corrRaw) {
         const cleanPosCorr = stripCorrectMarker(corrRaw).cleanText;
@@ -927,7 +1029,11 @@ function parseMcqOrStandardCsv(rawText: string): {
         if (posLetter) {
           const pIdx = (posLetter[1] || posLetter[2]).toUpperCase().charCodeAt(0) - 65;
           const rawCellVal = stripCorrectMarker(rawOptCells[pIdx] || '').cleanText;
-          if (rawCellVal) resolvedAns = rawCellVal;
+          if (rawCellVal) {
+            resolvedAns = rawCellVal;
+            const compactIdx = opts.findIndex((o) => o === rawCellVal);
+            resolvedIdx = compactIdx >= 0 ? compactIdx : Math.min(pIdx, opts.length - 1);
+          }
         }
         if (!resolvedAns) {
           const posNum = cleanPosCorr.match(
@@ -937,20 +1043,29 @@ function parseMcqOrStandardCsv(rawText: string): {
             const rawNum = Number(posNum[1]);
             const pIdx = zeroBased || rawNum === 0 ? rawNum : rawNum - 1;
             const rawCellVal = stripCorrectMarker(rawOptCells[pIdx] || '').cleanText;
-            if (rawCellVal) resolvedAns = rawCellVal;
+            if (rawCellVal) {
+              resolvedAns = rawCellVal;
+              const compactIdx = opts.findIndex((o) => o === rawCellVal);
+              resolvedIdx = compactIdx >= 0 ? compactIdx : Math.min(pIdx, opts.length - 1);
+            }
           }
         }
       }
       if (!resolvedAns) {
-        resolvedAns = resolveCsvMcqAnswer(opts, corrRaw, markedIndex, zeroBased).trim();
+        const resolved = resolveCsvMcqAnswerWithIndex(opts, corrRaw, markedIndex, zeroBased);
+        resolvedAns = resolved.answer.trim();
+        resolvedIdx = resolved.correctIndex;
       }
       if (!resolvedAns) continue;
+      const finalOpts = preserveExactOptions(opts);
+      const finalIdx = resolvedIdx >= 0 && resolvedIdx < finalOpts.length ? resolvedIdx : 0;
       cards.push({
         question,
-        answer: resolvedAns,
+        answer: finalOpts[finalIdx] || resolvedAns,
         section: rawSec || 'General',
         hasExplicitSection: Boolean(rawSec),
-        options: dedupeOptions(opts, resolvedAns),
+        options: finalOpts,
+        correctIndex: finalIdx,
         ...getRowHierarchy(r),
       });
     }
@@ -969,15 +1084,24 @@ function parseMcqOrStandardCsv(rawText: string): {
         const { options: distractors } = cleanCsvOptionList(
           colIdx.distractors.map((idx) => r[idx] || '')
         );
-        const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
+        const rawSec =
+          (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
+          (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
         if (!question || !answer) continue;
-        const allOpts = dedupeOptions([answer, ...distractors], answer);
+        const deduped = dedupeOptions([answer, ...distractors], answer);
+        const arranged =
+          deduped.length >= 2
+            ? deterministicShuffle(deduped, `${question}::${answer}`)
+            : deduped;
+        const correctIdx = arranged.findIndex((o) => o === answer);
         cards.push({
           question,
           answer,
           section: rawSec || 'General',
           hasExplicitSection: Boolean(rawSec),
-          ...(allOpts.length >= 2 ? { options: allOpts } : {}),
+          ...(arranged.length >= 2
+            ? { options: arranged, correctIndex: correctIdx >= 0 ? correctIdx : 0 }
+            : {}),
           ...getRowHierarchy(r),
         });
       }
@@ -994,6 +1118,7 @@ function parseMcqOrStandardCsv(rawText: string): {
       (idx) =>
         idx !== qCol &&
         idx !== colIdx.options &&
+        idx !== colIdx.deck &&
         idx !== colIdx.section &&
         idx !== colIdx.folder &&
         idx !== colIdx.subfolder &&
@@ -1019,19 +1144,29 @@ function parseMcqOrStandardCsv(rawText: string): {
         .filter(Boolean);
       const { options: rawOpts, markedIndex } = cleanCsvOptionList(splitOpts);
       const rawAnsCell = aCol >= 0 ? (r[aCol] || '').trim() : '';
-      const resolvedAns =
+      const resolved =
         rawOpts.length >= 2
-          ? resolveCsvMcqAnswer(rawOpts, rawAnsCell, markedIndex, zeroBased)
-          : stripCorrectMarker(rawAnsCell).cleanText;
-      const rawSec = colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '';
-      if (!question || !resolvedAns) continue;
+          ? resolveCsvMcqAnswerWithIndex(rawOpts, rawAnsCell, markedIndex, zeroBased)
+          : { answer: stripCorrectMarker(rawAnsCell).cleanText, correctIndex: -1 };
+      const rawSec =
+        (colIdx.section >= 0 ? (r[colIdx.section] || '').trim() : '') ||
+        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
+      if (!question || !resolved.answer) continue;
 
+      const finalOpts = rawOpts.length >= 2 ? preserveExactOptions(rawOpts) : undefined;
+      const finalIdx =
+        finalOpts && resolved.correctIndex >= 0 && resolved.correctIndex < finalOpts.length
+          ? resolved.correctIndex
+          : finalOpts
+          ? 0
+          : undefined;
       cards.push({
         question,
-        answer: resolvedAns,
+        answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
         section: rawSec || 'General',
         hasExplicitSection: Boolean(rawSec),
-        options: rawOpts.length >= 2 ? dedupeOptions(rawOpts, resolvedAns) : undefined,
+        options: finalOpts,
+        ...(typeof finalIdx === 'number' ? { correctIndex: finalIdx } : {}),
         ...getRowHierarchy(r),
       });
     }
@@ -1069,15 +1204,21 @@ function parseMcqOrStandardCsv(rawText: string): {
       // Check if col 1 has pipe-separated choices
       if (c1.includes('|') && c2) {
         const { options: opts, markedIndex } = cleanCsvOptionList(c1.split('|'));
-        const ans = (opts.length >= 2 ? resolveCsvMcqAnswer(opts, c2, markedIndex) : stripCorrectMarker(c2).cleanText).trim();
+        const resolved =
+          opts.length >= 2
+            ? resolveCsvMcqAnswerWithIndex(opts, c2, markedIndex)
+            : { answer: stripCorrectMarker(c2).cleanText, correctIndex: -1 };
         const rawSec = cells[2] || '';
-        if (ans) {
+        if (resolved.answer) {
+          const finalOpts = opts.length >= 2 ? preserveExactOptions(opts) : undefined;
+          const finalIdx =
+            finalOpts && resolved.correctIndex >= 0 ? resolved.correctIndex : finalOpts ? 0 : undefined;
           cards.push({
             question,
-            answer: ans,
+            answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
             section: rawSec || 'General',
             hasExplicitSection: Boolean(rawSec),
-            ...(opts.length >= 2 ? { options: dedupeOptions(opts, ans) } : {}),
+            ...(finalOpts ? { options: finalOpts, correctIndex: finalIdx } : {}),
             ...getRowHierarchy(rawRow),
           });
         }
@@ -1086,15 +1227,21 @@ function parseMcqOrStandardCsv(rawText: string): {
 
       if (c2.includes('|') && c1) {
         const { options: opts, markedIndex } = cleanCsvOptionList(c2.split('|'));
-        const ans = (opts.length >= 2 ? resolveCsvMcqAnswer(opts, c1, markedIndex) : stripCorrectMarker(c1).cleanText).trim();
+        const resolved =
+          opts.length >= 2
+            ? resolveCsvMcqAnswerWithIndex(opts, c1, markedIndex)
+            : { answer: stripCorrectMarker(c1).cleanText, correctIndex: -1 };
         const rawSec = cells[2] || '';
-        if (ans) {
+        if (resolved.answer) {
+          const finalOpts = opts.length >= 2 ? preserveExactOptions(opts) : undefined;
+          const finalIdx =
+            finalOpts && resolved.correctIndex >= 0 ? resolved.correctIndex : finalOpts ? 0 : undefined;
           cards.push({
             question,
-            answer: ans,
+            answer: finalOpts && typeof finalIdx === 'number' ? finalOpts[finalIdx] : resolved.answer,
             section: rawSec || 'General',
             hasExplicitSection: Boolean(rawSec),
-            ...(opts.length >= 2 ? { options: dedupeOptions(opts, ans) } : {}),
+            ...(finalOpts ? { options: finalOpts, correctIndex: finalIdx } : {}),
             ...getRowHierarchy(rawRow),
           });
         }
@@ -1118,15 +1265,18 @@ function parseMcqOrStandardCsv(rawText: string): {
       if (keyPos >= 2) {
         const { options: opts, markedIndex } = cleanCsvOptionList(cells.slice(0, keyPos));
         if (opts.length >= 2) {
-          const ans = resolveCsvMcqAnswer(opts, cells[keyPos], markedIndex).trim();
+          const resolved = resolveCsvMcqAnswerWithIndex(opts, cells[keyPos], markedIndex);
+          const finalOpts = preserveExactOptions(opts);
+          const finalIdx = resolved.correctIndex >= 0 ? resolved.correctIndex : 0;
           const rawSec = cells[keyPos + 1] || '';
-          if (ans) {
+          if (finalOpts[finalIdx]) {
             cards.push({
               question,
-              answer: ans,
+              answer: finalOpts[finalIdx],
               section: rawSec || 'General',
               hasExplicitSection: Boolean(rawSec),
-              options: dedupeOptions(opts, ans),
+              options: finalOpts,
+              correctIndex: finalIdx,
               ...getRowHierarchy(rawRow),
             });
           }
@@ -1136,8 +1286,9 @@ function parseMcqOrStandardCsv(rawText: string): {
 
       // Check if an option cell itself carries * / ✓ / [correct]
       const markedCheck = cleanCsvOptionList(cells.slice(0, 6));
-      if (markedCheck.options.length >= 3 && markedCheck.markedIndex >= 0) {
-        const ans = markedCheck.options[markedCheck.markedIndex].trim();
+      if (markedCheck.options.length >= 2 && markedCheck.markedIndex >= 0) {
+        const finalOpts = preserveExactOptions(markedCheck.options);
+        const ans = finalOpts[markedCheck.markedIndex]?.trim() || '';
         const rawSec = cells[Math.min(cells.length - 1, markedCheck.options.length)] || '';
         if (ans) {
           cards.push({
@@ -1145,7 +1296,8 @@ function parseMcqOrStandardCsv(rawText: string): {
             answer: ans,
             section: rawSec || 'General',
             hasExplicitSection: Boolean(rawSec),
-            options: dedupeOptions(markedCheck.options, ans),
+            options: finalOpts,
+            correctIndex: markedCheck.markedIndex,
             ...getRowHierarchy(rawRow),
           });
         }
@@ -1156,7 +1308,13 @@ function parseMcqOrStandardCsv(rawText: string): {
       const nonEmptyRest = cells.filter(Boolean);
       if (nonEmptyRest.length >= 3 && c1 && c2 && (cells[2] || '')) {
         const cleanAns = stripCorrectMarker(c1).cleanText.trim();
-        const fourOpts = cleanCsvOptionList([c1, c2, cells[2], cells[3] || ''].filter(Boolean)).options;
+        const rawDistractors = cleanCsvOptionList([c1, c2, cells[2], cells[3] || ''].filter(Boolean)).options;
+        const deduped = dedupeOptions(rawDistractors, cleanAns);
+        const arranged =
+          deduped.length >= 2
+            ? deterministicShuffle(deduped, `${question}::${cleanAns}`)
+            : deduped;
+        const correctIdx = arranged.findIndex((o) => o === cleanAns);
         const rawSec = cells[3] && !cells[4] ? '' : cells[4] || '';
         if (cleanAns) {
           cards.push({
@@ -1164,7 +1322,8 @@ function parseMcqOrStandardCsv(rawText: string): {
             answer: cleanAns,
             section: rawSec || 'General',
             hasExplicitSection: Boolean(rawSec),
-            options: dedupeOptions(fourOpts, cleanAns),
+            options: arranged,
+            correctIndex: correctIdx >= 0 ? correctIdx : 0,
             ...getRowHierarchy(rawRow),
           });
         }
@@ -1201,11 +1360,20 @@ function parseMcqOrStandardCsv(rawText: string): {
       : qCol === 0
       ? 1
       : 0;
-  const sCol = isHeaderRow && colIdx.section >= 0 ? colIdx.section : isHeaderRow ? -1 : 2;
+  const sCol =
+    isHeaderRow && colIdx.section >= 0
+      ? colIdx.section
+      : isHeaderRow && colIdx.deck >= 0
+      ? colIdx.deck
+      : isHeaderRow
+      ? -1
+      : 2;
 
   const standardCards: ParsedQuizCardInput[] = dataRows
     .map((r) => {
-      const rawSec = sCol >= 0 ? (r[sCol] || '').trim() : '';
+      const rawSec =
+        (sCol >= 0 ? (r[sCol] || '').trim() : '') ||
+        (colIdx.deck >= 0 ? (r[colIdx.deck] || '').trim() : '');
       return {
         question: (r[qCol] || '').trim(),
         answer: (r[aCol] || '').trim(),
@@ -1219,7 +1387,7 @@ function parseMcqOrStandardCsv(rawText: string): {
   return { cards: standardCards, isMcqCsv: false };
 }
 
-function looksLikeStructuredDelimitedCsv(input: string): boolean {
+function hasExplicitCsvHeader(input: string): boolean {
   const cleaned = cleanInvisibleChars(input).trimStart();
   const firstLine = cleaned.split(/\r?\n/, 1)[0] || '';
   if (/^\s*sep=[,;\t|]\s*$/i.test(firstLine)) return true;
@@ -1227,12 +1395,20 @@ function looksLikeStructuredDelimitedCsv(input: string): boolean {
   const rows = parseRawCsvRows(cleaned);
   if (rows.length < 2) return false;
 
-  // Check top 5 rows for recognized spreadsheet header columns
   const scanLimit = Math.min(5, rows.length - 1);
   for (let i = 0; i < scanLimit; i++) {
     const m = mapCsvColumns(rows[i]);
     if (m.isHeaderRow && m.score >= 3) return true;
   }
+  return false;
+}
+
+function looksLikeStructuredDelimitedCsv(input: string): boolean {
+  if (hasExplicitCsvHeader(input)) return true;
+
+  const cleaned = cleanInvisibleChars(input).trimStart();
+  const rows = parseRawCsvRows(cleaned);
+  if (rows.length < 2) return false;
 
   // Headerless multi-column CSV/TSV with consistent trimmed column width (>= 3 non-empty cols)
   const sample = rows.slice(0, Math.min(5, rows.length)).map(trimTrailingEmptyCells);
@@ -1254,7 +1430,37 @@ export function parseQuizInputText(rawText: string): QuizParseResult {
     return { cards: [], formatDetected: 'empty', mcqCount: 0 };
   }
 
-  // Try structured CSV/TSV first when rows/headers match delimited tabular data
+  const hasMcqOptionLines =
+    /^(?:[-•]\s*)?(?:\*\*)?(?:\*(?!\*)\s*)?(?:\([A-F]\)|[A-F][):]|[A-F]\.\s)\s*\S+/im.test(
+      input
+    ) &&
+    /^(?:[-•]\s*)?(?:\*\*)?(?:\*(?!\*)\s*)?(?:\([B-F]\)|[B-F][):]|[B-F]\.\s)\s*\S+/im.test(
+      input
+    );
+
+  // Detect whether pasted input looks like structured MCQ text blocks
+  const hasMcqTextMarkers =
+    /^(?:[-•]\s*)?(?:\*\*)?(?:q(?:uestion)?\s*\d*\s*[:.)-]|\d{1,3}[.)])\s*\S+/im.test(input) ||
+    hasMcqOptionLines ||
+    /^(?:[-•]\s*)?(?:\*\*)?(?:answer|ans|correct(?:\s*(?:answer|option|choice))?|solution)\s*[:=-]\s*\S+/im.test(
+      input
+    );
+
+  // Prioritize structured MCQ text blocks when A)/B) options are clearly on lines and no explicit CSV header exists
+  // (prevents commas inside MCQ choices/questions from triggering headerless CSV detection)
+  if (hasMcqOptionLines && !hasExplicitCsvHeader(input)) {
+    const textCards = parseMcqTextBlocks(input);
+    const textMcqCount = textCards.filter((c) => (c.options?.length || 0) >= 2).length;
+    if (textMcqCount > 0) {
+      return {
+        cards: textCards,
+        formatDetected: 'mcq-text',
+        mcqCount: textMcqCount,
+      };
+    }
+  }
+
+  // Try structured CSV/TSV when rows/headers match delimited tabular data
   if (looksLikeStructuredDelimitedCsv(input)) {
     const csvRes = parseMcqOrStandardCsv(input);
     if (csvRes.cards.length > 0) {
@@ -1266,12 +1472,6 @@ export function parseQuizInputText(rawText: string): QuizParseResult {
       };
     }
   }
-
-  // Detect whether pasted input looks like structured MCQ text blocks
-  const hasMcqTextMarkers =
-    /^(?:q(?:uestion)?\s*\d*\s*[:.)-]|\d{1,3}[.)])\s*\S+/im.test(input) ||
-    /^(?:\*\s*)?(?:\([A-F]\)\s*|[A-F][):]\s*|[A-F]\.\s+)\S+/im.test(input) ||
-    /^(?:answer|ans|correct(?:\s+answer)?)\s*[:=-]\s*\S+/im.test(input);
 
   if (hasMcqTextMarkers) {
     const textCards = parseMcqTextBlocks(input);
@@ -1430,8 +1630,8 @@ function scoreDistractorSimilarity(official: string, candidate: string, sameSect
 }
 
 /**
- * Generates up to 4 shuffled unique multiple-choice options for a flashcard or explicit MCQ card.
- * Prioritizes explicit `card.options`, then similarity-ranked answers from the same section and deck.
+ * Returns authored MCQ choices in EXACT input order when `card.options` has >= 2 choices.
+ * Only builds and shuffles up to 4 choices when practicing a non-MCQ flashcard without authored options.
  */
 export function buildMcqChoices(
   cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
@@ -1440,6 +1640,14 @@ export function buildMcqChoices(
 ): string[] {
   const card = cards[cardIndex];
   if (!card) return [];
+
+  // Authored MCQs MUST always preserve exact input order and exact option count (no shuffling, dropping, or padding)
+  if (Array.isArray(card.options) && card.options.length >= 2) {
+    const exactOpts = preserveExactOptions(card.options);
+    if (exactOpts.length >= 2) {
+      return exactOpts;
+    }
+  }
 
   const official = String(card.answer || '').trim();
   if (!official) return [];
@@ -1457,50 +1665,35 @@ export function buildMcqChoices(
     distractors.push(clean);
   };
 
-  // 1. Explicit authored MCQ choices take highest priority
-  if (Array.isArray(card.options) && card.options.length > 0) {
-    for (const opt of card.options) {
-      tryAddDistractor(opt);
-      if (distractors.length >= 3) break;
-    }
+  // Rank deck candidates by structural/domain similarity + section match (with controlled tie shuffle)
+  const cardSec = (card.section || '').trim().toLowerCase();
+  const rawCandidates = cards
+    .map((c, i) => ({
+      answer: c.answer,
+      sameSection: (c.section || '').trim().toLowerCase() === cardSec,
+      idx: i,
+    }))
+    .filter((entry) => entry.idx !== cardIndex && entry.answer?.trim());
+
+  const shuffled = seed
+    ? deterministicShuffle(rawCandidates, `${seed}:pool`)
+    : cryptoShuffle(rawCandidates);
+
+  const ranked = shuffled
+    .map((entry, tieOrder) => ({
+      answer: entry.answer,
+      score: scoreDistractorSimilarity(official, entry.answer, entry.sameSection),
+      tieOrder,
+    }))
+    .sort((a, b) => b.score - a.score || a.tieOrder - b.tieOrder);
+
+  for (const cand of ranked) {
+    tryAddDistractor(cand.answer);
+    if (distractors.length >= 3) break;
   }
 
-  const hasBinaryAuthoredOpts =
-    Array.isArray(card.options) &&
-    card.options.length === 2 &&
-    card.options.every((o) => /^(?:true|false|yes|no|t|f)$/i.test(stripInlineMarkersForMatch(o)));
-
-  // 2. Rank deck candidates by structural/domain similarity + section match (with controlled tie shuffle)
-  if (distractors.length < 3 && !hasBinaryAuthoredOpts) {
-    const cardSec = (card.section || '').trim().toLowerCase();
-    const rawCandidates = cards
-      .map((c, i) => ({
-        answer: c.answer,
-        sameSection: (c.section || '').trim().toLowerCase() === cardSec,
-        idx: i,
-      }))
-      .filter((entry) => entry.idx !== cardIndex && entry.answer?.trim());
-
-    const shuffled = seed
-      ? deterministicShuffle(rawCandidates, `${seed}:pool`)
-      : cryptoShuffle(rawCandidates);
-
-    const ranked = shuffled
-      .map((entry, tieOrder) => ({
-        answer: entry.answer,
-        score: scoreDistractorSimilarity(official, entry.answer, entry.sameSection),
-        tieOrder,
-      }))
-      .sort((a, b) => b.score - a.score || a.tieOrder - b.tieOrder);
-
-    for (const cand of ranked) {
-      tryAddDistractor(cand.answer);
-      if (distractors.length >= 3) break;
-    }
-  }
-
-  // 3. Clean fallback distractors if the deck has fewer than 4 distinct answers
-  if (distractors.length < 3 && !hasBinaryAuthoredOpts) {
+  // Clean fallback distractors if the deck has fewer than 4 distinct answers
+  if (distractors.length < 3) {
     for (const cand of buildFallbackDistractors(official)) {
       tryAddDistractor(cand);
       if (distractors.length >= 3) break;

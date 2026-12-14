@@ -88,6 +88,7 @@ import { parsePdfFile } from '../lib/pdfImporter';
 import {
   BOLD_MCQ_TEMPLATE,
   ParsedQuizCardInput,
+  parseQuizInputText,
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
@@ -138,6 +139,8 @@ interface EditableCardDraft {
   q: string;
   a: string;
   sectionName: string;
+  deck?: string;
+  hasExplicitDeck?: boolean;
   folder?: string;
   subfolder?: string;
   subject?: string;
@@ -519,6 +522,8 @@ export function UniversalImportModal({
         q: c.q,
         a: c.a,
         sectionName: c.sectionName,
+        deck: c.deck,
+        hasExplicitDeck: c.hasExplicitDeck,
         folder: c.folder,
         subfolder: c.subfolder,
         subject: c.subject,
@@ -1032,42 +1037,29 @@ export function UniversalImportModal({
       SUBJECT_COLOR_SWATCHES[workspace.subjects.length % SUBJECT_COLOR_SWATCHES.length];
 
     // If the user clicked Import right before the 180ms paste debounce settled, fall back cleanly to activePreview
-    const effectiveSummary =
-      rawText === debouncedRawText ? draftSummary : activePreview.note.summary || '';
-    const effectiveSections =
-      rawText === debouncedRawText || draftSections.length > 0
-        ? draftSections
-        : activePreview.note.sections;
-    const effectiveKeyTerms =
-      rawText === debouncedRawText || draftKeyTerms.length > 0
-        ? draftKeyTerms
-        : activePreview.note.keyTerms;
-    const effectiveExamTip =
-      rawText === debouncedRawText ? draftExamTip : activePreview.note.examTip || '';
-    const effectiveWorkedExample =
-      rawText === debouncedRawText
-        ? draftWorkedExample
-        : activePreview.note.workedExample || '';
-    const effectiveMcqCards =
-      rawText === debouncedRawText || draftMcqCards.length > 0
-        ? draftMcqCards
-        : activePreview.mcqCards || [];
-    const effectiveTimelineSource =
-      rawText === debouncedRawText || draftTimeline.length > 0
-        ? draftTimeline
-        : activePreview.timelineEvents;
-    const effectiveCardDrafts =
-      rawText === debouncedRawText || draftCards.length > 0
-        ? draftCards
-        : activePreview.cards.map((c) => ({
-            id: makeNoteId('fc'),
-            q: c.q,
-            a: c.a,
-            sectionName: c.sectionName,
-            folder: c.folder,
-            subfolder: c.subfolder,
-            subject: c.subject,
-          }));
+    const isSynced = rawText === debouncedRawText;
+    const effectiveSummary = isSynced ? draftSummary : activePreview.note.summary || '';
+    const effectiveSections = isSynced ? draftSections : activePreview.note.sections;
+    const effectiveKeyTerms = isSynced ? draftKeyTerms : activePreview.note.keyTerms;
+    const effectiveExamTip = isSynced ? draftExamTip : activePreview.note.examTip || '';
+    const effectiveWorkedExample = isSynced
+      ? draftWorkedExample
+      : activePreview.note.workedExample || '';
+    const effectiveMcqCards = isSynced ? draftMcqCards : activePreview.mcqCards || [];
+    const effectiveTimelineSource = isSynced ? draftTimeline : activePreview.timelineEvents;
+    const effectiveCardDrafts = isSynced
+      ? draftCards
+      : activePreview.cards.map((c) => ({
+          id: makeNoteId('fc'),
+          q: c.q,
+          a: c.a,
+          sectionName: c.sectionName,
+          deck: c.deck,
+          hasExplicitDeck: c.hasExplicitDeck,
+          folder: c.folder,
+          subfolder: c.subfolder,
+          subject: c.subject,
+        }));
 
     const validTimeline = includeTimeline
       ? effectiveTimelineSource
@@ -1121,12 +1113,12 @@ export function UniversalImportModal({
       for (const mc of effectiveMcqCards) {
         const cardSubj = (mc.subject || '').trim() || resolvedSubjName;
         const folderLabel = formatFolderLabel(mc.folder, mc.subfolder);
-        const hasExplicitSec =
-          mc.hasExplicitSection !== undefined
-            ? mc.hasExplicitSection
-            : Boolean(mc.section && mc.section !== 'General');
+        const explicitDeck =
+          mc.hasExplicitDeck && mc.deck?.trim()
+            ? mc.deck.trim()
+            : '';
         const deckTitle = (
-          (hasExplicitSec ? mc.section : '') ||
+          explicitDeck ||
           finalTopicName ||
           folderLabel ||
           'Imported Quiz'
@@ -1154,8 +1146,12 @@ export function UniversalImportModal({
                 cards: cardsList.map((c) => ({
                   question: c.question,
                   answer: c.answer,
-                  section: deckTitle,
+                  section:
+                    (c.section && c.section !== 'General' ? c.section : '') ||
+                    deckTitle ||
+                    'General',
                   options: c.options,
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
                 })),
               },
               { suppressEvent: true }
@@ -1220,9 +1216,12 @@ export function UniversalImportModal({
       }))
       .filter((s) => s.points.length > 0 || s.heading !== 'Key Points');
 
-    const cleanOrig = originalHtml
-      ? sanitizeDocumentHtml(originalHtml)
-      : activePreview.originalHtml || undefined;
+    const cleanOrig =
+      effectiveMcqCards.length > 0
+        ? undefined
+        : originalHtml
+        ? sanitizeDocumentHtml(originalHtml)
+        : activePreview.originalHtml || undefined;
 
     const builtNote = {
       summary: effectiveSummary.trim(),
@@ -1232,7 +1231,7 @@ export function UniversalImportModal({
       keyTerms: effectiveKeyTerms.filter((k) => k.term.trim() && k.definition.trim()),
       examTip: effectiveExamTip.trim(),
       workedExample: effectiveWorkedExample.trim(),
-      legacyHtml: activePreview.legacyHtml,
+      legacyHtml: effectiveMcqCards.length > 0 ? undefined : activePreview.legacyHtml,
       originalHtml: cleanOrig,
       preferOriginalFormat: cleanOrig ? preferOriginalFormat : undefined,
       updatedAt: new Date().toISOString(),
@@ -1423,15 +1422,19 @@ export function UniversalImportModal({
             const cardSubj = c.subject?.trim() ? ensureSubj(c.subject.trim()) : subj;
             touchedSubjNames.add(cardSubj.name);
 
+            const folName = formatFolderLabel(c.folder, c.subfolder);
             const secName =
-              c.sectionName &&
-              c.sectionName !== 'Imported Deck' &&
-              c.sectionName !== 'Imported Quiz' &&
-              c.sectionName !== 'General'
+              effectiveMcqCards.length > 0
+                ? c.hasExplicitDeck && c.deck?.trim()
+                  ? c.deck.trim()
+                  : finalTopicName
+                : c.sectionName &&
+                  c.sectionName !== 'Imported Deck' &&
+                  c.sectionName !== 'Imported MCQ Quiz' &&
+                  c.sectionName !== 'Imported Quiz' &&
+                  c.sectionName !== 'General'
                 ? c.sectionName
                 : finalTopicName;
-
-            const folName = formatFolderLabel(c.folder, c.subfolder);
             if (folName) {
               const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
               if (!folderDeckNamesMap.has(fKey)) {
@@ -2306,6 +2309,19 @@ export function UniversalImportModal({
                     if (clipImages.length > 0) {
                       e.preventDefault();
                       void ingestImageFiles(clipImages, 'Pasted');
+                      return;
+                    }
+                    const plainText = e.clipboardData?.getData('text/plain') || '';
+                    const plainQuizCheck = plainText.trim()
+                      ? parseQuizInputText(plainText)
+                      : null;
+                    if (plainQuizCheck && plainQuizCheck.mcqCount > 0) {
+                      setOriginalHtml(undefined);
+                      setPreferOriginalFormat(false);
+                      setPreviewNotesMode('visual');
+                      setStatusNote(
+                        `Detected ${plainQuizCheck.mcqCount} MCQ questions — keeping clean quiz structure.`
+                      );
                       return;
                     }
                     const htmlData = e.clipboardData?.getData('text/html') || '';
@@ -3322,7 +3338,7 @@ export function UniversalImportModal({
                           className="accent-[var(--ok)]"
                         />
                         <Layers className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
-                        <span>Auto-convert MCQs → Flashcards (No AI)</span>
+                        <span>Auto-create Flashcards (Front = Q, Back = Answer)</span>
                       </label>
                     </>
                   )}
@@ -4246,7 +4262,13 @@ export function UniversalImportModal({
                                     </span>
                                   )}
                                   {mc.subfolder && <span>/ {mc.subfolder}</span>}
-                                  <span>· Deck: {mc.section || effectiveTopicName}</span>
+                                  <span>
+                                    {mc.hasExplicitDeck && mc.deck
+                                      ? `· Deck: ${mc.deck}`
+                                      : mc.section && mc.section !== 'General'
+                                      ? `· Section: ${mc.section}`
+                                      : `· Deck: ${effectiveTopicName}`}
+                                  </span>
                                 </div>
                                 <div className="text-xs font-semibold text-[var(--ink)]">
                                   {renderRichInline(mc.question)}

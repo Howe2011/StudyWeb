@@ -11,6 +11,7 @@ import {
   getQuizDb,
   listDecks,
   parseCsvCards,
+  updateDeckFull,
   updateDeckMeta,
   type ParsedCsvCard,
 } from './server/quizDb.ts';
@@ -103,7 +104,13 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
       subject?: string;
       csvText?: string;
       rawText?: string;
-      cards?: Array<{ question?: string; answer?: string; section?: string; options?: unknown }>;
+      cards?: Array<{
+        question?: string;
+        answer?: string;
+        section?: string;
+        options?: unknown;
+        correctIndex?: unknown;
+      }>;
     };
 
     const title = String(body.title || '').trim();
@@ -116,15 +123,29 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
     let cards: ParsedCsvCard[] = [];
     if (Array.isArray(body.cards) && body.cards.length > 0) {
       cards = body.cards
+        .slice(0, 1500)
         .map((c) => {
           const opts = Array.isArray(c.options)
-            ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+            ? c.options.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10)
             : undefined;
+          const idx =
+            opts &&
+            opts.length >= 2 &&
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : undefined;
+          const answerText =
+            opts && typeof idx === 'number' ? opts[idx] : String(c.answer || '').trim();
           return {
             question: String(c.question || '').trim(),
-            answer: String(c.answer || '').trim(),
+            answer: answerText,
             section: String(c.section || '').trim() || 'General',
-            ...(opts && opts.length >= 2 ? { options: opts } : {}),
+            ...(opts && opts.length >= 2
+              ? { options: opts, ...(typeof idx === 'number' ? { correctIndex: idx } : {}) }
+              : {}),
           };
         })
         .filter((c) => c.question && c.answer);
@@ -145,6 +166,73 @@ app.post('/api/quiz/decks', (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to create deck.',
+    });
+  }
+});
+
+app.put('/api/quiz/decks/:id', (req: Request, res: Response) => {
+  try {
+    const deckId = String(req.params.id || '').trim();
+    if (!deckId) {
+      res.status(400).json({ error: 'Deck ID is required.' });
+      return;
+    }
+    const body = req.body as {
+      title?: string;
+      subject?: string;
+      cards?: Array<{
+        question?: string;
+        answer?: string;
+        section?: string;
+        options?: unknown;
+        correctIndex?: unknown;
+      }>;
+    };
+
+    let cleanCards: ParsedCsvCard[] | undefined;
+    if (Array.isArray(body.cards)) {
+      cleanCards = body.cards
+        .slice(0, 1500)
+        .map((c) => {
+          const opts = Array.isArray(c.options)
+            ? c.options.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10)
+            : undefined;
+          const idx =
+            opts &&
+            opts.length >= 2 &&
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : undefined;
+          const answerText =
+            opts && typeof idx === 'number' ? opts[idx] : String(c.answer || '').trim();
+          return {
+            question: String(c.question || '').trim(),
+            answer: answerText,
+            section: String(c.section || '').trim() || 'General',
+            ...(opts && opts.length >= 2
+              ? { options: opts, ...(typeof idx === 'number' ? { correctIndex: idx } : {}) }
+              : {}),
+          };
+        })
+        .filter((c) => c.question && c.answer);
+    }
+
+    const updated = updateDeckFull(deckId, {
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(typeof body.subject === 'string' ? { subject: body.subject } : {}),
+      ...(cleanCards ? { cards: cleanCards } : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Deck not found.' });
+      return;
+    }
+    res.json({ deck: updated });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to update deck.',
     });
   }
 });

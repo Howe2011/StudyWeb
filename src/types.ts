@@ -605,6 +605,7 @@ export interface QuizCardItem {
   section: string;
   position: number;
   options?: string[];
+  correctIndex?: number;
 }
 
 export interface QuizDeckDetail extends QuizDeckSummary {
@@ -765,6 +766,7 @@ export interface QuizBrawlQuestion {
   section: string;
   choices?: string[];
   answer?: string;
+  hasAuthoredOptions?: boolean;
 }
 
 export interface QuizSubmissionInfo {

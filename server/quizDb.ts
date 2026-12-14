@@ -11,6 +11,7 @@ export interface StoredQuizCard {
   section: string;
   position: number;
   options?: string[];
+  correctIndex?: number;
 }
 
 export interface StoredQuizDeckSummary {
@@ -31,6 +32,7 @@ export interface ParsedCsvCard {
   answer: string;
   section: string;
   options?: string[];
+  correctIndex?: number;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -61,6 +63,7 @@ export function getQuizDb(): DatabaseSync {
       section TEXT NOT NULL DEFAULT 'General',
       position INTEGER NOT NULL DEFAULT 0,
       options_json TEXT,
+      correct_index INTEGER,
       FOREIGN KEY (deck_id) REFERENCES quiz_decks(id) ON DELETE CASCADE
     );
 
@@ -74,10 +77,13 @@ export function getQuizDb(): DatabaseSync {
     db.exec("ALTER TABLE quiz_decks ADD COLUMN subject TEXT NOT NULL DEFAULT 'General'");
   }
 
-  // Migrate existing SQLite DBs created before options_json existed
+  // Migrate existing SQLite DBs created before options_json or correct_index existed
   const cols = db.prepare('PRAGMA table_info(quiz_cards)').all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === 'options_json')) {
     db.exec('ALTER TABLE quiz_cards ADD COLUMN options_json TEXT');
+  }
+  if (!cols.some((c) => c.name === 'correct_index')) {
+    db.exec('ALTER TABLE quiz_cards ADD COLUMN correct_index INTEGER');
   }
 
   dbInstance = db;
@@ -133,6 +139,27 @@ export function listDecks(): StoredQuizDeckSummary[] {
   });
 }
 
+function resolveStoredCorrectIndex(
+  opts: string[] | undefined,
+  answer: string,
+  providedIndex?: number | null
+): number | undefined {
+  if (!opts || opts.length < 2) return undefined;
+  if (
+    typeof providedIndex === 'number' &&
+    Number.isInteger(providedIndex) &&
+    providedIndex >= 0 &&
+    providedIndex < opts.length
+  ) {
+    return providedIndex;
+  }
+  const cleanAns = String(answer || '').trim();
+  const exactIdx = opts.findIndex((o) => o === cleanAns);
+  if (exactIdx >= 0) return exactIdx;
+  const ciIdx = opts.findIndex((o) => o.toLowerCase() === cleanAns.toLowerCase());
+  return ciIdx >= 0 ? ciIdx : 0;
+}
+
 export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
   const db = getQuizDb();
   const deck = db
@@ -143,7 +170,7 @@ export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
 
   const cards = db
     .prepare(
-      `SELECT id, deck_id, question, answer, section, position, options_json
+      `SELECT id, deck_id, question, answer, section, position, options_json, correct_index
        FROM quiz_cards
        WHERE deck_id = ?
        ORDER BY position ASC`
@@ -156,6 +183,7 @@ export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
     section: string;
     position: number;
     options_json?: string | null;
+    correct_index?: number | null;
   }>;
 
   const secMap = new Map<string, number>();
@@ -173,14 +201,15 @@ export function getDeckById(deckId: string): StoredQuizDeckDetail | null {
         options = undefined;
       }
     }
+    const correctIndex = resolveStoredCorrectIndex(options, c.answer, c.correct_index);
     return {
       id: c.id,
       deckId: c.deck_id,
       question: c.question,
-      answer: c.answer,
+      answer: options && typeof correctIndex === 'number' ? options[correctIndex] : c.answer,
       section: sec,
       position: c.position,
-      ...(options && options.length >= 2 ? { options } : {}),
+      ...(options && options.length >= 2 ? { options, correctIndex } : {}),
     };
   });
 
@@ -200,7 +229,7 @@ export function createDeck(
   cards: ParsedCsvCard[],
   subject = 'General'
 ): StoredQuizDeckDetail {
-  const cleanTitle = String(title || '').trim();
+  const cleanTitle = String(title || '').trim().slice(0, 140);
   if (!cleanTitle) {
     throw new Error('Deck title is required.');
   }
@@ -217,7 +246,7 @@ export function createDeck(
     'INSERT INTO quiz_decks (id, title, subject, created_at) VALUES (?, ?, ?, ?)'
   );
   const insertCard = db.prepare(
-    'INSERT INTO quiz_cards (id, deck_id, question, answer, section, position, options_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO quiz_cards (id, deck_id, question, answer, section, position, options_json, correct_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   );
 
   db.exec('BEGIN');
@@ -225,14 +254,17 @@ export function createDeck(
     insertDeck.run(deckId, cleanTitle, cleanSubject, createdAt);
     cards.forEach((c, idx) => {
       const q = String(c.question || '').trim();
-      const a = String(c.answer || '').trim();
+      const rawA = String(c.answer || '').trim();
       const sec = String(c.section || '').trim() || 'General';
       const opts = Array.isArray(c.options)
         ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
         : [];
-      const optionsJson = opts.length >= 2 ? JSON.stringify(opts) : null;
+      const hasOpts = opts.length >= 2;
+      const correctIdx = hasOpts ? resolveStoredCorrectIndex(opts, rawA, c.correctIndex) ?? 0 : null;
+      const a = hasOpts && correctIdx !== null && opts[correctIdx] ? opts[correctIdx] : rawA;
+      const optionsJson = hasOpts ? JSON.stringify(opts) : null;
       if (q && a) {
-        insertCard.run(makeId('card'), deckId, q, a, sec, idx, optionsJson);
+        insertCard.run(makeId('card'), deckId, q, a, sec, idx, optionsJson, correctIdx);
       }
     });
     db.exec('COMMIT');
@@ -258,7 +290,7 @@ export function updateDeckMeta(
 
   const nextTitle =
     typeof updates.title === 'string' && updates.title.trim()
-      ? updates.title.trim()
+      ? updates.title.trim().slice(0, 140)
       : existing.title;
   const nextSubject =
     typeof updates.subject === 'string'
@@ -270,6 +302,62 @@ export function updateDeckMeta(
     nextSubject,
     deckId
   );
+
+  return getDeckById(deckId);
+}
+
+export function updateDeckFull(
+  deckId: string,
+  updates: { title?: string; subject?: string; cards?: ParsedCsvCard[] }
+): StoredQuizDeckDetail | null {
+  const db = getQuizDb();
+  const existing = getDeckById(deckId);
+  if (!existing) return null;
+
+  const nextTitle =
+    typeof updates.title === 'string' && updates.title.trim()
+      ? updates.title.trim().slice(0, 140)
+      : existing.title;
+  const nextSubject =
+    typeof updates.subject === 'string'
+      ? normalizeSubjectName(updates.subject)
+      : existing.subject;
+
+  const nextCards = Array.isArray(updates.cards) ? updates.cards : existing.cards;
+  if (!nextCards.length) {
+    throw new Error('At least one valid question/answer row is required.');
+  }
+
+  const updateMetaStmt = db.prepare('UPDATE quiz_decks SET title = ?, subject = ? WHERE id = ?');
+  const deleteCardsStmt = db.prepare('DELETE FROM quiz_cards WHERE deck_id = ?');
+  const insertCard = db.prepare(
+    'INSERT INTO quiz_cards (id, deck_id, question, answer, section, position, options_json, correct_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+
+  db.exec('BEGIN');
+  try {
+    updateMetaStmt.run(nextTitle, nextSubject, deckId);
+    deleteCardsStmt.run(deckId);
+    nextCards.forEach((c, idx) => {
+      const q = String(c.question || '').trim();
+      const rawA = String(c.answer || '').trim();
+      const sec = String(c.section || '').trim() || 'General';
+      const opts = Array.isArray(c.options)
+        ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const hasOpts = opts.length >= 2;
+      const correctIdx = hasOpts ? resolveStoredCorrectIndex(opts, rawA, c.correctIndex) ?? 0 : null;
+      const a = hasOpts && correctIdx !== null && opts[correctIdx] ? opts[correctIdx] : rawA;
+      const optionsJson = hasOpts ? JSON.stringify(opts) : null;
+      if (q && a) {
+        insertCard.run(makeId('card'), deckId, q, a, sec, idx, optionsJson, correctIdx);
+      }
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   return getDeckById(deckId);
 }

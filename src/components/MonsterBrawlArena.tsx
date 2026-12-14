@@ -2752,7 +2752,11 @@ export function MonsterBrawlArena({
           questionCursorRef.current += 1;
           const rawQ = shuffledBrawlDeckRef.current[idx];
           const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
-          const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
+          const shuffledChoices = rawQ.choices
+            ? rawQ.hasAuthoredOptions
+              ? [...rawQ.choices]
+              : shuffleMcqChoices(rawQ.choices, prevOrder)
+            : undefined;
           if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
           setActiveQuestion(shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ);
           setTypedAnswer('');
@@ -2800,7 +2804,11 @@ export function MonsterBrawlArena({
         rawQ = shuffledBrawlDeckRef.current[idx];
       }
       const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
-      const shuffledChoices = rawQ.choices ? shuffleMcqChoices(rawQ.choices, prevOrder) : undefined;
+      const shuffledChoices = rawQ.choices
+        ? rawQ.hasAuthoredOptions
+          ? [...rawQ.choices]
+          : shuffleMcqChoices(rawQ.choices, prevOrder)
+        : undefined;
       if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
       return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
     },

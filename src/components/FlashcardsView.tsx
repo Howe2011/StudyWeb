@@ -40,6 +40,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { formatWordCountUnderscores, syncFlashcardReviewToAdaptive } from '../lib/adaptivePractice';
 import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
@@ -134,7 +135,14 @@ function detectCardCategory(card: StudyFlashcard): CardCategory {
 }
 
 function hintOf(text: string): string {
-  return stripInlineRichTags(text).replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+  return stripInlineRichTags(text)
+    .split(/(\s+)/)
+    .map((tok) => {
+      if (!tok.trim()) return tok;
+      if (/\d/.test(tok)) return '____';
+      return tok.replace(/[A-Za-zÀ-ÿ]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+    })
+    .join('');
 }
 
 interface ClozePart {
@@ -1450,6 +1458,9 @@ export function FlashcardsView({
       setBusy(true);
 
       const updated = applyFlashcardReview(currentCard, rating);
+      const subjectName = subjById.get(updated.subjectId)?.name || 'General';
+      syncFlashcardReviewToAdaptive(updated, subjectName, rating);
+
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.map((c) => (c.id === updated.id ? updated : c)),
@@ -1487,7 +1498,7 @@ export function FlashcardsView({
         setBusy(false);
       }, 250);
     },
-    [screen, seenAnswer, busy, currentCard, onUpdateWorkspace, resetCardFaceForCurrent]
+    [screen, seenAnswer, busy, currentCard, subjById, onUpdateWorkspace, resetCardFaceForCurrent]
   );
 
   // Keyboard shortcuts matching original revision.html
@@ -3995,21 +4006,23 @@ export function FlashcardsView({
                     <div className="my-auto py-3 text-center">
                       <p className="mb-2 text-sm text-[var(--mute)]">{renderRichInline(currentCard.q, { hideHighlights: true })}</p>
                       <div className="font-display text-lg font-semibold leading-relaxed text-[var(--ink)] sm:text-xl">
-                        {clozeParts.map((part, idx) =>
-                          part.isBlank ? (
+                        {clozeParts.map((part, idx) => {
+                          if (!part.isBlank) {
+                            return <span key={idx}>{renderRichInline(part.text, { hideHighlights: true })}</span>;
+                          }
+                          const blankUnderscores = formatWordCountUnderscores(part.text);
+                          return (
                             <span
                               key={idx}
-                              className="sd-cloze-gap"
+                              className="sd-cloze-gap font-mono-num"
                               style={{
-                                minWidth: `${Math.max(4, Math.min(part.text.length, 12))}ch`,
+                                minWidth: `${Math.max(4, Math.min(blankUnderscores.length + 1, 18))}ch`,
                               }}
                             >
-                              {showHint ? part.text[0] : '\u00a0'}
+                              {showHint ? hintOf(part.text) : blankUnderscores}
                             </span>
-                          ) : (
-                            <span key={idx}>{renderRichInline(part.text, { hideHighlights: true })}</span>
-                          )
-                        )}
+                          );
+                        })}
                       </div>
                     </div>
                   ) : (

@@ -370,11 +370,15 @@ function singleCandidateMatches(studentRaw: string, officialRaw: string): boolea
     }
   }
 
-  // Small typo tolerance for short/single-term answers (>= 5 chars)
+  // Small typo tolerance for short/single-term answers (>= 5 chars), NEVER fuzzy-matching mismatched numbers
   if (oNoParen.length >= 5 && oNoParen.split(' ').length <= 3) {
-    const maxDist = oNoParen.length >= 10 ? 2 : 1;
-    if (levenshtein(sNorm, oNoParen) <= maxDist || levenshtein(sExp, oExp) <= maxDist) {
-      return true;
+    const sNums = (sNorm.match(/\d+/g) || []).join(',');
+    const oNums = (oNoParen.match(/\d+/g) || []).join(',');
+    if (sNums === oNums) {
+      const maxDist = oNoParen.length >= 10 ? 2 : 1;
+      if (levenshtein(sNorm, oNoParen) <= maxDist || levenshtein(sExp, oExp) <= maxDist) {
+        return true;
+      }
     }
   }
 
@@ -417,12 +421,15 @@ function checkTokenOverlap(studentAnswer: string, officialCandidate: string): bo
   const oTokens = tokenizeNormalized(officialCandidate);
   if (!sTokens.length || !oTokens.length) return false;
 
-  // Reject if both answers specify numbers/years and they completely disagree
+  // Strict numeric check: all official numbers must appear accurately and no conflicting numbers allowed
   const oNums = oTokens.filter((t) => /^\d+$/.test(t));
   const sNums = sTokens.filter((t) => /^\d+$/.test(t));
-  if (oNums.length > 0 && sNums.length > 0) {
-    const numMatch = oNums.some((n) => sNums.includes(n));
-    if (!numMatch) return false;
+  if (oNums.length > 0 || sNums.length > 0) {
+    if (oNums.length > 0 && sNums.length === 0) return false;
+    if (sNums.length > 0 && oNums.length === 0) return false;
+    const allOfficialPresent = oNums.every((n) => sNums.includes(n));
+    const allStudentValid = sNums.every((n) => oNums.includes(n));
+    if (!allOfficialPresent || !allStudentValid) return false;
   }
 
   let matchedOfficial = 0;

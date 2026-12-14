@@ -36,6 +36,7 @@ import {
   loadMcqDeckCardsApi,
   McqBackendMode,
   persistMcqDeckApi,
+  updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
@@ -161,6 +162,7 @@ export function QuizView({
     answer: string;
     section: string;
     options: string[];
+    correctIndex: number;
   }>>([]);
   const [loadingEditDeck, setLoadingEditDeck] = useState(false);
   const [savingEditDeck, setSavingEditDeck] = useState(false);
@@ -920,7 +922,13 @@ export function QuizView({
       const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
         subject: sub,
         rawText: csvText,
-        cards: csvParsed.cards,
+        cards: csvParsed.cards.map((c) => ({
+          question: c.question,
+          answer: c.answer,
+          section: c.section,
+          ...(c.options?.length ? { options: c.options } : {}),
+          ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+        })),
       });
       if (savedMode !== backendMode) setBackendMode(savedMode);
       let syncedCount = 0;
@@ -928,7 +936,12 @@ export function QuizView({
         const res = syncMcqToFlashcards(prev, {
           subjectName: sub,
           deckTitle: title,
-          cards: csvParsed.cards.map((c) => ({ question: c.question, answer: c.answer })),
+          cards: csvParsed.cards.map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            options: c.options,
+            correctIndex: c.correctIndex,
+          })),
         });
         syncedCount = res.addedCount;
         return res.workspace;
@@ -980,12 +993,20 @@ export function QuizView({
         cards.map((c, idx) => {
           const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
           while (opts.length < 4) opts.push('');
+          const resolvedIdx =
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : Math.max(0, opts.findIndex((o) => o === c.answer));
           return {
             id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
             question: c.question,
-            answer: c.answer,
+            answer: opts[resolvedIdx] || c.answer,
             section: c.section || 'General',
             options: opts,
+            correctIndex: resolvedIdx,
           };
         })
       );
@@ -1007,13 +1028,23 @@ export function QuizView({
     }
     const validCards = editingDeckCards
       .map((c) => {
-        const cleanOpts = c.options.map((o) => o.trim()).filter(Boolean);
-        const ans = c.answer.trim() || cleanOpts[0] || '';
+        const indexed = c.options
+          .map((o, idx) => ({ text: o.trim(), idx }))
+          .filter((x) => Boolean(x.text));
+        const cleanOpts = indexed.map((x) => x.text);
+        const newCorrectIdx = Math.max(
+          0,
+          indexed.findIndex((x) => x.idx === c.correctIndex)
+        );
+        const ans =
+          cleanOpts.length >= 2
+            ? cleanOpts[newCorrectIdx] || cleanOpts[0]
+            : c.answer.trim() || cleanOpts[0] || '';
         return {
           question: c.question.trim(),
           answer: ans,
           section: c.section.trim() || 'General',
-          ...(cleanOpts.length >= 2 ? { options: cleanOpts } : {}),
+          ...(cleanOpts.length >= 2 ? { options: cleanOpts, correctIndex: newCorrectIdx } : {}),
         };
       })
       .filter((c) => c.question && c.answer);
@@ -1026,37 +1057,35 @@ export function QuizView({
     setSavingEditDeck(true);
     setErrorMsg(null);
     try {
-      const oldId = editingDeckId;
+      const deckId = editingDeckId;
       const targetSub = editingDeckSubject.trim() || 'General';
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
+      const { deck: updatedDeck, mode: savedMode } = await updateMcqDeckFullApi(backendMode, deckId, {
+        title,
         subject: targetSub,
         cards: validCards,
       });
-      const delMode = await deleteMcqDeckApi(savedMode, oldId);
-      if (delMode !== backendMode) setBackendMode(delMode);
+      if (savedMode !== backendMode) setBackendMode(savedMode);
 
       let syncedCount = 0;
-      // Preserve folder assignment and auto-sync new Q/A pairs to Flashcards
       onUpdateWorkspace((prev) => {
         const synced = syncMcqToFlashcards(prev, {
           subjectName: targetSub,
           deckTitle: title,
-          cards: validCards.map((c) => ({ question: c.question, answer: c.answer })),
+          cards: validCards.map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            options: c.options,
+            correctIndex: c.correctIndex,
+          })),
         });
         syncedCount = synced.addedCount;
-        return {
-          ...synced.workspace,
-          mcqFolders: (synced.workspace.mcqFolders || []).map((f) => ({
-            ...f,
-            deckIds: (f.deckIds || []).map((id) => (id === oldId ? newDeck.id : id)),
-          })),
-        };
+        return synced.workspace;
       });
 
-      await refreshDecks(delMode);
+      await refreshDecks(savedMode);
       setEditingDeckId(null);
       setInfoMsg(
-        `Saved updates to "${newDeck.title}" (${newDeck.cardCount} questions)${
+        `Saved updates to "${updatedDeck?.title || title}" (${updatedDeck?.cardCount ?? validCards.length} questions)${
           syncedCount > 0 ? ` + synced ${syncedCount} new Flashcard${syncedCount === 1 ? '' : 's'}` : ''
         }.`
       );
@@ -3018,8 +3047,8 @@ D) Vacuole`}
                       />
 
                       <div className="grid gap-1.5 sm:grid-cols-2">
-                        {card.options.slice(0, 4).map((opt, optIdx) => {
-                          const isCorrect = card.answer === opt && Boolean(opt);
+                        {card.options.map((opt, optIdx) => {
+                          const isCorrect = card.correctIndex === optIdx;
                           return (
                             <div
                               key={optIdx}
@@ -3033,7 +3062,7 @@ D) Vacuole`}
                                 type="button"
                                 onClick={() => {
                                   const next = [...editingDeckCards];
-                                  next[cardIdx].answer = opt;
+                                  next[cardIdx] = { ...next[cardIdx], correctIndex: optIdx, answer: opt };
                                   setEditingDeckCards(next);
                                 }}
                                 title="Click to set as correct answer"
@@ -3049,20 +3078,63 @@ D) Vacuole`}
                                 type="text"
                                 value={opt}
                                 onChange={(e) => {
+                                  const val = e.target.value;
                                   const next = [...editingDeckCards];
                                   const newOpts = [...next[cardIdx].options];
-                                  newOpts[optIdx] = e.target.value;
-                                  next[cardIdx].options = newOpts;
-                                  if (isCorrect) next[cardIdx].answer = e.target.value;
+                                  newOpts[optIdx] = val;
+                                  next[cardIdx] = {
+                                    ...next[cardIdx],
+                                    options: newOpts,
+                                    answer: isCorrect ? val : next[cardIdx].answer,
+                                  };
                                   setEditingDeckCards(next);
                                 }}
                                 placeholder={`Option ${String.fromCharCode(65 + optIdx)}`}
                                 className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none"
                               />
+                              {card.options.length > 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = [...editingDeckCards];
+                                    const nextOpts = card.options.filter((_, j) => j !== optIdx);
+                                    const nextIdx =
+                                      card.correctIndex === optIdx
+                                        ? 0
+                                        : card.correctIndex > optIdx
+                                        ? card.correctIndex - 1
+                                        : card.correctIndex;
+                                    next[cardIdx] = {
+                                      ...card,
+                                      options: nextOpts,
+                                      correctIndex: nextIdx,
+                                      answer: nextOpts[nextIdx] || '',
+                                    };
+                                    setEditingDeckCards(next);
+                                  }}
+                                  className="p-0.5 text-[var(--mute)] hover:text-[var(--bad)]"
+                                  title="Remove option"
+                                >
+                                  <X className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              )}
                             </div>
                           );
                         })}
                       </div>
+                      {card.options.length < 6 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = [...editingDeckCards];
+                            next[cardIdx] = { ...card, options: [...card.options, ''] };
+                            setEditingDeckCards(next);
+                          }}
+                          className="text-[11px] font-semibold text-[var(--e3)] hover:underline"
+                        >
+                          + Add Option
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -3079,6 +3151,7 @@ D) Vacuole`}
                           answer: '',
                           section: 'General',
                           options: ['', '', '', ''],
+                          correctIndex: 0,
                         },
                       ])
                     }

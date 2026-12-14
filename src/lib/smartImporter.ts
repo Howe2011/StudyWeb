@@ -66,6 +66,8 @@ export interface SmartImportPreview {
     q: string;
     a: string;
     sectionName: string;
+    deck?: string;
+    hasExplicitDeck?: boolean;
     folder?: string;
     subfolder?: string;
     subject?: string;
@@ -990,6 +992,8 @@ export function parseUniversalStudyImport(
     q: string;
     a: string;
     sectionName: string;
+    deck?: string;
+    hasExplicitDeck?: boolean;
     folder?: string;
     subfolder?: string;
     subject?: string;
@@ -1025,7 +1029,6 @@ export function parseUniversalStudyImport(
 
   // 1. Detect Multiple Choice Questions OR structured tabular CSV/TSV spreadsheets (with optional Folder/Subfolder/Subject/Deck columns)
   if (
-    !opts?.originalHtml &&
     !opts?.preExtractedCards?.length &&
     (opts?.deckDelimiter === undefined || opts?.deckDelimiter === 'auto')
   ) {
@@ -1040,11 +1043,13 @@ export function parseUniversalStudyImport(
       quizCheck.cards.some((c) => (c.options?.length || 0) >= 3);
 
     const csvRowsCheck =
+      (!opts?.originalHtml || looksLikeCsvFile) &&
       quizCheck.formatDetected === 'csv' &&
       (looksLikeCsvFile || cleanText.includes(',') || cleanText.includes('\t') || cleanText.includes(';'))
         ? parseRawCsvRows(cleanText)
         : [];
     const isTabularFlashcardCsv =
+      (!opts?.originalHtml || looksLikeCsvFile) &&
       quizCheck.formatDetected === 'csv' &&
       quizCheck.cards.length > 0 &&
       csvRowsCheck.length >= 2 &&
@@ -1070,26 +1075,23 @@ export function parseUniversalStudyImport(
         handledTabularCsv = true;
       }
 
+      const distinctDecks = new Set<string>();
       const distinctSections = new Set<string>();
       for (const mc of quizCheck.cards) {
+        if (mc.hasExplicitDeck && mc.deck?.trim()) {
+          distinctDecks.add(mc.deck.trim());
+        }
         const hasSec =
           mc.hasExplicitSection !== undefined
             ? mc.hasExplicitSection
             : Boolean(mc.section && mc.section !== 'General');
-        const resolvedSec = hasSec && mc.section ? mc.section : explicitDeckHeading || defaultDeckSection;
         if (hasSec && mc.section) distinctSections.add(mc.section.trim());
-        cards.push({
-          q: mc.question,
-          a: mc.answer,
-          sectionName: resolvedSec,
-          ...(mc.folder ? { folder: mc.folder } : {}),
-          ...(mc.subfolder ? { subfolder: mc.subfolder } : {}),
-          ...(mc.subject ? { subject: mc.subject } : {}),
-        });
-        detectedPureFlashcards++;
       }
+
       const firstMc = quizCheck.cards[0];
-      if (distinctSections.size === 1) {
+      if (distinctDecks.size === 1) {
+        explicitDeckHeading = Array.from(distinctDecks)[0];
+      } else if (distinctDecks.size === 0 && distinctSections.size === 1) {
         explicitDeckHeading = Array.from(distinctSections)[0];
       }
       if (firstMc?.folder) {
@@ -1100,6 +1102,40 @@ export function parseUniversalStudyImport(
       }
       if (firstMc?.subject) {
         currentSubject = firstMc.subject;
+      }
+
+      const sharedMcqDeckName =
+        explicitDeckHeading ||
+        currentFolder ||
+        (defaultDeckSection !== 'Imported Deck' ? defaultDeckSection : '') ||
+        'Imported MCQ Quiz';
+
+      for (const mc of quizCheck.cards) {
+        const hasSec =
+          mc.hasExplicitSection !== undefined
+            ? mc.hasExplicitSection
+            : Boolean(mc.section && mc.section !== 'General');
+        const resolvedSec = isActualMcq
+          ? mc.hasExplicitDeck && mc.deck?.trim()
+            ? mc.deck.trim()
+            : sharedMcqDeckName
+          : mc.hasExplicitDeck && mc.deck?.trim()
+          ? mc.deck.trim()
+          : hasSec && mc.section
+          ? mc.section
+          : explicitDeckHeading || defaultDeckSection;
+
+        cards.push({
+          q: mc.question,
+          a: mc.answer,
+          sectionName: resolvedSec,
+          ...(mc.deck ? { deck: mc.deck } : {}),
+          ...(mc.hasExplicitDeck ? { hasExplicitDeck: true } : {}),
+          ...(mc.folder ? { folder: mc.folder } : {}),
+          ...(mc.subfolder ? { subfolder: mc.subfolder } : {}),
+          ...(mc.subject ? { subject: mc.subject } : {}),
+        });
+        detectedPureFlashcards++;
       }
     }
   }
@@ -1476,7 +1512,8 @@ export function parseUniversalStudyImport(
 
   // 3. Structure the text into cleanly formatted study sections according to user's chosen preset & options
   const { note, extractedCards } = parseTextIntoStructuredNote(cleanText, opts?.formatOptions);
-  const rawOrig = opts?.originalHtml || opts?.legacyHtml || '';
+  const rawOrig =
+    detectedMcqCards.length > 0 ? '' : opts?.originalHtml || opts?.legacyHtml || '';
   const cleanOriginalHtml = rawOrig
     ? typeof DOMParser !== 'undefined'
       ? sanitizeDocumentHtml(rawOrig)
@@ -1486,7 +1523,7 @@ export function parseUniversalStudyImport(
     note.originalHtml = cleanOriginalHtml;
     note.preferOriginalFormat = opts?.preferOriginalFormat ?? true;
   }
-  if (opts?.legacyHtml && /<table[\s>]/i.test(opts.legacyHtml)) {
+  if (detectedMcqCards.length === 0 && opts?.legacyHtml && /<table[\s>]/i.test(opts.legacyHtml)) {
     note.legacyHtml = opts.legacyHtml;
   }
 
@@ -1510,7 +1547,9 @@ export function parseUniversalStudyImport(
   const allDecks = new Set<string>();
 
   for (const c of cards) {
-    if (c.sectionName) allDecks.add(c.sectionName);
+    if (detectedMcqCards.length === 0 && c.sectionName) {
+      allDecks.add(c.sectionName);
+    }
     if (c.folder) {
       allFolders.add(c.folder);
       if (!folderMap.has(c.folder)) {
@@ -1523,7 +1562,7 @@ export function parseUniversalStudyImport(
       }
       const entry = folderMap.get(c.folder)!;
       entry.cardCount++;
-      if (c.sectionName) entry.decks.add(c.sectionName);
+      if (detectedMcqCards.length === 0 && c.sectionName) entry.decks.add(c.sectionName);
       if (c.subfolder) {
         allSubfolders.add(c.subfolder);
         entry.subfolders.add(c.subfolder);
@@ -1532,7 +1571,8 @@ export function parseUniversalStudyImport(
   }
 
   for (const m of detectedMcqCards) {
-    if (m.section) allDecks.add(m.section);
+    const deckLabel = m.hasExplicitDeck && m.deck?.trim() ? m.deck.trim() : '';
+    if (deckLabel) allDecks.add(deckLabel);
     if (m.folder) {
       allFolders.add(m.folder);
       if (!folderMap.has(m.folder)) {
@@ -1545,7 +1585,7 @@ export function parseUniversalStudyImport(
       }
       const entry = folderMap.get(m.folder)!;
       entry.mcqCount++;
-      if (m.section) entry.decks.add(m.section);
+      if (deckLabel) entry.decks.add(deckLabel);
       if (m.subfolder) {
         allSubfolders.add(m.subfolder);
         entry.subfolders.add(m.subfolder);

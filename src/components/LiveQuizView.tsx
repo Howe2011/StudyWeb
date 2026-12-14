@@ -67,6 +67,7 @@ import {
   loadMcqDeckCardsApi,
   McqBackendMode,
   persistMcqDeckApi,
+  updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import { dedupeSimilarCards, dedupeSimilarFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
@@ -300,7 +301,8 @@ export function LiveQuizView({
       question: string;
       answer: string;
       section: string;
-      options: [string, string, string, string];
+      options: string[];
+      correctIndex: number;
     }>
   >([]);
   const [loadingEditMcq, setLoadingEditMcq] = useState(false);
@@ -2006,7 +2008,13 @@ export function LiveQuizView({
       subject?: string;
       csvText?: string;
       rawText?: string;
-      cards?: Array<{ question: string; answer: string; section: string; options?: string[] }>;
+      cards?: Array<{
+        question: string;
+        answer: string;
+        section: string;
+        options?: string[];
+        correctIndex?: number;
+      }>;
     },
     modeOverride?: McqBackendMode
   ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> => {
@@ -2078,7 +2086,12 @@ export function LiveQuizView({
           const synced = syncMcqToFlashcards(prev, {
             subjectName: chosenSubject,
             deckTitle: deck.title,
-            cards: csvPreviewCards.map((c) => ({ question: c.question, answer: c.answer })),
+            cards: csvPreviewCards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              options: c.options,
+              correctIndex: c.correctIndex,
+            })),
           });
           syncedCount = synced.addedCount;
           return synced.workspace;
@@ -2357,12 +2370,20 @@ export function LiveQuizView({
         cards.map((c, idx) => {
           const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
           while (opts.length < 4) opts.push('');
+          const resolvedIdx =
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : Math.max(0, opts.findIndex((o) => o === c.answer));
           return {
             id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
             question: c.question,
-            answer: c.answer,
+            answer: opts[resolvedIdx] || c.answer,
             section: c.section || 'General',
-            options: [opts[0] || '', opts[1] || '', opts[2] || '', opts[3] || ''],
+            options: opts,
+            correctIndex: resolvedIdx,
           };
         })
       );
@@ -2383,13 +2404,23 @@ export function LiveQuizView({
     }
     const validCards = editingMcqCards
       .map((c) => {
-        const cleanOpts = c.options.map((o) => o.trim()).filter(Boolean);
-        const answer = c.answer.trim() || cleanOpts[0] || '';
+        const indexed = c.options
+          .map((o, idx) => ({ text: o.trim(), idx }))
+          .filter((x) => Boolean(x.text));
+        const cleanOpts = indexed.map((x) => x.text);
+        const newCorrectIdx = Math.max(
+          0,
+          indexed.findIndex((x) => x.idx === c.correctIndex)
+        );
+        const answer =
+          cleanOpts.length >= 2
+            ? cleanOpts[newCorrectIdx] || cleanOpts[0]
+            : c.answer.trim() || cleanOpts[0] || '';
         return {
           question: c.question.trim(),
           answer,
           section: c.section.trim() || 'General',
-          ...(cleanOpts.length >= 2 ? { options: cleanOpts } : {}),
+          ...(cleanOpts.length >= 2 ? { options: cleanOpts, correctIndex: newCorrectIdx } : {}),
         };
       })
       .filter((c) => c.question && c.answer);
@@ -2403,31 +2434,38 @@ export function LiveQuizView({
     setSavingMcqEdit(true);
     setErrorMsg(null);
     try {
-      const oldId = editingMcqDeckId;
-      const { deck: created, mode: savedMode } = await persistQuizDeck(title, {
+      const deckId = editingMcqDeckId;
+      const { deck: updated, mode: savedMode } = await updateMcqDeckFullApi(backendMode, deckId, {
+        title,
         subject: targetSubject,
         cards: validCards,
       });
-      const delMode = await deleteDeckSilently(oldId, savedMode);
-      await fetchDecks(delMode);
+      if (savedMode !== backendMode) setBackendMode(savedMode);
+      await fetchDecks(savedMode);
       let syncedCount = 0;
       if (onUpdateWorkspace) {
         onUpdateWorkspace((prev) => {
           const synced = syncMcqToFlashcards(prev, {
             subjectName: targetSubject,
-            deckTitle: created.title,
-            cards: validCards.map((c) => ({ question: c.question, answer: c.answer })),
+            deckTitle: updated?.title || title,
+            cards: validCards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              options: c.options,
+              correctIndex: c.correctIndex,
+            })),
           });
           syncedCount = synced.addedCount;
           return synced.workspace;
         });
       }
-      setSelectedDeckId(created.id);
-      setSelectedSections(created.sections.map((s) => s.name));
-      setSelectedMcqDeckIds((prev) => prev.map((x) => (x === oldId ? created.id : x)));
+      if (updated) {
+        setSelectedDeckId(updated.id);
+        setSelectedSections(updated.sections.map((s) => s.name));
+      }
       setEditingMcqDeckId(null);
       setInfoMsg(
-        `Saved updates to "${created.title}" in ${created.subject || targetSubject} (${created.cardCount} questions)${
+        `Saved updates to "${updated?.title || title}" in ${updated?.subject || targetSubject} (${updated?.cardCount ?? validCards.length} questions)${
           syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
         }.`
       );
@@ -7130,6 +7168,7 @@ D) Vacuole`}
                                   answer: '',
                                   section: 'General',
                                   options: ['', '', '', ''],
+                                  correctIndex: 0,
                                 },
                               ])
                             }
@@ -7218,11 +7257,8 @@ D) Vacuole`}
                               />
 
                               <div className="grid gap-2 sm:grid-cols-2">
-                                {([0, 1, 2, 3] as const).map((optIdx) => {
-                                  const optVal = mc.options[optIdx] || '';
-                                  const isAns =
-                                    optVal.trim().length > 0 &&
-                                    optVal.trim().toLowerCase() === mc.answer.trim().toLowerCase();
+                                {mc.options.map((optVal, optIdx) => {
+                                  const isAns = mc.correctIndex === optIdx;
                                   return (
                                     <div
                                       key={optIdx}
@@ -7238,7 +7274,7 @@ D) Vacuole`}
                                           setEditingMcqCards((prev) =>
                                             prev.map((row) =>
                                               row.id === mc.id
-                                                ? { ...row, answer: row.options[optIdx] || '' }
+                                                ? { ...row, correctIndex: optIdx, answer: row.options[optIdx] || '' }
                                                 : row
                                             )
                                           )
@@ -7260,20 +7296,12 @@ D) Vacuole`}
                                           setEditingMcqCards((prev) =>
                                             prev.map((row) => {
                                               if (row.id !== mc.id) return row;
-                                              const wasAnswer =
-                                                row.options[optIdx]?.trim().toLowerCase() ===
-                                                row.answer.trim().toLowerCase();
-                                              const nextOpts = [...row.options] as [
-                                                string,
-                                                string,
-                                                string,
-                                                string,
-                                              ];
+                                              const nextOpts = [...row.options];
                                               nextOpts[optIdx] = nextText;
                                               return {
                                                 ...row,
                                                 options: nextOpts,
-                                                answer: wasAnswer ? nextText : row.answer,
+                                                answer: isAns ? nextText : row.answer,
                                               };
                                             })
                                           );

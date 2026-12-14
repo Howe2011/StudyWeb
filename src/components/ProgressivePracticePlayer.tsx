@@ -20,13 +20,15 @@ import {
   AdaptiveQueueItem,
   AdaptiveStage,
   buildAdaptiveWaveQueue,
+  containsNumericToken,
+  formatWordCountUnderscores,
   gradeFreeRecallLocal,
   gradeKeyPhraseAttempt,
   loadAdaptiveMemoryMap,
-  makeAdaptiveItemKey,
   PracticeItemInput,
   reinsertWithMicroSpacing,
   resetAdaptiveDeckProgress,
+  resolveCurrentStage,
   saveAdaptiveMemoryMap,
   updateAdaptiveRecord,
 } from '../lib/adaptivePractice';
@@ -63,7 +65,16 @@ interface AnswerFeedbackState {
 }
 
 function hintWordMask(text: string): string {
-  return stripInlineRichTags(text).replace(/[A-Za-z0-9]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+  const plain = stripInlineRichTags(text);
+  // Mask non-numeric words with first letter; never reveal partial digits of a number
+  return plain
+    .split(/(\s+)/)
+    .map((tok) => {
+      if (!tok.trim()) return tok;
+      if (/\d/.test(tok)) return '____';
+      return tok.replace(/[A-Za-zÀ-ÿ]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
+    })
+    .join('');
 }
 
 const STAGE_LABEL: Record<AdaptiveStage, string> = {
@@ -188,10 +199,7 @@ export function ProgressivePracticePlayer({
     let s3 = 0;
     let s4 = 0;
     for (const it of items) {
-      const k = makeAdaptiveItemKey(it.subjectName, it.section, it.question);
-      const rec = memoryMap[k];
-      const st: AdaptiveStage =
-        rec?.stage || (it.flashcardBox && it.flashcardBox >= 5 ? 4 : it.flashcardBox && it.flashcardBox >= 3 ? 2 : 1);
+      const st = resolveCurrentStage(it, memoryMap);
       if (st === 1) s1 += 1;
       else if (st === 2) s2 += 1;
       else if (st === 3) s3 += 1;
@@ -349,7 +357,7 @@ export function ProgressivePracticePlayer({
       ...currentEntry,
       sessionStage: nextStage,
       mcqChoices:
-        nextStage === 1
+        nextStage === 1 && !(currentEntry.item.options && currentEntry.item.options.length >= 2)
           ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
           : currentEntry.mcqChoices,
       attemptsInSession: currentEntry.attemptsInSession + 1,
@@ -505,6 +513,10 @@ export function ProgressivePracticePlayer({
       const blanks = currentEntry.keyPhraseChallenge.blanks;
       setPhraseInputs((prev) =>
         blanks.map((expected, idx) => {
+          // Do not auto-type partial digits for numeric blanks (whole numbers must be recalled)
+          if (containsNumericToken(expected)) {
+            return prev[idx] || '';
+          }
           const cur = prev[idx] || '';
           const revealLen = Math.min(expected.length, nextHintLevel * 2);
           if (cur.length >= revealLen) return cur;
@@ -528,7 +540,7 @@ export function ProgressivePracticePlayer({
     });
   };
 
-  // Keyboard shortcuts: 1-4 for MCQ, Enter to advance after feedback
+  // Keyboard shortcuts: 1-6 or A-F for MCQ, Enter to advance after feedback
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (waveComplete || !currentEntry) return;
@@ -545,7 +557,9 @@ export function ProgressivePracticePlayer({
       }
 
       if (currentEntry.sessionStage === 1 && !inInput) {
-        const idx = ['1', '2', '3', '4'].indexOf(e.key);
+        const numIdx = ['1', '2', '3', '4', '5', '6'].indexOf(e.key);
+        const letterIdx = ['a', 'b', 'c', 'd', 'e', 'f'].indexOf(e.key.toLowerCase());
+        const idx = numIdx >= 0 ? numIdx : letterIdx;
         if (idx >= 0 && currentEntry.mcqChoices[idx]) {
           e.preventDefault();
           handlePickMcq(currentEntry.mcqChoices[idx]);
@@ -843,7 +857,7 @@ export function ProgressivePracticePlayer({
                             : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
                         }`}
                       >
-                        {idx + 1}
+                        {String.fromCharCode(65 + idx)}
                       </span>
                       <span className="flex-1 leading-snug">{renderRichInline(choice, { hideHighlights: true })}</span>
                       {feedback && isRightOpt && (
@@ -858,67 +872,77 @@ export function ProgressivePracticePlayer({
               </div>
             )}
 
-            {/* STAGE 2: COMPLETE KEY PHRASE (GIZMO CLOZE / SCAFFOLD) */}
+            {/* STAGE 2: FILL IN THE BLANK (ACTIVE RECALL WITH WORD-COUNT UNDERSCORES) */}
             {currentEntry.sessionStage === 2 && (
               <form onSubmit={handleSubmitKeyPhrase} className="space-y-4">
                 {currentEntry.keyPhraseChallenge.mode === 'phrase-cloze' ? (
-                  <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4 text-base leading-loose text-[var(--ink)] sm:text-lg">
-                    {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
-                      if (!seg.isBlank) {
-                        return <span key={idx}>{renderRichInline(seg.text, { hideHighlights: true })}</span>;
-                      }
-                      const bIdx = seg.blankIndex ?? 0;
-                      const expected = seg.expected || seg.text;
-                      const val = phraseInputs[bIdx] || '';
-                      const chWidth = Math.min(28, Math.max(9, expected.length + 2));
+                  <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
+                    <div className="text-base leading-loose text-[var(--ink)] sm:text-lg">
+                      {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
+                        if (!seg.isBlank) {
+                          return <span key={idx}>{renderRichInline(seg.text, { hideHighlights: true })}</span>;
+                        }
+                        const bIdx = seg.blankIndex ?? 0;
+                        const expected = seg.expected || seg.text;
+                        const val = phraseInputs[bIdx] || '';
+                        const wordMask = formatWordCountUnderscores(expected);
+                        const chWidth = Math.min(34, Math.max(8, wordMask.length + 2, expected.length + 2));
 
-                      return (
-                        <span key={idx} className="inline-flex items-baseline align-baseline mx-1">
-                          <input
-                            ref={(el) => {
-                              phraseInputRefs.current[bIdx] = el;
-                            }}
-                            type="text"
-                            disabled={Boolean(feedback)}
-                            value={val}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setPhraseInputs((prev) => {
-                                const copy = [...prev];
-                                copy[bIdx] = nextVal;
-                                return copy;
-                              });
-                            }}
-                            placeholder={
-                              hintRevealedCount > 0
-                                ? `${expected.slice(0, hintRevealedCount * 2)}…`
-                                : 'key phrase'
-                            }
-                            style={{ width: `${chWidth}ch` }}
-                            className={`rounded-lg border px-2.5 py-0.5 text-sm font-bold outline-none transition-colors sm:text-base ${
-                              feedback
-                                ? feedback.correct
-                                  ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ok)]'
-                                  : 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] text-[var(--bad)]'
-                                : 'border-[var(--e3)] bg-[var(--card)] text-[var(--ink)] focus:ring-2 focus:ring-[var(--e3)]/35'
-                            }`}
-                          />
-                        </span>
-                      );
-                    })}
+                        return (
+                          <span key={idx} className="inline-flex items-baseline align-baseline mx-1">
+                            <input
+                              ref={(el) => {
+                                phraseInputRefs.current[bIdx] = el;
+                              }}
+                              type="text"
+                              disabled={Boolean(feedback)}
+                              value={val}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setPhraseInputs((prev) => {
+                                  const copy = [...prev];
+                                  copy[bIdx] = nextVal;
+                                  return copy;
+                                });
+                              }}
+                              placeholder={
+                                hintRevealedCount > 0 && !containsNumericToken(expected)
+                                  ? `${expected.slice(0, hintRevealedCount * 2)}…`
+                                  : wordMask
+                              }
+                              style={{ width: `${chWidth}ch` }}
+                              className={`rounded-lg border px-2.5 py-0.5 text-sm font-bold outline-none transition-colors sm:text-base ${
+                                feedback
+                                  ? feedback.correct
+                                    ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ok)]'
+                                    : 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] text-[var(--bad)]'
+                                  : 'border-[var(--e3)] bg-[var(--card)] text-[var(--ink)] focus:ring-2 focus:ring-[var(--e3)]/35'
+                              }`}
+                            />
+                          </span>
+                        );
+                      })}
+                    </div>
+                    <p className="font-mono-num text-[11px] text-[var(--mute)]">
+                      Underscores indicate word count (separated by spaces)
+                      {currentEntry.keyPhraseChallenge.blanks.some((b) => containsNumericToken(b))
+                        ? ' · Type whole numbers'
+                        : ''}
+                    </p>
                   </div>
                 ) : (
-                  /* Single-word / Formula Scaffolded Completion */
+                  /* Single-word / Formula / Whole-number active recall (underscores show word count only) */
                   <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono-num text-sm font-bold tracking-widest text-[var(--e3)] sm:text-base">
-                        {currentEntry.keyPhraseChallenge.scaffoldDisplay}
+                        {currentEntry.keyPhraseChallenge.scaffoldDisplay ||
+                          formatWordCountUnderscores(currentEntry.keyPhraseChallenge.blanks[0] || '')}
                       </span>
-                      {currentEntry.keyPhraseChallenge.letterCount && (
-                        <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
-                          {currentEntry.keyPhraseChallenge.letterCount} characters
-                        </span>
-                      )}
+                      <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                        {currentEntry.keyPhraseChallenge.wordCount || 1}{' '}
+                        {(currentEntry.keyPhraseChallenge.wordCount || 1) === 1 ? 'word' : 'words'}
+                        {currentEntry.keyPhraseChallenge.isNumeric ? ' · Whole number' : ''}
+                      </span>
                     </div>
                     <input
                       ref={(el) => {
@@ -928,7 +952,11 @@ export function ProgressivePracticePlayer({
                       disabled={Boolean(feedback)}
                       value={phraseInputs[0] || ''}
                       onChange={(e) => setPhraseInputs([e.target.value])}
-                      placeholder="Complete the term or key phrase…"
+                      placeholder={
+                        currentEntry.keyPhraseChallenge.isNumeric
+                          ? 'Type the whole number…'
+                          : currentEntry.keyPhraseChallenge.scaffoldDisplay || '____'
+                      }
                       className="sd-input text-sm font-semibold"
                     />
                   </div>

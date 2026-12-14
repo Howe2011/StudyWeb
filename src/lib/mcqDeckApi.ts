@@ -1,14 +1,17 @@
 import {
+  cacheLocalQuizDeck,
   CloudQuizCard,
+  CloudQuizDeck,
   deleteCloudDeck,
   getCachedCloudDeckCards,
   loadCloudDecks,
   readCachedCloudDecks,
   saveCloudDeck,
+  updateCloudDeckFull,
   updateCloudDeckMeta,
 } from './liveQuizCloud';
 import { parseQuizInputText } from './quizMcq';
-import { QuizDeckSummary } from '../types';
+import { QuizDeckDetail, QuizDeckSummary } from '../types';
 
 export type McqBackendMode = 'server' | 'cloud';
 
@@ -101,7 +104,13 @@ export async function persistMcqDeckApi(
     subject?: string;
     csvText?: string;
     rawText?: string;
-    cards?: Array<{ question: string; answer: string; section: string; options?: string[] }>;
+    cards?: Array<{
+      question: string;
+      answer: string;
+      section: string;
+      options?: string[];
+      correctIndex?: number;
+    }>;
   },
   options?: { suppressEvent?: boolean }
 ): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode }> {
@@ -123,11 +132,24 @@ export async function persistMcqDeckApi(
       const opts = Array.isArray(c.options)
         ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
         : undefined;
+      const validIdx =
+        opts &&
+        opts.length >= 2 &&
+        typeof c.correctIndex === 'number' &&
+        Number.isInteger(c.correctIndex) &&
+        c.correctIndex >= 0 &&
+        c.correctIndex < opts.length
+          ? c.correctIndex
+          : opts && opts.length >= 2
+          ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
+          : undefined;
+      const resolvedAnswer =
+        opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
       return {
         question: String(c.question || '').trim(),
-        answer: String(c.answer || '').trim(),
+        answer: resolvedAnswer,
         section: String(c.section || '').trim() || 'General',
-        ...(opts && opts.length >= 2 ? { options: opts } : {}),
+        ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
       };
     })
     .filter((c) => c.question && c.answer);
@@ -155,8 +177,14 @@ export async function persistMcqDeckApi(
       );
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { deck?: QuizDeckSummary };
+        const data = (await res.json()) as { deck?: QuizDeckDetail };
         if (data.deck) {
+          cacheLocalQuizDeck({
+            ...data.deck,
+            cards: Array.isArray(data.deck.cards) ? data.deck.cards : [],
+            updatedAt: new Date().toISOString(),
+            pendingSync: false,
+          });
           if (!options?.suppressEvent) notifyMcqDecksUpdated();
           return { deck: data.deck, mode: 'server' };
         }
@@ -170,6 +198,96 @@ export async function persistMcqDeckApi(
   const deck = await saveCloudDeck(cleanTitle, cleanCards, cleanSubject);
   if (!options?.suppressEvent) notifyMcqDecksUpdated();
   return { deck, mode: 'cloud' };
+}
+
+export async function updateMcqDeckFullApi(
+  mode: McqBackendMode,
+  deckId: string,
+  updates: {
+    title?: string;
+    subject?: string;
+    cards?: Array<{
+      question: string;
+      answer: string;
+      section: string;
+      options?: string[];
+      correctIndex?: number;
+    }>;
+  }
+): Promise<{ deck: QuizDeckSummary | null; mode: McqBackendMode }> {
+  const cleanCards = Array.isArray(updates.cards)
+    ? updates.cards
+        .map((c) => {
+          const opts = Array.isArray(c.options)
+            ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+            : undefined;
+          const validIdx =
+            opts &&
+            opts.length >= 2 &&
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : opts && opts.length >= 2
+              ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
+              : undefined;
+          const resolvedAnswer =
+            opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
+          return {
+            question: String(c.question || '').trim(),
+            answer: resolvedAnswer,
+            section: String(c.section || '').trim() || 'General',
+            ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
+          };
+        })
+        .filter((c) => c.question && c.answer)
+    : undefined;
+
+  if (mode === 'server' && isServerReachable()) {
+    try {
+      const res = await fetchWithTimeout(
+        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(typeof updates.title === 'string' ? { title: updates.title } : {}),
+            ...(typeof updates.subject === 'string' ? { subject: updates.subject } : {}),
+            ...(cleanCards ? { cards: cleanCards } : {}),
+          }),
+        },
+        3000
+      );
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as { deck?: QuizDeckDetail };
+        if (data.deck) {
+          cacheLocalQuizDeck({
+            ...data.deck,
+            cards: Array.isArray(data.deck.cards) ? data.deck.cards : [],
+            updatedAt: new Date().toISOString(),
+            pendingSync: false,
+          });
+          notifyMcqDecksUpdated();
+          return { deck: data.deck, mode: 'server' };
+        }
+      }
+      if (res.status !== 404) {
+        markServerUnavailable();
+      }
+    } catch {
+      markServerUnavailable();
+    }
+  }
+
+  const updated = await updateCloudDeckFull(deckId, {
+    ...(typeof updates.title === 'string' ? { title: updates.title } : {}),
+    ...(typeof updates.subject === 'string' ? { subject: updates.subject } : {}),
+    ...(cleanCards ? { cards: cleanCards } : {}),
+  });
+  notifyMcqDecksUpdated();
+  return { deck: updated, mode: 'cloud' };
 }
 
 export async function updateMcqDeckMetaApi(
@@ -210,22 +328,26 @@ export async function loadMcqDeckCardsApi(
 ): Promise<CloudQuizCard[]> {
   // Fast local cache check (instant 0ms load when deck is cached locally)
   const localCards = getCachedCloudDeckCards(deckId);
-  if (mode === 'cloud' || !isServerReachable()) {
-    if (localCards) return localCards;
-    const cloudList = await loadCloudDecks();
-    return cloudList.find((d) => d.id === deckId)?.cards || [];
+  if (localCards && localCards.length > 0) {
+    return localCards;
   }
 
-  if (localCards) {
-    return localCards;
+  if (mode === 'cloud' || !isServerReachable()) {
+    const cloudList = await loadCloudDecks();
+    return cloudList.find((d) => d.id === deckId)?.cards || [];
   }
 
   try {
     const res = await fetchWithTimeout(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {}, 2200);
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
-      const data = (await res.json()) as { deck?: { cards?: CloudQuizCard[] } };
+      const data = (await res.json()) as { deck?: CloudQuizDeck };
       if (data.deck && Array.isArray(data.deck.cards)) {
+        cacheLocalQuizDeck({
+          ...data.deck,
+          updatedAt: new Date().toISOString(),
+          pendingSync: false,
+        });
         return data.deck.cards;
       }
     } else if (res.status >= 500 || !contentType.includes('application/json')) {

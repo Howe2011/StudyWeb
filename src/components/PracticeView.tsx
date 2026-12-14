@@ -50,6 +50,7 @@ import {
   McqBackendMode,
   notifyMcqDecksUpdated,
   persistMcqDeckApi,
+  updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
@@ -283,6 +284,7 @@ export function PracticeView({
   const [byokModalOpen, setByokModalOpen] = useState(false);
   const [byokReason, setByokReason] = useState<string | undefined>(undefined);
   const [convertingDeckKey, setConvertingDeckKey] = useState<string | null>(null);
+  const [creatingFlashcardsKey, setCreatingFlashcardsKey] = useState<string | null>(null);
   const [pendingConvertEntry, setPendingConvertEntry] = useState<UnifiedDeckEntry | null>(null);
 
   // Export modal state
@@ -564,7 +566,7 @@ export function PracticeView({
   const [builderFolderId, setBuilderFolderId] = useState('');
   const [builderNewFolderName, setBuilderNewFolderName] = useState('');
   const [builderQ, setBuilderQ] = useState('');
-  const [builderOpts, setBuilderOpts] = useState<[string, string, string, string]>(['', '', '', '']);
+  const [builderOpts, setBuilderOpts] = useState<string[]>(['', '', '', '']);
   const [builderCorrectIdx, setBuilderCorrectIdx] = useState(0);
   const [builderCards, setBuilderCards] = useState<
     Array<{
@@ -572,7 +574,8 @@ export function PracticeView({
       question: string;
       answer: string;
       section: string;
-      options: [string, string, string, string];
+      options: string[];
+      correctIndex: number;
     }>
   >([]);
 
@@ -602,6 +605,7 @@ export function PracticeView({
   const csvStructure = useMemo(() => {
     const folders = new Set<string>();
     const decks = new Set<string>();
+    const sections = new Set<string>();
     const subjects = new Set<string>();
     for (const c of csvParsed.cards) {
       const f = (c.folder || '').trim();
@@ -609,15 +613,19 @@ export function PracticeView({
       const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
       if (fol) folders.add(fol);
       if (c.subject?.trim()) subjects.add(c.subject.trim());
+      if (c.hasExplicitDeck && c.deck?.trim()) {
+        decks.add(c.deck.trim());
+      }
       const hasSec =
         c.hasExplicitSection !== undefined
           ? c.hasExplicitSection
           : Boolean(c.section && c.section !== 'General');
-      if (hasSec && c.section?.trim()) decks.add(c.section.trim());
+      if (hasSec && c.section?.trim()) sections.add(c.section.trim());
     }
     return {
       folders: Array.from(folders),
       decks: Array.from(decks),
+      sections: Array.from(sections),
       subjects: Array.from(subjects),
       hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
     };
@@ -630,40 +638,65 @@ export function PracticeView({
           q: string;
           a: string;
           sectionName?: string;
+          deck?: string;
+          hasExplicitDeck?: boolean;
           folder?: string;
           subfolder?: string;
           subject?: string;
         }>,
+        mcqCards: [] as ParsedQuizCardInput[],
         folders: [] as string[],
         decks: [] as string[],
+        sections: [] as string[],
         subjects: [] as string[],
         hasStructure: false,
       };
     }
     const parsed = parseUniversalStudyImport(fcBatchLines, { deckDelimiter: 'auto' });
     const cards = parsed.cards.filter((c) => c.q.trim() && c.a.trim());
+    const mcqCards = (parsed.mcqCards || []).filter((c) => c.question.trim() && c.answer.trim());
     const folders = new Set<string>();
     const decks = new Set<string>();
+    const sections = new Set<string>();
     const subjects = new Set<string>();
-    for (const c of cards) {
-      const f = (c.folder || '').trim();
-      const sf = (c.subfolder || '').trim();
-      const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
-      if (fol) folders.add(fol);
-      if (c.subject?.trim()) subjects.add(c.subject.trim());
-      if (
-        c.sectionName &&
-        c.sectionName !== 'Imported Deck' &&
-        c.sectionName !== 'Imported Quiz' &&
-        c.sectionName !== 'General'
-      ) {
-        decks.add(c.sectionName);
+    if (mcqCards.length > 0) {
+      for (const m of mcqCards) {
+        const f = (m.folder || '').trim();
+        const sf = (m.subfolder || '').trim();
+        const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+        if (fol) folders.add(fol);
+        if (m.subject?.trim()) subjects.add(m.subject.trim());
+        if (m.hasExplicitDeck && m.deck?.trim()) {
+          decks.add(m.deck.trim());
+        }
+        if (m.section && m.section !== 'General') {
+          sections.add(m.section.trim());
+        }
+      }
+    } else {
+      for (const c of cards) {
+        const f = (c.folder || '').trim();
+        const sf = (c.subfolder || '').trim();
+        const fol = f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+        if (fol) folders.add(fol);
+        if (c.subject?.trim()) subjects.add(c.subject.trim());
+        if (
+          c.sectionName &&
+          c.sectionName !== 'Imported Deck' &&
+          c.sectionName !== 'Imported MCQ Quiz' &&
+          c.sectionName !== 'Imported Quiz' &&
+          c.sectionName !== 'General'
+        ) {
+          decks.add(c.sectionName);
+        }
       }
     }
     return {
       cards,
+      mcqCards,
       folders: Array.from(folders),
       decks: Array.from(decks),
+      sections: Array.from(sections),
       subjects: Array.from(subjects),
       hasStructure: folders.size > 0 || decks.size > 0 || subjects.size > 0,
     };
@@ -674,7 +707,14 @@ export function PracticeView({
   const [editMcqTitle, setEditMcqTitle] = useState('');
   const [editMcqSubject, setEditMcqSubject] = useState('General');
   const [editMcqCards, setEditMcqCards] = useState<
-    Array<{ id: string; question: string; answer: string; section: string; options: string[] }>
+    Array<{
+      id: string;
+      question: string;
+      answer: string;
+      section: string;
+      options: string[];
+      correctIndex: number;
+    }>
   >([]);
   const [loadingEditMcq, setLoadingEditMcq] = useState(false);
   const [savingEditMcq, setSavingEditMcq] = useState(false);
@@ -1078,31 +1118,79 @@ export function PracticeView({
     }
   };
 
-  // Visual Builder: Add Q & Save MCQ (Auto-converts to Flashcards!)
+  // 1-Click Create Flashcards (Zero AI: Front = Question, Back = Correct Answer)
+  const handleCreateFlashcardsFromMcqEntry = async (entry: UnifiedDeckEntry) => {
+    if (!entry.mcqDeck || creatingFlashcardsKey) return;
+    setCreatingFlashcardsKey(entry.key);
+    setErrorMsg(null);
+    try {
+      const mcqCards = await loadMcqDeckCardsApi(backendMode, entry.mcqDeck.id);
+      if (!mcqCards.length) {
+        setErrorMsg('This MCQ deck has no questions to convert.');
+        return;
+      }
+      let addedCount = 0;
+      onUpdateWorkspace((prev) => {
+        const res = syncMcqToFlashcards(prev, {
+          subjectName: entry.subjectName,
+          deckTitle: entry.title,
+          cards: mcqCards.map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            options: c.options,
+            correctIndex: c.correctIndex,
+          })),
+        });
+        addedCount = res.addedCount;
+        return res.workspace;
+      });
+      setInfoMsg(
+        addedCount > 0
+          ? `Created ${addedCount} Flashcard${addedCount === 1 ? '' : 's'} from "${entry.title}" (Front = Question, Back = Correct Answer).`
+          : `All ${mcqCards.length} Flashcards for "${entry.title}" are already created.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create flashcards from MCQ.');
+    } finally {
+      setCreatingFlashcardsKey(null);
+    }
+  };
+
+  // Visual Builder: Add Q & Save MCQ
   const handleAddBuilderQ = () => {
     const q = builderQ.trim();
-    const opts = builderOpts.map((o) => o.trim()) as [string, string, string, string];
+    const mappedOpts = builderOpts.map((o) => o.trim());
+    const nonEmptyPairs = mappedOpts
+      .map((val, origIdx) => ({ val, origIdx }))
+      .filter((x) => Boolean(x.val));
     if (!q) {
       setErrorMsg('Enter a question prompt.');
       return;
     }
-    if (opts.some((o) => !o)) {
-      setErrorMsg('All 4 options (A, B, C, D) are required.');
+    if (nonEmptyPairs.length < 2) {
+      setErrorMsg('Enter at least 2 answer options.');
       return;
     }
+    const cleanOpts = nonEmptyPairs.map((x) => x.val);
+    const chosenOrig = mappedOpts[builderCorrectIdx];
+    const resolvedIdx = Math.max(
+      0,
+      nonEmptyPairs.findIndex((x) => x.origIdx === builderCorrectIdx && Boolean(chosenOrig))
+    );
     setErrorMsg(null);
     setBuilderCards((prev) => [
       ...prev,
       {
         id: `bq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         question: q,
-        answer: opts[builderCorrectIdx] || opts[0],
+        answer: cleanOpts[resolvedIdx] || cleanOpts[0],
         section: builderTitle.trim() || 'General',
-        options: opts,
+        options: cleanOpts,
+        correctIndex: resolvedIdx,
       },
     ]);
     setBuilderQ('');
-    setBuilderOpts(['', '', '', '']);
+    setBuilderOpts(builderOpts.map(() => ''));
     setBuilderCorrectIdx(0);
   };
 
@@ -1110,7 +1198,13 @@ export function PracticeView({
     title: string,
     subjectName: string,
     folderId: string,
-    cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
+    cards: Array<{
+      question: string;
+      answer: string;
+      section?: string;
+      options?: string[];
+      correctIndex?: number;
+    }>,
     rawText?: string,
     shouldConvertToFlashcards = true,
     newFolderName?: string
@@ -1147,7 +1241,12 @@ export function PracticeView({
         const synced = syncMcqToFlashcards(prev, {
           subjectName: cleanSubject,
           deckTitle: cleanTitle,
-          cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
+          cards: cards.map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            options: c.options,
+            correctIndex: c.correctIndex,
+          })),
         });
         syncedCount = synced.addedCount;
         nextSubjId = synced.subjectId;
@@ -1278,14 +1377,24 @@ export function PracticeView({
       return;
     }
     const cards = [...builderCards];
-    if (builderQ.trim() && builderOpts.every((o) => o.trim())) {
-      const cleaned = builderOpts.map((o) => o.trim()) as [string, string, string, string];
+    const lastMapped = builderOpts.map((o) => o.trim());
+    const lastNonEmpty = lastMapped
+      .map((val, origIdx) => ({ val, origIdx }))
+      .filter((x) => Boolean(x.val));
+    if (builderQ.trim() && lastNonEmpty.length >= 2) {
+      const cleanOpts = lastNonEmpty.map((x) => x.val);
+      const chosenOrig = lastMapped[builderCorrectIdx];
+      const resolvedIdx = Math.max(
+        0,
+        lastNonEmpty.findIndex((x) => x.origIdx === builderCorrectIdx && Boolean(chosenOrig))
+      );
       cards.push({
         id: 'bq_last',
         question: builderQ.trim(),
-        answer: cleaned[builderCorrectIdx] || cleaned[0],
+        answer: cleanOpts[resolvedIdx] || cleanOpts[0],
         section: title,
-        options: cleaned,
+        options: cleanOpts,
+        correctIndex: resolvedIdx,
       });
     }
     if (!cards.length) {
@@ -1304,6 +1413,7 @@ export function PracticeView({
           answer: c.answer,
           section: c.section,
           options: c.options,
+          correctIndex: c.correctIndex,
         })),
         undefined,
         autoConvertToFlashcards,
@@ -1323,7 +1433,7 @@ export function PracticeView({
     }
   };
 
-  const handleSaveFlashcardDeck = (e: FormEvent) => {
+  const handleSaveFlashcardDeck = async (e: FormEvent) => {
     e.preventDefault();
     if (fcDeckFolderId === '__new__' && !fcDeckNewFolderName.trim()) {
       setErrorMsg('Enter a name for the new folder.');
@@ -1333,6 +1443,265 @@ export function PracticeView({
     const defaultTitle = fcDeckTitle.trim();
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
+
+    // If pasted content is an MCQ quiz, store it as an MCQ deck FIRST and convert it into flashcards!
+    if (fcBatchParsed.mcqCards.length > 0) {
+      const selectedExistingFolderName =
+        fcDeckFolderId && fcDeckFolderId !== '__new__'
+          ? workspace.deckGroups?.find((g) => g.id === fcDeckFolderId)?.name ||
+            workspace.mcqFolders?.find((f) => f.id === fcDeckFolderId)?.name ||
+            ''
+          : '';
+      const manualFolderName =
+        fcDeckFolderId === '__new__'
+          ? fcDeckNewFolderName.trim()
+          : selectedExistingFolderName;
+
+      if (!defaultTitle && !fcBatchParsed.hasStructure && !manualFolderName) {
+        setErrorMsg('Enter a Deck Title or include Folder / Deck lines in your paste.');
+        return;
+      }
+
+      setSavingMcq(true);
+      setErrorMsg(null);
+      try {
+        const grouped = new Map<
+          string,
+          { subject: string; folder: string; title: string; cards: ParsedQuizCardInput[] }
+        >();
+        for (const c of fcBatchParsed.mcqCards) {
+          const cardSubj = (c.subject || '').trim() || defaultSubjName;
+          const f = (c.folder || '').trim();
+          const sf = (c.subfolder || '').trim();
+          const explicitFolder =
+            f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
+          const resolvedFolder = explicitFolder || manualFolderName;
+          const explicitDeck =
+            c.hasExplicitDeck && c.deck?.trim()
+              ? c.deck.trim()
+              : '';
+          const deckTitle = explicitDeck || defaultTitle || resolvedFolder || 'Imported Quiz';
+          const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
+          if (!grouped.has(gKey)) {
+            grouped.set(gKey, {
+              subject: cardSubj,
+              folder: resolvedFolder,
+              title: deckTitle,
+              cards: [],
+            });
+          } else if (!grouped.get(gKey)!.folder && resolvedFolder) {
+            grouped.get(gKey)!.folder = resolvedFolder;
+          }
+          grouped.get(gKey)!.cards.push(c);
+        }
+
+        const groups = Array.from(grouped.values());
+        let latestMode = backendMode;
+        const savedDecks: Array<{
+          id: string;
+          title: string;
+          subject: string;
+          folder: string;
+          cards: ParsedQuizCardInput[];
+        }> = [];
+
+        const results = await Promise.all(
+          groups.map(async (g) => {
+            const res = await persistMcqDeckApi(
+              backendMode,
+              g.title,
+              {
+                subject: g.subject,
+                cards: g.cards.map((c) => ({
+                  question: c.question,
+                  answer: c.answer,
+                  section:
+                    (c.section && c.section !== 'General' ? c.section : '') ||
+                    g.title ||
+                    'General',
+                  ...(c.options?.length ? { options: c.options } : {}),
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+                })),
+              },
+              { suppressEvent: true }
+            );
+            return { ...g, id: res.deck.id, mode: res.mode };
+          })
+        );
+        for (const r of results) {
+          latestMode = r.mode;
+          savedDecks.push({
+            id: r.id,
+            title: r.title,
+            subject: r.subject,
+            folder: r.folder,
+            cards: r.cards,
+          });
+        }
+        if (latestMode !== backendMode) setBackendMode(latestMode);
+        notifyMcqDecksUpdated();
+
+        let totalSyncedFlashcards = 0;
+        let primarySubjId = '';
+        const folderSet = new Set<string>();
+
+        onUpdateWorkspace((prev) => {
+          let nextWorkspace = { ...prev, subjects: [...prev.subjects] };
+          const ensureSubjInWs = (nameRaw: string): StudySubject => {
+            const clean = (nameRaw || 'General').trim() || 'General';
+            const existing = nextWorkspace.subjects.find(
+              (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
+            );
+            if (existing) return existing;
+            const created: StudySubject = {
+              id: makeId('subj'),
+              name: clean,
+              examBoard: 'Revision',
+              color: SUBJECT_PALETTE[nextWorkspace.subjects.length % SUBJECT_PALETTE.length],
+              examDate: '',
+              weight: 2,
+              createdAt: nowIso,
+            };
+            nextWorkspace.subjects.push(created);
+            return created;
+          };
+
+          const touchedSubjects = new Set<string>();
+          for (const sd of savedDecks) {
+            const subj = ensureSubjInWs(sd.subject);
+            if (!primarySubjId) primarySubjId = subj.id;
+            touchedSubjects.add(subj.name);
+            const synced = syncMcqToFlashcards(nextWorkspace, {
+              subjectName: subj.name,
+              deckTitle: sd.title,
+              cards: sd.cards.map((c) => ({
+                question: c.question,
+                answer: c.answer,
+                options: c.options,
+                correctIndex: c.correctIndex,
+              })),
+            });
+            totalSyncedFlashcards += synced.addedCount;
+            nextWorkspace = synced.workspace;
+          }
+
+          if (fcSingleQ.trim() && fcSingleA.trim()) {
+            const singleTargetDeck = defaultTitle || savedDecks[0]?.title || 'Core Deck';
+            const syncedSingle = syncMcqToFlashcards(nextWorkspace, {
+              subjectName: defaultSubjName,
+              deckTitle: singleTargetDeck,
+              cards: [{ question: fcSingleQ.trim(), answer: fcSingleA.trim() }],
+            });
+            totalSyncedFlashcards += syncedSingle.addedCount;
+            nextWorkspace = syncedSingle.workspace;
+          }
+
+          let nextDeckGroups = [...(nextWorkspace.deckGroups || [])];
+          let nextMcqFolders = [...(nextWorkspace.mcqFolders || [])];
+
+          for (const sd of savedDecks) {
+            if (!sd.folder) continue;
+            folderSet.add(sd.folder);
+            const subj = ensureSubjInWs(sd.subject);
+            const existingFcGroup = nextDeckGroups.find(
+              (g) =>
+                g.subjectId === subj.id &&
+                (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingFcGroup) {
+              if (
+                !existingFcGroup.sectionNames.some(
+                  (n) => n.trim().toLowerCase() === sd.title.toLowerCase()
+                )
+              ) {
+                nextDeckGroups = nextDeckGroups.map((g) =>
+                  g.id === existingFcGroup.id
+                    ? { ...g, sectionNames: [...g.sectionNames, sd.title] }
+                    : g
+                );
+              }
+            } else {
+              nextDeckGroups.push({
+                id: makeId('grp'),
+                name: sd.folder,
+                subjectId: subj.id,
+                sectionNames: [sd.title],
+                createdAt: nowIso,
+              });
+            }
+
+            const existingMcqFol = nextMcqFolders.find(
+              (f) =>
+                ((f.subject || 'General').trim() || 'General').toLowerCase() ===
+                  subj.name.toLowerCase() &&
+                (f.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
+            );
+            if (existingMcqFol) {
+              nextMcqFolders = nextMcqFolders.map((f) =>
+                f.id === existingMcqFol.id
+                  ? { ...f, deckIds: Array.from(new Set([...(f.deckIds || []), sd.id])) }
+                  : f
+              );
+            } else {
+              nextMcqFolders.push({
+                id: makeId('mcq_fol'),
+                name: sd.folder,
+                subject: subj.name,
+                deckIds: [sd.id],
+                createdAt: nowIso,
+              });
+            }
+          }
+
+          const existingMcqSubsLower = new Set(
+            (nextWorkspace.mcqSubjects || []).map((s) => s.toLowerCase())
+          );
+          const addedMcqSubs = Array.from(touchedSubjects).filter(
+            (name) => name !== 'General' && !existingMcqSubsLower.has(name.toLowerCase())
+          );
+
+          return {
+            ...nextWorkspace,
+            deckGroups: nextDeckGroups,
+            mcqFolders: nextMcqFolders,
+            ...(addedMcqSubs.length
+              ? { mcqSubjects: [...(nextWorkspace.mcqSubjects || []), ...addedMcqSubs] }
+              : {}),
+            updatedAt: nowIso,
+          };
+        });
+
+        if (primarySubjId) onSelectSubjectId(primarySubjId);
+        await refreshMcqDecks(latestMode);
+        setMcqRefreshNonce((n) => n + 1);
+        setShowMcqCreator(false);
+        setFcDeckTitle('');
+        setFcDeckFolderId('');
+        setFcDeckNewFolderName('');
+        setFcSingleQ('');
+        setFcSingleA('');
+        setFcBatchLines('');
+        setErrorMsg(null);
+        setInfoMsg(
+          `Saved ${fcBatchParsed.mcqCards.length} MCQ question${
+            fcBatchParsed.mcqCards.length === 1 ? '' : 's'
+          } into ${savedDecks.length} quiz deck${
+            savedDecks.length === 1 ? '' : 's'
+          }${
+            folderSet.size > 0
+              ? ` across ${folderSet.size} folder${folderSet.size === 1 ? '' : 's'}`
+              : ''
+          } and converted ${totalSyncedFlashcards} flashcard${
+            totalSyncedFlashcards === 1 ? '' : 's'
+          }!`
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to save MCQ quiz.');
+      } finally {
+        setSavingMcq(false);
+      }
+      return;
+    }
 
     const parsedCards: Array<{
       q: string;
@@ -1361,9 +1730,11 @@ export function PracticeView({
         const hasExplicitSec =
           c.sectionName &&
           c.sectionName !== 'Imported Deck' &&
+          c.sectionName !== 'Imported MCQ Quiz' &&
           c.sectionName !== 'Imported Quiz' &&
           c.sectionName !== 'General';
         const resolvedSec =
+          (c.hasExplicitDeck && c.deck?.trim()) ||
           (hasExplicitSec ? c.sectionName : '') ||
           defaultTitle ||
           combinedFolder ||
@@ -1382,7 +1753,7 @@ export function PracticeView({
         }
       }
 
-      // Catch remaining simple delimiter lines (e.g. "Term - Def", "Term -> Def") without skipping mixed pastes
+      // Catch remaining simple delimiter lines (e.g. "Term - Def", "Term -> Def") without breaking structured Q&A/MCQ pastes
       if (fcBatchParsed.cards.length === 0 || /(?:->|→|\s-\s)/.test(fcBatchLines)) {
         const lines = fcBatchLines
           .split(/\r?\n/)
@@ -1412,6 +1783,13 @@ export function PracticeView({
           const dm = line.match(/^(?:deck|set|section)\s*:\s*(.+)$/i);
           if (dm) {
             curDeck = dm[1].trim();
+            continue;
+          }
+          if (
+            /^(?:[-•]\s*)?(?:\*\*)?(?:q(?:uestion)?\s*\d*\s*[:.)-]|(?:\([A-F]\)|[A-F][.):])|(?:answer|ans|correct(?:\s*(?:answer|option|choice))?)\s*[:=-]|#)/i.test(
+              line
+            )
+          ) {
             continue;
           }
           let parts: string[] = [];
@@ -1445,7 +1823,7 @@ export function PracticeView({
 
     if (!parsedCards.length) {
       setErrorMsg(
-        'Enter at least one Question & Answer or paste lines (supports CSV, Folder:/Deck: headings, |, ::, or Tab).'
+        'Enter at least one Question & Answer or paste lines (supports MCQ quizzes, CSV, Folder:/Deck: headings, |, ::, or Tab).'
       );
       return;
     }
@@ -1631,15 +2009,11 @@ export function PracticeView({
         const explicitFolder =
           f && sf && sf.toLowerCase() !== f.toLowerCase() ? `${f} / ${sf}` : f || sf;
         const resolvedFolder = explicitFolder || manualFolderName;
-        const hasExplicitSec =
-          c.hasExplicitSection !== undefined
-            ? c.hasExplicitSection
-            : Boolean(c.section && c.section !== 'General');
-        const deckTitle =
-          (hasExplicitSec && c.section?.trim() ? c.section.trim() : '') ||
-          manualTitle ||
-          resolvedFolder ||
-          'Imported Quiz';
+        const explicitDeck =
+          c.hasExplicitDeck && c.deck?.trim()
+            ? c.deck.trim()
+            : '';
+        const deckTitle = explicitDeck || manualTitle || resolvedFolder || 'Imported Quiz';
         const gKey = `${cardSubj.toLowerCase()}:::${resolvedFolder.toLowerCase()}:::${deckTitle.toLowerCase()}`;
         if (!grouped.has(gKey)) {
           grouped.set(gKey, {
@@ -1687,8 +2061,12 @@ export function PracticeView({
                 cards: g.cards.map((c) => ({
                   question: c.question,
                   answer: c.answer,
-                  section: g.title,
+                  section:
+                    (c.section && c.section !== 'General' ? c.section : '') ||
+                    g.title ||
+                    'General',
                   ...(c.options?.length ? { options: c.options } : {}),
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
                 })),
               },
               { suppressEvent: true }
@@ -1747,7 +2125,12 @@ export function PracticeView({
               const synced = syncMcqToFlashcards(nextWorkspace, {
                 subjectName: subj.name,
                 deckTitle: sd.title,
-                cards: sd.cards.map((c) => ({ question: c.question, answer: c.answer })),
+                cards: sd.cards.map((c) => ({
+                  question: c.question,
+                  answer: c.answer,
+                  options: c.options,
+                  correctIndex: c.correctIndex,
+                })),
               });
               totalSyncedFlashcards += synced.addedCount;
               nextWorkspace = synced.workspace;
@@ -1870,8 +2253,8 @@ export function PracticeView({
         (c) =>
           c.folder ||
           c.subfolder ||
-          c.hasExplicitSection ||
-          (c.section && c.section !== 'General')
+          c.hasExplicitDeck ||
+          Boolean(c.deck)
       );
       if (!importTitle.trim() && !hasFileHierarchy) {
         setImportTitle(file.name.replace(/\.[^.]+$/, ''));
@@ -1895,12 +2278,20 @@ export function PracticeView({
         cards.map((c, idx) => {
           const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
           while (opts.length < 4) opts.push('');
+          const resolvedCorrectIdx =
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : Math.max(0, opts.findIndex((o) => o === c.answer));
           return {
             id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
             question: c.question,
-            answer: c.answer,
+            answer: opts[resolvedCorrectIdx] || c.answer,
             section: c.section || deck.title,
             options: opts,
+            correctIndex: resolvedCorrectIdx,
           };
         })
       );
@@ -1921,13 +2312,23 @@ export function PracticeView({
     }
     const validCards = editMcqCards
       .map((c) => {
-        const cleanOpts = c.options.map((o) => o.trim()).filter(Boolean);
-        const ans = c.answer.trim() || cleanOpts[0] || '';
+        const indexed = c.options
+          .map((o, idx) => ({ text: o.trim(), idx }))
+          .filter((x) => Boolean(x.text));
+        const cleanOpts = indexed.map((x) => x.text);
+        const newCorrectIdx = Math.max(
+          0,
+          indexed.findIndex((x) => x.idx === c.correctIndex)
+        );
+        const ans =
+          cleanOpts.length >= 2
+            ? cleanOpts[newCorrectIdx] || cleanOpts[0]
+            : c.answer.trim() || cleanOpts[0] || '';
         return {
           question: c.question.trim(),
           answer: ans,
           section: c.section.trim() || title,
-          ...(cleanOpts.length >= 2 ? { options: cleanOpts } : {}),
+          ...(cleanOpts.length >= 2 ? { options: cleanOpts, correctIndex: newCorrectIdx } : {}),
         };
       })
       .filter((c) => c.question && c.answer);
@@ -1940,38 +2341,53 @@ export function PracticeView({
     setSavingEditMcq(true);
     setErrorMsg(null);
     try {
-      const oldId = editingMcqDeck.id;
+      const deckId = editingMcqDeck.id;
+      const oldTitle = editingMcqDeck.title;
       const targetSub = editMcqSubject.trim() || 'General';
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
+      const { deck: updatedDeck, mode: savedMode } = await updateMcqDeckFullApi(backendMode, deckId, {
+        title,
         subject: targetSub,
         cards: validCards,
       });
-      const delMode = await deleteMcqDeckApi(savedMode, oldId);
-      if (delMode !== backendMode) setBackendMode(delMode);
+      if (savedMode !== backendMode) setBackendMode(savedMode);
 
       let syncedCount = 0;
       onUpdateWorkspace((prev) => {
+        const subjObj = prev.subjects.find(
+          (s) => s.name.trim().toLowerCase() === targetSub.toLowerCase()
+        );
+        const hasExistingLinkedCards = Boolean(
+          subjObj &&
+            prev.flashcards.some(
+              (fc) =>
+                fc.subjectId === subjObj.id &&
+                ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
+                  (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase())
+            )
+        );
+        if (!hasExistingLinkedCards) return prev;
         const synced = syncMcqToFlashcards(prev, {
           subjectName: targetSub,
           deckTitle: title,
-          cards: validCards.map((c) => ({ question: c.question, answer: c.answer })),
+          cards: validCards.map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            options: c.options,
+            correctIndex: c.correctIndex,
+          })),
         });
         syncedCount = synced.addedCount;
-        return {
-          ...synced.workspace,
-          mcqFolders: (synced.workspace.mcqFolders || []).map((f) => ({
-            ...f,
-            deckIds: (f.deckIds || []).map((id) => (id === oldId ? newDeck.id : id)),
-          })),
-        };
+        return synced.workspace;
       });
 
-      await refreshMcqDecks(delMode);
+      await refreshMcqDecks(savedMode);
       setMcqRefreshNonce((n) => n + 1);
       setEditingMcqDeck(null);
+      const savedTitle = updatedDeck?.title || title;
+      const savedCount = updatedDeck?.cardCount ?? validCards.length;
       setInfoMsg(
-        `Updated "${newDeck.title}" (${newDeck.cardCount} Qs)${
-          syncedCount > 0 ? ` and synced ${syncedCount} new Flashcard${syncedCount === 1 ? '' : 's'}` : ''
+        `Updated "${savedTitle}" (${savedCount} Qs)${
+          syncedCount > 0 ? ` and added ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
         }.`
       );
     } catch (err) {
@@ -2006,21 +2422,9 @@ export function PracticeView({
         loadedCardsList.map((row) => [row.entry.key, row.mcqCards])
       );
 
-      const pendingFlashcardSyncs = loadedCardsList.filter(
-        ({ entry, mcqCards }) => mcqCards.length > 0 && entry.flashcards.length < mcqCards.length
-      );
-      if (pendingFlashcardSyncs.length > 0) {
-        onUpdateWorkspace((prev) => {
-          let nextWs = prev;
-          for (const { entry, mcqCards } of pendingFlashcardSyncs) {
-            nextWs = syncMcqToFlashcards(nextWs, {
-              subjectName: entry.subjectName,
-              deckTitle: entry.title,
-              cards: mcqCards.map((c) => ({ question: c.question, answer: c.answer })),
-            }).workspace;
-          }
-          return nextWs;
-        });
+      const subjectFcBySubjAndQ = new Map<string, StudyFlashcard>();
+      for (const fc of workspace.flashcards) {
+        subjectFcBySubjAndQ.set(`${fc.subjectId}::${fc.q.trim().toLowerCase()}`, fc);
       }
 
       for (const entry of entries) {
@@ -2037,7 +2441,9 @@ export function PracticeView({
           const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qClean.toLowerCase()}`;
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
-          const matchedFc = fcByLowerQ.get(qClean.toLowerCase());
+          const matchedFc =
+            fcByLowerQ.get(qClean.toLowerCase()) ||
+            subjectFcBySubjAndQ.get(`${entry.subjectId}::${qClean.toLowerCase()}`);
           collected.push({
             id: mc.id || `pr_${collected.length}`,
             question: qClean,
@@ -2046,8 +2452,13 @@ export function PracticeView({
             subjectName: entry.subjectName,
             subjectId: entry.subjectId,
             options: Array.isArray(mc.options) ? mc.options : undefined,
+            flashcardId: matchedFc?.id,
             flashcardBox: matchedFc?.box,
             flashcardDueAt: matchedFc?.dueAt,
+            flashcardReps: matchedFc?.reps,
+            flashcardEase: matchedFc?.ease,
+            flashcardLapses: matchedFc?.lapses,
+            flashcardIntervalDays: matchedFc?.intervalDays,
           });
         }
 
@@ -2066,8 +2477,13 @@ export function PracticeView({
             section: entry.title,
             subjectName: entry.subjectName,
             subjectId: entry.subjectId,
+            flashcardId: fc.id,
             flashcardBox: fc.box,
             flashcardDueAt: fc.dueAt,
+            flashcardReps: fc.reps,
+            flashcardEase: fc.ease,
+            flashcardLapses: fc.lapses,
+            flashcardIntervalDays: fc.intervalDays,
           });
         }
       }
@@ -2099,12 +2515,22 @@ export function PracticeView({
       const secKey = item.section.trim().toLowerCase();
 
       onUpdateWorkspace((prev) => {
-        const idx = prev.flashcards.findIndex(
-          (c) =>
-            c.subjectId === item.subjectId &&
-            ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() === secKey &&
-            c.q.trim().toLowerCase() === qKey
-        );
+        let idx = item.flashcardId
+          ? prev.flashcards.findIndex((c) => c.id === item.flashcardId)
+          : -1;
+        if (idx < 0) {
+          idx = prev.flashcards.findIndex(
+            (c) =>
+              c.subjectId === item.subjectId &&
+              ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() === secKey &&
+              c.q.trim().toLowerCase() === qKey
+          );
+        }
+        if (idx < 0) {
+          idx = prev.flashcards.findIndex(
+            (c) => c.subjectId === item.subjectId && c.q.trim().toLowerCase() === qKey
+          );
+        }
         if (idx < 0) return prev;
         const rating: 1 | 3 | 4 = !result.passed ? 1 : result.mastered ? 4 : 3;
         const updatedCard = applyFlashcardReview(prev.flashcards[idx], rating);
@@ -2664,6 +3090,23 @@ export function PracticeView({
             >
               <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
               <span>Flashcards</span>
+            </button>
+          )}
+
+          {entry.mcqDeck && entry.flashcards.length < entry.mcqDeck.cardCount && (
+            <button
+              type="button"
+              disabled={creatingFlashcardsKey === entry.key}
+              onClick={() => void handleCreateFlashcardsFromMcqEntry(entry)}
+              title="Create Flashcards from MCQ (Front = Question, Back = Correct Answer)"
+              className="sd-btn px-2.5 py-1.5 text-xs font-semibold text-[var(--ok)] whitespace-nowrap disabled:opacity-50"
+            >
+              {creatingFlashcardsKey === entry.key ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{entry.flashcards.length === 0 ? 'Make Flashcards' : 'Sync Flashcards'}</span>
             </button>
           )}
 
@@ -3781,21 +4224,47 @@ export function PracticeView({
                               type="text"
                               value={opt}
                               onChange={(e) => {
-                                const next = [...builderOpts] as [string, string, string, string];
+                                const next = [...builderOpts];
                                 next[idx] = e.target.value;
                                 setBuilderOpts(next);
                               }}
                               placeholder={`Option ${String.fromCharCode(65 + idx)}`}
                               className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none"
                             />
+                            {builderOpts.length > 2 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = builderOpts.filter((_, j) => j !== idx);
+                                  setBuilderOpts(next);
+                                  if (builderCorrectIdx === idx) setBuilderCorrectIdx(0);
+                                  else if (builderCorrectIdx > idx) setBuilderCorrectIdx(builderCorrectIdx - 1);
+                                }}
+                                title="Remove option"
+                                className="p-0.5 text-[var(--mute)] hover:text-[var(--bad)]"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
                           </div>
                         );
                       })}
                     </div>
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-[11px] text-[var(--mute)]">
-                        Click letter A–D to pick the correct answer.
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-[var(--mute)]">
+                          Click option letter to set the correct answer.
+                        </span>
+                        {builderOpts.length < 6 && (
+                          <button
+                            type="button"
+                            onClick={() => setBuilderOpts((prev) => [...prev, ''])}
+                            className="text-[11px] font-semibold text-[var(--e3)] hover:underline"
+                          >
+                            + Add Option
+                          </button>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={handleAddBuilderQ}
@@ -3877,13 +4346,15 @@ export function PracticeView({
                   </div>
                 </form>
               ) : creatorTab === 'flashcards' ? (
-                <form onSubmit={handleSaveFlashcardDeck} className="space-y-4">
+                <form onSubmit={(e) => void handleSaveFlashcardDeck(e)} className="space-y-4">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
-                      {fcBatchParsed.hasStructure ? 'Default Deck Title (Optional)' : 'Deck Title *'}
+                      {fcBatchParsed.hasStructure || fcDeckFolderId
+                        ? 'Default Deck Title (Optional)'
+                        : 'Deck Title *'}
                       <input
                         type="text"
-                        required={!fcBatchParsed.hasStructure}
+                        required={!fcBatchParsed.hasStructure && !fcDeckFolderId}
                         value={fcDeckTitle}
                         onChange={(e) => setFcDeckTitle(e.target.value)}
                         placeholder={
@@ -3997,7 +4468,7 @@ export function PracticeView({
                   </div>
 
                   <label className="block text-xs font-semibold text-[var(--mute)]">
-                    Or Paste Batch Lines / CSV / Folders (supports Folder:, Deck:, CSV, |, ::, or Tab)
+                    Or Paste Batch Lines / MCQ Quiz / CSV / Folders (supports Q:/A) B), Folder:, Deck:, CSV, |, ::, Tab)
                     <textarea
                       rows={5}
                       value={fcBatchLines}
@@ -4007,17 +4478,40 @@ export function PracticeView({
                     />
                   </label>
 
-                  {fcBatchParsed.cards.length > 0 && (
+                  {(fcBatchParsed.mcqCards.length > 0 || fcBatchParsed.cards.length > 0) && (
                     <div className="text-xs font-medium text-[var(--e3)]">
-                      Detected {fcBatchParsed.cards.length} card{fcBatchParsed.cards.length === 1 ? '' : 's'}
-                      {fcBatchParsed.folders.length > 0
-                        ? ` · Folders: ${fcBatchParsed.folders.slice(0, 3).join(', ')}${
-                            fcBatchParsed.folders.length > 3 ? ` +${fcBatchParsed.folders.length - 3}` : ''
-                          }`
-                        : ''}
-                      {fcBatchParsed.decks.length > 0
-                        ? ` · ${fcBatchParsed.decks.length} deck${fcBatchParsed.decks.length === 1 ? '' : 's'}`
-                        : ''}
+                      {fcBatchParsed.mcqCards.length > 0 ? (
+                        <>
+                          Detected {fcBatchParsed.mcqCards.length} MCQ question
+                          {fcBatchParsed.mcqCards.length === 1 ? '' : 's'}
+                          {fcBatchParsed.sections.length > 1
+                            ? ` across ${fcBatchParsed.sections.length} sections`
+                            : ''}
+                          {fcBatchParsed.decks.length > 1
+                            ? ` (${fcBatchParsed.decks.length} decks)`
+                            : ''}
+                          {' — saves as MCQ Quiz & converts to '}
+                          {fcBatchParsed.mcqCards.length} Flashcard
+                          {fcBatchParsed.mcqCards.length === 1 ? '' : 's'}
+                        </>
+                      ) : (
+                        <>
+                          Detected {fcBatchParsed.cards.length} card
+                          {fcBatchParsed.cards.length === 1 ? '' : 's'}
+                          {fcBatchParsed.folders.length > 0
+                            ? ` · Folders: ${fcBatchParsed.folders.slice(0, 3).join(', ')}${
+                                fcBatchParsed.folders.length > 3
+                                  ? ` +${fcBatchParsed.folders.length - 3}`
+                                  : ''
+                              }`
+                            : ''}
+                          {fcBatchParsed.decks.length > 0
+                            ? ` · ${fcBatchParsed.decks.length} deck${
+                                fcBatchParsed.decks.length === 1 ? '' : 's'
+                              }`
+                            : ''}
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -4029,9 +4523,19 @@ export function PracticeView({
                     >
                       Cancel
                     </button>
-                    <button type="submit" className="sd-btn-pri px-4 py-1.5 text-xs">
+                    <button
+                      type="submit"
+                      disabled={savingMcq}
+                      className="sd-btn-pri px-4 py-1.5 text-xs"
+                    >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Save Flashcards Deck</span>
+                      <span>
+                        {savingMcq
+                          ? 'Saving…'
+                          : fcBatchParsed.mcqCards.length > 0
+                          ? 'Save Quiz & Convert Flashcards'
+                          : 'Save Flashcards Deck'}
+                      </span>
                     </button>
                   </div>
                 </form>
@@ -4231,6 +4735,8 @@ export function PracticeView({
                         {csvParsed.cards.length === 1 ? '' : 's'}
                         {csvStructure.decks.length > 1
                           ? ` across ${csvStructure.decks.length} decks`
+                          : csvStructure.sections.length > 1
+                          ? ` across ${csvStructure.sections.length} sections`
                           : ''}
                         {autoConvertToFlashcards
                           ? ` → ${csvParsed.cards.length} flashcard${csvParsed.cards.length === 1 ? '' : 's'}`
@@ -4392,8 +4898,8 @@ export function PracticeView({
                         className="sd-input text-xs font-medium"
                       />
                       <div className="grid gap-1.5 sm:grid-cols-2">
-                        {c.options.slice(0, 4).map((opt, optIdx) => {
-                          const isCorrect = c.answer === opt && Boolean(opt);
+                        {c.options.map((opt, optIdx) => {
+                          const isCorrect = c.correctIndex === optIdx;
                           return (
                             <div
                               key={optIdx}
@@ -4408,7 +4914,9 @@ export function PracticeView({
                                 onClick={() =>
                                   setEditMcqCards((prev) =>
                                     prev.map((item, i) =>
-                                      i === cardIdx ? { ...item, answer: opt } : item
+                                      i === cardIdx
+                                        ? { ...item, correctIndex: optIdx, answer: opt }
+                                        : item
                                     )
                                   )
                                 }
@@ -4442,10 +4950,54 @@ export function PracticeView({
                                 placeholder={`Option ${String.fromCharCode(65 + optIdx)}`}
                                 className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none"
                               />
+                              {c.options.length > 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditMcqCards((prev) =>
+                                      prev.map((item, i) => {
+                                        if (i !== cardIdx) return item;
+                                        const nextOpts = item.options.filter((_, j) => j !== optIdx);
+                                        const nextIdx =
+                                          item.correctIndex === optIdx
+                                            ? 0
+                                            : item.correctIndex > optIdx
+                                            ? item.correctIndex - 1
+                                            : item.correctIndex;
+                                        return {
+                                          ...item,
+                                          options: nextOpts,
+                                          correctIndex: nextIdx,
+                                          answer: nextOpts[nextIdx] || '',
+                                        };
+                                      })
+                                    )
+                                  }
+                                  title="Remove option"
+                                  className="p-0.5 text-[var(--mute)] hover:text-[var(--bad)]"
+                                >
+                                  <X className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              )}
                             </div>
                           );
                         })}
                       </div>
+                      {c.options.length < 6 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditMcqCards((prev) =>
+                              prev.map((item, i) =>
+                                i === cardIdx ? { ...item, options: [...item.options, ''] } : item
+                              )
+                            )
+                          }
+                          className="text-[11px] font-semibold text-[var(--e3)] hover:underline"
+                        >
+                          + Add Option
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -4462,6 +5014,7 @@ export function PracticeView({
                           answer: '',
                           section: editMcqTitle.trim() || 'General',
                           options: ['', '', '', ''],
+                          correctIndex: 0,
                         },
                       ])
                     }
@@ -4485,7 +5038,7 @@ export function PracticeView({
                       className="sd-btn-pri px-4 py-1.5 text-xs"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{savingEditMcq ? 'Saving…' : 'Save & Sync'}</span>
+                      <span>{savingEditMcq ? 'Saving…' : 'Save Changes'}</span>
                     </button>
                   </div>
                 </div>

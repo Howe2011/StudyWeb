@@ -43,6 +43,7 @@ export interface CloudQuizCard {
   section: string;
   position: number;
   options?: string[];
+  correctIndex?: number;
   choices?: string[];
   cardId?: string;
 }
@@ -97,11 +98,14 @@ export function shuffleCards<T>(arr: T[]): T[] {
 }
 
 export function prepareFreshCloudQuestions(questions: CloudQuizCard[]): CloudQuizCard[] {
-  return shuffleCards(questions).map((q) =>
-    q.choices && q.choices.length >= 2
+  return shuffleCards(questions).map((q) => {
+    if (Array.isArray(q.options) && q.options.length >= 2) {
+      return { ...q, choices: [...q.options] };
+    }
+    return q.choices && q.choices.length >= 2
       ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
-      : q
-  );
+      : q;
+  });
 }
 
 export function calculateQuizPoints(
@@ -260,9 +264,20 @@ export function readCachedCloudDecks(): CloudQuizDeck[] {
   return readLocalDecks();
 }
 
+export function cacheLocalQuizDeck(deck: CloudQuizDeck): void {
+  const existing = readLocalDecks();
+  const nextList = [deck, ...existing.filter((d) => d.id !== deck.id)];
+  writeLocalDecks(nextList);
+}
+
+export function removeCachedQuizDeck(deckId: string): void {
+  const remaining = readLocalDecks().filter((d) => d.id !== deckId);
+  writeLocalDecks(remaining);
+}
+
 export function getCachedCloudDeckCards(deckId: string): CloudQuizCard[] | null {
   const found = readLocalDecks().find((d) => d.id === deckId);
-  return found && Array.isArray(found.cards) ? found.cards : null;
+  return found && Array.isArray(found.cards) && found.cards.length > 0 ? found.cards : null;
 }
 
 function buildSectionsFromCards(cards: CloudQuizCard[]): Array<{ name: string; count: number }> {
@@ -423,7 +438,13 @@ export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
 
 export async function saveCloudDeck(
   title: string,
-  rawCards: Array<{ question: string; answer: string; section: string; options?: string[] }>,
+  rawCards: Array<{
+    question: string;
+    answer: string;
+    section: string;
+    options?: string[];
+    correctIndex?: number;
+  }>,
   subject = 'General'
 ): Promise<CloudQuizDeck> {
   const cleanTitle = title.trim().slice(0, 140);
@@ -434,13 +455,26 @@ export async function saveCloudDeck(
       const opts = Array.isArray(c.options)
         ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
         : undefined;
+      const validIdx =
+        opts &&
+        opts.length >= 2 &&
+        typeof c.correctIndex === 'number' &&
+        Number.isInteger(c.correctIndex) &&
+        c.correctIndex >= 0 &&
+        c.correctIndex < opts.length
+          ? c.correctIndex
+          : opts && opts.length >= 2
+          ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
+          : undefined;
+      const resolvedAnswer =
+        opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
       return {
         id: makeId('card'),
         question: String(c.question || '').trim(),
-        answer: String(c.answer || '').trim(),
+        answer: resolvedAnswer,
         section: String(c.section || '').trim() || 'General',
         position: idx,
-        ...(opts && opts.length >= 2 ? { options: opts } : {}),
+        ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
       };
     })
     .filter((c) => c.question && c.answer);
@@ -571,6 +605,95 @@ export async function updateCloudDeckMeta(
   return updatedDeck;
 }
 
+export async function updateCloudDeckFull(
+  deckId: string,
+  updates: {
+    title?: string;
+    subject?: string;
+    cards?: Array<{
+      question: string;
+      answer: string;
+      section: string;
+      options?: string[];
+      correctIndex?: number;
+    }>;
+  }
+): Promise<CloudQuizDeck | null> {
+  const existing = readLocalDecks();
+  const found = existing.find((d) => d.id === deckId) || null;
+  const nowIso = new Date().toISOString();
+
+  const nextTitle =
+    typeof updates.title === 'string' && updates.title.trim()
+      ? updates.title.trim().slice(0, 140)
+      : found?.title || 'Untitled Deck';
+  const nextSubject =
+    typeof updates.subject === 'string'
+      ? updates.subject.trim().slice(0, 100) || 'General'
+      : found?.subject || 'General';
+
+  const nextCards: CloudQuizCard[] = Array.isArray(updates.cards)
+    ? updates.cards
+        .map((c, idx) => {
+          const opts = Array.isArray(c.options)
+            ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+            : undefined;
+          const validIdx =
+            opts &&
+            opts.length >= 2 &&
+            typeof c.correctIndex === 'number' &&
+            Number.isInteger(c.correctIndex) &&
+            c.correctIndex >= 0 &&
+            c.correctIndex < opts.length
+              ? c.correctIndex
+              : opts && opts.length >= 2
+              ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
+              : undefined;
+          const resolvedAnswer =
+            opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
+          return {
+            id: makeId('card'),
+            question: String(c.question || '').trim(),
+            answer: resolvedAnswer,
+            section: String(c.section || '').trim() || 'General',
+            position: idx,
+            ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
+          };
+        })
+        .filter((c) => c.question && c.answer)
+    : found?.cards || [];
+
+  const updatedDeck: CloudQuizDeck = {
+    id: deckId,
+    title: nextTitle,
+    subject: nextSubject,
+    cardCount: nextCards.length,
+    sections: buildSectionsFromCards(nextCards),
+    cards: nextCards,
+    createdAt: found?.createdAt || nowIso,
+    updatedAt: nowIso,
+    pendingSync: true,
+  };
+
+  writeLocalDecks([updatedDeck, ...existing.filter((d) => d.id !== deckId)]);
+
+  void (async () => {
+    await withTimeout(auth.authStateReady().catch(() => undefined), 1500, undefined);
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    try {
+      await setDoc(doc(db, 'quizDecks', deckId), buildFirestoreDeckPayload(uid, updatedDeck));
+      writeLocalDecks(
+        readLocalDecks().map((d) => (d.id === deckId ? { ...d, pendingSync: false } : d))
+      );
+    } catch {
+      // pendingSync remains true
+    }
+  })();
+
+  return updatedDeck;
+}
+
 export async function deleteCloudDeck(deckId: string): Promise<void> {
   const remaining = readLocalDecks().filter((d) => d.id !== deckId);
   writeLocalDecks(remaining);
@@ -683,6 +806,9 @@ export async function createCloudRoom(params: {
                 question: q.question,
                 section: q.section,
                 answer: q.answer,
+                ...(Array.isArray(q.options) && q.options.length >= 2
+                  ? { hasAuthoredOptions: true }
+                  : {}),
                 ...(q.choices ? { choices: q.choices } : {}),
               }))
             ),
@@ -1224,6 +1350,9 @@ export async function hostStartCloudBrawl(
               question: q.question,
               section: q.section,
               answer: q.answer,
+              ...(Array.isArray(q.options) && q.options.length >= 2
+                ? { hasAuthoredOptions: true }
+                : {}),
               ...(q.choices ? { choices: q.choices } : {}),
             }))
           ),
@@ -1347,11 +1476,14 @@ export async function hostRestartCloudRoom(params: {
   questions: CloudQuizCard[];
   players: CloudPlayerDoc[];
 }): Promise<CloudQuizCard[]> {
-  const reshuffled = shuffleCards(params.questions).map((q) =>
-    q.choices && q.choices.length >= 2
+  const reshuffled = shuffleCards(params.questions).map((q) => {
+    if (Array.isArray(q.options) && q.options.length >= 2) {
+      return { ...q, choices: [...q.options] };
+    }
+    return q.choices && q.choices.length >= 2
       ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
-      : q
-  );
+      : q;
+  });
   const first = reshuffled[0];
   const batch = writeBatch(db);
 
@@ -1394,6 +1526,9 @@ export async function hostRestartCloudRoom(params: {
               question: q.question,
               section: q.section,
               answer: q.answer,
+              ...(Array.isArray(q.options) && q.options.length >= 2
+                ? { hasAuthoredOptions: true }
+                : {}),
               ...(q.choices ? { choices: q.choices } : {}),
             }))
           ),
