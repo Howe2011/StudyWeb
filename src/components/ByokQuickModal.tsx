@@ -24,7 +24,7 @@ export function ByokQuickModal({
   open,
   onClose,
   title = 'Import Personal API Key',
-  subtitle = 'AI features (note formatting, Flashcards → MCQ, and AI answer grading) use your own API key so the website API is never burned.',
+  subtitle = 'AI features (note formatting and AI answer grading) use your own API key so the website API is never burned.',
   reason,
   onSaved,
 }: ByokQuickModalProps) {

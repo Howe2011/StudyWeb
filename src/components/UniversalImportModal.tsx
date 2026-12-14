@@ -66,6 +66,7 @@ import {
 import { getTableSurfaceStyles, renderRichInline } from '../lib/inlineRichText';
 import { renderDocumentHtmlWithLatex, renderKatexToHtml } from '../lib/latexRenderer';
 import {
+  fetchMcqDecksApi,
   getStoredMcqBackendMode,
   notifyMcqDecksUpdated,
   persistMcqDeckApi,
@@ -93,6 +94,10 @@ import {
   SAMPLE_MCQ_CSV,
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
+import {
+  resolveNonMergingFlashcardImportBatch,
+  resolveNonMergingMcqImportGroups,
+} from '../lib/importConflictOps';
 import { parseBackupJsonToWorkspace, parseDocxFile, parseUniversalStudyImport, QuizletDelimiterMode } from '../lib/smartImporter';
 import { ByokQuickModal } from './ByokQuickModal';
 import { FlowchartBlock } from './FlowchartBlock';
@@ -110,6 +115,7 @@ import {
   NoteAccentColor,
   NotePartRole,
   NoteSectionBlock,
+  QuizDeckSummary,
   StudyFlashcard,
   StudySubject,
   StudyTopic,
@@ -1096,8 +1102,22 @@ export function UniversalImportModal({
       return f || s;
     };
 
+    const shouldSaveFlashcards =
+      effectiveMcqCards.length > 0 ? autoConvertMcqToFlashcards : includeCards;
+    const validCards = shouldSaveFlashcards
+      ? effectiveCardDrafts.filter((c) => c.q.trim() && c.a.trim())
+      : [];
+
+    const backendMode = getStoredMcqBackendMode();
+    const existingMcqDecks: QuizDeckSummary[] =
+      effectiveMcqCards.length > 0 || validCards.length > 0
+        ? await fetchMcqDecksApi(backendMode)
+            .then((r) => r.decks)
+            .catch(() => [] as QuizDeckSummary[])
+        : [];
+
     const manualMcqTitle = topicNameOverride.trim();
-    const mcqImportPlan =
+    const rawMcqPlan =
       effectiveMcqCards.length > 0
         ? groupImportedMcqDecks({
             cards: effectiveMcqCards,
@@ -1105,6 +1125,50 @@ export function UniversalImportModal({
             importTitle: manualMcqTitle,
           })
         : null;
+    const mcqImportPlan = rawMcqPlan
+      ? {
+          ...rawMcqPlan,
+          groups: resolveNonMergingMcqImportGroups({
+            groups: rawMcqPlan.groups,
+            workspace,
+            mcqDecks: existingMcqDecks,
+            preserveExplicitFolder: false,
+          }),
+        }
+      : null;
+
+    const resolvedPlainCardById = new Map<
+      string,
+      { subject: string; folder: string; sectionName: string }
+    >();
+    if (effectiveMcqCards.length === 0 && validCards.length > 0) {
+      const resolvedPlain = resolveNonMergingFlashcardImportBatch({
+        cards: validCards.map((c) => ({
+          id: c.id,
+          subject: c.subject?.trim() || resolvedSubjName,
+          folder: formatFolderLabel(c.folder, c.subfolder),
+          sectionName:
+            c.sectionName &&
+            c.sectionName !== 'Imported Deck' &&
+            c.sectionName !== 'Imported MCQ Quiz' &&
+            c.sectionName !== 'Imported Quiz' &&
+            c.sectionName !== 'General'
+              ? c.sectionName
+              : finalTopicName,
+        })),
+        defaultSubject: resolvedSubjName,
+        preserveExplicitFolder: false,
+        workspace,
+        mcqDecks: existingMcqDecks,
+      });
+      for (const r of resolvedPlain) {
+        resolvedPlainCardById.set(r.id, {
+          subject: r.subject || resolvedSubjName,
+          folder: r.folder || '',
+          sectionName: r.sectionName,
+        });
+      }
+    }
 
     // 1. If MCQ decks are to be saved in Practice Decks Hub and Live Quiz Arena
     const savedMcqDecksInfo: Array<{
@@ -1116,7 +1180,6 @@ export function UniversalImportModal({
     let mcqPersistError: string | null = null;
     if (saveAsMcqDecks && effectiveMcqCards.length > 0 && mcqImportPlan) {
       setSavingMcqDecks(true);
-      const backendMode = getStoredMcqBackendMode();
 
       const persistResults = await Promise.all(
         mcqImportPlan.groups.map(async ({ subject: deckSubj, folder: deckFolder, title: deckTitle, cards: cardsList }) => {
@@ -1173,12 +1236,6 @@ export function UniversalImportModal({
       }
       setSavingMcqDecks(false);
     }
-
-    const shouldSaveFlashcards =
-      effectiveMcqCards.length > 0 ? autoConvertMcqToFlashcards : includeCards;
-    const validCards = shouldSaveFlashcards
-      ? effectiveCardDrafts.filter((c) => c.q.trim() && c.a.trim())
-      : [];
 
     if (
       mcqPersistError &&
@@ -1384,16 +1441,22 @@ export function UniversalImportModal({
           string,
           { subjectId: string; folderName: string; decks: Set<string> }
         >();
-        const existingQBySubj = new Map<string, Set<string>>();
-        const getSubjQSet = (sId: string) => {
-          let set = existingQBySubj.get(sId);
+        const existingQByDeck = new Map<string, Set<string>>();
+        const getDeckQSet = (sId: string, secName: string) => {
+          const dk = `${sId}:::${secName.trim().toLowerCase()}`;
+          let set = existingQByDeck.get(dk);
           if (!set) {
             set = new Set(
               nextCards
-                .filter((c) => c.subjectId === sId)
+                .filter(
+                  (c) =>
+                    c.subjectId === sId &&
+                    (c.sectionName || 'Core Deck').trim().toLowerCase() ===
+                      secName.trim().toLowerCase()
+                )
                 .map((c) => c.q.trim().toLowerCase())
             );
-            existingQBySubj.set(sId, set);
+            existingQByDeck.set(dk, set);
           }
           return set;
         };
@@ -1421,21 +1484,19 @@ export function UniversalImportModal({
               effectiveMcqCards.length > 0
                 ? mcqCardTargetMap.get(c.q.trim().toLowerCase())
                 : undefined;
+            const resolvedPlain =
+              effectiveMcqCards.length === 0 ? resolvedPlainCardById.get(c.id) : undefined;
 
             const folName = matchedMcqTarget
               ? matchedMcqTarget.folder
-              : formatFolderLabel(c.folder, c.subfolder);
+              : effectiveMcqCards.length > 0
+              ? mcqImportPlan?.groups[0]?.folder || ''
+              : resolvedPlain?.folder || '';
             const secName = matchedMcqTarget
               ? matchedMcqTarget.title
               : effectiveMcqCards.length > 0
-              ? (c.hasExplicitDeck && c.deck?.trim()) || finalTopicName
-              : c.sectionName &&
-                c.sectionName !== 'Imported Deck' &&
-                c.sectionName !== 'Imported MCQ Quiz' &&
-                c.sectionName !== 'Imported Quiz' &&
-                c.sectionName !== 'General'
-              ? c.sectionName
-              : finalTopicName;
+              ? mcqImportPlan?.groups[0]?.title || finalTopicName
+              : resolvedPlain?.sectionName || finalTopicName;
             if (folName) {
               const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
               if (!folderDeckNamesMap.has(fKey)) {
@@ -1448,7 +1509,7 @@ export function UniversalImportModal({
               folderDeckNamesMap.get(fKey)!.decks.add(secName);
             }
 
-            const qSet = getSubjQSet(cardSubj.id);
+            const qSet = getDeckQSet(cardSubj.id, secName);
             if (!c.q.trim() || !c.a.trim() || qSet.has(c.q.trim().toLowerCase())) continue;
             qSet.add(c.q.trim().toLowerCase());
             const fc: StudyFlashcard = {

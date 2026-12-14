@@ -900,7 +900,7 @@ export function ProfileVaultView({
       saveByokConfig(null);
       setByokStatus({
         ok: true,
-        msg: 'API key removed. AI features (Autoformat, Flashcards → MCQ, and AI Live Quiz grading) are paused until you import a key.',
+        msg: 'API key removed. AI features (Autoformat and AI Live Quiz grading) are paused until you import a key.',
       });
       return;
     }

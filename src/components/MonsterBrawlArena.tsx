@@ -2753,9 +2753,7 @@ export function MonsterBrawlArena({
           const rawQ = shuffledBrawlDeckRef.current[idx];
           const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
           const shuffledChoices = rawQ.choices
-            ? rawQ.hasAuthoredOptions
-              ? [...rawQ.choices]
-              : shuffleMcqChoices(rawQ.choices, prevOrder)
+            ? shuffleMcqChoices(rawQ.choices, prevOrder)
             : undefined;
           if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
           setActiveQuestion(shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ);
@@ -2805,9 +2803,7 @@ export function MonsterBrawlArena({
       }
       const prevOrder = lastChoiceOrderRef.current.get(rawQ.id) || rawQ.choices;
       const shuffledChoices = rawQ.choices
-        ? rawQ.hasAuthoredOptions
-          ? [...rawQ.choices]
-          : shuffleMcqChoices(rawQ.choices, prevOrder)
+        ? shuffleMcqChoices(rawQ.choices, prevOrder)
         : undefined;
       if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
       return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;

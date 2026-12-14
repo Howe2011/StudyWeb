@@ -29,7 +29,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -54,10 +53,8 @@ import {
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
-  convertFlashcardsToMcqViaApi,
   dedupeSimilarCards,
   dedupeSimilarFlashcards,
-  isByokRequiredError,
   syncMcqToFlashcards,
 } from '../lib/practiceSync';
 import {
@@ -84,6 +81,13 @@ import {
   normalizeFolderPath,
   renameFolderPathInWorkspace,
 } from '../lib/folderTreeOps';
+import {
+  buildSubjectImportRegistry,
+  createBatchFolderResolver,
+  makeUniqueCopyName,
+  resolveNonMergingFlashcardImportBatch,
+  resolveNonMergingMcqImportGroups,
+} from '../lib/importConflictOps';
 import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
@@ -288,12 +292,10 @@ export function PracticeView({
     return () => window.clearTimeout(t);
   }, [infoMsg]);
 
-  // BYOK Quick Modal + pending flashcard->MCQ conversion
+  // BYOK Quick Modal (used for AI grading key setup)
   const [byokModalOpen, setByokModalOpen] = useState(false);
   const [byokReason, setByokReason] = useState<string | undefined>(undefined);
-  const [convertingDeckKey, setConvertingDeckKey] = useState<string | null>(null);
   const [creatingFlashcardsKey, setCreatingFlashcardsKey] = useState<string | null>(null);
-  const [pendingConvertEntry, setPendingConvertEntry] = useState<UnifiedDeckEntry | null>(null);
 
   // Export modal state
   const [exportModalState, setExportModalState] = useState<{
@@ -1171,39 +1173,6 @@ export function PracticeView({
     }
   };
 
-  // Convert Flashcards -> MCQ Quiz using user's BYOK API Key
-  const handleConvertFlashcardsToMcq = async (entry: UnifiedDeckEntry) => {
-    if (!entry.flashcards.length || convertingDeckKey) return;
-    setConvertingDeckKey(entry.key);
-    setErrorMsg(null);
-    try {
-      const result = await convertFlashcardsToMcqViaApi({
-        deckTitle: entry.title,
-        subjectName: entry.subjectName,
-        cards: entry.flashcards,
-        backendMode,
-      });
-      if (result.mode !== backendMode) setBackendMode(result.mode);
-      await refreshMcqDecks(result.mode);
-      setMcqRefreshNonce((n) => n + 1);
-      setInfoMsg(
-        `AI created ${result.deck.cardCount} Multiple Choice questions for "${entry.title}" using ${result.model}.`
-      );
-    } catch (err) {
-      if (isByokRequiredError(err)) {
-        setPendingConvertEntry(entry);
-        setByokReason(
-          `Converting "${entry.title}" into Multiple Choice questions requires your personal AI API key.`
-        );
-        setByokModalOpen(true);
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not convert flashcards to MCQ.');
-      }
-    } finally {
-      setConvertingDeckKey(null);
-    }
-  };
-
   // 1-Click Create Flashcards (Zero AI: Front = Question, Back = Correct Answer)
   const handleCreateFlashcardsFromMcqEntry = async (entry: UnifiedDeckEntry) => {
     if (!entry.mcqDeck || creatingFlashcardsKey) return;
@@ -1293,16 +1262,27 @@ export function PracticeView({
     }>,
     rawText?: string,
     shouldConvertToFlashcards = true,
-    newFolderName?: string
+    newFolderName?: string,
+    alreadyResolved = false
   ) => {
-    const cleanTitle = title.trim();
     const cleanSubject = subjectName.trim() || 'General';
+    let cleanTitle = title.trim();
+    let cleanNewFol = (newFolderName || '').trim();
+    if (!alreadyResolved) {
+      const registry = buildSubjectImportRegistry(workspace, mcqDecks);
+      cleanTitle = makeUniqueCopyName(cleanTitle || 'Imported Quiz', registry.getUsedDecksLower(cleanSubject));
+      if (cleanNewFol) {
+        const resolveFol = createBatchFolderResolver(registry);
+        cleanNewFol = resolveFol(cleanSubject, cleanNewFol, false);
+      }
+    }
+
     const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, cleanTitle, {
       subject: cleanSubject,
       ...(rawText ? { rawText } : {}),
       cards: cards.map((c) => ({
         ...c,
-        section: c.section || cleanTitle || 'General',
+        section: cleanTitle || c.section || 'General',
       })),
     });
     if (savedMode !== backendMode) setBackendMode(savedMode);
@@ -1312,8 +1292,6 @@ export function PracticeView({
       workspace.subjects.find(
         (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
       )?.id || '';
-
-    const cleanNewFol = (newFolderName || '').trim();
 
     onUpdateWorkspace((prev) => {
       let nextWorkspace = prev;
@@ -1551,11 +1529,17 @@ export function PracticeView({
       setSavingMcq(true);
       setErrorMsg(null);
       try {
-        const { groups } = groupImportedMcqDecks({
+        const { groups: rawGroups } = groupImportedMcqDecks({
           cards: fcBatchParsed.mcqCards,
           defaultSubject: defaultSubjName,
           importTitle: defaultTitle,
           manualFolder: manualFolderName,
+        });
+        const groups = resolveNonMergingMcqImportGroups({
+          groups: rawGroups,
+          workspace,
+          mcqDecks,
+          preserveExplicitFolder: Boolean(selectedExistingFolderName),
         });
         let latestMode = backendMode;
         const savedDecks: Array<{
@@ -1647,7 +1631,7 @@ export function PracticeView({
           }
 
           if (fcSingleQ.trim() && fcSingleA.trim()) {
-            const singleTargetDeck = defaultTitle || savedDecks[0]?.title || 'Core Deck';
+            const singleTargetDeck = savedDecks[0]?.title || defaultTitle || 'Core Deck';
             const syncedSingle = syncMcqToFlashcards(nextWorkspace, {
               subjectName: defaultSubjName,
               deckTitle: singleTargetDeck,
@@ -1889,6 +1873,27 @@ export function PracticeView({
       return;
     }
 
+    const selectedFolderObj =
+      fcDeckFolderId && fcDeckFolderId !== '__new__'
+        ? (workspace.deckGroups || []).find((g) => g.id === fcDeckFolderId) ||
+          (workspace.mcqFolders || []).find((f) => f.id === fcDeckFolderId)
+        : undefined;
+    const manualFolderName =
+      fcDeckFolderId === '__new__'
+        ? fcDeckNewFolderName.trim()
+        : selectedFolderObj?.name || '';
+
+    const resolvedCards = resolveNonMergingFlashcardImportBatch({
+      cards: parsedCards,
+      defaultSubject: defaultSubjName,
+      manualFolder: manualFolderName,
+      preserveExplicitFolder: Boolean(
+        fcDeckFolderId && fcDeckFolderId !== '__new__' && selectedFolderObj
+      ),
+      workspace,
+      mcqDecks,
+    });
+
     let primarySelectedSubjId = '';
     const uniqueDecks = new Set<string>();
     const uniqueFolders = new Set<string>();
@@ -1917,16 +1922,6 @@ export function PracticeView({
       const defaultSubj = ensureSubj(defaultSubjName);
       primarySelectedSubjId = defaultSubj.id;
 
-      const selectedFolderObj =
-        fcDeckFolderId && fcDeckFolderId !== '__new__'
-          ? (prev.deckGroups || []).find((g) => g.id === fcDeckFolderId) ||
-            (prev.mcqFolders || []).find((f) => f.id === fcDeckFolderId)
-          : undefined;
-      const manualFolderName =
-        fcDeckFolderId === '__new__'
-          ? fcDeckNewFolderName.trim()
-          : selectedFolderObj?.name || '';
-
       let nextDeckGroups = [...(prev.deckGroups || [])];
       const newCards: StudyFlashcard[] = [];
       const folderDeckPairs = new Map<
@@ -1934,7 +1929,7 @@ export function PracticeView({
         { subjectId: string; folderName: string; decks: Set<string> }
       >();
 
-      parsedCards.forEach((c, idx) => {
+      resolvedCards.forEach((c, idx) => {
         const cardSubj = ensureSubj(c.subject || defaultSubjName);
         if (!primarySelectedSubjId) primarySelectedSubjId = cardSubj.id;
         uniqueDecks.add(c.sectionName);
@@ -1950,7 +1945,7 @@ export function PracticeView({
           flagged: false,
           createdAt: nowIso,
         });
-        const folName = (c.folder || manualFolderName || '').trim();
+        const folName = (c.folder || '').trim();
         if (folName) {
           uniqueFolders.add(folName);
           const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
@@ -2053,11 +2048,17 @@ export function PracticeView({
     setSavingMcq(true);
     setErrorMsg(null);
     try {
-      const { groups } = groupImportedMcqDecks({
+      const { groups: rawGroups } = groupImportedMcqDecks({
         cards: csvParsed.cards,
         defaultSubject: defaultSubj,
         importTitle: manualTitle,
         manualFolder: manualFolderName,
+      });
+      const groups = resolveNonMergingMcqImportGroups({
+        groups: rawGroups,
+        workspace,
+        mcqDecks,
+        preserveExplicitFolder: Boolean(selectedExistingFolderName),
       });
 
       // Fast path for single flat deck with no hierarchy overrides
@@ -2068,7 +2069,9 @@ export function PracticeView({
           '',
           groups[0].cards,
           csvText,
-          autoConvertToFlashcards
+          autoConvertToFlashcards,
+          undefined,
+          true
         );
       } else {
         let latestMode = backendMode;
@@ -2888,7 +2891,6 @@ export function PracticeView({
 
   // Render Unified Deck Card (clean, simple, integrated MCQ + Flashcards + Live)
   const renderDeckCard = (entry: UnifiedDeckEntry, currentFolderId: string | null) => {
-    const isConverting = convertingDeckKey === entry.key;
     const isLaunching = loadingProgressiveKey === entry.key;
     const isDragging = dragPayload?.type === 'deck' && dragPayload.entry.key === entry.key;
     const isSelected = selectedDeckKeys.has(entry.key);
@@ -3227,23 +3229,6 @@ export function PracticeView({
             >
               <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Live</span>
-            </button>
-          )}
-
-          {!entry.mcqDeck && entry.flashcards.length > 0 && (
-            <button
-              type="button"
-              disabled={isConverting}
-              onClick={() => void handleConvertFlashcardsToMcq(entry)}
-              title="Generate 4-option Multiple Choice questions using your API key"
-              aria-label={`Convert ${entry.title} to MCQ with AI`}
-              className="sd-btn h-8 w-8 p-0 text-[var(--e2)] disabled:opacity-50"
-            >
-              {isConverting ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
             </button>
           )}
         </div>
@@ -3834,7 +3819,7 @@ export function PracticeView({
                       No decks in {activeSubject?.name || 'this subject'} yet
                     </h3>
                     <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[var(--mute)]">
-                      Create or paste a Multiple Choice Quiz and StudyWeb will automatically generate matching Flashcards — or add Flashcards and convert them to MCQs with your AI key.
+                      Create or paste a Multiple Choice Quiz and StudyWeb will automatically generate matching Flashcards — or add Flashcards directly.
                     </p>
                     <div className="mt-5 flex flex-wrap justify-center gap-2.5">
                       <button
@@ -5428,18 +5413,12 @@ export function PracticeView({
         open={byokModalOpen}
         onClose={() => {
           setByokModalOpen(false);
-          setPendingConvertEntry(null);
           setByokReason(undefined);
         }}
         reason={byokReason}
         onSaved={() => {
-          const pending = pendingConvertEntry;
           setByokModalOpen(false);
-          setPendingConvertEntry(null);
           setByokReason(undefined);
-          if (pending) {
-            void handleConvertFlashcardsToMcq(pending);
-          }
         }}
       />
 

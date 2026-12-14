@@ -47,10 +47,11 @@ import {
   SAMPLE_MCQ_TEXT,
 } from '../lib/quizMcq';
 import {
-  convertFlashcardsToMcqViaApi,
-  isByokRequiredError,
-  syncMcqToFlashcards,
-} from '../lib/practiceSync';
+  buildSubjectImportRegistry,
+  makeUniqueCopyName,
+  resolveNonMergingMcqImportGroups,
+} from '../lib/importConflictOps';
+import { syncMcqToFlashcards } from '../lib/practiceSync';
 import { makeId } from '../lib/workspaceStore';
 import {
   McqFolderGroup,
@@ -59,7 +60,6 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
-import { ByokQuickModal } from './ByokQuickModal';
 
 export interface QuizLaunchRequest {
   deckIds: string[];
@@ -91,17 +91,7 @@ export function QuizView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [infoActionTab, setInfoActionTab] = useState<WorkspaceTab | null>(null);
-  const [showImportFcModal, setShowImportFcModal] = useState(false);
-  const [fcImportSearch, setFcImportSearch] = useState('');
-  const [importingFcKey, setImportingFcKey] = useState<string | null>(null);
   const [convertingDeckId, setConvertingDeckId] = useState<string | null>(null);
-  const [byokModalOpen, setByokModalOpen] = useState(false);
-  const [pendingFcGroup, setPendingFcGroup] = useState<{
-    key: string;
-    subjectName: string;
-    sectionName: string;
-    cards: StudyFlashcard[];
-  } | null>(null);
 
   // Subject filtering & search (dedicated page per subject — no 'ALL' dump)
   const [activeSubjectFilter, setActiveSubjectFilter] = useState<string>(
@@ -885,12 +875,16 @@ export function QuizView({
     setErrorMsg(null);
     try {
       const sub = builderSubject.trim() || 'General';
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, title, {
+      const uniqueTitle = makeUniqueCopyName(
+        title,
+        buildSubjectImportRegistry(workspace, decks).getUsedDecksLower(sub)
+      );
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(backendMode, uniqueTitle, {
         subject: sub,
         cards: cards.map((c) => ({
           question: c.question,
           answer: c.answer,
-          section: c.section,
+          section: uniqueTitle || c.section,
           options: c.options,
         })),
       });
@@ -899,7 +893,7 @@ export function QuizView({
       onUpdateWorkspace((prev) => {
         const res = syncMcqToFlashcards(prev, {
           subjectName: sub,
-          deckTitle: title,
+          deckTitle: uniqueTitle,
           cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
         });
         syncedCount = res.addedCount;
@@ -933,15 +927,26 @@ export function QuizView({
     }
     const title = importTitle.trim();
     const defaultSub = importSubject.trim() || 'General';
-    const plan = groupImportedMcqDecks({
+    const rawPlan = groupImportedMcqDecks({
       cards: csvParsed.cards,
       defaultSubject: defaultSub,
       importTitle: title,
     });
-    if (!title && !plan.hasSubDecks && plan.distinctFolders.length === 0) {
+    if (!title && !rawPlan.hasSubDecks && rawPlan.distinctFolders.length === 0) {
       setErrorMsg('Enter a Set Title (or include Section / Folder sub-decks in your import).');
       return;
     }
+    const resolvedGroups = resolveNonMergingMcqImportGroups({
+      groups: rawPlan.groups,
+      workspace,
+      mcqDecks: decks,
+      preserveExplicitFolder: false,
+    });
+    const plan = {
+      ...rawPlan,
+      groups: resolvedGroups,
+      distinctFolders: Array.from(new Set(resolvedGroups.map((g) => g.folder).filter(Boolean))),
+    };
 
     setSavingDeck(true);
     setErrorMsg(null);
@@ -1236,56 +1241,6 @@ export function QuizView({
     }
   };
 
-  // Flashcard deck groups available to import into MCQ sets
-  const flashcardDeckGroups = useMemo(() => {
-    const subjById = new Map(workspace.subjects.map((s) => [s.id, s]));
-    const map = new Map<
-      string,
-      {
-        key: string;
-        subjectId: string;
-        subjectName: string;
-        subjectColor: string;
-        sectionName: string;
-        cards: StudyFlashcard[];
-      }
-    >();
-    for (const c of workspace.flashcards) {
-      const subj = subjById.get(c.subjectId);
-      const subjectName = subj?.name?.trim() || 'General';
-      const subjectColor = subj?.color || '#3b82f6';
-      const sectionName = (c.sectionName || 'General').trim() || 'General';
-      const key = `${c.subjectId}::${sectionName}`;
-      const existing = map.get(key);
-      if (existing) {
-        existing.cards.push(c);
-      } else {
-        map.set(key, {
-          key,
-          subjectId: c.subjectId,
-          subjectName,
-          subjectColor,
-          sectionName,
-          cards: [c],
-        });
-      }
-    }
-    const q = fcImportSearch.trim().toLowerCase();
-    return Array.from(map.values())
-      .filter(
-        (g) =>
-          !q ||
-          g.sectionName.toLowerCase().includes(q) ||
-          g.subjectName.toLowerCase().includes(q)
-      )
-      .sort((a, b) => {
-        const aMatch = a.subjectName.toLowerCase() === effectiveSubjectFilter.toLowerCase() ? 0 : 1;
-        const bMatch = b.subjectName.toLowerCase() === effectiveSubjectFilter.toLowerCase() ? 0 : 1;
-        if (aMatch !== bMatch) return aMatch - bMatch;
-        return a.subjectName.localeCompare(b.subjectName) || a.sectionName.localeCompare(b.sectionName);
-      });
-  }, [workspace.flashcards, workspace.subjects, fcImportSearch, effectiveSubjectFilter]);
-
   // Convert an MCQ Set -> Flashcards deck (1-click sync)
   const handleConvertMcqDeckToFlashcards = async (deck: QuizDeckSummary) => {
     setConvertingDeckId(deck.id);
@@ -1376,46 +1331,6 @@ export function QuizView({
     }
   };
 
-  // Import a Flashcards deck -> MCQ Set using user's BYOK AI key
-  const handleImportFlashcardDeckToMcq = async (group: {
-    key: string;
-    subjectName: string;
-    sectionName: string;
-    cards: StudyFlashcard[];
-  }) => {
-    const valid = group.cards.filter((c) => c.q.trim() && c.a.trim());
-    if (!valid.length) return;
-    setImportingFcKey(group.key);
-    setErrorMsg(null);
-    setInfoActionTab(null);
-    try {
-      const targetSub = group.subjectName.trim() || effectiveSubjectFilter || 'General';
-      ensureSubjectRegistered(targetSub);
-      const { deck: newDeck, mode: savedMode, model } = await convertFlashcardsToMcqViaApi({
-        deckTitle: group.sectionName,
-        subjectName: targetSub,
-        cards: valid,
-        backendMode,
-      });
-      if (savedMode !== backendMode) setBackendMode(savedMode);
-      await refreshDecks(savedMode);
-      setActiveSubjectFilter(targetSub);
-      setShowImportFcModal(false);
-      setInfoMsg(
-        `AI created MCQ set "${newDeck.title}" (${newDeck.cardCount} questions via ${model}) from Flashcards.`
-      );
-    } catch (err) {
-      if (isByokRequiredError(err)) {
-        setPendingFcGroup(group);
-        setByokModalOpen(true);
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to import Flashcards deck.');
-      }
-    } finally {
-      setImportingFcKey(null);
-    }
-  };
-
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg)] p-4 sm:p-6 lg:p-8">
       {/* Header & Main Actions */}
@@ -1436,18 +1351,6 @@ export function QuizView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setFcImportSearch('');
-              setShowImportFcModal(true);
-            }}
-            title="Convert any Flashcard deck into an MCQ Quiz set"
-            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-          >
-            <Layers className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-            <span>From Flashcards</span>
-          </button>
           <button
             type="button"
             onClick={() => onNavigate('quiz')}
@@ -2335,17 +2238,6 @@ D) Vacuole`}
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Create New Set</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFcImportSearch('');
-                      setShowImportFcModal(true);
-                    }}
-                    className="sd-btn px-4 py-2 text-xs whitespace-nowrap shrink-0"
-                  >
-                    <Layers className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                    <span>Import from Flashcards</span>
                   </button>
                 </div>
               </div>
@@ -3337,134 +3229,6 @@ D) Vacuole`}
         </div>
       )}
 
-      {/* Import from Flashcards Modal */}
-      {showImportFcModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-          onClick={() => setShowImportFcModal(false)}
-        >
-          <div
-            className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--card)] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-4">
-              <div>
-                <h3 className="font-display text-base font-bold text-[var(--ink)]">
-                  Import from Flashcards
-                </h3>
-                <p className="mt-0.5 text-xs text-[var(--mute)]">
-                  Turn any flashcard deck into a 4-option multiple choice set.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowImportFcModal(false)}
-                className="cursor-pointer rounded-lg p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
-                aria-label="Close modal"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="border-b border-[var(--line)] px-5 py-3">
-              <div className="relative">
-                <Search
-                  className="absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--mute)]"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={fcImportSearch}
-                  onChange={(e) => setFcImportSearch(e.target.value)}
-                  placeholder="Search flashcard decks or subjects…"
-                  className="sd-input pl-8 text-xs"
-                  autoFocus
-                />
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto px-5 py-3">
-              {flashcardDeckGroups.length === 0 ? (
-                <div className="py-10 text-center">
-                  <Layers className="mx-auto h-8 w-8 text-[var(--mute)]/60" aria-hidden="true" />
-                  <p className="mt-2 text-xs font-semibold text-[var(--ink)]">
-                    No flashcard decks found
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-[var(--mute)]">
-                    {workspace.flashcards.length === 0
-                      ? 'Add some flashcards first, then pull them in here with one click.'
-                      : 'Try a different search term.'}
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {flashcardDeckGroups.map((group) => {
-                    const isBusy = importingFcKey === group.key;
-                    return (
-                      <div
-                        key={group.key}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/50 px-3.5 py-2.5 transition-colors hover:border-[var(--mute)]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{ backgroundColor: group.subjectColor }}
-                              aria-hidden="true"
-                            />
-                            <span className="truncate text-xs font-semibold text-[var(--ink)]">
-                              {group.sectionName}
-                            </span>
-                          </div>
-                          <div className="font-mono-num mt-0.5 pl-4 text-[11px] text-[var(--mute)] tabular-nums">
-                            {group.subjectName} · {group.cards.length} card
-                            {group.cards.length === 1 ? '' : 's'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={Boolean(importingFcKey)}
-                          onClick={() => void handleImportFlashcardDeckToMcq(group)}
-                          className="sd-btn-pri shrink-0 px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
-                        >
-                          {isBusy ? (
-                            <>
-                              <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                              <span>Creating…</span>
-                            </>
-                          ) : (
-                            <>
-                              <Plus className="h-3 w-3" aria-hidden="true" />
-                              <span>Import</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      <ByokQuickModal
-        open={byokModalOpen}
-        onClose={() => {
-          setByokModalOpen(false);
-          setPendingFcGroup(null);
-        }}
-        reason="Converting flashcards to a Multiple Choice Quiz uses your personal AI API key."
-        onSaved={() => {
-          const pending = pendingFcGroup;
-          setByokModalOpen(false);
-          setPendingFcGroup(null);
-          if (pending) {
-            void handleImportFlashcardDeckToMcq(pending);
-          }
-        }}
-      />
     </div>
   );
 }

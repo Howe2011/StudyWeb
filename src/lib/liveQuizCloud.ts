@@ -99,11 +99,14 @@ export function shuffleCards<T>(arr: T[]): T[] {
 
 export function prepareFreshCloudQuestions(questions: CloudQuizCard[]): CloudQuizCard[] {
   return shuffleCards(questions).map((q) => {
-    if (Array.isArray(q.options) && q.options.length >= 2) {
-      return { ...q, choices: [...q.options] };
-    }
-    return q.choices && q.choices.length >= 2
-      ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
+    const baseChoices =
+      Array.isArray(q.options) && q.options.length >= 2
+        ? q.options
+        : q.choices && q.choices.length >= 2
+        ? q.choices
+        : null;
+    return baseChoices
+      ? { ...q, choices: shuffleMcqChoices(baseChoices, q.choices) }
       : q;
   });
 }
@@ -1477,11 +1480,14 @@ export async function hostRestartCloudRoom(params: {
   players: CloudPlayerDoc[];
 }): Promise<CloudQuizCard[]> {
   const reshuffled = shuffleCards(params.questions).map((q) => {
-    if (Array.isArray(q.options) && q.options.length >= 2) {
-      return { ...q, choices: [...q.options] };
-    }
-    return q.choices && q.choices.length >= 2
-      ? { ...q, choices: shuffleMcqChoices(q.choices, q.choices) }
+    const baseChoices =
+      Array.isArray(q.options) && q.options.length >= 2
+        ? q.options
+        : q.choices && q.choices.length >= 2
+        ? q.choices
+        : null;
+    return baseChoices
+      ? { ...q, choices: shuffleMcqChoices(baseChoices, q.choices) }
       : q;
   });
   const first = reshuffled[0];

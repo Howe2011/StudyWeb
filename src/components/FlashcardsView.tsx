@@ -45,7 +45,7 @@ import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
 import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
-import { convertFlashcardsToMcqViaApi, dedupeSimilarFlashcards, isByokRequiredError } from '../lib/practiceSync';
+import { dedupeSimilarFlashcards } from '../lib/practiceSync';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
@@ -55,7 +55,6 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
-import { ByokQuickModal } from './ByokQuickModal';
 import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
@@ -257,7 +256,6 @@ export function FlashcardsView({
   onConsumeLaunchTopic,
   externalDeckLaunch,
   onConsumeExternalDeckLaunch,
-  onMcqDeckCreated,
   onLaunchProgressive,
   onLaunchLiveArena,
   embedded = false,
@@ -857,69 +855,6 @@ export function FlashcardsView({
       };
     });
   };
-
-  const [convertingToQuiz, setConvertingToQuiz] = useState(false);
-  const [convertingQuizKey, setConvertingQuizKey] = useState<string | null>(null);
-  const [byokModalOpen, setByokModalOpen] = useState(false);
-  const [pendingMcqConvert, setPendingMcqConvert] = useState<{
-    title: string;
-    cards: StudyFlashcard[];
-    subjectName: string;
-    openMcqAfter: boolean;
-    sourceKey?: string;
-  } | null>(null);
-
-  const handleConvertCardsToMcqSet = useCallback(
-    async (
-      title: string,
-      cards: StudyFlashcard[],
-      subjectName: string,
-      openMcqAfter = false,
-      sourceKey?: string
-    ) => {
-      if (!cards.length || convertingToQuiz) return;
-      setConvertingToQuiz(true);
-      setConvertingQuizKey(sourceKey || title);
-      try {
-        const cleanSubj = subjectName.trim() || 'General';
-        const result = await convertFlashcardsToMcqViaApi({
-          deckTitle: title,
-          subjectName: cleanSubj,
-          cards,
-          backendMode: 'server',
-        });
-
-        onUpdateWorkspace((prev) => {
-          const existing = prev.mcqSubjects || [];
-          const hasSubj = existing.some((s) => s.toLowerCase() === cleanSubj.toLowerCase());
-          return hasSubj
-            ? prev
-            : { ...prev, mcqSubjects: [...existing, cleanSubj], updatedAt: new Date().toISOString() };
-        });
-
-        onMcqDeckCreated?.();
-        setMoveFeedback(
-          `AI generated MCQ Quiz "${result.deck.title}" (${result.deck.cardCount} Qs via ${result.model}) in ${cleanSubj}.`
-        );
-        if (openMcqAfter) {
-          onNavigate('mcq');
-        }
-      } catch (err) {
-        if (isByokRequiredError(err)) {
-          setPendingMcqConvert({ title, cards, subjectName, openMcqAfter, sourceKey });
-          setByokModalOpen(true);
-        } else {
-          setMoveFeedback(
-            err instanceof Error ? err.message : 'Could not create MCQ Quiz set.'
-          );
-        }
-      } finally {
-        setConvertingToQuiz(false);
-        setConvertingQuizKey(null);
-      }
-    },
-    [convertingToQuiz, onMcqDeckCreated, onNavigate, onUpdateWorkspace]
-  );
 
   // Reset filters only when dedicated subject changes
   useEffect(() => {
@@ -3106,49 +3041,13 @@ export function FlashcardsView({
                             </button>
                           )}
                           {selectedSections.length > 0 ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={convertingToQuiz}
-                                onClick={() => {
-                                  const picked = sectionBuckets.filter((b) =>
-                                    selectedSections.includes(b.key)
-                                  );
-                                  const pickedCards = picked.flatMap((b) => b.cards);
-                                  const label =
-                                    picked.length === 1
-                                      ? picked[0].name
-                                      : `${activeSubjectObj?.name || 'Study'} (${picked.length} decks)`;
-                                  void handleConvertCardsToMcqSet(
-                                    label,
-                                    pickedCards,
-                                    activeSubjectObj?.name || 'General',
-                                    true,
-                                    '__setup_selected__'
-                                  );
-                                }}
-                                title="Turn selected flashcard decks into a Multiple Choice Quiz set"
-                                className="sd-btn px-2.5 py-1 text-xs font-semibold text-[var(--e2)] whitespace-nowrap disabled:opacity-50"
-                              >
-                                {convertingQuizKey === '__setup_selected__' ? (
-                                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                                ) : (
-                                  <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                )}
-                                <span>
-                                  {convertingQuizKey === '__setup_selected__'
-                                    ? 'Creating…'
-                                    : 'Create Quiz Set'}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSelectedSections([])}
-                                className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                              >
-                                Clear
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSections([])}
+                              className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                            >
+                              Clear
+                            </button>
                           ) : (
                             <button
                               type="button"
@@ -3199,7 +3098,7 @@ export function FlashcardsView({
                         <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-3 py-2 text-xs font-medium text-[var(--ink)]">
                           <span>{moveFeedback}</span>
                           <div className="flex items-center gap-2">
-                            {(moveFeedback.startsWith('Created MCQ Quiz set') || moveFeedback.startsWith('AI generated MCQ Quiz')) && (
+                            {(moveFeedback.startsWith('Created MCQ Quiz set')) && (
                               <button
                                 type="button"
                                 onClick={() => onNavigate('mcq')}
@@ -3346,24 +3245,6 @@ export function FlashcardsView({
                                   </div>
                                 </button>
                                 <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={convertingToQuiz}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleConvertCardsToMcqSet(
-                                        b.name,
-                                        b.cards,
-                                        activeSubjectObj?.name || 'General',
-                                        false
-                                      );
-                                    }}
-                                    title={`Create MCQ Quiz set from ${b.name}`}
-                                    aria-label={`Create MCQ Quiz set from ${b.name}`}
-                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[var(--line)] bg-[var(--card)] text-[var(--mute)] sm:opacity-0 transition-opacity hover:border-[var(--e2)] hover:text-[var(--e2)] group-hover:opacity-100 focus:opacity-100"
-                                  >
-                                    <Gamepad2 className="h-3 w-3" aria-hidden="true" />
-                                  </button>
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -4764,8 +4645,7 @@ export function FlashcardsView({
                 >
                   <span>{moveFeedback}</span>
                   <div className="flex items-center gap-2">
-                    {(moveFeedback.startsWith('Created MCQ Quiz set') ||
-                      moveFeedback.startsWith('AI generated MCQ Quiz')) && (
+                    {moveFeedback.startsWith('Created MCQ Quiz set') && (
                       <button
                         type="button"
                         onClick={() => onNavigate('mcq')}
@@ -5293,30 +5173,6 @@ export function FlashcardsView({
                                       <span>Practice</span>
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    disabled={convertingToQuiz}
-                                    onClick={() =>
-                                      void handleConvertCardsToMcqSet(
-                                        sec.sectionName,
-                                        sec.cards,
-                                        sg.subjectName,
-                                        true,
-                                        sec.key
-                                      )
-                                    }
-                                    title="Convert to Multiple Choice Quiz set and open in Decks"
-                                    className="sd-btn px-2.5 py-1 text-[11px] text-[var(--e2)] whitespace-nowrap disabled:opacity-50"
-                                  >
-                                    {convertingQuizKey === sec.key ? (
-                                      <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                                    ) : (
-                                      <Gamepad2 className="h-3 w-3" aria-hidden="true" />
-                                    )}
-                                    <span>
-                                      {convertingQuizKey === sec.key ? 'Creating…' : 'Quiz'}
-                                    </span>
-                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -6141,28 +5997,6 @@ export function FlashcardsView({
         </div>
       )}
 
-      <ByokQuickModal
-        open={byokModalOpen}
-        onClose={() => {
-          setByokModalOpen(false);
-          setPendingMcqConvert(null);
-        }}
-        reason="Generating multiple-choice distractors from flashcards requires your personal AI API key."
-        onSaved={() => {
-          const pending = pendingMcqConvert;
-          setByokModalOpen(false);
-          setPendingMcqConvert(null);
-          if (pending) {
-            void handleConvertCardsToMcqSet(
-              pending.title,
-              pending.cards,
-              pending.subjectName,
-              pending.openMcqAfter,
-              pending.sourceKey
-            );
-          }
-        }}
-      />
     </div>
   );
 }

@@ -1,30 +1,9 @@
-import { getByokConfig } from './byokStore';
 import { stripInlineRichTags } from './inlineRichText';
-import { McqBackendMode, persistMcqDeckApi } from './mcqDeckApi';
 import { normalizeForFastCheck, smartSemanticFallbackCheck, stemToken } from './quizGrader';
 import { makeId } from './workspaceStore';
-import { QuizDeckSummary, StudyFlashcard, StudySubject, WorkspaceData } from '../types';
+import { StudyFlashcard, StudySubject, WorkspaceData } from '../types';
 
 const SUBJECT_PALETTE = ['#2563eb', '#16a34a', '#9333ea', '#d97706', '#e11d48', '#0891b2'];
-
-export class ByokRequiredError extends Error {
-  readonly requiresByok = true;
-  constructor(
-    message = 'Add your own AI API key (Gemini, Grok, or OpenAI-compatible) to convert flashcards into multiple-choice questions.'
-  ) {
-    super(message);
-    this.name = 'ByokRequiredError';
-  }
-}
-
-export function isByokRequiredError(err: unknown): boolean {
-  if (!err) return false;
-  if (err instanceof ByokRequiredError) return true;
-  if (typeof err === 'object' && 'requiresByok' in err && (err as { requiresByok?: boolean }).requiresByok) {
-    return true;
-  }
-  return false;
-}
 
 /**
  * Automatically converts saved or imported Multiple Choice Quiz questions into
@@ -122,88 +101,6 @@ export function syncMcqToFlashcards(
     },
     addedCount: created.length,
     subjectId: targetSubjId,
-  };
-}
-
-/**
- * Converts a Flashcards deck into a 4-option Multiple Choice Quiz using the
- * user's own imported BYOK API key (`POST /api/ai/flashcards-to-mcq`),
- * then saves the resulting MCQ deck via persistMcqDeckApi.
- */
-export async function convertFlashcardsToMcqViaApi(params: {
-  deckTitle: string;
-  subjectName: string;
-  cards: Array<{ id?: string; q: string; a: string; sectionName?: string }>;
-  backendMode: McqBackendMode;
-}): Promise<{ deck: QuizDeckSummary; mode: McqBackendMode; model: string }> {
-  const byok = getByokConfig();
-  if (!byok || !byok.apiKey?.trim()) {
-    throw new ByokRequiredError();
-  }
-
-  const validCards = params.cards
-    .map((c) => ({
-      q: String(c.q || '').trim(),
-      a: String(c.a || '').trim(),
-      sectionName: String(c.sectionName || params.deckTitle || 'General').trim(),
-    }))
-    .filter((c) => c.q && c.a);
-
-  if (validCards.length === 0) {
-    throw new Error('This flashcard deck has no valid cards to convert.');
-  }
-
-  const cleanSubject = (params.subjectName || 'General').trim() || 'General';
-  const cleanTitle = (params.deckTitle || 'Converted Quiz').trim() || 'Converted Quiz';
-
-  const res = await fetch('/api/ai/flashcards-to-mcq', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      byok,
-      deckTitle: cleanTitle,
-      subjectName: cleanSubject,
-      cards: validCards,
-    }),
-  });
-
-  const rawText = await res.text();
-  let data: {
-    ok?: boolean;
-    requiresByok?: boolean;
-    model?: string;
-    cards?: Array<{ question: string; answer: string; section?: string; options?: string[] }>;
-    error?: string;
-  } = {};
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    throw new Error(`Could not convert flashcards (HTTP ${res.status}).`);
-  }
-
-  if (res.status === 401 || data.requiresByok) {
-    throw new ByokRequiredError(data.error || 'Import your personal AI API key to generate MCQs.');
-  }
-  if (!res.ok || !Array.isArray(data.cards) || data.cards.length === 0) {
-    throw new Error(data.error || `AI MCQ generation failed (HTTP ${res.status}).`);
-  }
-
-  const normalizedCards = data.cards.map((c) => ({
-    question: c.question,
-    answer: c.answer,
-    section: c.section || cleanTitle,
-    ...(Array.isArray(c.options) && c.options.length >= 2 ? { options: c.options } : {}),
-  }));
-
-  const { deck, mode } = await persistMcqDeckApi(params.backendMode, cleanTitle, {
-    subject: cleanSubject,
-    cards: normalizedCards,
-  });
-
-  return {
-    deck,
-    mode,
-    model: data.model || byok.provider,
   };
 }
 

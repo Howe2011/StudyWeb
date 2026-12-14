@@ -1777,8 +1777,8 @@ function scoreDistractorSimilarity(official: string, candidate: string, sameSect
 }
 
 /**
- * Returns authored MCQ choices in EXACT input order when `card.options` has >= 2 choices.
- * Only builds and shuffles up to 4 choices when practicing a non-MCQ flashcard without authored options.
+ * Builds MCQ choices for a question and shuffles their order on every quiz session
+ * so the correct answer moves to a fresh slot every time (preserving authored option texts/counts).
  */
 export function buildMcqChoices(
   cards: Array<{ question: string; answer: string; section?: string; options?: string[] }>,
@@ -1788,11 +1788,10 @@ export function buildMcqChoices(
   const card = cards[cardIndex];
   if (!card) return [];
 
-  // Authored MCQs MUST always preserve exact input order and exact option count (no shuffling, dropping, or padding)
   if (Array.isArray(card.options) && card.options.length >= 2) {
     const exactOpts = preserveExactOptions(card.options);
     if (exactOpts.length >= 2) {
-      return exactOpts;
+      return seed ? deterministicShuffle(exactOpts, seed) : cryptoShuffle(exactOpts);
     }
   }
 

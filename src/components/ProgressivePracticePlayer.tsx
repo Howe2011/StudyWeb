@@ -384,7 +384,7 @@ export function ProgressivePracticePlayer({
       ...currentEntry,
       sessionStage: nextStage,
       mcqChoices:
-        nextStage === 1 && !(currentEntry.item.options && currentEntry.item.options.length >= 2)
+        nextStage === 1
           ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
           : currentEntry.mcqChoices,
       attemptsInSession: currentEntry.attemptsInSession + 1,
