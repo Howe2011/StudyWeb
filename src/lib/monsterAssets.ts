@@ -174,6 +174,7 @@ export interface ProcessedMonsterSprite {
 
 export interface LoadedMonsterAssetPack {
   mapImage: HTMLImageElement | null;
+  mapCanvas: HTMLCanvasElement | null;
   sprites: Partial<Record<MonsterArchetypeId, ProcessedMonsterSprite>>;
 }
 
@@ -181,9 +182,20 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error(`Failed to load ${src}`));
     img.src = src;
+  });
+}
+
+function nextFrameYield(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
   });
 }
 
@@ -191,24 +203,21 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
  * Flood-fills from the 4 borders of the generated monster artwork to strip the
  * uniform dark slate studio backdrop (#0f172a) into clean transparent alpha.
  */
-function buildTransparentMonsterSprite(
+function buildTransparentBaseCanvas(
   img: HTMLImageElement,
-  targetSize = 192,
-  tintColor?: string
-): ProcessedMonsterSprite {
+  targetSize: number
+): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = targetSize;
   canvas.height = targetSize;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    return { normal: canvas, flash: canvas };
-  }
+  if (!ctx) return canvas;
 
   ctx.drawImage(img, 0, 0, targetSize, targetSize);
   const imgData = ctx.getImageData(0, 0, targetSize, targetSize);
   const data = imgData.data;
 
-  // Sample average border background color from top-left and top-right pixels
+  // Sample average border background color from top-left, top-right, bottom-left pixels
   const sampleOffsets = [0, (targetSize - 1) * 4, (targetSize - 1) * targetSize * 4];
   let refR = 0;
   let refG = 0;
@@ -227,18 +236,23 @@ function buildTransparentMonsterSprite(
   const queue = new Int32Array(total);
   let head = 0;
   let tail = 0;
+  const backdropDistSq = 44 * 44;
+  const featherDistSq = 62 * 62;
 
   const isBackdrop = (idx: number): boolean => {
     const p = idx * 4;
-    const dr = data[p] - refR;
-    const dg = data[p + 1] - refG;
-    const db = data[p + 2] - refB;
-    const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const dr = r - refR;
+    const dg = g - refG;
+    const db = b - refB;
+    const distSq = dr * dr + dg * dg + db * db;
+    if (distSq >= backdropDistSq) return false;
     // Keep very saturated pixels safe even near borders
-    const maxCh = Math.max(data[p], data[p + 1], data[p + 2]);
-    const minCh = Math.min(data[p], data[p + 1], data[p + 2]);
-    const sat = maxCh - minCh;
-    return dist < 44 && sat < 45;
+    const maxCh = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minCh = r < g ? (r < b ? r : b) : g < b ? g : b;
+    return maxCh - minCh < 45;
   };
 
   const enqueue = (idx: number) => {
@@ -260,8 +274,7 @@ function buildTransparentMonsterSprite(
 
   while (head < tail) {
     const cur = queue[head++];
-    const p = cur * 4;
-    data[p + 3] = 0;
+    data[cur * 4 + 3] = 0;
 
     const x = cur % targetSize;
     const y = (cur - x) / targetSize;
@@ -273,84 +286,145 @@ function buildTransparentMonsterSprite(
 
   // Soft 1px feather on pixels bordering removed backdrop for anti-aliased edges
   for (let y = 1; y < targetSize - 1; y++) {
+    const rowOff = y * targetSize;
     for (let x = 1; x < targetSize - 1; x++) {
-      const idx = y * targetSize + x;
+      const idx = rowOff + x;
       if (visited[idx]) continue;
-      const hasTransparentNeighbor =
+      if (
         visited[idx - 1] ||
         visited[idx + 1] ||
         visited[idx - targetSize] ||
-        visited[idx + targetSize];
-      if (hasTransparentNeighbor) {
+        visited[idx + targetSize]
+      ) {
         const p = idx * 4;
         const dr = data[p] - refR;
         const dg = data[p + 1] - refG;
         const db = data[p + 2] - refB;
-        const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-        if (dist < 62) {
-          data[p + 3] = Math.min(data[p + 3], 150);
+        if (dr * dr + dg * dg + db * db < featherDistSq && data[p + 3] > 150) {
+          data[p + 3] = 150;
         }
       }
     }
   }
 
   ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+function finalizeSpriteVariant(
+  baseCanvas: HTMLCanvasElement,
+  tintColor?: string
+): ProcessedMonsterSprite {
+  const size = baseCanvas.width;
+  let normal: HTMLCanvasElement;
 
   if (tintColor) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'source-atop';
-    ctx.fillStyle = tintColor;
-    ctx.globalAlpha = 0.44;
-    ctx.fillRect(0, 0, targetSize, targetSize);
-    ctx.restore();
+    normal = document.createElement('canvas');
+    normal.width = size;
+    normal.height = size;
+    const nCtx = normal.getContext('2d');
+    if (nCtx) {
+      nCtx.drawImage(baseCanvas, 0, 0);
+      nCtx.globalCompositeOperation = 'source-atop';
+      nCtx.fillStyle = tintColor;
+      nCtx.globalAlpha = 0.44;
+      nCtx.fillRect(0, 0, size, size);
+      nCtx.globalCompositeOperation = 'source-over';
+      nCtx.globalAlpha = 1;
+    }
+  } else {
+    normal = baseCanvas;
   }
 
   // Build crisp white hit-flash silhouette canvas
   const flash = document.createElement('canvas');
-  flash.width = targetSize;
-  flash.height = targetSize;
+  flash.width = size;
+  flash.height = size;
   const fCtx = flash.getContext('2d');
   if (fCtx) {
-    fCtx.drawImage(canvas, 0, 0);
+    fCtx.drawImage(normal, 0, 0);
     fCtx.globalCompositeOperation = 'source-atop';
     fCtx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-    fCtx.fillRect(0, 0, targetSize, targetSize);
+    fCtx.fillRect(0, 0, size, size);
     fCtx.globalCompositeOperation = 'source-over';
   }
 
-  return { normal: canvas, flash };
+  return { normal, flash };
+}
+
+function buildMapOffscreenCanvas(img: HTMLImageElement): HTMLCanvasElement {
+  // 1200x850 matches 2400x1700 world aspect cleanly with 4x lower GPU texture overhead
+  const canvas = document.createElement('canvas');
+  canvas.width = 1200;
+  canvas.height = 850;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (ctx) {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  }
+  return canvas;
 }
 
 let cachedAssetPromise: Promise<LoadedMonsterAssetPack> | null = null;
+let resolvedAssetPack: LoadedMonsterAssetPack | null = null;
+
+export function getLoadedMonsterAssetPack(): LoadedMonsterAssetPack | null {
+  return resolvedAssetPack;
+}
 
 export function loadMonsterAssetPack(): Promise<LoadedMonsterAssetPack> {
+  if (resolvedAssetPack) return Promise.resolve(resolvedAssetPack);
   if (cachedAssetPromise) return cachedAssetPromise;
 
   cachedAssetPromise = (async () => {
-    const pack: LoadedMonsterAssetPack = { mapImage: null, sprites: {} };
+    const pack: LoadedMonsterAssetPack = { mapImage: null, mapCanvas: null, sprites: {} };
     const entries = Object.values(MONSTER_ARCHETYPES);
 
-    const [mapRes, ...monsterResults] = await Promise.allSettled([
+    // Deduplicate unique image URLs so shared artworks download/decode only once
+    const uniqueUrls = Array.from(new Set(entries.map((m) => m.imageUrl)));
+    const imageMap = new Map<string, HTMLImageElement>();
+
+    const [mapRes, ...uniqueImgResults] = await Promise.allSettled([
       loadImageElement(arenaMapImgUrl),
-      ...entries.map((m) => loadImageElement(m.imageUrl)),
+      ...uniqueUrls.map((url) => loadImageElement(url)),
     ]);
 
     if (mapRes.status === 'fulfilled') {
       pack.mapImage = mapRes.value;
+      pack.mapCanvas = buildMapOffscreenCanvas(mapRes.value);
     }
-    monsterResults.forEach((res, idx) => {
+
+    uniqueImgResults.forEach((res, idx) => {
       if (res.status === 'fulfilled') {
-        const archetype = entries[idx];
-        pack.sprites[archetype.id] = buildTransparentMonsterSprite(
-          res.value,
-          archetype.isBoss ? 240 : 192,
-          archetype.tintColor
-        );
+        imageMap.set(uniqueUrls[idx], res.value);
       }
     });
 
+    // Cache flood-filled transparent base per (imageUrl, targetSize) to eliminate duplicate BFS work
+    const baseCanvasCache = new Map<string, HTMLCanvasElement>();
+
+    for (const archetype of entries) {
+      const img = imageMap.get(archetype.imageUrl);
+      if (!img) continue;
+
+      const targetSize = archetype.isBoss ? 168 : 128;
+      const cacheKey = `${archetype.imageUrl}::${targetSize}`;
+      let baseCanvas = baseCanvasCache.get(cacheKey);
+      if (!baseCanvas) {
+        await nextFrameYield();
+        baseCanvas = buildTransparentBaseCanvas(img, targetSize);
+        baseCanvasCache.set(cacheKey, baseCanvas);
+      }
+      pack.sprites[archetype.id] = finalizeSpriteVariant(baseCanvas, archetype.tintColor);
+    }
+
+    resolvedAssetPack = pack;
     return pack;
   })();
 
   return cachedAssetPromise;
 }
+
+export function preloadMonsterAssets(): Promise<LoadedMonsterAssetPack> {
+  return loadMonsterAssetPack();
+}
+

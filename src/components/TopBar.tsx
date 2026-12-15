@@ -176,7 +176,7 @@ export function TopBar({
     : 'Encrypted sync active';
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--card)] px-2.5 sm:gap-3 sm:px-5">
+    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--card)_88%,transparent)] px-2.5 backdrop-blur-md sm:gap-3 sm:px-5">
       {/* Left: Page Drop-In Sidebar Toggle (only on pages with a sidebar) + Mobile Workspace Nav */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
         {hasPageSidebar && onTogglePageSidebar && (
@@ -186,10 +186,10 @@ export function TopBar({
             aria-expanded={pageSidebarOpen}
             aria-label={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
             title={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            className={`h-10 w-10 sm:h-9 sm:w-9 shrink-0 cursor-pointer inline-flex items-center justify-center rounded-lg border transition-all duration-200 ${
+            className={`sd-btn h-10 w-10 shrink-0 rounded-[10px] p-0 sm:h-9 sm:w-9 ${
               pageSidebarOpen
-                ? 'border-[var(--e3)]/50 bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--e3)]'
-                : 'border-[var(--line)] bg-[var(--card)] text-[var(--ink)] hover:border-[var(--mute)] hover:bg-[var(--bg)]'
+                ? 'border-[color-mix(in_srgb,var(--e3)_48%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_11%,var(--bg))] text-[var(--e3)]'
+                : ''
             }`}
           >
             <Menu className="h-4 w-4" aria-hidden="true" />
@@ -199,7 +199,7 @@ export function TopBar({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open workspace navigation"
-          className="font-display inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors hover:bg-[var(--bg)] sm:h-9 sm:text-base lg:hidden"
+          className="font-display inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--bg)] sm:h-9 sm:text-base lg:hidden"
         >
           <span>StudyWeb</span>
           <ChevronDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
@@ -258,11 +258,7 @@ export function TopBar({
           onClick={onOpenCustomize}
           aria-expanded={customizeOpen}
           title="Appearance & Customize"
-          className={`h-10 sm:h-9 cursor-pointer rounded-lg border px-2.5 text-xs font-semibold whitespace-nowrap transition-colors sm:px-3 sm:text-[13px] ${
-            customizeOpen
-              ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
-              : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--mute)]'
-          }`}
+          className={`${customizeOpen ? 'sd-btn-pri' : 'sd-btn'} h-10 px-2.5 text-xs sm:h-9 sm:px-3 sm:text-[13px]`}
         >
           Aa <span className="hidden sm:inline">Customize</span>
         </button>
@@ -275,7 +271,7 @@ export function TopBar({
             aria-expanded={menuOpen}
             aria-haspopup="dialog"
             aria-label={firebaseUser ? `Account menu for ${displayName}` : 'Account and sign in'}
-            className="flex h-10 sm:h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--bg)] p-0.5 pr-1.5 sm:gap-2 sm:pr-2 transition-colors hover:border-[var(--mute)]"
+            className="sd-btn flex h-10 items-center gap-1.5 rounded-[11px] p-1 pr-2 sm:h-9 sm:gap-2 sm:pr-2.5"
           >
             {photoUrl ? (
               <img

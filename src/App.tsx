@@ -8,6 +8,7 @@ import {
   User,
 } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
+import { AppLaunchScreen } from './components/AppLaunchScreen';
 import { AuthVaultModal } from './components/AuthVaultModal';
 import { CalendarView } from './components/CalendarView';
 import { CommunityTypeFilter, CommunityView } from './components/CommunityView';
@@ -32,6 +33,7 @@ import { OfflineIndicator } from './components/PwaControls';
 import { NotebookLmImportModal } from './components/NotebookLmImportModal';
 import { UniversalImportModal } from './components/UniversalImportModal';
 import { FloatingTimerPipController } from './lib/floatingTimerPip';
+import { preloadMonsterAssets } from './lib/monsterAssets';
 import {
   clearTrustedDeviceKey,
   loadTrustedDeviceKey,
@@ -502,6 +504,90 @@ export default function App() {
   const syncTimerRef = useRef<number | null>(null);
   const latestWorkspaceRef = useRef<WorkspaceData>(workspace);
   latestWorkspaceRef.current = workspace;
+
+  // Startup preloading gate (fonts, auth, initial encrypted cloud sync, Monster Brawl asset cache)
+  const [fontsReady, setFontsReady] = useState<boolean>(false);
+  const [authResolved, setAuthResolved] = useState<boolean>(false);
+  const [cloudSettled, setCloudSettled] = useState<boolean>(false);
+  const [assetsWarmed, setAssetsWarmed] = useState<boolean>(false);
+  const [bootTimedOut, setBootTimedOut] = useState<boolean>(false);
+  const [bootReady, setBootReady] = useState<boolean>(false);
+  const [bootMounted, setBootMounted] = useState<boolean>(true);
+
+  useEffect(() => {
+    let alive = true;
+    const minSplashTimer = window.setTimeout(() => {
+      if (alive) setFontsReady((v) => v);
+    }, 0);
+
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready
+        .then(() => {
+          if (alive) setFontsReady(true);
+        })
+        .catch(() => {
+          if (alive) setFontsReady(true);
+        });
+    } else {
+      setFontsReady(true);
+    }
+
+    // Warm Monster Brawl sprites & arena backdrop in the background (soft-capped at 1150ms)
+    const assetSoftCap = window.setTimeout(() => {
+      if (alive) setAssetsWarmed(true);
+    }, 1150);
+    void preloadMonsterAssets()
+      .then(() => {
+        if (alive) setAssetsWarmed(true);
+      })
+      .catch(() => {
+        if (alive) setAssetsWarmed(true);
+      });
+
+    // Hard startup fail-safe so slow/offline connections never hang on splash
+    const hardCap = window.setTimeout(() => {
+      if (alive) setBootTimedOut(true);
+    }, 2200);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(minSplashTimer);
+      window.clearTimeout(assetSoftCap);
+      window.clearTimeout(hardCap);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (bootReady) return;
+    if (bootTimedOut || (fontsReady && authResolved && cloudSettled && assetsWarmed)) {
+      setBootReady(true);
+    }
+  }, [bootReady, bootTimedOut, fontsReady, authResolved, cloudSettled, assetsWarmed]);
+
+  useEffect(() => {
+    if (!bootReady || !bootMounted) return;
+    const timer = window.setTimeout(() => setBootMounted(false), 260);
+    return () => window.clearTimeout(timer);
+  }, [bootReady, bootMounted]);
+
+  const bootProgress = useMemo(() => {
+    if (bootReady) return 1;
+    let p = 0.16;
+    if (fontsReady) p += 0.2;
+    if (authResolved) p += 0.28;
+    if (cloudSettled) p += 0.2;
+    if (assetsWarmed) p += 0.14;
+    return Math.min(0.98, p);
+  }, [bootReady, fontsReady, authResolved, cloudSettled, assetsWarmed]);
+
+  const bootStatusLabel = useMemo(() => {
+    if (bootReady) return 'Workspace ready';
+    if (!fontsReady) return 'Loading typography & theme…';
+    if (!authResolved) return 'Checking account & encrypted sync…';
+    if (!cloudSettled) return 'Hydrating study library…';
+    if (!assetsWarmed) return 'Preparing Monster Brawl arena…';
+    return 'Opening workspace…';
+  }, [bootReady, fontsReady, authResolved, cloudSettled, assetsWarmed]);
 
   // Keep selectedSubjectId valid (preserve 'ALL' for All Subjects view in Flashcards)
   useEffect(() => {
@@ -1184,6 +1270,7 @@ export default function App() {
           setAccountLoadError(
             `Your email (${activeUser.email || 'signed-in account'}) is not verified yet, so Firestore security rules block access to your cloud account and synced data. Verify your email and click Retry.`
           );
+          setCloudSettled(true);
           return;
         }
 
@@ -1194,6 +1281,7 @@ export default function App() {
           setDek(null);
           setHasGuestData(detectHasGuestWorkspaceData());
           setAuthModalOpen(true);
+          setCloudSettled(true);
           return;
         }
         const cachedKey = await loadTrustedDeviceKey(activeUser.uid);
@@ -1215,10 +1303,12 @@ export default function App() {
         }
         setDek(null);
         setAuthModalOpen(true);
+        setCloudSettled(true);
       } catch (err) {
         console.error(err);
         setSyncState('error');
         setAccountLoadError(formatAccountLoadError(err));
+        setCloudSettled(true);
       }
     },
     [formatAccountLoadError]
@@ -1237,6 +1327,7 @@ export default function App() {
       setDevices([]);
       setActivity([]);
       setChunkCount(0);
+      setAuthResolved(true);
 
       if (!user) {
         setAccount(null);
@@ -1244,6 +1335,7 @@ export default function App() {
         setSyncState(navigator.onLine ? 'idle' : 'offline');
         setWorkspace(migrateLegacyBrowserStorage().workspace);
         setHasGuestData(detectHasGuestWorkspaceData());
+        setCloudSettled(true);
         return;
       }
 
@@ -1290,10 +1382,12 @@ export default function App() {
             try {
               const cloudWs = normalizeWorkspace(JSON.parse(workspaceV2Json));
               cloudHydratedRef.current = true;
+              setCloudSettled(true);
               setWorkspace(cloudWs);
               saveWorkspaceToLocal(cloudWs, uid);
             } catch {
               cloudHydratedRef.current = true;
+              setCloudSettled(true);
               setSyncState('error');
               setSyncErrorMessage(
                 'Cloud workspace payload could not be parsed cleanly. Use Sync now or restore a backup if needed.'
@@ -1307,6 +1401,7 @@ export default function App() {
             const seed = loadWorkspaceFromLocal(uid) || createEmptyWorkspace();
             const converted = convertLegacyEntriesToWorkspace(revision, planner, seed);
             cloudHydratedRef.current = true;
+            setCloudSettled(true);
             setWorkspace(converted.workspace);
             saveWorkspaceToLocal(converted.workspace, uid);
             if (converted.hadLegacyData) {
@@ -1325,12 +1420,14 @@ export default function App() {
             }
           } else {
             cloudHydratedRef.current = true;
+            setCloudSettled(true);
           }
         }
       },
       (err) => {
         console.error(err);
         if (!cancelled) {
+          setCloudSettled(true);
           setSyncState('error');
           setSyncErrorMessage(extractReadableFirestoreError(err));
         }
@@ -2965,7 +3062,7 @@ export default function App() {
       />
 
       <DailyBriefingModal
-        open={dailyBriefingOpen && !authModalOpen && !importModalOpen && !customizeOpen}
+        open={dailyBriefingOpen && bootReady && !authModalOpen && !importModalOpen && !customizeOpen}
         todayIso={briefingTodayIso}
         workspace={workspace}
         displayName={accountDisplayName}
@@ -3024,6 +3121,14 @@ export default function App() {
       <MobileBottomNav activeTab={activeTab} onSelectTab={(tab) => handleNavigate(tab)} />
 
       <OfflineIndicator />
+
+      {bootMounted && (
+        <AppLaunchScreen
+          progress={bootProgress}
+          statusLabel={bootStatusLabel}
+          exiting={bootReady}
+        />
+      )}
     </div>
   );
 }

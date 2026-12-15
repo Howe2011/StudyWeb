@@ -67,7 +67,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => handleSelect('home')}
-              className="font-display cursor-pointer text-lg font-extrabold tracking-tight text-[var(--ink)] whitespace-nowrap"
+              className="font-display cursor-pointer rounded-md px-1 py-0.5 text-lg font-extrabold tracking-tight text-[var(--ink)] whitespace-nowrap transition-opacity duration-150 hover:opacity-80"
             >
               StudyWeb
             </button>

@@ -30,6 +30,7 @@ import {
 import { renderRichInline } from '../lib/inlineRichText';
 import { cryptoShuffle, shuffleMcqChoices } from '../lib/quizMcq';
 import {
+  getLoadedMonsterAssetPack,
   LoadedMonsterAssetPack,
   loadMonsterAssetPack,
   MONSTER_ARCHETYPES,
@@ -1558,6 +1559,164 @@ class BrawlAudioEngine {
   }
 }
 
+const WORLD_BG_SCALE = 0.5;
+
+function buildWorldBackdropCanvas(
+  mapSource?: HTMLCanvasElement | HTMLImageElement | null
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const w = Math.round(WORLD_W * WORLD_BG_SCALE);
+  const h = Math.round(WORLD_H * WORLD_BG_SCALE);
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return null;
+
+  ctx.save();
+  ctx.scale(WORLD_BG_SCALE, WORLD_BG_SCALE);
+
+  if (mapSource) {
+    ctx.drawImage(mapSource, 0, 0, WORLD_W, WORLD_H);
+  } else {
+    const grad = ctx.createRadialGradient(
+      WORLD_W / 2,
+      WORLD_H / 2,
+      100,
+      WORLD_W / 2,
+      WORLD_H / 2,
+      1150
+    );
+    grad.addColorStop(0, '#1e3a2f');
+    grad.addColorStop(1, '#0b1d17');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  }
+
+  // Static arena boundary ring
+  ctx.strokeStyle = 'rgba(16, 185, 129, 0.28)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(
+    ARENA_MARGIN,
+    ARENA_MARGIN,
+    WORLD_W - ARENA_MARGIN * 2,
+    WORLD_H - ARENA_MARGIN * 2
+  );
+
+  // Pre-bake 6 static stone pillars + shadows so 60fps loop creates 0 radial gradients
+  for (const pil of PILLARS) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(pil.x + 4, pil.y + 10, pil.r + 6, pil.r * 0.72, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const pGrad = ctx.createRadialGradient(pil.x - 8, pil.y - 10, 4, pil.x, pil.y, pil.r);
+    pGrad.addColorStop(0, '#94a3b8');
+    pGrad.addColorStop(0.7, '#475569');
+    pGrad.addColorStop(1, '#1e293b');
+    ctx.fillStyle = pGrad;
+    ctx.beginPath();
+    ctx.arc(pil.x, pil.y, pil.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(203, 213, 225, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+  return canvas;
+}
+
+type CrystalSpriteKind = 'emerald' | 'cyan' | 'gold' | 'blood' | 'heart';
+let cachedCrystalSprites: Record<CrystalSpriteKind, HTMLCanvasElement> | null = null;
+
+function getCrystalSprites(): Record<CrystalSpriteKind, HTMLCanvasElement> | null {
+  if (cachedCrystalSprites) return cachedCrystalSprites;
+  if (typeof document === 'undefined') return null;
+
+  const kinds: CrystalSpriteKind[] = ['emerald', 'cyan', 'gold', 'blood', 'heart'];
+  const map = {} as Record<CrystalSpriteKind, HTMLCanvasElement>;
+  const glowColors: Record<CrystalSpriteKind, string> = {
+    emerald: '#34d399',
+    cyan: '#22d3ee',
+    gold: '#facc15',
+    blood: '#ef4444',
+    heart: '#fb7185',
+  };
+
+  for (const kind of kinds) {
+    const c = document.createElement('canvas');
+    c.width = 32;
+    c.height = 32;
+    const g = c.getContext('2d');
+    if (g) {
+      g.translate(16, 16);
+      // Soft halo
+      g.globalAlpha = 0.28;
+      g.fillStyle = glowColors[kind];
+      g.beginPath();
+      g.arc(0, 0, 14, 0, Math.PI * 2);
+      g.fill();
+      g.globalAlpha = 1;
+
+      if (kind === 'blood') {
+        g.fillStyle = '#dc2626';
+        g.strokeStyle = '#fecaca';
+        g.lineWidth = 2;
+        g.beginPath();
+        g.arc(0, 0, 9, 0, Math.PI * 2);
+        g.fill();
+        g.stroke();
+        g.fillStyle = '#fee2e2';
+        g.beginPath();
+        g.arc(-2.5, -2.5, 3, 0, Math.PI * 2);
+        g.fill();
+      } else if (kind === 'heart') {
+        g.fillStyle = '#fb7185';
+        g.beginPath();
+        g.arc(-4, -2, 6, 0, Math.PI * 2);
+        g.arc(4, -2, 6, 0, Math.PI * 2);
+        g.lineTo(0, 10);
+        g.closePath();
+        g.fill();
+      } else {
+        g.rotate(Math.PI / 4);
+        g.fillStyle = glowColors[kind];
+        g.fillRect(-7, -7, 14, 14);
+        g.strokeStyle = '#ffffff';
+        g.lineWidth = 1.8;
+        g.strokeRect(-7, -7, 14, 14);
+      }
+    }
+    map[kind] = c;
+  }
+
+  cachedCrystalSprites = map;
+  return map;
+}
+
+let cachedSingularitySprite: HTMLCanvasElement | null = null;
+function getSingularitySprite(): HTMLCanvasElement | null {
+  if (cachedSingularitySprite) return cachedSingularitySprite;
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+  if (g) {
+    const grad = g.createRadialGradient(128, 128, 8, 128, 128, 128);
+    grad.addColorStop(0, 'rgba(15, 23, 42, 0.9)');
+    grad.addColorStop(0.25, 'rgba(79, 70, 229, 0.36)');
+    grad.addColorStop(1, 'rgba(99, 102, 241, 0.02)');
+    g.fillStyle = grad;
+    g.beginPath();
+    g.arc(128, 128, 128, 0, Math.PI * 2);
+    g.fill();
+  }
+  cachedSingularitySprite = c;
+  return c;
+}
+
 export function MonsterBrawlArena({
   isActiveTab = true,
   room,
@@ -1573,8 +1732,13 @@ export function MonsterBrawlArena({
 }: MonsterBrawlArenaProps) {
   const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const assetsRef = useRef<LoadedMonsterAssetPack | null>(null);
+  const initialAssetPack = getLoadedMonsterAssetPack();
+  const assetsRef = useRef<LoadedMonsterAssetPack | null>(initialAssetPack);
+  const worldBgCanvasRef = useRef<HTMLCanvasElement | null>(
+    buildWorldBackdropCanvas(initialAssetPack?.mapCanvas || initialAssetPack?.mapImage || null)
+  );
   const audioRef = useRef<BrawlAudioEngine | null>(null);
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
@@ -1636,7 +1800,7 @@ export function MonsterBrawlArena({
     [difficulty, connectedCount]
   );
 
-  const [assetsReady, setAssetsReady] = useState(false);
+  const [assetsReady, setAssetsReady] = useState(() => Boolean(initialAssetPack));
   const [overlay, setOverlay] = useState<BrawlOverlayState>('STARTER_PICK');
   const overlayRef = useRef<BrawlOverlayState>('STARTER_PICK');
   overlayRef.current = overlay;
@@ -1796,15 +1960,23 @@ export function MonsterBrawlArena({
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   }, []);
 
-  // Load high-quality generated arena map + transparent monster sprites
+  // Load high-quality generated arena map + transparent monster sprites (instant if preloaded)
   useEffect(() => {
     let alive = true;
     audioRef.current = new BrawlAudioEngine();
-    void loadMonsterAssetPack().then((pack) => {
-      if (!alive) return;
-      assetsRef.current = pack;
+    const cached = getLoadedMonsterAssetPack();
+    if (cached) {
+      assetsRef.current = cached;
+      worldBgCanvasRef.current = buildWorldBackdropCanvas(cached.mapCanvas || cached.mapImage);
       setAssetsReady(true);
-    });
+    } else {
+      void loadMonsterAssetPack().then((pack) => {
+        if (!alive) return;
+        assetsRef.current = pack;
+        worldBgCanvasRef.current = buildWorldBackdropCanvas(pack.mapCanvas || pack.mapImage);
+        setAssetsReady(true);
+      });
+    }
     return () => {
       alive = false;
       audioRef.current?.dispose();
@@ -3434,6 +3606,13 @@ export function MonsterBrawlArena({
     let rafId = 0;
     let lastTime = performance.now();
     let hudSyncTimer = 0;
+    let lastHudSig = '';
+    let avgFrameMs = 16.7;
+    let adaptiveDprCap = 1.5;
+    let slowFrameStreak = 0;
+    let lastStaticDrawAt = 0;
+    let lastDrawnWorldBg: HTMLCanvasElement | null = null;
+    const visibleMonstersBuf: MonsterEntity[] = [];
 
     const grantHeroXp = (amount: number) => {
       if (amount <= 0) return;
@@ -3931,15 +4110,29 @@ export function MonsterBrawlArena({
 
     const tick = (now: number) => {
       rafId = window.requestAnimationFrame(tick);
-      const rawDt = (now - lastTime) / 1000;
+      const frameDeltaMs = now - lastTime;
+      const rawDt = frameDeltaMs / 1000;
       lastTime = now;
       const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+      // Adaptive DPR downshift if device struggles to keep 45+ fps
+      if (isActiveTabRef.current && overlayRef.current === 'PLAYING' && !pausedRef.current) {
+        avgFrameMs = avgFrameMs * 0.9 + Math.min(60, frameDeltaMs) * 0.1;
+        if (avgFrameMs > 23 && adaptiveDprCap > 1) {
+          slowFrameStreak += 1;
+          if (slowFrameStreak >= 24) {
+            adaptiveDprCap = 1;
+          }
+        } else {
+          slowFrameStreak = 0;
+        }
+      }
 
       const canvas = canvasRef.current;
       const container = containerRef.current;
       if (!canvas || !container) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, adaptiveDprCap);
       const rect = container.getBoundingClientRect();
       const isHiddenTab = !isActiveTabRef.current || rect.width < 10 || rect.height < 10;
       const viewW = isHiddenTab
@@ -3948,12 +4141,12 @@ export function MonsterBrawlArena({
       const viewH = isHiddenTab
         ? Math.max(280, Math.round(canvas.height / dpr))
         : Math.max(280, Math.floor(rect.height));
-      if (
-        !isHiddenTab &&
-        (canvas.width !== Math.floor(viewW * dpr) || canvas.height !== Math.floor(viewH * dpr))
-      ) {
-        canvas.width = Math.floor(viewW * dpr);
-        canvas.height = Math.floor(viewH * dpr);
+      const targetW = Math.floor(viewW * dpr);
+      const targetH = Math.floor(viewH * dpr);
+      const resizedThisFrame = !isHiddenTab && (canvas.width !== targetW || canvas.height !== targetH);
+      if (resizedThisFrame) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
       const sim = simRef.current;
@@ -8151,20 +8344,23 @@ export function MonsterBrawlArena({
               hero.y -= (tdy / tdist) * 42 * dt;
             }
 
-            // Soft monster separation
+            // Soft monster separation (squared-distance fast reject eliminates ~97% of sqrt calls)
             for (let j = i - 1; j >= 0; j--) {
               const o = sim.monsters[j];
               if (o.spawnTimer > 0) continue;
               const sdx = m.x - o.x;
               const sdy = m.y - o.y;
-              const sd = Math.hypot(sdx, sdy);
               const minSep = (m.radius + o.radius) * 0.72;
-              if (sd > 0 && sd < minSep) {
+              const sdSq = sdx * sdx + sdy * sdy;
+              if (sdSq > 0 && sdSq < minSep * minSep) {
+                const sd = Math.sqrt(sdSq);
                 const push = (minSep - sd) * 0.5;
-                m.x += (sdx / sd) * push;
-                m.y += (sdy / sd) * push;
-                o.x -= (sdx / sd) * push;
-                o.y -= (sdy / sd) * push;
+                const nx = sdx / sd;
+                const ny = sdy / sd;
+                m.x += nx * push;
+                m.y += ny * push;
+                o.x -= nx * push;
+                o.y -= ny * push;
               }
             }
 
@@ -8572,7 +8768,33 @@ export function MonsterBrawlArena({
           openQuizModalRef.current();
         }
 
-        // Decay transient VFX
+        // Merge excess XP crystals so massive waves don't accumulate hundreds of entities
+        if (worldAuthority && sim.crystals.length > 130) {
+          let mergedCount = 0;
+          const keepTarget = 115;
+          for (let ci = 0; ci < sim.crystals.length && sim.crystals.length > keepTarget; ci++) {
+            const c = sim.crystals[ci];
+            if (c.kind === 'emerald' || c.kind === 'cyan') {
+              const recipient = sim.crystals[sim.crystals.length - 1];
+              if (recipient && recipient !== c) {
+                recipient.value += c.value;
+              }
+              sim.crystals.splice(ci, 1);
+              ci -= 1;
+              mergedCount += 1;
+              if (mergedCount > 24) break;
+            }
+          }
+        }
+        if (sim.projectiles.length > 180) {
+          const dropIdx = sim.projectiles.findIndex((p) => !p.fromEnemy);
+          if (dropIdx >= 0) sim.projectiles.splice(dropIdx, 1);
+        }
+
+        // Decay transient VFX (cap damage texts to keep canvas crisp & 60fps)
+        if (sim.dmgTexts.length > 26) {
+          sim.dmgTexts.splice(0, sim.dmgTexts.length - 26);
+        }
         for (let i = sim.slashes.length - 1; i >= 0; i--) {
           sim.slashes[i].life -= dt;
           if (sim.slashes[i].life <= 0) sim.slashes.splice(i, 1);
@@ -8802,9 +9024,9 @@ export function MonsterBrawlArena({
         }
       }
 
-      // Sync React HUD ~11Hz
+      // Sync React HUD ~8Hz and skip re-renders when values are unchanged
       hudSyncTimer += dt;
-      if (hudSyncTimer >= 0.09) {
+      if (hudSyncTimer >= 0.125) {
         hudSyncTimer = 0;
         const bosses = sim.monsters.filter((m) => m.isBoss);
         const totalBossHp = bosses.reduce((acc, b) => acc + Math.max(0, Math.ceil(b.hp)), 0);
@@ -8829,52 +9051,108 @@ export function MonsterBrawlArena({
         const comboXpPct =
           sim.comboCount >= 50 ? 35 : sim.comboCount >= 25 ? 20 : sim.comboCount >= 10 ? 10 : 0;
         const heroAlive = !isDefeated && sim.hero.hp > 0;
-        setHud({
-          hp: Math.max(0, Math.ceil(sim.hero.hp)),
-          maxHp: sim.hero.maxHp,
-          xp: sim.hero.xp,
-          xpInLevel: sim.hero.xpInLevel,
-          xpNextLevel:
-            isCollab && cCount > 1
-              ? teamXpRequiredForLevel(sim.hero.level, cCount)
-              : xpRequiredForLevel(sim.hero.level),
-          level: sim.hero.level,
-          kills: sim.hero.kills,
-          wave: sim.wave,
-          waveTimeLeft: Math.ceil(sim.waveTimer),
-          dashCooldownRatio: Math.min(1, sim.hero.dashCooldown / DASH_COOLDOWN_SEC),
-          bossName: finalBoss
-            ? megaBosses.length > 1
-              ? `MEGA BOSSES (×${megaBosses.length})`
-              : 'MEGA OVERLORD'
-            : bosses.length > 0
-            ? MONSTER_ARCHETYPES[bosses[0].kind].name
-            : '',
-          bossHp: totalBossHp,
-          bossMaxHp: totalBossMaxHp,
-          bossCount: bosses.length,
-          overdrive: sim.overdrive,
-          overdriveBanner: sim.overdriveBannerTimer > 0,
-          omegaOverdrive: sim.omegaOverdrive,
-          omegaBanner: sim.omegaBannerTimer > 0,
-          upgradesCompleted: sim.upgradesCompleted,
-          finalBossPowers: finalBoss?.finalBossPowers || [],
-          shielded: localShielded && isCollab && cCount > 1,
-          teammateCount: Math.max(0, cCount - 1),
-          aliveTeammateCount: aliveTeammates,
-          comboCount: sim.comboCount,
-          maxCombo: sim.maxCombo,
+        const nextHp = Math.max(0, Math.ceil(sim.hero.hp));
+        const nextXpNext =
+          isCollab && cCount > 1
+            ? teamXpRequiredForLevel(sim.hero.level, cCount)
+            : xpRequiredForLevel(sim.hero.level);
+        const nextWaveLeft = Math.ceil(sim.waveTimer);
+        const nextDashRatio = Number(Math.min(1, sim.hero.dashCooldown / DASH_COOLDOWN_SEC).toFixed(2));
+        const nextBossName = finalBoss
+          ? megaBosses.length > 1
+            ? `MEGA BOSSES (×${megaBosses.length})`
+            : 'MEGA OVERLORD'
+          : bosses.length > 0
+          ? MONSTER_ARCHETYPES[bosses[0].kind].name
+          : '';
+        const nextPowers = finalBoss?.finalBossPowers || [];
+        const nextShielded = localShielded && isCollab && cCount > 1;
+        const nextFrenzy = sim.frenzyTimer > 0 ? Number(sim.frenzyTimer.toFixed(1)) : 0;
+        const nextRunSec = Math.floor(sim.runTimeSec);
+        const nextHealthLost = Math.round(sim.totalHealthLost);
+        const nextChaosName = sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '';
+        const nextQuantum = sim.buildMods.quantumFlux ? sim.quantumPhase : null;
+        const nextOverdriveBanner = sim.overdriveBannerTimer > 0;
+        const nextOmegaBanner = sim.omegaBannerTimer > 0;
+
+        const hudSig = [
+          nextHp,
+          sim.hero.maxHp,
+          sim.hero.xp,
+          sim.hero.xpInLevel,
+          nextXpNext,
+          sim.hero.level,
+          sim.hero.kills,
+          sim.wave,
+          nextWaveLeft,
+          nextDashRatio,
+          nextBossName,
+          totalBossHp,
+          totalBossMaxHp,
+          bosses.length,
+          sim.overdrive,
+          nextOverdriveBanner,
+          sim.omegaOverdrive,
+          nextOmegaBanner,
+          sim.upgradesCompleted,
+          nextPowers.join(','),
+          nextShielded,
+          Math.max(0, cCount - 1),
+          aliveTeammates,
+          sim.comboCount,
+          sim.maxCombo,
           comboXpPct,
-          frenzyTimeLeft: sim.frenzyTimer > 0 ? Number(sim.frenzyTimer.toFixed(1)) : 0,
-          runTimeSec: Math.floor(sim.runTimeSec),
-          healthLost: Math.round(sim.totalHealthLost),
-          overdriveUpgradesTaken: sim.overdriveUpgradesTaken,
-          megaBossPhase: sim.megaBossPhase,
-          questionsAnswered: questionsAnsweredRef.current,
-          deckLength: brawlDeckRef.current.length,
-          chaosWeaponName: sim.chaosWeapon ? ABILITY_CATALOG[sim.chaosWeapon].name : '',
-          quantumPhase: sim.buildMods.quantumFlux ? sim.quantumPhase : null,
-        });
+          nextFrenzy,
+          nextRunSec,
+          nextHealthLost,
+          sim.overdriveUpgradesTaken,
+          sim.megaBossPhase,
+          questionsAnsweredRef.current,
+          brawlDeckRef.current.length,
+          nextChaosName,
+          nextQuantum,
+        ].join('|');
+
+        if (hudSig !== lastHudSig) {
+          lastHudSig = hudSig;
+          setHud({
+            hp: nextHp,
+            maxHp: sim.hero.maxHp,
+            xp: sim.hero.xp,
+            xpInLevel: sim.hero.xpInLevel,
+            xpNextLevel: nextXpNext,
+            level: sim.hero.level,
+            kills: sim.hero.kills,
+            wave: sim.wave,
+            waveTimeLeft: nextWaveLeft,
+            dashCooldownRatio: nextDashRatio,
+            bossName: nextBossName,
+            bossHp: totalBossHp,
+            bossMaxHp: totalBossMaxHp,
+            bossCount: bosses.length,
+            overdrive: sim.overdrive,
+            overdriveBanner: nextOverdriveBanner,
+            omegaOverdrive: sim.omegaOverdrive,
+            omegaBanner: nextOmegaBanner,
+            upgradesCompleted: sim.upgradesCompleted,
+            finalBossPowers: nextPowers,
+            shielded: nextShielded,
+            teammateCount: Math.max(0, cCount - 1),
+            aliveTeammateCount: aliveTeammates,
+            comboCount: sim.comboCount,
+            maxCombo: sim.maxCombo,
+            comboXpPct,
+            frenzyTimeLeft: nextFrenzy,
+            runTimeSec: nextRunSec,
+            healthLost: nextHealthLost,
+            overdriveUpgradesTaken: sim.overdriveUpgradesTaken,
+            megaBossPhase: sim.megaBossPhase,
+            questionsAnswered: questionsAnsweredRef.current,
+            deckLength: brawlDeckRef.current.length,
+            chaosWeaponName: nextChaosName,
+            quantumPhase: nextQuantum,
+          });
+        }
 
         const reportInterval = !isCollab && cCount > 1 ? 500 : 900;
         if (now - sim.lastReportedAt >= reportInterval || isDefeated) {
@@ -8885,7 +9163,7 @@ export function MonsterBrawlArena({
               level: sim.hero.level,
               kills: sim.hero.kills,
               wave: sim.wave,
-              hp: Math.max(0, Math.ceil(sim.hero.hp)),
+              hp: nextHp,
               maxHp: sim.hero.maxHp,
               weaponCount,
               x: Math.round(sim.hero.x),
@@ -8893,8 +9171,8 @@ export function MonsterBrawlArena({
               vx: Math.round(sim.hero.vx),
               vy: Math.round(sim.hero.vy),
               facing: sim.hero.facing,
-              shielded: localShielded && isCollab && cCount > 1,
-              survivedSec: Math.floor(sim.runTimeSec),
+              shielded: nextShielded,
+              survivedSec: nextRunSec,
               alive: heroAlive,
             });
           }
@@ -8905,7 +9183,26 @@ export function MonsterBrawlArena({
       // RENDER ARENA + CO-OP HEROES + MINI-MAP AT 60FPS
       // ======================================================================
       if (isHiddenTab) return;
-      const ctx = canvas.getContext('2d');
+
+      // Throttle background redraw when modal overlays cover paused solo/own-map canvas
+      const curWorldBg = worldBgCanvasRef.current;
+      const staticOverlayOpen = !simRunning && !isRealtimeCoop;
+      if (
+        staticOverlayOpen &&
+        !resizedThisFrame &&
+        curWorldBg === lastDrawnWorldBg &&
+        now - lastStaticDrawAt < 180
+      ) {
+        return;
+      }
+      lastStaticDrawAt = now;
+      lastDrawnWorldBg = curWorldBg;
+
+      let ctx = canvasCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+        canvasCtxRef.current = ctx;
+      }
       if (!ctx) return;
 
       ctx.save();
@@ -8920,77 +9217,68 @@ export function MonsterBrawlArena({
 
       const camOffsetX = Math.round(viewW / 2 - sim.cameraX + shakeX);
       const camOffsetY = Math.round(viewH / 2 - sim.cameraY + shakeY);
+      const visLeft = -camOffsetX;
+      const visTop = -camOffsetY;
+      const visRight = visLeft + viewW;
+      const visBottom = visTop + viewH;
+      const cullLeft = visLeft - 95;
+      const cullTop = visTop - 95;
+      const cullRight = visRight + 95;
+      const cullBottom = visBottom + 95;
+
       ctx.save();
       ctx.translate(camOffsetX, camOffsetY);
 
-      // 1. Arena Map Illustration Backdrop
+      // 1. Pre-baked Arena Map + Boundary + 6 Stone Pillars (clipped strictly to camera viewport!)
       const pack = assetsRef.current;
-      if (pack?.mapImage) {
-        ctx.drawImage(pack.mapImage, 0, 0, WORLD_W, WORLD_H);
-      } else {
-        const grad = ctx.createRadialGradient(
-          WORLD_W / 2,
-          WORLD_H / 2,
-          100,
-          WORLD_W / 2,
-          WORLD_H / 2,
-          1150
-        );
-        grad.addColorStop(0, '#1e3a2f');
-        grad.addColorStop(1, '#0b1d17');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+      if (curWorldBg) {
+        const cropLeft = Math.max(0, visLeft);
+        const cropTop = Math.max(0, visTop);
+        const cropRight = Math.min(WORLD_W, visRight);
+        const cropBottom = Math.min(WORLD_H, visBottom);
+        const cropW = cropRight - cropLeft;
+        const cropH = cropBottom - cropTop;
+        if (cropW > 0 && cropH > 0) {
+          ctx.drawImage(
+            curWorldBg,
+            cropLeft * WORLD_BG_SCALE,
+            cropTop * WORLD_BG_SCALE,
+            cropW * WORLD_BG_SCALE,
+            cropH * WORLD_BG_SCALE,
+            cropLeft,
+            cropTop,
+            cropW,
+            cropH
+          );
+        }
       }
 
-      // Subtle glowing center arcane pulse & 12 rotating rune ticks
+      // Subtle glowing center arcane pulse & 12 rotating rune ticks (only when center is visible)
       const tSec = now / 1000;
-      const pulseAlpha = 0.14 + Math.sin(tSec * 2.4) * 0.06;
-      ctx.save();
-      ctx.strokeStyle = `rgba(34, 211, 238, ${pulseAlpha + 0.18})`;
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(WORLD_W / 2, WORLD_H / 2, 210 + Math.sin(tSec * 2.4) * 5, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.translate(WORLD_W / 2, WORLD_H / 2);
-      ctx.rotate(tSec * 0.22);
-      for (let k = 0; k < 12; k++) {
-        const a = (k * Math.PI) / 6;
-        ctx.fillStyle = `rgba(56, 189, 248, ${pulseAlpha + 0.22})`;
+      if (
+        WORLD_W / 2 + 240 >= visLeft &&
+        WORLD_W / 2 - 240 <= visRight &&
+        WORLD_H / 2 + 240 >= visTop &&
+        WORLD_H / 2 - 240 <= visBottom
+      ) {
+        const pulseAlpha = 0.14 + Math.sin(tSec * 2.4) * 0.06;
+        ctx.save();
+        ctx.strokeStyle = `rgba(34, 211, 238, ${pulseAlpha + 0.18})`;
+        ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.arc(Math.cos(a) * 228, Math.sin(a) * 228, 4.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-
-      // Arena boundary ring
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.28)';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(
-        ARENA_MARGIN,
-        ARENA_MARGIN,
-        WORLD_W - ARENA_MARGIN * 2,
-        WORLD_H - ARENA_MARGIN * 2
-      );
-
-      // 6 Stone obstacle pillars with soft shadow ring
-      for (const pil of PILLARS) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
-        ctx.beginPath();
-        ctx.ellipse(pil.x + 4, pil.y + 10, pil.r + 6, pil.r * 0.72, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        const pGrad = ctx.createRadialGradient(pil.x - 8, pil.y - 10, 4, pil.x, pil.y, pil.r);
-        pGrad.addColorStop(0, '#94a3b8');
-        pGrad.addColorStop(0.7, '#475569');
-        pGrad.addColorStop(1, '#1e293b');
-        ctx.fillStyle = pGrad;
-        ctx.beginPath();
-        ctx.arc(pil.x, pil.y, pil.r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(203, 213, 225, 0.35)';
-        ctx.lineWidth = 2;
+        ctx.arc(WORLD_W / 2, WORLD_H / 2, 210 + Math.sin(tSec * 2.4) * 5, 0, Math.PI * 2);
         ctx.stroke();
+
+        ctx.translate(WORLD_W / 2, WORLD_H / 2);
+        ctx.rotate(tSec * 0.22);
+        ctx.fillStyle = `rgba(56, 189, 248, ${pulseAlpha + 0.22})`;
+        for (let k = 0; k < 12; k++) {
+          const a = (k * Math.PI) / 6;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 228, Math.sin(a) * 228, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
       // Soft-cap transient VFX arrays so late-game builds stay crisp & readable
@@ -9022,8 +9310,9 @@ export function MonsterBrawlArena({
       const fxAlphaMult =
         (isCleanFx ? 0.5 : 1.0) * clamp(1.06 - fxBusyScore * 0.24, 0.44, 1.0);
 
-      // 2. Nova shockwaves
+      // 2. Nova shockwaves (viewport culled)
       for (const nv of sim.novas) {
+        if (nv.x + nv.maxRadius < visLeft || nv.x - nv.maxRadius > visRight || nv.y + nv.maxRadius < visTop || nv.y - nv.maxRadius > visBottom) continue;
         const prog = 1 - nv.life / nv.maxLife;
         const rad = nv.maxRadius * prog;
         ctx.save();
@@ -9037,19 +9326,27 @@ export function MonsterBrawlArena({
       }
 
       // 2B. Ground Zones (Poison clouds, Scorch pools, Black Holes, Static fields, Fissures)
+      const singularitySprite = getSingularitySprite();
       for (const gz of sim.groundZones) {
+        if (gz.x + gz.radius < visLeft || gz.x - gz.radius > visRight || gz.y + gz.radius < visTop || gz.y - gz.radius > visBottom) continue;
         if (gz.kind === 'static' && gz.pullsInward) {
           const fade = Math.min(1, gz.life / 0.5);
           ctx.save();
           ctx.globalAlpha = fade * (isCleanFx ? 0.34 : 0.48);
-          const bhGrad = ctx.createRadialGradient(gz.x, gz.y, 10, gz.x, gz.y, gz.radius);
-          bhGrad.addColorStop(0, 'rgba(15, 23, 42, 0.88)');
-          bhGrad.addColorStop(0.25, 'rgba(79, 70, 229, 0.36)');
-          bhGrad.addColorStop(1, 'rgba(99, 102, 241, 0.02)');
-          ctx.fillStyle = bhGrad;
-          ctx.beginPath();
-          ctx.arc(gz.x, gz.y, gz.radius, 0, Math.PI * 2);
-          ctx.fill();
+          if (singularitySprite) {
+            ctx.drawImage(
+              singularitySprite,
+              gz.x - gz.radius,
+              gz.y - gz.radius,
+              gz.radius * 2,
+              gz.radius * 2
+            );
+          } else {
+            ctx.fillStyle = 'rgba(79, 70, 229, 0.3)';
+            ctx.beginPath();
+            ctx.arc(gz.x, gz.y, gz.radius, 0, Math.PI * 2);
+            ctx.fill();
+          }
           ctx.strokeStyle = '#818cf8';
           ctx.lineWidth = 2;
           ctx.setLineDash([12, 10]);
@@ -9262,65 +9559,41 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
-      // 3. XP Crystals, Blood Orbs & Hearts
+      // 3. XP Crystals, Blood Orbs & Hearts (pre-baked sprites + viewport culled)
+      const crystalSprites = getCrystalSprites();
       for (const cr of sim.crystals) {
+        if (cr.x < cullLeft || cr.x > cullRight || cr.y < cullTop || cr.y > cullBottom) continue;
         const bob = Math.sin(tSec * 6 + cr.x) * 3;
-        ctx.save();
-        ctx.globalAlpha = 0.45 + Math.sin(tSec * 8 + cr.id) * 0.2;
-        ctx.fillStyle =
-          cr.kind === 'blood'
-            ? '#ef4444'
-            : cr.kind === 'heart'
-            ? '#fb7185'
-            : cr.kind === 'gold'
-            ? '#facc15'
-            : cr.kind === 'cyan'
-            ? '#22d3ee'
-            : '#34d399';
-        ctx.beginPath();
-        ctx.arc(cr.x, cr.y + bob, 14, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-
-        if (cr.kind === 'blood') {
-          ctx.save();
-          ctx.fillStyle = '#dc2626';
-          ctx.strokeStyle = '#fecaca';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(cr.x, cr.y + bob, 9, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = '#fee2e2';
-          ctx.beginPath();
-          ctx.arc(cr.x - 2.5, cr.y - 2.5 + bob, 3, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-        } else if (cr.kind === 'heart') {
-          ctx.fillStyle = '#fb7185';
-          ctx.beginPath();
-          ctx.arc(cr.x - 4, cr.y - 2 + bob, 6, 0, Math.PI * 2);
-          ctx.arc(cr.x + 4, cr.y - 2 + bob, 6, 0, Math.PI * 2);
-          ctx.lineTo(cr.x, cr.y + 10 + bob);
-          ctx.closePath();
-          ctx.fill();
+        const cSprite = crystalSprites?.[cr.kind];
+        if (cSprite) {
+          ctx.drawImage(cSprite, cr.x - 16, cr.y + bob - 16);
         } else {
-          ctx.save();
-          ctx.translate(cr.x, cr.y + bob);
-          ctx.rotate(Math.PI / 4);
           ctx.fillStyle =
-            cr.kind === 'gold' ? '#facc15' : cr.kind === 'cyan' ? '#22d3ee' : '#34d399';
-          ctx.fillRect(-7, -7, 14, 14);
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 1.8;
-          ctx.strokeRect(-7, -7, 14, 14);
-          ctx.restore();
+            cr.kind === 'gold'
+              ? '#facc15'
+              : cr.kind === 'cyan'
+              ? '#22d3ee'
+              : cr.kind === 'blood'
+              ? '#ef4444'
+              : cr.kind === 'heart'
+              ? '#fb7185'
+              : '#34d399';
+          ctx.beginPath();
+          ctx.arc(cr.x, cr.y + bob, 8, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
 
-      // 4. Monsters (sorted by Y for clean depth overlap)
-      const sortedMonsters = [...sim.monsters].sort((a, b) => a.y - b.y);
-      for (const m of sortedMonsters) {
+      // 4. Monsters (viewport culled & sorted by Y for clean depth overlap)
+      visibleMonstersBuf.length = 0;
+      for (const m of sim.monsters) {
+        const margin = m.radius + 36;
+        if (m.x + margin >= visLeft && m.x - margin <= visRight && m.y + margin >= visTop && m.y - margin <= visBottom) {
+          visibleMonstersBuf.push(m);
+        }
+      }
+      visibleMonstersBuf.sort((a, b) => a.y - b.y);
+      for (const m of visibleMonstersBuf) {
         const arch = MONSTER_ARCHETYPES[m.kind];
         if (m.spawnTimer > 0) {
           const ratio = 1 - m.spawnTimer / 0.45;
@@ -9963,22 +10236,25 @@ export function MonsterBrawlArena({
           }
         }
 
-        // Wild Card: Hyper-Drive electric glow
+        // Wild Card: Hyper-Drive electric glow (fast layered rings, zero GPU shadowBlur)
         if (!isDefeated && sim.hyperDriveActive > 0) {
+          const hdRad = 38 + Math.sin(tSec * 16) * 3;
           ctx.save();
+          ctx.strokeStyle = 'rgba(34, 197, 94, 0.28)';
+          ctx.lineWidth = 8;
+          ctx.beginPath();
+          ctx.arc(hero.x, hero.y, hdRad, 0, Math.PI * 2);
+          ctx.stroke();
           ctx.strokeStyle = '#22c55e';
           ctx.lineWidth = 3;
-          ctx.shadowColor = '#22c55e';
-          ctx.shadowBlur = 15;
-          ctx.beginPath();
-          ctx.arc(hero.x, hero.y, 38 + Math.sin(tSec * 16) * 3, 0, Math.PI * 2);
           ctx.stroke();
           ctx.restore();
         }
       }
 
-      // 7. Crescent Slash Arcs
+      // 7. Crescent Slash Arcs (viewport culled)
       for (const sl of sim.slashes) {
+        if (sl.x + sl.radius < visLeft || sl.x - sl.radius > visRight || sl.y + sl.radius < visTop || sl.y - sl.radius > visBottom) continue;
         const alpha = (sl.life / sl.maxLife) * Math.max(0.42, fxAlphaMult * 0.82);
         ctx.save();
         ctx.translate(sl.x, sl.y);
@@ -9998,12 +10274,13 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
-      // 8. Projectiles — Friendly first (with adaptive fade), Enemy bullets ON TOP for crisp readability
+      // 8. Projectiles — Friendly first (with adaptive fade), Enemy bullets ON TOP for crisp readability (viewport culled, zero shadowBlur)
       const useBulletGlow = !isCleanFx && friendlyProjCount <= 18;
       for (let pass = 0; pass < 2; pass++) {
         const drawEnemyPass = pass === 1;
         for (const pr of sim.projectiles) {
           if (Boolean(pr.fromEnemy) !== drawEnemyPass) continue;
+          if (pr.x < cullLeft || pr.x > cullRight || pr.y < cullTop || pr.y > cullBottom) continue;
           ctx.save();
           if (!pr.fromEnemy) {
             ctx.globalAlpha = pr.fromClone
@@ -10096,7 +10373,6 @@ export function MonsterBrawlArena({
             ctx.closePath();
             ctx.fill();
           } else if (pr.fromEnemy) {
-            // High-contrast enemy projectiles always pop clearly above friendly effects
             ctx.strokeStyle = '#0f172a';
             ctx.lineWidth = 2.6;
             ctx.fillStyle = pr.color;
@@ -10112,11 +10388,16 @@ export function MonsterBrawlArena({
             ctx.arc(pr.x, pr.y, pr.radius * 0.42, 0, Math.PI * 2);
             ctx.fill();
           } else {
-            ctx.fillStyle = pr.color;
             if (useBulletGlow) {
-              ctx.shadowColor = pr.color;
-              ctx.shadowBlur = 6;
+              ctx.fillStyle = pr.color;
+              const prevA = ctx.globalAlpha;
+              ctx.globalAlpha = prevA * 0.28;
+              ctx.beginPath();
+              ctx.arc(pr.x, pr.y, pr.radius * 1.55, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.globalAlpha = prevA;
             }
+            ctx.fillStyle = pr.color;
             ctx.beginPath();
             ctx.arc(pr.x, pr.y, pr.radius, 0, Math.PI * 2);
             ctx.fill();
@@ -10150,20 +10431,21 @@ export function MonsterBrawlArena({
         ctx.restore();
       }
 
-      // 10. Particles & Ambient Motes
+      // 10. Particles & Ambient Motes (viewport culled, zero per-particle save/restore)
       for (const p of sim.particles) {
-        ctx.save();
+        if (p.x < cullLeft || p.x > cullRight || p.y < cullTop || p.y > cullBottom) continue;
         ctx.globalAlpha = (p.life / p.maxLife) * (isCleanFx ? 0.45 : 0.78);
         ctx.fillStyle = p.color;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
         ctx.fill();
-        ctx.restore();
       }
+      ctx.globalAlpha = 1;
       if (!isCleanFx) {
         for (const mt of sim.ambientMotes) {
           const mx = mt.x + Math.sin(tSec * 0.8 + mt.phase) * 18;
           const my = mt.y + Math.cos(tSec * 0.6 + mt.phase) * 18;
+          if (mx < visLeft || mx > visRight || my < visTop || my > visBottom) continue;
           ctx.fillStyle = `rgba(167, 243, 208, ${0.14 + Math.sin(tSec * 2 + mt.phase) * 0.08})`;
           ctx.beginPath();
           ctx.arc(mx, my, 2, 0, Math.PI * 2);
@@ -10171,19 +10453,26 @@ export function MonsterBrawlArena({
         }
       }
 
-      // 11. Floating Damage Numbers (crisp, non-blocking)
-      for (const dtTxt of sim.dmgTexts) {
-        ctx.save();
-        const textFade = dtTxt.life / dtTxt.maxLife;
-        ctx.globalAlpha = dtTxt.big ? textFade * 0.94 : textFade * 0.72;
-        ctx.font = dtTxt.big ? '800 15px system-ui, sans-serif' : '700 12px system-ui, sans-serif';
+      // 11. Floating Damage Numbers (batched font & culled, zero save/restore inside loop)
+      if (sim.dmgTexts.length > 0) {
         ctx.textAlign = 'center';
         ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
-        ctx.lineWidth = dtTxt.big ? 3 : 2.4;
-        ctx.strokeText(dtTxt.text, dtTxt.x, dtTxt.y);
-        ctx.fillStyle = dtTxt.color;
-        ctx.fillText(dtTxt.text, dtTxt.x, dtTxt.y);
-        ctx.restore();
+        let lastBig: boolean | null = null;
+        for (const dtTxt of sim.dmgTexts) {
+          if (dtTxt.x < cullLeft || dtTxt.x > cullRight || dtTxt.y < cullTop || dtTxt.y > cullBottom) continue;
+          const textFade = dtTxt.life / dtTxt.maxLife;
+          const isBig = Boolean(dtTxt.big);
+          ctx.globalAlpha = isBig ? textFade * 0.94 : textFade * 0.72;
+          if (lastBig !== isBig) {
+            lastBig = isBig;
+            ctx.font = isBig ? '800 15px system-ui, sans-serif' : '700 12px system-ui, sans-serif';
+            ctx.lineWidth = isBig ? 3 : 2.4;
+          }
+          ctx.strokeText(dtTxt.text, dtTxt.x, dtTxt.y);
+          ctx.fillStyle = dtTxt.color;
+          ctx.fillText(dtTxt.text, dtTxt.x, dtTxt.y);
+        }
+        ctx.globalAlpha = 1;
       }
 
       ctx.restore(); // Restore from world camera transform -> Screen-space overlays
@@ -10626,7 +10915,7 @@ export function MonsterBrawlArena({
             type="button"
             onClick={() => setPaused((p) => !p)}
             title={paused ? 'Resume [P]' : 'Pause [P]'}
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700/90 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:border-slate-500 hover:bg-slate-700 active:translate-y-0 active:scale-[0.98]"
           >
             {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
             <span className="hidden lg:inline">{paused ? 'Resume' : 'Pause'}</span>
@@ -10636,7 +10925,7 @@ export function MonsterBrawlArena({
             type="button"
             onClick={() => setShowLeaderboard((v) => !v)}
             title="Toggle Players Standings"
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700/90 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:border-slate-500 hover:bg-slate-700 active:translate-y-0 active:scale-[0.98]"
           >
             <Users className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
             <span className="hidden xl:inline">Players</span>
@@ -10648,10 +10937,10 @@ export function MonsterBrawlArena({
             onClick={() => setCleanVfx((v) => !v)}
             title={cleanVfx ? 'Switch to Normal Effects' : 'Reduce Friendly Visual Effects'}
             aria-label={cleanVfx ? 'Disable clean effects mode' : 'Enable clean effects mode'}
-            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold ${
+            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px active:translate-y-0 active:scale-[0.98] ${
               cleanVfx
                 ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
-                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                : 'border-slate-700/90 bg-slate-800/90 text-slate-300 hover:border-slate-500 hover:bg-slate-700'
             }`}
           >
             <Eye className="h-3.5 w-3.5" aria-hidden="true" />
@@ -10663,7 +10952,7 @@ export function MonsterBrawlArena({
             onClick={onToggleMute}
             aria-label={muted ? 'Unmute game audio' : 'Mute game audio'}
             title={muted ? 'Unmute Audio' : 'Mute Audio'}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-slate-700/90 bg-slate-800/90 text-slate-200 transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:border-slate-500 hover:bg-slate-700 active:translate-y-0 active:scale-[0.98]"
           >
             {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
@@ -10673,10 +10962,10 @@ export function MonsterBrawlArena({
             onClick={toggleFullscreen}
             title={isFullscreen ? 'Exit Fullscreen [F]' : 'Fullscreen [F]'}
             aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold ${
+            className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px active:translate-y-0 active:scale-[0.98] ${
               isFullscreen
                 ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                : 'border-slate-700/90 bg-slate-800/90 text-slate-200 hover:border-slate-500 hover:bg-slate-700'
             }`}
           >
             {isFullscreen ? (
@@ -10692,7 +10981,7 @@ export function MonsterBrawlArena({
               type="button"
               onClick={() => setIsTheaterMode((v) => !v)}
               title={isTheaterMode ? 'Show App Sidebar' : 'Fill Browser Viewport'}
-              className="hidden cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-700 sm:flex"
+              className="hidden cursor-pointer items-center gap-1 rounded-lg border border-slate-700/90 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:border-slate-500 hover:bg-slate-700 active:translate-y-0 active:scale-[0.98] sm:flex"
             >
               <span>{isTheaterMode ? 'Dock' : 'Expand'}</span>
             </button>
@@ -10703,7 +10992,7 @@ export function MonsterBrawlArena({
               type="button"
               onClick={onFinishMatch}
               title="End Match & Show Podium"
-              className="flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+              className="flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 whitespace-nowrap shadow-sm transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:bg-emerald-400 active:translate-y-0 active:scale-[0.98]"
             >
               <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">End &amp; Podium</span>
@@ -10714,7 +11003,7 @@ export function MonsterBrawlArena({
             type="button"
             onClick={onLeaveRoom}
             title="Leave Room"
-            className="flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/25"
+            className="flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-semibold text-rose-300 whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-px hover:bg-rose-500/25 active:translate-y-0 active:scale-[0.98]"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="hidden md:inline">Leave</span>
