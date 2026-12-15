@@ -46,6 +46,12 @@ import {
   TopicTreeNode,
 } from '../lib/workspaceStore';
 import {
+  deleteMcqDeckApi,
+  fetchMcqDecksApi,
+  getStoredMcqBackendMode,
+  notifyMcqDecksUpdated,
+} from '../lib/mcqDeckApi';
+import {
   StopwatchState,
   StudySubject,
   StudyTopic,
@@ -559,13 +565,53 @@ export function SubjectsView({
     showToast('Subject updated');
   };
 
-  const handleDeleteSubject = (subjId: string) => {
+  const [deletingSubjBusy, setDeletingSubjBusy] = useState(false);
+
+  const handleDeleteSubject = async (subjId: string) => {
+    const targetSubj = workspace.subjects.find((s) => s.id === subjId);
+    const subjNameLower = (targetSubj?.name || '').trim().toLowerCase();
     const remaining = workspace.subjects.filter((s) => s.id !== subjId);
+
+    setDeletingSubjBusy(true);
+    try {
+      if (subjNameLower) {
+        const mode = getStoredMcqBackendMode();
+        const { decks, mode: resolvedMode } = await fetchMcqDecksApi(mode).catch(() => ({
+          decks: [],
+          mode,
+        }));
+        const linkedDecks = decks.filter(
+          (d) => ((d.subject || 'General').trim() || 'General').toLowerCase() === subjNameLower
+        );
+        if (linkedDecks.length > 0) {
+          await Promise.all(
+            linkedDecks.map((d) =>
+              deleteMcqDeckApi(resolvedMode, d.id, { suppressEvent: true }).catch(() => resolvedMode)
+            )
+          );
+          notifyMcqDecksUpdated();
+        }
+      }
+    } finally {
+      setDeletingSubjBusy(false);
+    }
+
     onUpdateWorkspace((prev) => ({
       ...prev,
       subjects: prev.subjects.filter((s) => s.id !== subjId),
       topics: prev.topics.filter((t) => t.subjectId !== subjId),
       flashcards: prev.flashcards.filter((c) => c.subjectId !== subjId),
+      deckGroups: (prev.deckGroups || []).filter((g) => g.subjectId !== subjId),
+      mcqSubjects: subjNameLower
+        ? (prev.mcqSubjects || []).filter((n) => n.trim().toLowerCase() !== subjNameLower)
+        : prev.mcqSubjects,
+      mcqFolders: subjNameLower
+        ? (prev.mcqFolders || []).filter(
+            (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() !== subjNameLower
+          )
+        : prev.mcqFolders,
+      sharedFlashcardRefs: (prev.sharedFlashcardRefs || []).filter((r) => r.subjectId !== subjId),
+      paperScores: (prev.paperScores || []).filter((p) => p.subjectId !== subjId),
       todos: prev.todos.map((td) =>
         td.subjectId === subjId ? { ...td, subjectId: undefined } : td
       ),
@@ -573,9 +619,11 @@ export function SubjectsView({
       updatedAt: new Date().toISOString(),
     }));
     setConfirmDeleteId(null);
+    setEditingSubjId(null);
     if (activeSubjId === subjId) {
       selectSubject(remaining[0]?.id || null);
     }
+    showToast(targetSubj ? `Deleted "${targetSubj.name}"` : 'Subject deleted');
   };
 
   // Handlers: Topics
@@ -1770,19 +1818,11 @@ export function SubjectsView({
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              if (confirmDeleteId === subj.id) {
-                                handleDeleteSubject(subj.id);
-                              } else {
-                                setConfirmDeleteId(subj.id);
-                              }
-                            }}
+                            onClick={() => setConfirmDeleteId(subj.id)}
                             className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)] whitespace-nowrap"
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>
-                              {confirmDeleteId === subj.id ? 'Confirm Delete' : 'Delete Subject'}
-                            </span>
+                            <span>Delete Subject</span>
                           </button>
                           <button
                             type="button"
@@ -1912,6 +1952,15 @@ export function SubjectsView({
                             className="sd-btn h-8 w-8 p-0"
                           >
                             <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(subj.id)}
+                            title="Delete subject"
+                            aria-label={`Delete ${subj.name}`}
+                            className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:border-[var(--bad)] hover:text-[var(--bad)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                         </div>
                       </div>
@@ -2833,6 +2882,15 @@ export function SubjectsView({
                           <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>Cards ({st.cardsCount})</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(subj.id)}
+                          title={`Delete ${subj.name}`}
+                          aria-label={`Delete ${subj.name}`}
+                          className="sd-btn ml-auto h-8 w-8 p-0 text-[var(--mute)] hover:border-[var(--bad)] hover:text-[var(--bad)]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
                       </div>
                     </div>
                   );
@@ -2961,6 +3019,82 @@ export function SubjectsView({
           </form>
         </div>
       )}
+
+      {/* Confirm Delete Subject Modal */}
+      {confirmDeleteId && (() => {
+        const subj = workspace.subjects.find((s) => s.id === confirmDeleteId);
+        if (!subj) return null;
+        const st = subjectStatsMap.get(subj.id);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Delete ${subj.name}`}
+            onClick={(e) => {
+              if (!deletingSubjBusy && e.target === e.currentTarget) setConfirmDeleteId(null);
+            }}
+          >
+            <div className="sd-card w-full max-w-sm space-y-4 p-5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="h-3 w-3 shrink-0 rounded-full"
+                    style={{ backgroundColor: subj.color }}
+                    aria-hidden="true"
+                  />
+                  <h3 className="font-display text-base font-bold text-[var(--ink)]">
+                    Delete {subj.name}?
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={deletingSubjBusy}
+                  onClick={() => setConfirmDeleteId(null)}
+                  aria-label="Close"
+                  className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--mute)]">
+                This permanently removes <strong className="text-[var(--ink)]">{subj.name}</strong> and its linked{' '}
+                <span className="font-mono-num text-[var(--ink)]">
+                  {st?.total || 0} topic{(st?.total || 0) === 1 ? '' : 's'}
+                </span>
+                ,{' '}
+                <span className="font-mono-num text-[var(--ink)]">
+                  {st?.withNotes || 0} note{(st?.withNotes || 0) === 1 ? '' : 's'}
+                </span>
+                , and{' '}
+                <span className="font-mono-num text-[var(--ink)]">
+                  {st?.cardsCount || 0} flashcard{(st?.cardsCount || 0) === 1 ? '' : 's'}
+                </span>{' '}
+                (plus any linked quizzes).
+              </p>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingSubjBusy}
+                  onClick={() => setConfirmDeleteId(null)}
+                  className="sd-btn px-3.5 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingSubjBusy}
+                  onClick={() => void handleDeleteSubject(subj.id)}
+                  className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{deletingSubjBusy ? 'Deleting…' : 'Delete Subject'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

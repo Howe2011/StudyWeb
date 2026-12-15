@@ -1,5 +1,6 @@
 import { ChangeEvent, DragEvent, FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   BookOpen,
   Brain,
   Check,
@@ -23,11 +24,13 @@ import {
   KeyRound,
   Layers,
   ListChecks,
+  MoreHorizontal,
   MoveRight,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Square,
   Trash2,
@@ -40,6 +43,7 @@ import {
   loadAdaptiveMemoryMap,
   makeAdaptiveItemKey,
   PracticeItemInput,
+  resetAdaptiveDeckProgress,
 } from '../lib/adaptivePractice';
 import { useByokConfig } from '../lib/byokStore';
 import {
@@ -316,11 +320,20 @@ export function PracticeView({
 
   // Library navigation, selection & search
   const [searchQuery, setSearchQuery] = useState('');
+  const [deckSortMode, setDeckSortMode] = useState<'default' | 'alpha' | 'due' | 'weakest' | 'size'>('default');
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [selectedDeckKeys, setSelectedDeckKeys] = useState<Set<string>>(new Set());
   const [showMergeModal, setShowMergeModal] = useState(false);
   const [mergeTitleDraft, setMergeTitleDraft] = useState('');
   const [mergingDecks, setMergingDecks] = useState(false);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchMoveOpen, setBatchMoveOpen] = useState(false);
+
+  const adaptiveMapSnapshot = useMemo(() => {
+    void adaptiveMemoryTick;
+    return loadAdaptiveMemoryMap();
+  }, [adaptiveMemoryTick]);
 
   useEffect(() => {
     onLibrarySidebarActiveChange?.(mode === 'library' && !progressiveSession);
@@ -464,13 +477,39 @@ export function PracticeView({
       }
     }
 
-    let list = Array.from(map.values()).sort((a, b) => a.title.localeCompare(b.title));
+    let list = Array.from(map.values());
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
       list = list.filter((e) => e.title.toLowerCase().includes(q));
     }
+
+    const computeMasteryRatio = (entry: UnifiedDeckEntry): number => {
+      const count = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
+      if (count === 0) return 0;
+      let mastered = 0;
+      for (const fc of entry.flashcards) {
+        const k = makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q);
+        const rec = adaptiveMapSnapshot[k];
+        if (rec ? rec.stage >= 4 : fc.box >= 4) mastered += 1;
+      }
+      return mastered / count;
+    };
+
+    list.sort((a, b) => {
+      if (deckSortMode === 'due') {
+        if (b.dueCount !== a.dueCount) return b.dueCount - a.dueCount;
+      } else if (deckSortMode === 'weakest') {
+        const diff = computeMasteryRatio(a) - computeMasteryRatio(b);
+        if (Math.abs(diff) > 0.001) return diff;
+      } else if (deckSortMode === 'size') {
+        const sa = Math.max(a.flashcards.length, a.mcqDeck?.cardCount || 0);
+        const sb = Math.max(b.flashcards.length, b.mcqDeck?.cardCount || 0);
+        if (sb !== sa) return sb - sa;
+      }
+      return a.title.localeCompare(b.title);
+    });
     return list;
-  }, [activeSubject, workspace.flashcards, mcqDecks, searchQuery]);
+  }, [activeSubject, workspace.flashcards, mcqDecks, searchQuery, deckSortMode, adaptiveMapSnapshot]);
 
   // Unified folders for active subject (merged deckGroups + mcqFolders)
   const subjectFolderBundles = useMemo(() => {
@@ -622,17 +661,37 @@ export function PracticeView({
   const [newSubjectDraft, setNewSubjectDraft] = useState('');
   const [renamingSubjectId, setRenamingSubjectId] = useState<string | null>(null);
   const [renameSubjectDraft, setRenameSubjectDraft] = useState('');
+  const [confirmDeleteSubject, setConfirmDeleteSubject] = useState<SubjectOptionItem | null>(null);
+  const [deletingSubjectBusy, setDeletingSubjectBusy] = useState(false);
 
   const [inlineNewFolderOpen, setInlineNewFolderOpen] = useState(false);
   const [inlineNewFolderName, setInlineNewFolderName] = useState('');
   const [renamingFolderKey, setRenamingFolderKey] = useState<string | null>(null);
   const [renameFolderDraft, setRenameFolderDraft] = useState('');
+  const [addingSubfolderForKey, setAddingSubfolderForKey] = useState<string | null>(null);
+  const [subfolderDraft, setSubfolderDraft] = useState('');
+  const [confirmDeleteFolderKey, setConfirmDeleteFolderKey] = useState<string | null>(null);
 
-  // Deck Actions: Quick Move Popover / Delete / Rename
+  // Deck Actions: Quick Move Popover / Delete / Rename / Actions Menu
   const [quickMoveEntryKey, setQuickMoveEntryKey] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [renamingEntryKey, setRenamingEntryKey] = useState<string | null>(null);
   const [renameEntryDraft, setRenameEntryDraft] = useState('');
+  const [deckMenuKey, setDeckMenuKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!deckMenuKey) return;
+    const closeMenu = () => setDeckMenuKey(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, [deckMenuKey]);
+
+  useEffect(() => {
+    if (selectedDeckKeys.size === 0) {
+      setConfirmBatchDelete(false);
+      setBatchMoveOpen(false);
+    }
+  }, [selectedDeckKeys.size]);
 
   // Unified Create Deck Modal (MCQ Quiz OR Flashcards OR Paste/CSV)
   const [showMcqCreator, setShowMcqCreator] = useState(false);
@@ -871,6 +930,68 @@ export function PracticeView({
     }
   };
 
+  const handleDeleteSubject = async (subj: SubjectOptionItem) => {
+    if (deletingSubjectBusy) return;
+    setDeletingSubjectBusy(true);
+    setErrorMsg(null);
+    const subjLower = subj.name.trim().toLowerCase();
+    const matchingMcqs = mcqDecks.filter(
+      (d) => ((d.subject || 'General').trim() || 'General').toLowerCase() === subjLower
+    );
+    const nextRemaining = subjectCatalog.filter(
+      (item) => item.id !== subj.id && item.name.trim().toLowerCase() !== subjLower
+    );
+
+    try {
+      let latestMode = backendMode;
+      if (matchingMcqs.length > 0) {
+        const modes = await Promise.all(
+          matchingMcqs.map((d) =>
+            deleteMcqDeckApi(backendMode, d.id, { suppressEvent: true }).catch(() => backendMode)
+          )
+        );
+        latestMode = modes[modes.length - 1] ?? backendMode;
+        if (latestMode !== backendMode) setBackendMode(latestMode);
+        notifyMcqDecksUpdated();
+      }
+
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        subjects: prev.subjects.filter(
+          (s) => s.id !== subj.id && s.name.trim().toLowerCase() !== subjLower
+        ),
+        topics: prev.topics.filter((t) => t.subjectId !== subj.id),
+        flashcards: prev.flashcards.filter((c) => c.subjectId !== subj.id),
+        deckGroups: (prev.deckGroups || []).filter((g) => g.subjectId !== subj.id),
+        mcqSubjects: (prev.mcqSubjects || []).filter((n) => n.trim().toLowerCase() !== subjLower),
+        mcqFolders: (prev.mcqFolders || []).filter(
+          (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() !== subjLower
+        ),
+        sharedFlashcardRefs: (prev.sharedFlashcardRefs || []).filter((r) => r.subjectId !== subj.id),
+        paperScores: (prev.paperScores || []).filter((p) => p.subjectId !== subj.id),
+        todos: prev.todos.map((td) =>
+          td.subjectId === subj.id ? { ...td, subjectId: undefined } : td
+        ),
+        calendarBlocks: prev.calendarBlocks.filter((b) => b.subjectId !== subj.id),
+        updatedAt: new Date().toISOString(),
+      }));
+
+      await refreshMcqDecks(latestMode);
+      setMcqRefreshNonce((n) => n + 1);
+      setSelectedDeckKeys(new Set());
+      setConfirmDeleteSubject(null);
+      if (activeSubject?.id === subj.id) {
+        const fallback = nextRemaining[0];
+        onSelectSubjectId(fallback ? fallback.id : '');
+      }
+      setInfoMsg(`Deleted subject "${subj.name}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete subject.');
+    } finally {
+      setDeletingSubjectBusy(false);
+    }
+  };
+
   const handleQuickCreateFolder = (e: FormEvent) => {
     e.preventDefault();
     if (!activeSubject) return;
@@ -963,14 +1084,72 @@ export function PracticeView({
     );
   };
 
-  const handleDeleteFolder = (folderId: string, source: 'fc' | 'mcq') => {
+  const handleCreateSubfolder = (parentPath: string, childNameRaw: string) => {
+    if (!activeSubject) return;
+    const cleanChild = normalizeFolderPath(childNameRaw);
+    if (!cleanChild) return;
+    const fullPath = normalizeFolderPath(`${parentPath} / ${cleanChild}`);
+    const resolvedSubjId = activeSubject.isRegisteredSubject
+      ? activeSubject.id
+      : ensureWorkspaceSubjectId(activeSubject.name);
+
+    const existing = (workspace.deckGroups || []).find(
+      (g) =>
+        g.subjectId === resolvedSubjId &&
+        normalizeFolderPath(g.name).toLowerCase() === fullPath.toLowerCase()
+    );
+    if (!existing) {
+      const grp: DeckGroup = {
+        id: makeId('grp'),
+        name: fullPath,
+        subjectId: resolvedSubjId,
+        sectionNames: [],
+        createdAt: new Date().toISOString(),
+      };
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        deckGroups: [...(prev.deckGroups || []), grp],
+        updatedAt: new Date().toISOString(),
+      }));
+    }
+    setAddingSubfolderForKey(null);
+    setSubfolderDraft('');
+    setInfoMsg(`Created subfolder "${fullPath}".`);
+  };
+
+  const handleDeleteFolder = async (
+    node: PracticeFolderTreeNode,
+    deleteDecksInside = false
+  ) => {
+    if (!activeSubject) return;
+    setConfirmDeleteFolderKey(null);
+    const normPathLower = normalizeFolderPath(node.fullPath).toLowerCase();
+    const prefixLower = `${normPathLower} / `;
+    const activeSubjLower = activeSubject.name.trim().toLowerCase();
+
+    if (deleteDecksInside && node.allDecks.length > 0) {
+      await handleMassDeleteEntries(node.allDecks, `folder "${node.segment}"`, {
+        removeFolderPaths: [normPathLower],
+      });
+      return;
+    }
+
     onUpdateWorkspace((prev) => ({
       ...prev,
-      deckGroups: source === 'fc' ? (prev.deckGroups || []).filter((g) => g.id !== folderId) : prev.deckGroups,
-      mcqFolders: source === 'mcq' ? (prev.mcqFolders || []).filter((f) => f.id !== folderId) : prev.mcqFolders,
+      deckGroups: (prev.deckGroups || []).filter((g) => {
+        if (g.subjectId !== activeSubject.id) return true;
+        const gLower = normalizeFolderPath(g.name).toLowerCase();
+        return gLower !== normPathLower && !gLower.startsWith(prefixLower);
+      }),
+      mcqFolders: (prev.mcqFolders || []).filter((f) => {
+        const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+        if (fSubjLower !== activeSubjLower) return true;
+        const fLower = normalizeFolderPath(f.name).toLowerCase();
+        return fLower !== normPathLower && !fLower.startsWith(prefixLower);
+      }),
       updatedAt: new Date().toISOString(),
     }));
-    setInfoMsg('Folder removed (all decks and cards kept safe).');
+    setInfoMsg(`Removed folder "${node.segment}" (decks kept safe).`);
   };
 
   const assignEntryToFolder = async (
@@ -1145,18 +1324,25 @@ export function PracticeView({
         await refreshMcqDecks(nextMode);
         setMcqRefreshNonce((n) => n + 1);
       }
+      const entryTitleLower = entry.title.trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.filter(
           (c) =>
             !(
               c.subjectId === entry.subjectId &&
-              ((c.sectionName || 'Core Deck').trim() || 'Core Deck') === entry.title
+              (((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() ===
+                entryTitleLower)
             )
         ),
         deckGroups: (prev.deckGroups || []).map((g) =>
           g.subjectId === entry.subjectId
-            ? { ...g, sectionNames: g.sectionNames.filter((n) => n !== entry.title) }
+            ? {
+                ...g,
+                sectionNames: g.sectionNames.filter(
+                  (n) => (n || '').trim().toLowerCase() !== entryTitleLower
+                ),
+              }
             : g
         ),
         mcqFolders: entry.mcqDeck
@@ -1167,9 +1353,361 @@ export function PracticeView({
           : prev.mcqFolders,
         updatedAt: new Date().toISOString(),
       }));
+      setSelectedDeckKeys((prev) => {
+        if (!prev.has(entry.key)) return prev;
+        const next = new Set(prev);
+        next.delete(entry.key);
+        return next;
+      });
       setInfoMsg(`Deleted "${entry.title}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not delete deck.');
+    }
+  };
+
+  const handleMassDeleteEntries = async (
+    entries: UnifiedDeckEntry[],
+    contextLabel?: string,
+    opts?: { removeFolderPaths?: string[] }
+  ) => {
+    if (!entries.length || batchBusy) return;
+    setBatchBusy(true);
+    setConfirmBatchDelete(false);
+    setErrorMsg(null);
+    try {
+      const mcqEntries = entries.map((e) => e.mcqDeck).filter(Boolean) as QuizDeckSummary[];
+      let latestMode = backendMode;
+      if (mcqEntries.length > 0) {
+        const modes = await Promise.all(
+          mcqEntries.map((md) =>
+            deleteMcqDeckApi(backendMode, md.id, { suppressEvent: true }).catch(() => backendMode)
+          )
+        );
+        latestMode = modes[modes.length - 1] ?? backendMode;
+        if (latestMode !== backendMode) setBackendMode(latestMode);
+        notifyMcqDecksUpdated();
+      }
+
+      const deletedPairs = new Set(
+        entries.map((e) => `${e.subjectId}:::${e.title.trim().toLowerCase()}`)
+      );
+      const deletedMcqIds = new Set(mcqEntries.map((m) => m.id));
+      const deletedTitleLowerSet = new Set(entries.map((e) => e.title.trim().toLowerCase()));
+      const affectedSubjectIds = new Set(entries.map((e) => e.subjectId));
+      const removePaths = opts?.removeFolderPaths || [];
+      const activeSubjLower = (activeSubject?.name || '').trim().toLowerCase();
+
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.filter((c) => {
+          const secLower = ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
+          return !deletedPairs.has(`${c.subjectId}:::${secLower}`);
+        }),
+        deckGroups: (prev.deckGroups || [])
+          .filter((g) => {
+            if (!removePaths.length || !affectedSubjectIds.has(g.subjectId)) return true;
+            const gLower = normalizeFolderPath(g.name).toLowerCase();
+            return !removePaths.some((rp) => gLower === rp || gLower.startsWith(`${rp} / `));
+          })
+          .map((g) =>
+            affectedSubjectIds.has(g.subjectId)
+              ? {
+                  ...g,
+                  sectionNames: g.sectionNames.filter(
+                    (n) => !deletedTitleLowerSet.has((n || '').trim().toLowerCase())
+                  ),
+                }
+              : g
+          ),
+        mcqFolders: (prev.mcqFolders || [])
+          .filter((f) => {
+            if (!removePaths.length) return true;
+            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            if (fSubjLower !== activeSubjLower) return true;
+            const fLower = normalizeFolderPath(f.name).toLowerCase();
+            return !removePaths.some((rp) => fLower === rp || fLower.startsWith(`${rp} / `));
+          })
+          .map((f) => ({
+            ...f,
+            deckIds: (f.deckIds || []).filter((id) => !deletedMcqIds.has(id)),
+          })),
+        updatedAt: new Date().toISOString(),
+      }));
+
+      await refreshMcqDecks(latestMode);
+      setMcqRefreshNonce((n) => n + 1);
+      const deletedKeySet = new Set(entries.map((e) => e.key));
+      setSelectedDeckKeys((prev) => {
+        const next = new Set(prev);
+        deletedKeySet.forEach((k) => next.delete(k));
+        return next;
+      });
+      setInfoMsg(
+        contextLabel
+          ? `Deleted ${contextLabel} and ${entries.length} deck${entries.length === 1 ? '' : 's'}.`
+          : `Deleted ${entries.length} deck${entries.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete selected decks.');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleDuplicateEntry = async (entry: UnifiedDeckEntry, currentFolderId: string | null) => {
+    setDeckMenuKey(null);
+    setErrorMsg(null);
+    try {
+      const registry = buildSubjectImportRegistry(workspace, mcqDecks);
+      const copyTitle = makeUniqueCopyName(
+        `${entry.title} (Copy)`,
+        registry.getUsedDecksLower(entry.subjectName)
+      );
+
+      let newMcqId: string | undefined;
+      if (entry.mcqDeck) {
+        const cards = await loadMcqDeckCardsApi(backendMode, entry.mcqDeck.id);
+        if (cards.length > 0) {
+          const res = await persistMcqDeckApi(backendMode, copyTitle, {
+            subject: entry.subjectName,
+            cards: cards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              section: copyTitle,
+              ...(c.options?.length ? { options: c.options } : {}),
+              ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+            })),
+          });
+          newMcqId = res.deck.id;
+          if (res.mode !== backendMode) setBackendMode(res.mode);
+          await refreshMcqDecks(res.mode);
+          setMcqRefreshNonce((n) => n + 1);
+        }
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      const currentFolderPath = currentFolderId
+        ? subjectFolderBundles.folders.find((f) => f.id === currentFolderId)?.name
+        : undefined;
+
+      onUpdateWorkspace((prev) => {
+        const clonedCards: StudyFlashcard[] = entry.flashcards.map((fc, idx) => ({
+          ...fc,
+          id: makeId(`fc_cp_${idx}`),
+          sectionName: copyTitle,
+          box: 1,
+          dueAt: now,
+          reps: 0,
+          lapses: 0,
+          intervalDays: 0,
+          ease: 2.5,
+          createdAt: nowIso,
+        }));
+        let nextWs: WorkspaceData = {
+          ...prev,
+          flashcards: [...prev.flashcards, ...clonedCards],
+          updatedAt: nowIso,
+        };
+        if (currentFolderId || currentFolderPath) {
+          nextWs = assignDeckInWorkspaceFolders(nextWs, {
+            entryTitle: copyTitle,
+            entrySubjectId: entry.subjectId,
+            entryMcqId: newMcqId,
+            destSubjectId: entry.subjectId,
+            destSubjectName: entry.subjectName,
+            targetFolderId: currentFolderId,
+            targetFolderPath: currentFolderPath,
+          });
+        }
+        return nextWs;
+      });
+
+      setInfoMsg(`Duplicated "${entry.title}" as "${copyTitle}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not duplicate deck.');
+    }
+  };
+
+  const handleResetEntriesProgress = async (entries: UnifiedDeckEntry[]) => {
+    if (!entries.length) return;
+    setDeckMenuKey(null);
+    setBatchBusy(true);
+    try {
+      const itemsToReset: PracticeItemInput[] = [];
+      for (const entry of entries) {
+        for (const fc of entry.flashcards) {
+          itemsToReset.push({
+            id: fc.id,
+            question: fc.q,
+            answer: fc.a,
+            section: entry.title,
+            subjectName: entry.subjectName,
+            subjectId: entry.subjectId,
+          });
+        }
+      }
+      const mcqEntries = entries.filter((e) => Boolean(e.mcqDeck));
+      if (mcqEntries.length > 0) {
+        const loaded = await Promise.all(
+          mcqEntries.map(async (e) => ({
+            entry: e,
+            cards: await loadMcqDeckCardsApi(backendMode, e.mcqDeck!.id).catch(() => []),
+          }))
+        );
+        for (const row of loaded) {
+          for (const mc of row.cards) {
+            itemsToReset.push({
+              id: mc.id || 'reset',
+              question: mc.question,
+              answer: mc.answer,
+              section: row.entry.title,
+              subjectName: row.entry.subjectName,
+              subjectId: row.entry.subjectId,
+            });
+          }
+        }
+      }
+      resetAdaptiveDeckProgress(itemsToReset);
+      setAdaptiveMemoryTick((n) => n + 1);
+
+      const now = Date.now();
+      const targetPairs = new Set(
+        entries.map((e) => `${e.subjectId}:::${e.title.trim().toLowerCase()}`)
+      );
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((fc) => {
+          const secLower = ((fc.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
+          if (!targetPairs.has(`${fc.subjectId}:::${secLower}`)) return fc;
+          return {
+            ...fc,
+            box: 1,
+            dueAt: now,
+            reps: 0,
+            lapses: 0,
+            intervalDays: 0,
+            ease: 2.5,
+          };
+        }),
+        updatedAt: new Date().toISOString(),
+      }));
+      setInfoMsg(
+        `Reset mastery progress for ${
+          entries.length === 1 ? `"${entries[0].title}"` : `${entries.length} decks`
+        }.`
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchMakeFlashcards = async (entries: UnifiedDeckEntry[]) => {
+    const targets = entries.filter(
+      (e) => e.mcqDeck && e.flashcards.length < e.mcqDeck.cardCount
+    );
+    if (!targets.length || batchBusy) return;
+    setBatchBusy(true);
+    setErrorMsg(null);
+    try {
+      const loaded = await Promise.all(
+        targets.map(async (entry) => ({
+          entry,
+          cards: await loadMcqDeckCardsApi(backendMode, entry.mcqDeck!.id),
+        }))
+      );
+      let totalAdded = 0;
+      onUpdateWorkspace((prev) => {
+        let ws = prev;
+        for (const { entry, cards } of loaded) {
+          if (!cards.length) continue;
+          const res = syncMcqToFlashcards(ws, {
+            subjectName: entry.subjectName,
+            deckTitle: entry.title,
+            cards: cards.map((c) => ({
+              question: c.question,
+              answer: c.answer,
+              options: c.options,
+              correctIndex: c.correctIndex,
+            })),
+          });
+          totalAdded += res.addedCount;
+          ws = res.workspace;
+        }
+        return ws;
+      });
+      setInfoMsg(
+        totalAdded > 0
+          ? `Synced ${totalAdded} flashcard${totalAdded === 1 ? '' : 's'} across ${targets.length} deck${targets.length === 1 ? '' : 's'}.`
+          : 'All selected MCQ questions already have matching flashcards.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not sync flashcards.');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchMoveEntries = async (
+    entries: UnifiedDeckEntry[],
+    targetFolderId: string | null,
+    targetSubj?: SubjectOptionItem
+  ) => {
+    const destSubj = targetSubj || activeSubject;
+    if (!destSubj || !entries.length || batchBusy) return;
+    setBatchBusy(true);
+    setErrorMsg(null);
+    try {
+      const destSubjId = destSubj.isRegisteredSubject
+        ? destSubj.id
+        : ensureWorkspaceSubjectId(destSubj.name);
+
+      const crossSubjectMcqs = entries.filter(
+        (e) => e.subjectId !== destSubj.id && Boolean(e.mcqDeck)
+      );
+      if (crossSubjectMcqs.length > 0) {
+        const modes = await Promise.all(
+          crossSubjectMcqs.map((e) =>
+            updateMcqDeckMetaApi(backendMode, e.mcqDeck!.id, { subject: destSubj.name })
+          )
+        );
+        const latest = modes[modes.length - 1];
+        if (latest && latest !== backendMode) setBackendMode(latest);
+        await refreshMcqDecks(latest || backendMode);
+        setMcqRefreshNonce((n) => n + 1);
+      }
+
+      onUpdateWorkspace((prev) => {
+        let ws = prev;
+        for (const entry of entries) {
+          ws = assignDeckInWorkspaceFolders(ws, {
+            entryTitle: entry.title,
+            entrySubjectId: entry.subjectId,
+            entryMcqId: entry.mcqDeck?.id,
+            destSubjectId: destSubjId,
+            destSubjectName: destSubj.name,
+            targetFolderId,
+          });
+        }
+        return ws;
+      });
+
+      setBatchMoveOpen(false);
+      if (targetSubj && targetSubj.id !== activeSubject?.id) {
+        setSelectedDeckKeys(new Set());
+        setInfoMsg(`Moved ${entries.length} deck${entries.length === 1 ? '' : 's'} to ${destSubj.name}.`);
+      } else if (targetFolderId) {
+        const fName = subjectFolderBundles.folders.find((f) => f.id === targetFolderId)?.name;
+        setInfoMsg(
+          `Moved ${entries.length} deck${entries.length === 1 ? '' : 's'} into "${fName || 'folder'}".`
+        );
+      } else {
+        setInfoMsg(`Moved ${entries.length} deck${entries.length === 1 ? '' : 's'} to Unfoldered.`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not move selected decks.');
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -2853,11 +3391,6 @@ export function PracticeView({
     onConsumeQuizLaunch?.();
   }, [onConsumeQuizLaunch]);
 
-  const adaptiveMapSnapshot = useMemo(() => {
-    void adaptiveMemoryTick;
-    return loadAdaptiveMemoryMap();
-  }, [adaptiveMemoryTick]);
-
   // Subject quick-study stats
   const activeSubjectSummary = useMemo(() => {
     let totalItems = 0;
@@ -3013,74 +3546,119 @@ export function PracticeView({
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
+            <div className="relative flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
-                onClick={() => {
-                  setRenamingEntryKey(entry.key);
-                  setRenameEntryDraft(entry.title);
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDeckMenuKey((prev) => (prev === entry.key ? null : entry.key));
                 }}
-                title="Rename deck"
-                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
-              >
-                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleEditEntry(entry)}
-                title={entry.mcqDeck ? 'Edit questions' : 'Edit cards'}
-                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100"
-              >
-                <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void openExportModal([entry], entry.title)}
-                title="Export deck"
-                className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--e3)] group-hover:opacity-100 focus:opacity-100"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setQuickMoveEntryKey((prev) => (prev === entry.key ? null : entry.key))
-                }
-                title="Quick-move to folder or subject"
-                className={`cursor-pointer rounded p-1.5 sm:p-1 transition-opacity ${
-                  quickMoveEntryKey === entry.key
-                    ? 'text-[var(--e3)] opacity-100'
-                    : 'text-[var(--mute)] sm:opacity-0 hover:text-[var(--ink)] group-hover:opacity-100 focus:opacity-100'
+                title="Deck options"
+                aria-label={`Options for ${entry.title}`}
+                aria-expanded={deckMenuKey === entry.key}
+                className={`cursor-pointer rounded-md p-1.5 transition-colors ${
+                  deckMenuKey === entry.key
+                    ? 'bg-[var(--bg)] text-[var(--ink)]'
+                    : 'text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]'
                 }`}
               >
-                <MoveRight className="h-3.5 w-3.5" aria-hidden="true" />
+                <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
               </button>
-              {confirmDeleteKey === entry.key ? (
-                <div className="flex items-center gap-1 pl-1">
+
+              {deckMenuKey === entry.key && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="sd-card absolute right-0 top-8 z-30 w-48 space-y-0.5 p-1.5 shadow-lg"
+                >
                   <button
                     type="button"
-                    onClick={() => void handleDeleteEntry(entry)}
-                    className="cursor-pointer rounded bg-[var(--bad)] px-2 py-1 text-[10px] font-bold text-white"
+                    onClick={() => {
+                      setDeckMenuKey(null);
+                      handleEditEntry(entry);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                   >
-                    Delete
+                    <Edit3 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>{entry.mcqDeck ? 'Edit Questions' : 'Edit Flashcards'}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setConfirmDeleteKey(null)}
-                    className="cursor-pointer px-1 text-[10px] text-[var(--mute)]"
+                    onClick={() => {
+                      setDeckMenuKey(null);
+                      setRenamingEntryKey(entry.key);
+                      setRenameEntryDraft(entry.title);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                   >
-                    No
+                    <Pencil className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>Rename Deck</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDuplicateEntry(entry, currentFolderId)}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>Duplicate Deck</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeckMenuKey(null);
+                      setQuickMoveEntryKey((prev) => (prev === entry.key ? null : entry.key));
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                  >
+                    <MoveRight className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>Move to Folder</span>
+                  </button>
+                  {entry.mcqDeck && entry.flashcards.length < entry.mcqDeck.cardCount && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeckMenuKey(null);
+                        void handleCreateFlashcardsFromMcqEntry(entry);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ok)] hover:bg-[var(--bg)]"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {entry.flashcards.length === 0 ? 'Make Flashcards' : 'Sync Flashcards'}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleResetEntriesProgress([entry])}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>Reset Progress</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeckMenuKey(null);
+                      void openExportModal([entry], entry.title);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                    <span>Export Deck</span>
+                  </button>
+                  <div className="my-1 h-px bg-[var(--line)]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeckMenuKey(null);
+                      setConfirmDeleteKey(entry.key);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_10%,var(--bg))]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Delete Deck</span>
                   </button>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteKey(entry.key)}
-                  title="Delete deck"
-                  className="cursor-pointer rounded p-1.5 sm:p-1 text-[var(--mute)] sm:opacity-0 transition-opacity hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
               )}
             </div>
           </div>
@@ -3094,6 +3672,29 @@ export function PracticeView({
                   backgroundColor: entry.subjectColor || 'var(--ok)',
                 }}
               />
+            </div>
+          )}
+
+          {/* Inline Delete Deck Confirmation */}
+          {confirmDeleteKey === entry.key && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_8%,var(--bg))] px-2.5 py-2 text-xs">
+              <span className="truncate font-semibold text-[var(--bad)]">Delete this deck?</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteEntry(entry)}
+                  className="cursor-pointer rounded-md bg-[var(--bad)] px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-90"
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteKey(null)}
+                  className="sd-btn px-2 py-1 text-[11px]"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           )}
 
@@ -3521,19 +4122,37 @@ export function PracticeView({
                               {stats.decks}
                             </span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingSubjectId(s.id);
-                              setRenameSubjectDraft(s.name);
-                            }}
-                            title="Rename subject"
-                            className={`mr-1.5 rounded p-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 ${
-                              isActive ? 'text-[var(--bg)]/80' : 'text-[var(--mute)]'
-                            }`}
-                          >
-                            <Pencil className="h-3 w-3" aria-hidden="true" />
-                          </button>
+                          <div className="flex shrink-0 items-center pr-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingSubjectId(s.id);
+                                setRenameSubjectDraft(s.name);
+                              }}
+                              title={`Rename ${s.name}`}
+                              aria-label={`Rename ${s.name}`}
+                              className={`cursor-pointer rounded p-1 transition-opacity ${
+                                isActive
+                                  ? 'text-[var(--bg)]/80 opacity-85 hover:opacity-100'
+                                  : 'text-[var(--mute)] opacity-0 group-hover:opacity-100 focus:opacity-100'
+                              }`}
+                            >
+                              <Pencil className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSubject(s)}
+                              title={`Delete ${s.name}`}
+                              aria-label={`Delete ${s.name}`}
+                              className={`cursor-pointer rounded p-1 transition-opacity ${
+                                isActive
+                                  ? 'text-[var(--bg)]/80 opacity-85 hover:text-[var(--bad)] hover:opacity-100'
+                                  : 'text-[var(--mute)] opacity-0 hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100'
+                              }`}
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -3561,6 +4180,17 @@ export function PracticeView({
                       {unifiedSubjectDecks.length} deck{unifiedSubjectDecks.length === 1 ? '' : 's'}
                       {loadingMcqs ? ' · loading…' : ''}
                     </span>
+                    {activeSubject && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSubject(activeSubject)}
+                        title={`Delete subject ${activeSubject.name}`}
+                        aria-label={`Delete subject ${activeSubject.name}`}
+                        className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:border-[var(--bad)] hover:text-[var(--bad)]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -3574,9 +4204,32 @@ export function PracticeView({
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="Filter decks…"
-                        className="sd-input w-44 py-1.5 pl-8 text-xs"
+                        className="sd-input w-40 py-1.5 pl-8 text-xs"
                       />
                     </div>
+                    {unifiedSubjectDecks.length > 1 && (
+                      <div className="relative flex items-center">
+                        <ArrowUpDown
+                          className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--mute)]"
+                          aria-hidden="true"
+                        />
+                        <select
+                          aria-label="Sort decks"
+                          value={deckSortMode}
+                          onChange={(e) =>
+                            setDeckSortMode(
+                              e.target.value as 'default' | 'alpha' | 'due' | 'weakest' | 'size'
+                            )
+                          }
+                          className="sd-input w-auto py-1.5 pl-7 pr-2 text-xs font-medium"
+                        >
+                          <option value="default">Sort: A–Z</option>
+                          <option value="due">Most due</option>
+                          <option value="weakest">Lowest mastery</option>
+                          <option value="size">Most items</option>
+                        </select>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -3597,20 +4250,23 @@ export function PracticeView({
                           className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
                         >
                           <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Expand all</span>
+                          <span>Expand</span>
                         </button>
                         <button
                           type="button"
                           onClick={() =>
                             setCollapsedFolders(
-                              new Set(subjectFolderBundles.folders.map((f) => f.id))
+                              new Set([
+                                ...subjectFolderBundles.folders.map((f) => f.id),
+                                ...folderTreeNodes.map((n) => `tree:${n.nodeKey}`),
+                              ])
                             )
                           }
                           title="Collapse all folders"
                           className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
                         >
                           <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Collapse all</span>
+                          <span>Collapse</span>
                         </button>
                       </>
                     )}
@@ -3654,82 +4310,220 @@ export function PracticeView({
 
                 {/* Useful Subject Study Strip OR Contextual Batch Action Bar */}
                 {selectedDeckEntries.length > 0 ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--e3)]/45 bg-[color-mix(in_srgb,var(--e3)_7%,var(--card))] px-4 py-3">
-                    <div className="font-mono-num text-xs font-semibold text-[var(--ink)] tabular-nums">
-                      {selectedDeckEntries.length} deck{selectedDeckEntries.length === 1 ? '' : 's'} selected
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={loadingProgressiveKey === '__batch__'}
-                        onClick={() =>
-                          void handleStartProgressivePractice(
-                            selectedDeckEntries,
-                            selectedDeckEntries.length === 1
-                              ? selectedDeckEntries[0].title
-                              : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`,
-                            '__batch__'
-                          )
-                        }
-                        className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
-                      >
-                        <Brain className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Practice Selected</span>
-                      </button>
-                      {selectedDeckEntries.some((d) => d.flashcards.length > 0) && (
+                  <div className="space-y-2.5 rounded-xl border border-[var(--e3)]/45 bg-[color-mix(in_srgb,var(--e3)_7%,var(--card))] px-4 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="font-mono-num text-xs font-semibold text-[var(--ink)] tabular-nums">
+                        {selectedDeckEntries.length} deck{selectedDeckEntries.length === 1 ? '' : 's'} selected
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => handleStudyFlashcardsEntries(selectedDeckEntries)}
-                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          disabled={loadingProgressiveKey === '__batch__' || batchBusy}
+                          onClick={() =>
+                            void handleStartProgressivePractice(
+                              selectedDeckEntries,
+                              selectedDeckEntries.length === 1
+                                ? selectedDeckEntries[0].title
+                                : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`,
+                              '__batch__'
+                            )
+                          }
+                          className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
                         >
-                          <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Flashcards</span>
+                          <Brain className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Practice</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleLaunchLiveForEntries(selectedDeckEntries, 'classic')}
-                        className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
-                      >
-                        <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Live Arena</span>
-                      </button>
-                      {selectedDeckEntries.length >= 2 && (
+                        {selectedDeckEntries.some((d) => d.flashcards.length > 0) && (
+                          <button
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => handleStudyFlashcardsEntries(selectedDeckEntries)}
+                            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                            <span>Flashcards</span>
+                          </button>
+                        )}
                         <button
                           type="button"
+                          disabled={batchBusy}
+                          onClick={() => handleLaunchLiveForEntries(selectedDeckEntries, 'classic')}
+                          className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                        >
+                          <Gamepad2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Live</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchBusy}
                           onClick={() => {
-                            setMergeTitleDraft(`${selectedDeckEntries[0].title} (Merged)`);
-                            setShowMergeModal(true);
+                            setConfirmBatchDelete(false);
+                            setBatchMoveOpen((v) => !v);
                           }}
+                          className={`sd-btn px-3 py-1.5 text-xs whitespace-nowrap ${
+                            batchMoveOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                          }`}
+                        >
+                          <MoveRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Move</span>
+                        </button>
+                        {selectedDeckEntries.some(
+                          (e) => e.mcqDeck && e.flashcards.length < e.mcqDeck.cardCount
+                        ) && (
+                          <button
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => void handleBatchMakeFlashcards(selectedDeckEntries)}
+                            className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--ok)] whitespace-nowrap"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Sync Cards</span>
+                          </button>
+                        )}
+                        {selectedDeckEntries.length >= 2 && (
+                          <button
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setMergeTitleDraft(`${selectedDeckEntries[0].title} (Merged)`);
+                              setShowMergeModal(true);
+                            }}
+                            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            <GitMerge className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                            <span>Merge ({selectedDeckEntries.length})</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() => void handleResetEntriesProgress(selectedDeckEntries)}
+                          title="Reset mastery & due progress for selected decks"
                           className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                         >
-                          <GitMerge className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                          <span>Merge ({selectedDeckEntries.length})</span>
+                          <RotateCcw className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Reset</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void openExportModal(
-                            selectedDeckEntries,
-                            selectedDeckEntries.length === 1
-                              ? selectedDeckEntries[0].title
-                              : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`
-                          )
-                        }
-                        className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                      >
-                        <Download className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                        <span>Export ({selectedDeckEntries.length})</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedDeckKeys(new Set())}
-                        className="sd-btn px-2.5 py-1.5 text-xs"
-                      >
-                        Clear
-                      </button>
+                        <button
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void openExportModal(
+                              selectedDeckEntries,
+                              selectedDeckEntries.length === 1
+                                ? selectedDeckEntries[0].title
+                                : `${activeSubject?.name || 'Study'} (${selectedDeckEntries.length} decks)`
+                            )
+                          }
+                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                        >
+                          <Download className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                          <span>Export</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() => {
+                            setBatchMoveOpen(false);
+                            setConfirmBatchDelete((v) => !v);
+                          }}
+                          className="sd-btn border-[var(--bad)]/45 px-3 py-1.5 text-xs font-semibold text-[var(--bad)] hover:border-[var(--bad)] whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Delete ({selectedDeckEntries.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() => setSelectedDeckKeys(new Set())}
+                          className="sd-btn px-2.5 py-1.5 text-xs"
+                        >
+                          Clear
+                        </button>
+                      </div>
                     </div>
+
+                    {batchMoveOpen && (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-2.5 text-xs">
+                        <span className="font-semibold text-[var(--mute)]">Move selected to:</span>
+                        <button
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() => void handleBatchMoveEntries(selectedDeckEntries, null)}
+                          className="sd-btn px-2.5 py-1 text-[11px]"
+                        >
+                          Unfoldered
+                        </button>
+                        {subjectFolderBundles.folders.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => void handleBatchMoveEntries(selectedDeckEntries, f.id)}
+                            className="sd-btn px-2.5 py-1 text-[11px]"
+                          >
+                            {f.name}
+                          </button>
+                        ))}
+                        {subjectCatalog.length > 1 && (
+                          <select
+                            aria-label="Move selected decks to subject"
+                            defaultValue=""
+                            disabled={batchBusy}
+                            onChange={(e) => {
+                              const dest = subjectCatalog.find((s) => s.id === e.target.value);
+                              if (dest && dest.id !== activeSubject?.id) {
+                                void handleBatchMoveEntries(selectedDeckEntries, null, dest);
+                              }
+                            }}
+                            className="sd-input ml-auto w-auto py-1 text-[11px]"
+                          >
+                            <option value="" disabled>
+                              Move to another subject…
+                            </option>
+                            {subjectCatalog
+                              .filter((s) => s.id !== activeSubject?.id)
+                              .map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name}
+                                </option>
+                              ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
+
+                    {confirmBatchDelete && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--bad)]/45 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3 py-2 text-xs">
+                        <span className="font-semibold text-[var(--bad)]">
+                          Permanently delete {selectedDeckEntries.length} selected deck
+                          {selectedDeckEntries.length === 1 ? '' : 's'} and all their cards &amp; quizzes?
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => setConfirmBatchDelete(false)}
+                            className="sd-btn px-3 py-1 text-xs"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => void handleMassDeleteEntries(selectedDeckEntries)}
+                            className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-3.5 py-1 text-xs font-bold text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {batchBusy
+                                ? 'Deleting…'
+                                : `Confirm Delete (${selectedDeckEntries.length})`}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : unifiedSubjectDecks.length > 0 && activeSubjectSummary.totalItems > 0 ? (
                   <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -3992,81 +4786,205 @@ export function PracticeView({
                                 </div>
                               )}
 
-                              {!isRenamingThis && (
-                                <div className="flex items-center gap-1.5">
-                                  {node.allDecks.length > 0 && (
+                              {!isRenamingThis && (() => {
+                                const allNodeSelected =
+                                  node.allDecks.length > 0 &&
+                                  node.allDecks.every((d) => selectedDeckKeys.has(d.key));
+                                return (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {node.allDecks.length > 0 && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={loadingProgressiveKey === collapseKey}
+                                          onClick={() =>
+                                            void handleStartProgressivePractice(
+                                              node.allDecks,
+                                              node.fullPath,
+                                              collapseKey
+                                            )
+                                          }
+                                          className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                        >
+                                          <Brain className="h-3 w-3" aria-hidden="true" />
+                                          <span>
+                                            {loadingProgressiveKey === collapseKey
+                                              ? 'Loading…'
+                                              : 'Practice Folder'}
+                                          </span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setSelectedDeckKeys((prev) => {
+                                              const next = new Set(prev);
+                                              if (allNodeSelected) {
+                                                node.allDecks.forEach((d) => next.delete(d.key));
+                                              } else {
+                                                node.allDecks.forEach((d) => next.add(d.key));
+                                              }
+                                              return next;
+                                            });
+                                          }}
+                                          title={
+                                            allNodeSelected
+                                              ? 'Deselect decks in this folder'
+                                              : 'Select all decks in this folder for batch actions'
+                                          }
+                                          className={`sd-btn px-2 py-1 text-[11px] whitespace-nowrap ${
+                                            allNodeSelected
+                                              ? 'border-[var(--e3)] text-[var(--e3)]'
+                                              : ''
+                                          }`}
+                                        >
+                                          <CheckSquare className="h-3 w-3" aria-hidden="true" />
+                                          <span>{allNodeSelected ? 'Selected' : 'Select'}</span>
+                                        </button>
+                                      </>
+                                    )}
+                                    {node.allMcqIds.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleLaunchLive(
+                                            node.allMcqIds,
+                                            'classic',
+                                            activeSubject?.name
+                                          )
+                                        }
+                                        className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
+                                      >
+                                        <Gamepad2 className="h-3 w-3" aria-hidden="true" />
+                                        <span>Live</span>
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      disabled={loadingProgressiveKey === collapseKey}
-                                      onClick={() =>
-                                        void handleStartProgressivePractice(
-                                          node.allDecks,
-                                          node.fullPath,
-                                          collapseKey
-                                        )
-                                      }
-                                      className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
-                                    >
-                                      <Brain className="h-3 w-3" aria-hidden="true" />
-                                      <span>
-                                        {loadingProgressiveKey === collapseKey
-                                          ? 'Loading…'
-                                          : 'Practice Folder'}
-                                      </span>
-                                    </button>
-                                  )}
-                                  {node.allMcqIds.length > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleLaunchLive(
-                                          node.allMcqIds,
-                                          'classic',
-                                          activeSubject?.name
-                                        )
-                                      }
-                                      className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)]"
-                                    >
-                                      <Gamepad2 className="h-3 w-3" aria-hidden="true" />
-                                      <span>Live</span>
-                                    </button>
-                                  )}
-                                  {node.allDecks.length > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void openExportModal(node.allDecks, node.fullPath)}
-                                      title="Export Folder Decks"
+                                      onClick={() => {
+                                        setAddingSubfolderForKey((cur) =>
+                                          cur === node.nodeKey ? null : node.nodeKey
+                                        );
+                                        setSubfolderDraft('');
+                                        if (isCollapsed) toggleFolder(collapseKey);
+                                      }}
+                                      title="Add subfolder inside this folder"
+                                      aria-label={`Add subfolder inside ${node.segment}`}
                                       className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
                                     >
-                                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                    {node.allDecks.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void openExportModal(node.allDecks, node.fullPath)}
+                                        title="Export Folder Decks"
+                                        className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--e3)]"
+                                      >
+                                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRenamingFolderKey(node.nodeKey);
+                                        setRenameFolderDraft(node.fullPath);
+                                      }}
+                                      title="Rename Folder"
+                                      aria-label={`Rename folder ${node.segment}`}
+                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmDeleteFolderKey((cur) =>
+                                          cur === node.nodeKey ? null : node.nodeKey
+                                        )
+                                      }
+                                      title="Delete Folder"
+                                      aria-label={`Delete folder ${node.segment}`}
+                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:border-[var(--bad)] hover:text-[var(--bad)]"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                );
+                              })()}
+                            </div>
+
+                            {addingSubfolderForKey === node.nodeKey && (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  handleCreateSubfolder(node.fullPath, subfolderDraft);
+                                }}
+                                className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--e3)]/40 bg-[var(--card)] p-2.5 text-xs"
+                              >
+                                <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={subfolderDraft}
+                                  onChange={(e) => setSubfolderDraft(e.target.value)}
+                                  placeholder={`New subfolder inside ${node.segment}…`}
+                                  className="sd-input min-w-[160px] flex-1 py-1 text-xs"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={!subfolderDraft.trim()}
+                                  className="sd-btn-pri px-3 py-1 text-[11px] disabled:opacity-45"
+                                >
+                                  Create
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAddingSubfolderForKey(null);
+                                    setSubfolderDraft('');
+                                  }}
+                                  className="sd-btn px-2.5 py-1 text-[11px]"
+                                >
+                                  Cancel
+                                </button>
+                              </form>
+                            )}
+
+                            {confirmDeleteFolderKey === node.nodeKey && (
+                              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] px-3 py-2 text-xs">
+                                <span className="font-semibold text-[var(--ink)]">
+                                  Remove &ldquo;{node.segment}&rdquo;?
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={batchBusy}
+                                    onClick={() => void handleDeleteFolder(node, false)}
+                                    className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                                  >
+                                    Folder only (keep decks)
+                                  </button>
+                                  {node.allDecks.length > 0 && (
+                                    <button
+                                      type="button"
+                                      disabled={batchBusy}
+                                      onClick={() => void handleDeleteFolder(node, true)}
+                                      className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                                    >
+                                      Delete folder &amp; {node.allDecks.length} deck
+                                      {node.allDecks.length === 1 ? '' : 's'}
                                     </button>
                                   )}
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setRenamingFolderKey(node.nodeKey);
-                                      setRenameFolderDraft(node.fullPath);
-                                    }}
-                                    title="Rename Folder"
-                                    aria-label={`Rename folder ${node.segment}`}
-                                    className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                                    onClick={() => setConfirmDeleteFolderKey(null)}
+                                    className="sd-btn px-2 py-1 text-[11px]"
                                   >
-                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                    Cancel
                                   </button>
-                                  {folder && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteFolder(folder.id, folder.source)}
-                                      title="Remove Folder (keeps decks)"
-                                      aria-label={`Remove folder ${node.segment}`}
-                                      className="sd-btn h-7 w-7 p-0 text-[var(--mute)] hover:text-[var(--bad)]"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                    </button>
-                                  )}
                                 </div>
-                              )}
-                            </div>
+                              </div>
+                            )}
 
                             {!isCollapsed && (
                               <div className="mt-3 space-y-3">
@@ -5605,6 +6523,88 @@ export function PracticeView({
           </div>
         </div>
       )}
+      {/* Modal: Confirm Delete Subject */}
+      {confirmDeleteSubject && (() => {
+        const stats = subjectStatsMap.get(confirmDeleteSubject.id) || { decks: 0, cards: 0, mcqs: 0 };
+        const topicCount = workspace.topics.filter(
+          (t) => t.subjectId === confirmDeleteSubject.id
+        ).length;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Delete ${confirmDeleteSubject.name}`}
+            onClick={(e) => {
+              if (!deletingSubjectBusy && e.target === e.currentTarget) {
+                setConfirmDeleteSubject(null);
+              }
+            }}
+          >
+            <div className="sd-card w-full max-w-sm space-y-4 p-5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="h-3 w-3 shrink-0 rounded-full"
+                    style={{ backgroundColor: confirmDeleteSubject.color }}
+                    aria-hidden="true"
+                  />
+                  <h3 className="font-display text-base font-bold text-[var(--ink)]">
+                    Delete {confirmDeleteSubject.name}?
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={deletingSubjectBusy}
+                  onClick={() => setConfirmDeleteSubject(null)}
+                  className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--mute)]">
+                This permanently removes <strong className="text-[var(--ink)]">{confirmDeleteSubject.name}</strong> and all{' '}
+                <span className="font-mono-num text-[var(--ink)]">
+                  {stats.decks} deck{stats.decks === 1 ? '' : 's'}
+                </span>
+                ,{' '}
+                <span className="font-mono-num text-[var(--ink)]">
+                  {stats.cards} flashcard{stats.cards === 1 ? '' : 's'}
+                </span>
+                {topicCount > 0 ? (
+                  <>
+                    , and{' '}
+                    <span className="font-mono-num text-[var(--ink)]">
+                      {topicCount} syllabus topic{topicCount === 1 ? '' : 's'}
+                    </span>
+                  </>
+                ) : null}
+                .
+              </p>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingSubjectBusy}
+                  onClick={() => setConfirmDeleteSubject(null)}
+                  className="sd-btn px-3.5 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingSubjectBusy}
+                  onClick={() => void handleDeleteSubject(confirmDeleteSubject)}
+                  className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{deletingSubjectBusy ? 'Deleting…' : 'Delete Subject'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

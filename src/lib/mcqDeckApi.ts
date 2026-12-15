@@ -363,7 +363,8 @@ export async function loadMcqDeckCardsApi(
 
 export async function deleteMcqDeckApi(
   mode: McqBackendMode,
-  deckId: string
+  deckId: string,
+  options?: { suppressEvent?: boolean }
 ): Promise<McqBackendMode> {
   if (mode === 'server' && isServerReachable()) {
     try {
@@ -375,7 +376,7 @@ export async function deleteMcqDeckApi(
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('application/json') && (res.ok || res.status === 404)) {
         await deleteCloudDeck(deckId);
-        notifyMcqDecksUpdated();
+        if (!options?.suppressEvent) notifyMcqDecksUpdated();
         return 'server';
       }
       markServerUnavailable();
@@ -384,6 +385,6 @@ export async function deleteMcqDeckApi(
     }
   }
   await deleteCloudDeck(deckId);
-  notifyMcqDecksUpdated();
+  if (!options?.suppressEvent) notifyMcqDecksUpdated();
   return 'cloud';
 }
