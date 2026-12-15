@@ -1,20 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Laptop,
   Moon,
   Palette,
   Plus,
   RotateCcw,
-  Sparkles,
+  SlidersHorizontal,
   Sun,
   Trash2,
+  Type,
   Wand2,
   X,
 } from 'lucide-react';
 import {
   AppearanceSettings,
   ColorPalette,
-  CustomThemeTokens,
   SavedCustomTheme,
   ThemeColorSet,
 } from '../types';
@@ -27,59 +28,71 @@ interface CustomizeModalProps {
   onResetLook: () => void;
 }
 
+type CustomizeTab = 'themes' | 'custom' | 'typography';
+
 const PALETTES: ReadonlyArray<{
   id: Exclude<ColorPalette, 'custom'>;
   label: string;
   desc: string;
   lightBg: string;
   lightCard: string;
+  lightInk: string;
   lightAccent: string;
   darkBg: string;
   darkCard: string;
+  darkInk: string;
   darkAccent: string;
 }> = [
   {
     id: '',
     label: 'Classic Slate',
-    desc: 'Cool slate & crisp white',
+    desc: 'Cool neutral & crisp white',
     lightBg: '#F2F4F7',
     lightCard: '#FFFFFF',
+    lightInk: '#17202E',
     lightAccent: '#2F5F8A',
     darkBg: '#10151D',
     darkCard: '#1A212C',
+    darkInk: '#EDF0F4',
     darkAccent: '#6FA4D6',
   },
   {
     id: 'paper',
     label: 'Warm Paper',
-    desc: 'Cream paper & warm charcoal',
+    desc: 'Soft cream & charcoal ink',
     lightBg: '#F6F1E7',
     lightCard: '#FFFDF8',
+    lightInk: '#29251F',
     lightAccent: '#2F5F8A',
     darkBg: '#171411',
     darkCard: '#221E19',
+    darkInk: '#F2ECE1',
     darkAccent: '#D49B54',
   },
   {
     id: 'sage',
     label: 'Soft Sage',
-    desc: 'Calm green-tinted study surface',
+    desc: 'Calm green study surface',
     lightBg: '#EFF4F0',
     lightCard: '#FAFCFA',
+    lightInk: '#19241E',
     lightAccent: '#1F7A4D',
     darkBg: '#101713',
     darkCard: '#18221D',
+    darkInk: '#E7F0EA',
     darkAccent: '#52C58A',
   },
   {
     id: 'contrast',
     label: 'Crisp Contrast',
-    desc: 'High-contrast ink & pure surface',
+    desc: 'Maximum legibility ink',
     lightBg: '#FFFFFF',
     lightCard: '#F5F6F8',
+    lightInk: '#0B0E14',
     lightAccent: '#1D4ED8',
     darkBg: '#05070A',
     darkCard: '#10141B',
+    darkInk: '#FFFFFF',
     darkAccent: '#7CB8FF',
   },
   {
@@ -88,64 +101,76 @@ const PALETTES: ReadonlyArray<{
     desc: 'Coastal sky & deep navy',
     lightBg: '#EEF4FA',
     lightCard: '#FBFDFF',
+    lightInk: '#132238',
     lightAccent: '#0369A1',
     darkBg: '#0B1522',
     darkCard: '#122033',
+    darkInk: '#EAF3FC',
     darkAccent: '#56B4FF',
   },
   {
     id: 'lavender',
     label: 'Dusk Lavender',
-    desc: 'Gentle violet & midnight ink',
+    desc: 'Gentle violet & midnight',
     lightBg: '#F3F1FA',
     lightCard: '#FCFBFD',
+    lightInk: '#1F1B2E',
     lightAccent: '#6D28D9',
     darkBg: '#13101F',
     darkCard: '#1D1830',
+    darkInk: '#EFEBFB',
     darkAccent: '#A78BFA',
   },
   {
     id: 'rose',
-    label: 'Blush Terracotta',
-    desc: 'Warm clay & espresso dark mode',
+    label: 'Blush Clay',
+    desc: 'Warm clay & espresso',
     lightBg: '#FAF2F0',
     lightCard: '#FFFBFB',
+    lightInk: '#2A1A17',
     lightAccent: '#C2412D',
     darkBg: '#1B1211',
     darkCard: '#271B19',
+    darkInk: '#F8ECE9',
     darkAccent: '#F0806D',
   },
   {
     id: 'sand',
     label: 'Golden Sand',
-    desc: 'Amber parchment & obsidian ink',
+    desc: 'Amber parchment & slate',
     lightBg: '#F9F5EB',
     lightCard: '#FFFDF7',
+    lightInk: '#292114',
     lightAccent: '#B45309',
     darkBg: '#18140D',
     darkCard: '#241E14',
+    darkInk: '#F5EFE2',
     darkAccent: '#F5B041',
   },
   {
     id: 'nord',
     label: 'Arctic Nord',
-    desc: 'Frost slate & glacier blue',
+    desc: 'Frost slate & glacier',
     lightBg: '#ECEFF4',
     lightCard: '#F8FAFC',
+    lightInk: '#2E3440',
     lightAccent: '#5E81AC',
     darkBg: '#242933',
     darkCard: '#2E3440',
+    darkInk: '#ECEFF4',
     darkAccent: '#88C0D0',
   },
   {
     id: 'emerald',
-    label: 'Botanical Emerald',
+    label: 'Deep Emerald',
     desc: 'Fresh jade & deep pine',
     lightBg: '#ECF6F2',
     lightCard: '#F9FCFA',
+    lightInk: '#112921',
     lightAccent: '#0F766E',
     darkBg: '#0B1914',
     darkCard: '#12261F',
+    darkInk: '#E6F4EE',
     darkAccent: '#34D399',
   },
 ];
@@ -172,24 +197,12 @@ const CUSTOM_STARTER_PRESETS: Array<{
   dark: ThemeColorSet;
 }> = [
   {
-    label: 'Daylight & Midnight',
-    light: {
-      bg: '#F4F6FB',
-      card: '#FFFFFF',
-      ink: '#151E2E',
-      accent: '#2563EB',
-      line: '#D4DCE8',
-    },
-    dark: {
-      bg: '#0E141F',
-      card: '#161F2E',
-      ink: '#EEF2F8',
-      accent: '#60A5FA',
-      line: '#2B3A52',
-    },
+    label: 'Cobalt',
+    light: DEFAULT_LIGHT_SET,
+    dark: DEFAULT_DARK_SET,
   },
   {
-    label: 'Sepia & Espresso',
+    label: 'Sepia',
     light: {
       bg: '#F4ECD8',
       card: '#FCF8EE',
@@ -206,12 +219,12 @@ const CUSTOM_STARTER_PRESETS: Array<{
     },
   },
   {
-    label: 'Sage & Deep Forest',
+    label: 'Forest',
     light: {
       bg: '#EDF5F0',
       card: '#F8FCF9',
       ink: '#13281E',
-      accent: '#16A34A',
+      accent: '#15803D',
       line: '#C6DDD0',
     },
     dark: {
@@ -223,12 +236,12 @@ const CUSTOM_STARTER_PRESETS: Array<{
     },
   },
   {
-    label: 'Violet Dusk & Aurora',
+    label: 'Violet',
     light: {
       bg: '#F4F1FB',
       card: '#FAF8FD',
       ink: '#201636',
-      accent: '#7C3AED',
+      accent: '#6D28D9',
       line: '#DCD4EE',
     },
     dark: {
@@ -241,53 +254,41 @@ const CUSTOM_STARTER_PRESETS: Array<{
   },
 ];
 
-const FONT_OPTIONS: Array<{ value: string; label: string; sample: string }> = [
-  { value: '', label: 'Default (Bitter & Source Sans 3)', sample: 'Editorial balance' },
-  { value: "'Inter', system-ui, sans-serif", label: 'Inter', sample: 'Modern high-clarity UI' },
-  { value: "'Plus Jakarta Sans', system-ui, sans-serif", label: 'Plus Jakarta Sans', sample: 'Geometric tech' },
-  { value: "'Poppins', system-ui, sans-serif", label: 'Poppins', sample: 'Friendly rounded sans' },
-  { value: "'Lexend', system-ui, sans-serif", label: 'Lexend', sample: 'Effortless reading' },
-  { value: "'Roboto', system-ui, sans-serif", label: 'Roboto', sample: 'Classic Google Neo-grotesque' },
-  { value: "'Source Sans 3', system-ui, sans-serif", label: 'Source Sans 3', sample: 'Clean documentation sans' },
-  { value: 'Bitter, Georgia, serif', label: 'Bitter Serif', sample: 'Sturdy reading slab serif' },
-  { value: "'Merriweather', Georgia, serif", label: 'Merriweather Serif', sample: 'Warm literary serif' },
-  { value: "'Playfair Display', Georgia, serif", label: 'Playfair Display', sample: 'Classic elegance' },
-  { value: "'Lora', Georgia, serif", label: 'Lora Serif', sample: 'Contemporary calligraphic' },
-  { value: "'JetBrains Mono', ui-monospace, monospace", label: 'JetBrains Mono', sample: 'Developer code monospace' },
-  { value: "'Comic Neue', cursive, sans-serif", label: 'Comic Neue', sample: 'Casual & friendly' },
-  { value: 'system-ui, -apple-system, sans-serif', label: 'System UI', sample: 'Native OS font' },
-  { value: 'ui-monospace, Menlo, monospace', label: 'System Monospace', sample: 'Terminal typewriter' },
+const FONT_OPTIONS: Array<{ value: string; label: string; tag: string }> = [
+  { value: '', label: 'Editorial Default', tag: 'Bitter & Source Sans' },
+  { value: "'Plus Jakarta Sans', system-ui, sans-serif", label: 'Plus Jakarta Sans', tag: 'Clean modern' },
+  { value: "'Inter', system-ui, sans-serif", label: 'Inter', tag: 'Neutral UI' },
+  { value: "'Lexend', system-ui, sans-serif", label: 'Lexend', tag: 'Easy reading' },
+  { value: "'Source Sans 3', system-ui, sans-serif", label: 'Source Sans 3', tag: 'Crisp notes' },
+  { value: "'Poppins', system-ui, sans-serif", label: 'Poppins', tag: 'Friendly geometric' },
+  { value: "'Roboto', system-ui, sans-serif", label: 'Roboto', tag: 'Classic sans' },
+  { value: 'Bitter, Georgia, serif', label: 'Bitter Serif', tag: 'Textbook serif' },
+  { value: "'Lora', Georgia, serif", label: 'Lora Serif', tag: 'Warm academic' },
+  { value: "'Merriweather', Georgia, serif", label: 'Merriweather', tag: 'Classic print' },
+  { value: "'Playfair Display', Georgia, serif", label: 'Playfair Display', tag: 'Editorial serif' },
+  { value: "'JetBrains Mono', ui-monospace, monospace", label: 'JetBrains Mono', tag: 'Monospace' },
+  { value: 'system-ui, -apple-system, sans-serif', label: 'System UI', tag: 'Native OS' },
 ];
 
-const QUICK_SWATCHES = {
-  bg: {
-    light: ['#FFFFFF', '#F8FAFC', '#F4F6FB', '#F4ECD8', '#EDF5F0', '#F4F1FB', '#FAF2F0'],
-    dark: ['#090D14', '#0E141F', '#121620', '#1A1510', '#0B1612', '#120F20', '#1A1111'],
-  },
-  card: {
-    light: ['#FFFFFF', '#FAFAFA', '#F8FAFC', '#FCF8EE', '#F8FCF9', '#FAF8FD', '#FFFBFB'],
-    dark: ['#161F2E', '#1B2433', '#202938', '#262019', '#12221C', '#1A162D', '#241616'],
-  },
-  ink: {
-    light: ['#0F172A', '#151E2E', '#1E293B', '#2D2418', '#13281E', '#201636', '#261214'],
-    dark: ['#FFFFFF', '#F8FAFC', '#EEF2F8', '#F5ECE1', '#E8F5EE', '#F0ECFA', '#FCEAEA'],
-  },
-  accent: [
-    '#2563EB', // Blue
-    '#0284C7', // Sky
-    '#0D9488', // Teal
-    '#16A34A', // Emerald
-    '#D97706', // Amber
-    '#EA580C', // Orange
-    '#DC2626', // Red
-    '#7C3AED', // Violet
-    '#DB2777', // Pink
-  ],
-  line: {
-    light: ['#D4DCE8', '#CBD5E1', '#E2E8F0', '#DDD0B5', '#C6DDD0', '#DCD4EE', '#ECCECE'],
-    dark: ['#2B3A52', '#334155', '#3A4860', '#3B3228', '#233C31', '#2E2749', '#3E2525'],
-  },
-};
+const SIZE_PRESETS = [
+  { label: 'Compact', val: 90 },
+  { label: 'Default', val: 100 },
+  { label: 'Large', val: 115 },
+  { label: 'XL', val: 130 },
+];
+
+const LINE_PRESETS = [
+  { label: 'Tight', val: 13 },
+  { label: 'Balanced', val: 15 },
+  { label: 'Relaxed', val: 18 },
+];
+
+const WIDTH_PRESETS = [
+  { label: 'Focused', val: '820px' },
+  { label: 'Balanced', val: '1040px' },
+  { label: 'Default', val: '' },
+  { label: 'Full', val: '100%' },
+];
 
 function hexRelativeLuminance(hex: string): number {
   const m = /^#([0-9a-f]{6})$/i.exec(hex);
@@ -303,18 +304,13 @@ function hexRelativeLuminance(hex: string): number {
 function contrastRatio(hexA: string, hexB: string): number {
   const l1 = hexRelativeLuminance(hexA);
   const l2 = hexRelativeLuminance(hexB);
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
 function normalizeHex(input: string): string | null {
   let val = input.trim();
   if (!val.startsWith('#')) val = '#' + val;
-  if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-    return val.toUpperCase();
-  }
-  return null;
+  return /^#[0-9a-fA-F]{6}$/.test(val) ? val.toUpperCase() : null;
 }
 
 export function CustomizeModal({
@@ -324,13 +320,23 @@ export function CustomizeModal({
   onChangeLook,
   onResetLook,
 }: CustomizeModalProps) {
-  const [customStudioOpen, setCustomStudioOpen] = useState(look.pal === 'custom');
+  const [activeTab, setActiveTab] = useState<CustomizeTab>(() =>
+    look.pal === 'custom' ? 'custom' : 'themes'
+  );
   const [activeCustomModeTab, setActiveCustomModeTab] = useState<'light' | 'dark'>(
     look.th === 'dark' ? 'dark' : 'light'
   );
   const [themeSaveName, setThemeSaveName] = useState('');
 
-  // Resolve current custom theme structures
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   const customTheme = look.customTheme;
   const currentLight: ThemeColorSet = useMemo(() => {
     if (customTheme?.light) return customTheme.light;
@@ -369,6 +375,13 @@ export function CustomizeModal({
   );
 
   const savedThemes: SavedCustomTheme[] = look.savedThemes || [];
+  const activePal = look.pal || '';
+
+  const previewIsDark =
+    look.th === 'dark' ||
+    (look.th === '' &&
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches);
 
   if (!open) return null;
 
@@ -380,79 +393,82 @@ export function CustomizeModal({
     const cleanHex = normalizeHex(value) || value;
     if (activeCustomModeTab === 'light') {
       const nextLight: ThemeColorSet = { ...currentLight, [key]: cleanHex };
-      const nextFull: CustomThemeTokens = {
-        ...(customTheme || DEFAULT_LIGHT_SET),
-        light: nextLight,
-        dark: currentDark,
-        // If current mode is light, also sync top-level tokens for backward compatibility
-        ...(look.th !== 'dark' ? nextLight : {}),
-      };
-      updateLook({ pal: 'custom', customTheme: nextFull });
+      updateLook({
+        pal: 'custom',
+        customTheme: {
+          ...(customTheme || DEFAULT_LIGHT_SET),
+          light: nextLight,
+          dark: currentDark,
+          ...(look.th !== 'dark' ? nextLight : {}),
+        },
+      });
     } else {
       const nextDark: ThemeColorSet = { ...currentDark, [key]: cleanHex };
-      const nextFull: CustomThemeTokens = {
-        ...(customTheme || DEFAULT_LIGHT_SET),
-        light: currentLight,
-        dark: nextDark,
-        // If current mode is dark, sync top-level tokens
-        ...(look.th === 'dark' ? nextDark : {}),
-      };
-      updateLook({ pal: 'custom', customTheme: nextFull });
+      updateLook({
+        pal: 'custom',
+        customTheme: {
+          ...(customTheme || DEFAULT_LIGHT_SET),
+          light: currentLight,
+          dark: nextDark,
+          ...(look.th === 'dark' ? nextDark : {}),
+        },
+      });
     }
+  };
+
+  const handleFixContrast = () => {
+    const cardLum = hexRelativeLuminance(currentActiveSet.card);
+    handleUpdateToken('ink', cardLum > 0.35 ? '#141B29' : '#F3F6FA');
   };
 
   const handleAutoGenerateMode = (fromMode: 'light' | 'dark') => {
     if (fromMode === 'light') {
-      // Generate Dark mode from current Light tokens
       const newDark: ThemeColorSet = {
-        bg: '#0E141F',
-        card: '#161F2E',
-        ink: '#EEF2F8',
+        ...DEFAULT_DARK_SET,
         accent: currentLight.accent,
-        line: '#2B3A52',
       };
-      const nextFull: CustomThemeTokens = {
-        ...(customTheme || DEFAULT_LIGHT_SET),
-        light: currentLight,
-        dark: newDark,
-        ...(look.th === 'dark' ? newDark : currentLight),
-      };
-      updateLook({ pal: 'custom', customTheme: nextFull });
+      updateLook({
+        pal: 'custom',
+        customTheme: {
+          ...(customTheme || DEFAULT_LIGHT_SET),
+          light: currentLight,
+          dark: newDark,
+          ...(look.th === 'dark' ? newDark : currentLight),
+        },
+      });
       setActiveCustomModeTab('dark');
     } else {
-      // Generate Light mode from current Dark tokens
       const newLight: ThemeColorSet = {
-        bg: '#F4F6FB',
-        card: '#FFFFFF',
-        ink: '#151E2E',
+        ...DEFAULT_LIGHT_SET,
         accent: currentDark.accent,
-        line: '#D4DCE8',
       };
-      const nextFull: CustomThemeTokens = {
-        ...(customTheme || DEFAULT_LIGHT_SET),
-        light: newLight,
-        dark: currentDark,
-        ...(look.th === 'dark' ? currentDark : newLight),
-      };
-      updateLook({ pal: 'custom', customTheme: nextFull });
+      updateLook({
+        pal: 'custom',
+        customTheme: {
+          ...(customTheme || DEFAULT_LIGHT_SET),
+          light: newLight,
+          dark: currentDark,
+          ...(look.th === 'dark' ? currentDark : newLight),
+        },
+      });
       setActiveCustomModeTab('light');
     }
   };
 
   const applyCustomPreset = (preset: { light: ThemeColorSet; dark: ThemeColorSet }) => {
-    const isDarkNow = look.th === 'dark';
-    const topLevel = isDarkNow ? preset.dark : preset.light;
-    const nextFull: CustomThemeTokens = {
-      ...topLevel,
-      light: preset.light,
-      dark: preset.dark,
-    };
-    updateLook({ pal: 'custom', customTheme: nextFull });
-    setCustomStudioOpen(true);
+    const topLevel = look.th === 'dark' ? preset.dark : preset.light;
+    updateLook({
+      pal: 'custom',
+      customTheme: {
+        ...topLevel,
+        light: preset.light,
+        dark: preset.dark,
+      },
+    });
   };
 
   const handleSaveCustomTheme = () => {
-    const cleanName = themeSaveName.trim() || `Custom Theme ${savedThemes.length + 1}`;
+    const cleanName = themeSaveName.trim() || `Custom ${savedThemes.length + 1}`;
     const newEntry: SavedCustomTheme = {
       id: `thm_${Date.now().toString(36)}`,
       name: cleanName,
@@ -465,7 +481,7 @@ export function CustomizeModal({
     updateLook({
       pal: 'custom',
       customTheme: newEntry.tokens,
-      savedThemes: [newEntry, ...savedThemes].slice(0, 16),
+      savedThemes: [newEntry, ...savedThemes].slice(0, 12),
     });
     setThemeSaveName('');
   };
@@ -476,11 +492,9 @@ export function CustomizeModal({
     });
   };
 
-  const activePal = look.pal || '';
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-xs sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-labelledby="customize-modal-title"
@@ -488,53 +502,77 @@ export function CustomizeModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sd-card flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-4">
-          <div className="min-w-0">
+      <div className="sd-card flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden">
+        {/* Clean Header + 3-Tab Switcher */}
+        <div className="border-b border-[var(--line)] px-5 pt-4 pb-3.5">
+          <div className="flex items-center justify-between gap-3">
             <h2
               id="customize-modal-title"
-              className="font-display text-xl font-bold text-[var(--ink)]"
+              className="font-display text-lg font-bold tracking-tight text-[var(--ink)]"
             >
-              Website Appearance &amp; Themes
+              Appearance
             </h2>
-            <p className="mt-0.5 text-xs text-[var(--mute)]">
-              Pick a curated study theme or design your own smooth custom palette with both light and dark modes.
-            </p>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close appearance settings"
+              className="sd-btn-ghost h-8 w-8 rounded-lg p-0"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close appearance settings"
-            className="sd-btn h-9 w-9 shrink-0 rounded-full p-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
 
-        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5">
-          {/* Mode Selector */}
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-sm font-semibold text-[var(--ink)]">Mode</span>
-              <span className="text-xs text-[var(--mute)]">
-                {activePal === 'custom'
-                  ? `Custom Theme (${look.th === 'dark' ? 'Dark' : look.th === 'light' ? 'Light' : 'Auto'})`
-                  : look.th === 'light'
-                  ? 'Light'
-                  : look.th === 'dark'
-                  ? 'Dark'
-                  : 'Matches system'}
-              </span>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="sd-seg" role="tablist" aria-label="Appearance sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'themes'}
+                aria-pressed={activeTab === 'themes'}
+                onClick={() => setActiveTab('themes')}
+                className="sd-seg-btn px-3 py-1.5 text-xs"
+              >
+                <Palette className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Themes</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'custom'}
+                aria-pressed={activeTab === 'custom'}
+                onClick={() => {
+                  setActiveTab('custom');
+                  if (activePal !== 'custom') {
+                    applyCustomPreset({ light: currentLight, dark: currentDark });
+                  }
+                }}
+                className="sd-seg-btn px-3 py-1.5 text-xs"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Custom Colors</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'typography'}
+                aria-pressed={activeTab === 'typography'}
+                onClick={() => setActiveTab('typography')}
+                className="sd-seg-btn px-3 py-1.5 text-xs"
+              >
+                <Type className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Text &amp; Layout</span>
+              </button>
             </div>
-            <div className="sd-seg" role="group" aria-label="Theme mode">
+
+            {/* Always-handy Light / Dark / Auto switch */}
+            <div className="sd-seg" role="group" aria-label="Color mode">
               {(
                 [
-                  ['', 'Auto (System)'],
-                  ['light', '☀️ Light'],
-                  ['dark', '🌙 Dark'],
+                  { val: '', label: 'Auto', Icon: Laptop },
+                  { val: 'light', label: 'Light', Icon: Sun },
+                  { val: 'dark', label: 'Dark', Icon: Moon },
                 ] as const
-              ).map(([val, label]) => (
+              ).map(({ val, label, Icon }) => (
                 <button
                   key={label}
                   type="button"
@@ -544,189 +582,280 @@ export function CustomizeModal({
                     if (val === 'light') setActiveCustomModeTab('light');
                     if (val === 'dark') setActiveCustomModeTab('dark');
                   }}
-                  className="sd-seg-btn"
+                  title={`${label} mode`}
+                  className="sd-seg-btn px-2.5 py-1 text-xs"
                 >
-                  {label}
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">{label}</span>
                 </button>
               ))}
             </div>
           </div>
+        </div>
 
-          {/* Built-In Colour Themes */}
-          <div>
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-[var(--ink)]">
-                Built-In Study Themes ({PALETTES.length})
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomStudioOpen((v) => !v);
-                  if (activePal !== 'custom') {
-                    const baseTokens: CustomThemeTokens = {
-                      ...(look.th === 'dark' ? currentDark : currentLight),
-                      light: currentLight,
-                      dark: currentDark,
-                    };
-                    updateLook({
-                      pal: 'custom',
-                      customTheme: baseTokens,
-                    });
-                  }
-                }}
-                className={`sd-btn px-3 py-1 text-xs whitespace-nowrap ${
-                  activePal === 'custom'
-                    ? 'border-[var(--e3)] text-[var(--e3)]'
-                    : ''
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                <span>{customStudioOpen ? 'Hide Custom Studio' : 'Custom Theme Studio'}</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {PALETTES.map((p) => {
-                const selected = activePal === p.id;
-                return (
-                  <button
-                    key={p.label}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => {
-                      updateLook({ pal: p.id });
-                      setCustomStudioOpen(false);
-                    }}
-                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-2.5 text-left transition-colors ${
-                      selected
-                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))]'
-                        : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-3">
-                      <span
-                        aria-hidden="true"
-                        className="grid h-9 w-11 shrink-0 grid-cols-3 overflow-hidden rounded-lg border border-[var(--line)]"
-                      >
-                        <span style={{ background: p.lightBg }} />
-                        <span style={{ background: p.darkBg }} />
-                        <span style={{ background: p.lightAccent }} />
-                      </span>
-                      <span className="min-w-0">
-                        <span className="block truncate text-sm font-bold text-[var(--ink)]">
-                          {p.label}
+        {/* Scrollable Content */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {activeTab === 'themes' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {PALETTES.map((p) => {
+                  const selected = activePal === p.id;
+                  const swBg = previewIsDark ? p.darkBg : p.lightBg;
+                  const swCard = previewIsDark ? p.darkCard : p.lightCard;
+                  const swInk = previewIsDark ? p.darkInk : p.lightInk;
+                  const swAcc = previewIsDark ? p.darkAccent : p.lightAccent;
+                  return (
+                    <button
+                      key={p.label}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => updateLook({ pal: p.id })}
+                      className={`group flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-2.5 text-left transition-all duration-150 hover:-translate-y-px ${
+                        selected
+                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] shadow-xs'
+                          : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-3">
+                        {/* Visual Mini-UI Swatch Card */}
+                        <span
+                          aria-hidden="true"
+                          className="flex h-10 w-12 shrink-0 flex-col justify-between rounded-lg border border-black/15 p-1.5"
+                          style={{ backgroundColor: swBg }}
+                        >
+                          <span
+                            className="flex items-center justify-between rounded px-1 py-0.5"
+                            style={{ backgroundColor: swCard }}
+                          >
+                            <span
+                              className="h-1 w-4 rounded-full"
+                              style={{ backgroundColor: swInk, opacity: 0.7 }}
+                            />
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: swAcc }}
+                            />
+                          </span>
+                          <span
+                            className="h-1.5 w-7 rounded-full"
+                            style={{ backgroundColor: swAcc }}
+                          />
                         </span>
-                        <span className="block truncate text-xs text-[var(--mute)]">{p.desc}</span>
-                      </span>
-                    </span>
-                    {selected && (
-                      <Check className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
 
-          {/* Custom Theme Studio */}
-          {(customStudioOpen || activePal === 'custom' || savedThemes.length > 0) && (
-            <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Palette className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                  <h3 className="font-display text-base font-bold text-[var(--ink)]">
-                    Custom Theme Studio
-                  </h3>
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-semibold text-[var(--ink)]">
+                            {p.label}
+                          </span>
+                          <span className="block truncate text-xs text-[var(--mute)]">
+                            {p.desc}
+                          </span>
+                        </span>
+                      </span>
+
+                      {selected && (
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--e3)] text-[var(--pri-ink,#fff)]">
+                          <Check className="h-3 w-3 stroke-[2.5]" aria-hidden="true" />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Saved Custom Themes quick strip if any exist */}
+              {savedThemes.length > 0 && (
+                <div className="space-y-2 border-t border-[var(--line)] pt-3.5">
+                  <div className="text-xs font-semibold text-[var(--mute)]">
+                    Saved Custom Themes
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {savedThemes.map((saved) => (
+                      <button
+                        key={saved.id}
+                        type="button"
+                        onClick={() =>
+                          applyCustomPreset({
+                            light: saved.tokens.light || saved.tokens,
+                            dark: saved.tokens.dark || saved.tokens,
+                          })
+                        }
+                        className="sd-btn px-3 py-1.5 text-xs"
+                      >
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: saved.tokens.accent }}
+                          aria-hidden="true"
+                        />
+                        <span>{saved.name}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
+              )}
+            </div>
+          )}
+
+          {activeTab === 'custom' && (
+            <div className="space-y-4">
+              {/* Live Interactive Preview */}
+              <div
+                className="rounded-xl border p-3.5 transition-colors"
+                style={{
+                  backgroundColor: currentActiveSet.bg,
+                  borderColor: currentActiveSet.line,
+                  color: currentActiveSet.ink,
+                }}
+              >
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3.5"
+                  style={{
+                    backgroundColor: currentActiveSet.card,
+                    borderColor: currentActiveSet.line,
+                  }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-display text-sm font-bold">
+                      Study Notes &amp; Active Recall
+                    </div>
+                    <div className="mt-0.5 text-xs opacity-75">
+                      Live preview for {activeCustomModeTab} mode
+                    </div>
+                  </div>
                   <span
-                    className={`font-mono-num text-xs font-bold ${
+                    className="rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor: currentActiveSet.accent,
+                      color:
+                        hexRelativeLuminance(currentActiveSet.accent) > 0.35
+                          ? '#0B111A'
+                          : '#FFFFFF',
+                    }}
+                  >
+                    Button
+                  </span>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span
+                    className={`font-mono-num font-semibold ${
                       ratio >= 4.5 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
                     }`}
                   >
-                    Contrast {ratio.toFixed(1)}:1 ({ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : 'Low'})
+                    Contrast {ratio.toFixed(1)}:1 ·{' '}
+                    {ratio >= 7 ? 'Crisp AAA' : ratio >= 4.5 ? 'Readable AA' : 'Low contrast'}
                   </span>
+                  {ratio < 4.5 && (
+                    <button
+                      type="button"
+                      onClick={handleFixContrast}
+                      className="sd-btn px-2.5 py-1 text-[11px]"
+                    >
+                      Auto-fix text contrast
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Light & Dark Modes Tabs */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
-                <div className="flex items-center gap-1.5">
+              {/* Light / Dark Variant Switch + Starter Moods */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="sd-seg" role="group" aria-label="Edit custom mode variant">
                   <button
                     type="button"
+                    aria-pressed={activeCustomModeTab === 'light'}
                     onClick={() => setActiveCustomModeTab('light')}
-                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
-                      activeCustomModeTab === 'light'
-                        ? 'bg-[var(--card)] text-[var(--ink)] shadow-sm border border-[var(--line)]'
-                        : 'text-[var(--mute)] hover:text-[var(--ink)]'
-                    }`}
+                    className="sd-seg-btn px-2.5 py-1 text-xs"
                   >
                     <Sun className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
-                    <span>Light Mode Palette</span>
+                    <span>Light colors</span>
                   </button>
                   <button
                     type="button"
+                    aria-pressed={activeCustomModeTab === 'dark'}
                     onClick={() => setActiveCustomModeTab('dark')}
-                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
-                      activeCustomModeTab === 'dark'
-                        ? 'bg-[var(--card)] text-[var(--ink)] shadow-sm border border-[var(--line)]'
-                        : 'text-[var(--mute)] hover:text-[var(--ink)]'
-                    }`}
+                    className="sd-seg-btn px-2.5 py-1 text-xs"
                   >
                     <Moon className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                    <span>Dark Mode Palette</span>
+                    <span>Dark colors</span>
                   </button>
                 </div>
 
-                {/* Auto-generate button */}
-                {activeCustomModeTab === 'dark' ? (
-                  <button
-                    type="button"
-                    onClick={() => handleAutoGenerateMode('light')}
-                    className="sd-btn px-2.5 py-1 text-xs"
-                    title="Auto-generate dark mode colors from light mode"
-                  >
-                    <Wand2 className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                    <span>Generate Dark from Light</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleAutoGenerateMode('dark')}
-                    className="sd-btn px-2.5 py-1 text-xs"
-                    title="Auto-generate light mode colors from dark mode"
-                  >
-                    <Wand2 className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                    <span>Generate Light from Dark</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleAutoGenerateMode(activeCustomModeTab === 'dark' ? 'light' : 'dark')
+                  }
+                  className="sd-btn-soft px-2.5 py-1.5 text-xs"
+                >
+                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {activeCustomModeTab === 'dark' ? 'Match from Light' : 'Match from Dark'}
+                  </span>
+                </button>
               </div>
 
-              {/* Starter Presets */}
+              {/* 5 Clean Color Pickers */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                {(
+                  [
+                    { key: 'bg' as const, label: 'Canvas' },
+                    { key: 'card' as const, label: 'Cards' },
+                    { key: 'ink' as const, label: 'Text' },
+                    { key: 'accent' as const, label: 'Accent' },
+                    { key: 'line' as const, label: 'Borders' },
+                  ] as const
+                ).map(({ key, label }) => {
+                  const val = currentActiveSet[key] || '#000000';
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-col items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 text-center"
+                    >
+                      <div className="relative">
+                        <span
+                          className="block h-10 w-10 rounded-xl border border-black/15 shadow-xs transition-transform hover:scale-105"
+                          style={{ backgroundColor: val }}
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="color"
+                          value={val}
+                          onChange={(e) => handleUpdateToken(key, e.target.value)}
+                          aria-label={`Choose ${label} color`}
+                          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                        />
+                      </div>
+                      <div className="w-full space-y-1">
+                        <div className="text-xs font-semibold text-[var(--ink)]">{label}</div>
+                        <input
+                          type="text"
+                          value={val}
+                          onChange={(e) => handleUpdateToken(key, e.target.value)}
+                          aria-label={`${label} hex value`}
+                          className="sd-input h-7 px-1 text-center font-mono-num text-[11px] uppercase"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Starter Moods */}
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                  Starter Palettes:
-                </span>
+                <span className="mr-1 text-xs font-medium text-[var(--mute)]">Starters:</span>
                 {CUSTOM_STARTER_PRESETS.map((preset) => (
                   <button
                     key={preset.label}
                     type="button"
                     onClick={() => applyCustomPreset(preset)}
-                    className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap"
+                    className="sd-btn px-2.5 py-1 text-xs"
                   >
                     <span
-                      className="h-2.5 w-2.5 rounded-sm border border-black/20"
+                      className="h-2.5 w-2.5 rounded-full border border-black/15"
                       style={{
                         backgroundColor:
-                          activeCustomModeTab === 'light' ? preset.light.bg : preset.dark.bg,
-                      }}
-                      aria-hidden="true"
-                    />
-                    <span
-                      className="h-2.5 w-2.5 rounded-sm border border-black/20"
-                      style={{
-                        backgroundColor:
-                          activeCustomModeTab === 'light' ? preset.light.accent : preset.dark.accent,
+                          activeCustomModeTab === 'light'
+                            ? preset.light.accent
+                            : preset.dark.accent,
                       }}
                       aria-hidden="true"
                     />
@@ -735,235 +864,85 @@ export function CustomizeModal({
                 ))}
               </div>
 
-              {/* Smooth Color Selectors for the 5 Tokens */}
-              <div className="space-y-3">
-                {(
-                  [
-                    {
-                      key: 'bg' as const,
-                      label: 'Page Background',
-                      desc: 'Workspace canvas background',
-                      swatches:
-                        activeCustomModeTab === 'light'
-                          ? QUICK_SWATCHES.bg.light
-                          : QUICK_SWATCHES.bg.dark,
-                    },
-                    {
-                      key: 'card' as const,
-                      label: 'Card / Note Surface',
-                      desc: 'Note blocks, flashcards, dialogs',
-                      swatches:
-                        activeCustomModeTab === 'light'
-                          ? QUICK_SWATCHES.card.light
-                          : QUICK_SWATCHES.card.dark,
-                    },
-                    {
-                      key: 'ink' as const,
-                      label: 'Body Text Ink',
-                      desc: 'Primary reading text and headings',
-                      swatches:
-                        activeCustomModeTab === 'light'
-                          ? QUICK_SWATCHES.ink.light
-                          : QUICK_SWATCHES.ink.dark,
-                    },
-                    {
-                      key: 'accent' as const,
-                      label: 'Study Accent Color',
-                      desc: 'Buttons, badges, highlights, links',
-                      swatches: QUICK_SWATCHES.accent,
-                    },
-                    {
-                      key: 'line' as const,
-                      label: 'Borders & Dividers',
-                      desc: 'Card borders, table dividers, outlines',
-                      swatches:
-                        activeCustomModeTab === 'light'
-                          ? QUICK_SWATCHES.line.light
-                          : QUICK_SWATCHES.line.dark,
-                    },
-                  ]
-                ).map(({ key, label, desc, swatches }) => {
-                  const currentValue = currentActiveSet[key] || '#000000';
-                  return (
-                    <div
-                      key={key}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-[var(--ink)]">{label}</div>
-                          <div className="text-[11px] text-[var(--mute)]">{desc}</div>
-                        </div>
-
-                        {/* Direct Color Picker & Hex Input */}
-                        <div className="flex items-center gap-2">
-                          <div className="relative flex items-center">
-                            <span
-                              className="h-8 w-8 shrink-0 rounded-lg border border-[var(--line)] shadow-inner"
-                              style={{ backgroundColor: currentValue }}
-                              aria-hidden="true"
-                            />
-                            <input
-                              type="color"
-                              value={currentValue}
-                              onChange={(e) => handleUpdateToken(key, e.target.value)}
-                              aria-label={`Pick color for ${label}`}
-                              className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                            />
-                          </div>
-                          <input
-                            type="text"
-                            value={currentValue}
-                            onChange={(e) => handleUpdateToken(key, e.target.value)}
-                            placeholder="#HEX"
-                            className="sd-input h-8 w-24 text-center font-mono-num text-xs font-semibold uppercase"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Quick Swatches Row */}
-                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--line)] pt-2">
-                        <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                          Quick:
-                        </span>
-                        {swatches.map((color) => {
-                          const isPicked = currentValue.toUpperCase() === color.toUpperCase();
-                          return (
-                            <button
-                              key={color}
-                              type="button"
-                              onClick={() => handleUpdateToken(key, color)}
-                              title={color}
-                              aria-label={`Select ${color} for ${label}`}
-                              className={`h-5 w-5 rounded-md border transition-transform hover:scale-110 ${
-                                isPicked
-                                  ? 'border-[var(--e3)] ring-2 ring-[var(--e3)] ring-offset-1'
-                                  : 'border-black/20 hover:border-black/40'
-                              }`}
-                              style={{ backgroundColor: color }}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Live Mini Preview for Current Palette Tab */}
-              <div
-                className="rounded-xl border p-4 transition-colors"
-                style={{
-                  backgroundColor: currentActiveSet.bg,
-                  borderColor: currentActiveSet.line,
-                  color: currentActiveSet.ink,
-                }}
-              >
-                <div
-                  className="rounded-lg border p-3.5 shadow-sm"
-                  style={{
-                    backgroundColor: currentActiveSet.card,
-                    borderColor: currentActiveSet.line,
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className="rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
-                      style={{ backgroundColor: currentActiveSet.accent }}
-                    >
-                      {activeCustomModeTab === 'light' ? 'Light Mode Preview' : 'Dark Mode Preview'}
-                    </span>
-                    <span
-                      className="text-xs font-semibold"
-                      style={{ color: currentActiveSet.accent }}
-                    >
-                      Active Topic
-                    </span>
-                  </div>
-                  <div className="mt-2 font-display text-base font-extrabold">
-                    Cell Structure &amp; Membrane Transport
-                  </div>
-                  <p className="mt-1 text-xs opacity-85">
-                    Tables, flowchart arrows, flashcards, and bold terms adapt seamlessly in both light and dark modes.
-                  </p>
-                </div>
-              </div>
-
-              {/* Save Custom Theme Form */}
-              <div className="flex flex-wrap items-center gap-2">
+              {/* Save Preset */}
+              <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3">
                 <input
                   type="text"
                   value={themeSaveName}
                   onChange={(e) => setThemeSaveName(e.target.value)}
-                  placeholder="Name your theme (e.g. Cobalt & Obsidian)"
-                  className="sd-input flex-1 min-w-[180px] py-1.5 text-xs"
+                  placeholder="Save custom theme name…"
+                  className="sd-input min-w-[180px] flex-1 py-1.5 text-xs"
                 />
                 <button
                   type="button"
                   onClick={handleSaveCustomTheme}
-                  className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
+                  className="sd-btn-pri px-3.5 py-1.5 text-xs"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Save Theme</span>
+                  <span>Save</span>
                 </button>
               </div>
 
-              {/* Saved Custom Themes List */}
               {savedThemes.length > 0 && (
-                <div className="space-y-1.5 border-t border-[var(--line)] pt-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                    Saved Custom Themes ({savedThemes.length})
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {savedThemes.map((saved) => (
-                      <div
-                        key={saved.id}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2"
+                <div className="flex flex-wrap gap-2">
+                  {savedThemes.map((saved) => (
+                    <div
+                      key={saved.id}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] py-1 pr-1.5 pl-2.5 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyCustomPreset({
+                            light: saved.tokens.light || saved.tokens,
+                            dark: saved.tokens.dark || saved.tokens,
+                          })
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[var(--ink)] hover:text-[var(--e3)]"
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const lightTokens = saved.tokens.light || saved.tokens;
-                            const darkTokens = saved.tokens.dark || saved.tokens;
-                            applyCustomPreset({ light: lightTokens, dark: darkTokens });
-                          }}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
-                        >
-                          <span className="grid h-6 w-8 shrink-0 grid-cols-3 overflow-hidden rounded border border-[var(--line)]">
-                            <span style={{ backgroundColor: saved.tokens.bg }} />
-                            <span style={{ backgroundColor: saved.tokens.card }} />
-                            <span style={{ backgroundColor: saved.tokens.accent }} />
-                          </span>
-                          <span className="truncate text-xs font-bold text-[var(--ink)]">
-                            {saved.name}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSavedTheme(saved.id)}
-                          aria-label={`Delete ${saved.name}`}
-                          className="cursor-pointer p-1 text-[var(--mute)] hover:text-[var(--bad)]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: saved.tokens.accent }}
+                          aria-hidden="true"
+                        />
+                        <span>{saved.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSavedTheme(saved.id)}
+                        aria-label={`Delete ${saved.name}`}
+                        className="cursor-pointer rounded p-0.5 text-[var(--mute)] hover:text-[var(--bad)]"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
           )}
 
-          {/* Reading & Typography */}
-          <div className="border-t border-[var(--line)] pt-5">
-            <h3 className="font-display text-base font-bold text-[var(--ink)]">
-              Typography &amp; Reading Layout
-            </h3>
-            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-[var(--mute)]">
-                  <span>Text size</span>
-                  <span className="font-mono-num text-[var(--ink)]">{look.zm}%</span>
+          {activeTab === 'typography' && (
+            <div className="space-y-5">
+              {/* Text Size */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--ink)]">Text Size</span>
+                  <div className="flex items-center gap-1.5">
+                    {SIZE_PRESETS.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        onClick={() => updateLook({ zm: p.val })}
+                        className={`${look.zm === p.val ? 'sd-btn-soft' : 'sd-btn'} px-2 py-0.5 text-[11px]`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                    <span className="font-mono-num ml-1 text-xs font-bold text-[var(--e3)]">
+                      {look.zm}%
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="range"
@@ -972,16 +951,30 @@ export function CustomizeModal({
                   step={5}
                   value={look.zm}
                   onChange={(e) => updateLook({ zm: Number(e.target.value) })}
-                  className="w-full accent-[var(--e3)]"
+                  aria-label="Text size percentage"
+                  className="sd-range"
                 />
               </div>
 
-              <div>
-                <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-[var(--mute)]">
-                  <span>Line spacing</span>
-                  <span className="font-mono-num text-[var(--ink)]">
-                    {(look.lh / 10).toFixed(1)}
-                  </span>
+              {/* Line Spacing */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--ink)]">Line Spacing</span>
+                  <div className="flex items-center gap-1.5">
+                    {LINE_PRESETS.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        onClick={() => updateLook({ lh: p.val })}
+                        className={`${look.lh === p.val ? 'sd-btn-soft' : 'sd-btn'} px-2 py-0.5 text-[11px]`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                    <span className="font-mono-num ml-1 text-xs font-bold text-[var(--e3)]">
+                      {(look.lh / 10).toFixed(1)}
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="range"
@@ -990,64 +983,89 @@ export function CustomizeModal({
                   step={1}
                   value={look.lh}
                   onChange={(e) => updateLook({ lh: Number(e.target.value) })}
-                  className="w-full accent-[var(--e3)]"
+                  aria-label="Line spacing"
+                  className="sd-range"
                 />
               </div>
 
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Font Family ({FONT_OPTIONS.length} options)
-                  <select
-                    value={look.ff}
-                    onChange={(e) => updateLook({ ff: e.target.value })}
-                    className="sd-input mt-1.5 font-semibold text-xs"
-                  >
-                    {FONT_OPTIONS.map((f) => (
-                      <option key={f.label} value={f.value}>
-                        {f.label} — {f.sample}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+              {/* Reading Width */}
+              <div className="space-y-2">
+                <span className="block text-xs font-semibold text-[var(--ink)]">
+                  Note &amp; Page Width
+                </span>
+                <div className="sd-seg w-full justify-between" role="group" aria-label="Reading width">
+                  {WIDTH_PRESETS.map((w) => (
+                    <button
+                      key={w.label}
+                      type="button"
+                      aria-pressed={look.mw === w.val}
+                      onClick={() => updateLook({ mw: w.val })}
+                      className="sd-seg-btn flex-1 px-2.5 py-1.5 text-xs"
+                    >
+                      {w.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Reading page width
-                  <select
-                    value={look.mw}
-                    onChange={(e) => updateLook({ mw: e.target.value })}
-                    className="sd-input mt-1.5 text-xs"
-                  >
-                    <option value="">Default (Spacious 1200px)</option>
-                    <option value="820px">Focused (820px)</option>
-                    <option value="1040px">Comfortable (1040px)</option>
-                    <option value="1360px">Extra wide (1360px)</option>
-                    <option value="100%">Full canvas (100%)</option>
-                  </select>
-                </label>
+              {/* Font Visual Picker */}
+              <div className="space-y-2">
+                <span className="block text-xs font-semibold text-[var(--ink)]">
+                  Reading Font
+                </span>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {FONT_OPTIONS.map((f) => {
+                    const selected = look.ff === f.value;
+                    return (
+                      <button
+                        key={f.label}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => updateLook({ ff: f.value })}
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all duration-150 ${
+                          selected
+                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
+                            : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
+                        }`}
+                        style={f.value ? { fontFamily: f.value } : undefined}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-semibold text-[var(--ink)]">
+                            {f.label}
+                          </span>
+                          <span className="block truncate text-[11px] text-[var(--mute)]">
+                            {f.tag}
+                          </span>
+                        </span>
+                        {selected && (
+                          <Check className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
-          </div>
+          )}
+        </div>
 
-          {/* Footer Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
-            <button
-              type="button"
-              onClick={onResetLook}
-              className="sd-btn px-3.5 py-2 text-xs"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Reset styling</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="sd-btn-pri px-4 py-2 text-sm"
-            >
-              Done
-            </button>
-          </div>
+        {/* Clean Footer */}
+        <div className="flex items-center justify-between gap-3 border-t border-[var(--line)] px-5 py-3.5">
+          <button
+            type="button"
+            onClick={onResetLook}
+            className="sd-btn-ghost px-3 py-1.5 text-xs"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Reset defaults</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="sd-btn-pri px-5 py-2 text-xs sm:text-sm"
+          >
+            Done
+          </button>
         </div>
       </div>
     </div>

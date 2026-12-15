@@ -1267,21 +1267,21 @@ export function HomeDashboardView({
                   className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Quick-Add Subjects</span>
+                  <span>Add Subject</span>
                 </button>
                 <button
                   type="button"
-                  onClick={onOpenImport}
-                  className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                  onClick={() => onNavigate('practice')}
+                  className="sd-btn-soft px-3 py-1.5 text-xs whitespace-nowrap"
                 >
-                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Import Notes</span>
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Practice</span>
                 </button>
               </div>
             </div>
-            <div className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--ink)_10%,var(--bg))]">
               <div
-                className="h-full rounded-full bg-[var(--e3)] transition-all"
+                className="h-full rounded-full bg-[var(--e3)] transition-all duration-300"
                 style={{ width: `${pctDone}%` }}
               />
             </div>
@@ -4467,33 +4467,30 @@ export function HomeDashboardView({
               className="sd-btn-pri px-3.5 py-2 text-xs whitespace-nowrap shrink-0"
             >
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Import Notes / Quizlet</span>
+              <span>Import</span>
             </button>
             <button
               type="button"
               onClick={() => setCustomizeOpen((v) => !v)}
               aria-expanded={customizeOpen}
-              className={`sd-btn px-3.5 py-2 text-xs whitespace-nowrap shrink-0 ${
-                customizeOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
-              }`}
+              className={`${customizeOpen ? 'sd-btn-soft' : 'sd-btn'} px-3.5 py-2 text-xs whitespace-nowrap shrink-0`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{customizeOpen ? 'Done Customizing' : 'Customize Widgets'}</span>
+              <span>{customizeOpen ? 'Done' : 'Widgets'}</span>
             </button>
           </div>
         </div>
 
         {/* Interactive Widget Customizer Tray with Categories */}
         {customizeOpen && (
-          <section className="sd-card space-y-4 border-[var(--e3)] p-4 sm:p-5">
+          <section className="sd-card space-y-4 border-[color-mix(in_srgb,var(--e3)_45%,var(--line))] p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-base font-bold text-[var(--ink)]">
-                  Design your Homepage ({layout.length} of {WIDGET_CATALOG.length} active)
+                  Arrange Home Widgets ({layout.length} active)
                 </h2>
                 <p className="text-xs text-[var(--mute)]">
-                  Add or remove widgets below · Drag headers or use ↑ ↓ arrows to reorder · Use width
-                  presets or drag edges &amp; bottom-right corners to resize.
+                  Drag cards or use arrows to reorder, pick widths, or add new panels below.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -4502,21 +4499,23 @@ export function HomeDashboardView({
                   onClick={handleResetWidgets}
                   className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                 >
-                  Reset Default
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Reset</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setCustomizeOpen(false)}
-                  className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+                  className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
                 >
-                  Done
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Done</span>
                 </button>
               </div>
             </div>
 
             {/* Category filter & search */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
-              <div className="flex flex-wrap gap-1.5">
+              <div className="sd-seg" role="group" aria-label="Widget categories">
                 {CATEGORY_TABS.map((cat) => {
                   const count =
                     cat === 'All'
@@ -4528,12 +4527,9 @@ export function HomeDashboardView({
                     <button
                       key={cat}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => setTrayCategory(cat)}
-                      className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                        active
-                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
-                          : 'border-[var(--line)] bg-[var(--bg)] text-[var(--mute)] hover:text-[var(--ink)]'
-                      }`}
+                      className="sd-seg-btn px-2.5 py-1 text-xs"
                     >
                       {cat} ({count})
                     </button>

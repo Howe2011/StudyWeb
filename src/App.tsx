@@ -159,6 +159,43 @@ function mixHexColors(hexA: string, hexB: string, weightA = 0.65): string {
   return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 }
 
+function sanitizeThemeColorSet(
+  raw: Partial<{ bg: string; card: string; ink: string; accent: string; line: string }> | undefined
+) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    bg: sanitizeHex(raw.bg, DEFAULT_CUSTOM_THEME.bg),
+    card: sanitizeHex(raw.card, DEFAULT_CUSTOM_THEME.card),
+    ink: sanitizeHex(raw.ink, DEFAULT_CUSTOM_THEME.ink),
+    accent: sanitizeHex(raw.accent, DEFAULT_CUSTOM_THEME.accent),
+    line: sanitizeHex(raw.line, DEFAULT_CUSTOM_THEME.line),
+  };
+}
+
+function normalizeCustomThemeTokens(
+  raw:
+    | Partial<{
+        bg: string;
+        card: string;
+        ink: string;
+        accent: string;
+        line: string;
+        light?: Partial<{ bg: string; card: string; ink: string; accent: string; line: string }>;
+        dark?: Partial<{ bg: string; card: string; ink: string; accent: string; line: string }>;
+      }>
+    | undefined
+) {
+  const base = sanitizeThemeColorSet(raw);
+  if (!base) return undefined;
+  const light = sanitizeThemeColorSet(raw?.light);
+  const dark = sanitizeThemeColorSet(raw?.dark);
+  return {
+    ...base,
+    ...(light ? { light } : {}),
+    ...(dark ? { dark } : {}),
+  };
+}
+
 function normalizeLook(raw: Partial<AppearanceSettings> | null | undefined): AppearanceSettings {
   const th = raw?.th === 'light' || raw?.th === 'dark' ? raw.th : '';
   const pal =
@@ -169,30 +206,21 @@ function normalizeLook(raw: Partial<AppearanceSettings> | null | undefined): App
   const lh = typeof raw?.lh === 'number' && raw.lh >= 12 && raw.lh <= 24 ? raw.lh : 14;
   const mw = typeof raw?.mw === 'string' ? raw.mw : '';
   const ff = typeof raw?.ff === 'string' ? raw.ff : '';
-  const customTheme = raw?.customTheme
-    ? {
-        bg: sanitizeHex(raw.customTheme.bg, DEFAULT_CUSTOM_THEME.bg),
-        card: sanitizeHex(raw.customTheme.card, DEFAULT_CUSTOM_THEME.card),
-        ink: sanitizeHex(raw.customTheme.ink, DEFAULT_CUSTOM_THEME.ink),
-        accent: sanitizeHex(raw.customTheme.accent, DEFAULT_CUSTOM_THEME.accent),
-        line: sanitizeHex(raw.customTheme.line, DEFAULT_CUSTOM_THEME.line),
-      }
-    : undefined;
+  const customTheme = normalizeCustomThemeTokens(raw?.customTheme);
   const savedThemes = Array.isArray(raw?.savedThemes)
     ? raw.savedThemes
         .filter((t) => t && typeof t.id === 'string' && typeof t.name === 'string' && t.tokens)
-        .slice(0, 12)
-        .map((t) => ({
-          id: t.id,
-          name: t.name.trim().slice(0, 36) || 'Custom Theme',
-          tokens: {
-            bg: sanitizeHex(t.tokens.bg, DEFAULT_CUSTOM_THEME.bg),
-            card: sanitizeHex(t.tokens.card, DEFAULT_CUSTOM_THEME.card),
-            ink: sanitizeHex(t.tokens.ink, DEFAULT_CUSTOM_THEME.ink),
-            accent: sanitizeHex(t.tokens.accent, DEFAULT_CUSTOM_THEME.accent),
-            line: sanitizeHex(t.tokens.line, DEFAULT_CUSTOM_THEME.line),
-          },
-        }))
+        .slice(0, 16)
+        .map((t) => {
+          const normalizedTokens = normalizeCustomThemeTokens(t.tokens);
+          if (!normalizedTokens) return null;
+          return {
+            id: t.id,
+            name: t.name.trim().slice(0, 36) || 'Custom Theme',
+            tokens: normalizedTokens,
+          };
+        })
+        .filter((t): t is NonNullable<typeof t> => Boolean(t))
     : undefined;
 
   return {
@@ -639,6 +667,10 @@ export default function App() {
         root.style.setProperty('--mute', mixHexColors(activeTokens.ink, activeTokens.card, 0.62));
         root.style.setProperty('--line', activeTokens.line);
         root.style.setProperty('--e3', activeTokens.accent);
+        root.style.setProperty(
+          '--pri-ink',
+          isHexDark(activeTokens.accent) ? '#FFFFFF' : '#09101A'
+        );
         root.style.setProperty('color-scheme', customDark ? 'dark' : 'light');
         if (customDark) {
           root.setAttribute('data-theme', 'dark');
@@ -654,6 +686,7 @@ export default function App() {
         root.style.removeProperty('--mute');
         root.style.removeProperty('--line');
         root.style.removeProperty('--e3');
+        root.style.removeProperty('--pri-ink');
         root.style.removeProperty('color-scheme');
       }
 

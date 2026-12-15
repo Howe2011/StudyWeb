@@ -59,7 +59,7 @@ export function Sidebar({
       <div className="flex h-full flex-col bg-[var(--card)] text-[var(--ink)]">
         {/* Sidebar Brand Header */}
         <div
-          className={`flex h-14 shrink-0 items-center border-b border-[var(--line)] ${
+          className={`flex h-14 shrink-0 items-center border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] ${
             compact ? 'justify-center px-2' : 'justify-between px-4'
           }`}
         >
@@ -67,9 +67,17 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => handleSelect('home')}
-              className="font-display cursor-pointer rounded-md px-1 py-0.5 text-lg font-extrabold tracking-tight text-[var(--ink)] whitespace-nowrap transition-opacity duration-150 hover:opacity-80"
+              className="group inline-flex cursor-pointer items-center gap-2 rounded-lg py-0.5 pr-1.5 text-left transition-opacity duration-150 hover:opacity-85"
             >
-              StudyWeb
+              <span
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[color-mix(in_srgb,var(--e3)_14%,var(--card))] text-[var(--e3)]"
+                aria-hidden="true"
+              >
+                <BookOpen className="h-3.5 w-3.5 stroke-[2.2]" />
+              </span>
+              <span className="font-display text-[17px] font-extrabold tracking-tight text-[var(--ink)] whitespace-nowrap">
+                StudyWeb
+              </span>
             </button>
           )}
           {isMobileDrawer ? (
@@ -132,7 +140,7 @@ export function Sidebar({
           </div>
 
           {/* Account & Data */}
-          <div className="border-t border-[var(--line)] pt-3">
+          <div className="border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] pt-3">
             <button
               type="button"
               title="Account & Data"
@@ -153,7 +161,7 @@ export function Sidebar({
     <>
       <aside
         aria-label="StudyWeb sidebar"
-        className={`hidden shrink-0 border-r border-[var(--line)] lg:block ${
+        className={`hidden shrink-0 border-r border-[color-mix(in_srgb,var(--line)_72%,transparent)] lg:block ${
           collapsed ? 'w-[64px]' : 'w-[228px]'
         } transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]`}
       >

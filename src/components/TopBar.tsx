@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Palette,
   RefreshCw,
   Shield,
   ShieldCheck,
@@ -176,9 +177,9 @@ export function TopBar({
     : 'Encrypted sync active';
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--card)_88%,transparent)] px-2.5 backdrop-blur-md sm:gap-3 sm:px-5">
+    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[color-mix(in_srgb,var(--card)_88%,transparent)] px-3 backdrop-blur-md sm:gap-3 sm:px-5">
       {/* Left: Page Drop-In Sidebar Toggle (only on pages with a sidebar) + Mobile Workspace Nav */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
         {hasPageSidebar && onTogglePageSidebar && (
           <button
             type="button"
@@ -186,9 +187,9 @@ export function TopBar({
             aria-expanded={pageSidebarOpen}
             aria-label={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
             title={pageSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            className={`sd-btn h-10 w-10 shrink-0 rounded-[10px] p-0 sm:h-9 sm:w-9 ${
+            className={`sd-btn h-9 w-9 shrink-0 p-0 ${
               pageSidebarOpen
-                ? 'border-[color-mix(in_srgb,var(--e3)_48%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_11%,var(--bg))] text-[var(--e3)]'
+                ? 'border-[color-mix(in_srgb,var(--e3)_45%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] text-[var(--e3)]'
                 : ''
             }`}
           >
@@ -199,12 +200,12 @@ export function TopBar({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open workspace navigation"
-          className="font-display inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--bg)] sm:h-9 sm:text-base lg:hidden"
+          className="font-display inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--bg)] sm:text-base lg:hidden"
         >
           <span>StudyWeb</span>
           <ChevronDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
         </button>
-        <span className="hidden truncate text-sm font-semibold text-[var(--ink)] sm:inline lg:text-[15px]">
+        <span className="hidden truncate text-sm font-semibold tracking-tight text-[var(--ink)] sm:inline lg:text-[15px]">
           {contextTitle}
         </span>
       </div>
@@ -216,7 +217,7 @@ export function TopBar({
             type="button"
             onClick={() => onSelectTab('timer')}
             title={`Active ${liveTimer.mode} session: ${liveTimer.subject}`}
-            className="sd-btn font-mono-num hidden h-10 sm:h-9 px-2.5 text-xs whitespace-nowrap text-[var(--e3)] sm:inline-flex"
+            className="sd-btn-soft font-mono-num hidden h-9 px-2.5 text-xs whitespace-nowrap sm:inline-flex"
           >
             <Timer className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{liveTimer.text}</span>
@@ -229,11 +230,11 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenImport}
-            title="Import notes or flashcards"
+            title="Import notes, flashcards, or quizzes"
             aria-label="Import notes, flashcards, or quizzes"
-            className="sd-btn inline-flex h-10 w-10 p-0 text-xs whitespace-nowrap sm:h-9 sm:w-9 md:w-auto md:px-2.5"
+            className="sd-btn-soft inline-flex h-9 w-9 p-0 text-xs whitespace-nowrap md:w-auto md:px-3"
           >
-            <Upload className="h-4 w-4 text-[var(--e3)] md:h-3.5 md:w-3.5" aria-hidden="true" />
+            <Upload className="h-4 w-4 md:h-3.5 md:w-3.5" aria-hidden="true" />
             <span className="hidden md:inline">Import</span>
           </button>
         )}
@@ -241,26 +242,29 @@ export function TopBar({
         <button
           type="button"
           onClick={onToggleLightDark}
-          title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-          aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-          className="sd-btn h-10 w-10 p-0 text-xs whitespace-nowrap sm:h-9 sm:w-auto sm:px-3"
+          title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+          aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+          className="sd-btn h-9 w-9 p-0"
         >
           {isDark ? (
             <Sun className="h-4 w-4 text-[var(--e2)]" aria-hidden="true" />
           ) : (
             <Moon className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
           )}
-          <span className="hidden sm:inline">{isDark ? 'Light' : 'Dark'}</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenCustomize}
           aria-expanded={customizeOpen}
-          title="Appearance & Customize"
-          className={`${customizeOpen ? 'sd-btn-pri' : 'sd-btn'} h-10 px-2.5 text-xs sm:h-9 sm:px-3 sm:text-[13px]`}
+          title="Customize appearance & layout"
+          className={`${customizeOpen ? 'sd-btn-pri' : 'sd-btn'} h-9 w-9 p-0 text-xs sm:w-auto sm:px-3 sm:text-[13px]`}
         >
-          Aa <span className="hidden sm:inline">Customize</span>
+          <Palette
+            className={`h-4 w-4 sm:h-3.5 sm:w-3.5 ${customizeOpen ? '' : 'text-[var(--e3)]'}`}
+            aria-hidden="true"
+          />
+          <span className="hidden sm:inline">Customize</span>
         </button>
 
         {/* Google Account / Profile Avatar Popover */}
@@ -271,7 +275,7 @@ export function TopBar({
             aria-expanded={menuOpen}
             aria-haspopup="dialog"
             aria-label={firebaseUser ? `Account menu for ${displayName}` : 'Account and sign in'}
-            className="sd-btn flex h-10 items-center gap-1.5 rounded-[11px] p-1 pr-2 sm:h-9 sm:gap-2 sm:pr-2.5"
+            className="sd-btn flex h-9 items-center gap-1.5 rounded-[10px] p-1 pr-2 sm:gap-2 sm:pr-2.5"
           >
             {photoUrl ? (
               <img
