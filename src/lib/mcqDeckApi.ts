@@ -16,6 +16,9 @@ import { QuizDeckDetail, QuizDeckSummary } from '../types';
 export type McqBackendMode = 'server' | 'cloud';
 
 let serverBlockedUntil = 0;
+let inflightDecksFetch: Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> | null = null;
+let lastDecksResult: { decks: QuizDeckSummary[]; mode: McqBackendMode; ts: number } | null = null;
+const DECKS_CACHE_TTL_MS = 2500;
 
 export function isServerReachable(): boolean {
   return Date.now() >= serverBlockedUntil;
@@ -23,6 +26,10 @@ export function isServerReachable(): boolean {
 
 export function markServerUnavailable() {
   serverBlockedUntil = Date.now() + 45_000;
+}
+
+export function invalidateMcqDecksCache() {
+  lastDecksResult = null;
 }
 
 async function fetchWithTimeout(
@@ -54,47 +61,73 @@ export function getStoredMcqBackendMode(): McqBackendMode {
 }
 
 export function notifyMcqDecksUpdated() {
+  invalidateMcqDecksCache();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('studyweb:mcq-decks-updated'));
   }
 }
 
 export async function fetchMcqDecksApi(
-  preferredMode: McqBackendMode = 'server'
+  preferredMode: McqBackendMode = 'server',
+  opts?: { force?: boolean }
 ): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> {
-  if (preferredMode === 'cloud' || !isServerReachable()) {
-    const cloudList = await loadCloudDecks();
-    return { decks: cloudList, mode: 'cloud' };
+  const now = Date.now();
+  if (!opts?.force && lastDecksResult && now - lastDecksResult.ts < DECKS_CACHE_TTL_MS) {
+    return { decks: lastDecksResult.decks, mode: lastDecksResult.mode };
   }
-  try {
-    const [res, cloudList] = await Promise.all([
-      fetchWithTimeout('/api/quiz/decks', {}, 2500),
-      loadCloudDecks().catch(() => readCachedCloudDecks()),
-    ]);
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json') || res.status >= 500 || res.status === 404) {
-      markServerUnavailable();
+  if (!opts?.force && inflightDecksFetch) {
+    return inflightDecksFetch;
+  }
+
+  const run = async (): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> => {
+    if (preferredMode === 'cloud' || !isServerReachable()) {
+      const cloudList = await loadCloudDecks();
       return { decks: cloudList, mode: 'cloud' };
     }
-    const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
-    if (!res.ok) throw new Error(data.error || 'Could not load decks.');
-    const serverDecks = Array.isArray(data.decks) ? data.decks : [];
-    const byId = new Map<string, QuizDeckSummary>();
-    for (const d of cloudList) {
-      if (d && d.id) byId.set(d.id, d);
+    try {
+      const [res, cloudList] = await Promise.all([
+        fetchWithTimeout('/api/quiz/decks', {}, 1800),
+        loadCloudDecks().catch(() => readCachedCloudDecks()),
+      ]);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json') || res.status >= 500 || res.status === 404) {
+        markServerUnavailable();
+        return { decks: cloudList, mode: 'cloud' };
+      }
+      const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Could not load decks.');
+      const serverDecks = Array.isArray(data.decks) ? data.decks : [];
+      const byId = new Map<string, QuizDeckSummary>();
+      for (const d of cloudList) {
+        if (d && d.id) byId.set(d.id, d);
+      }
+      for (const d of serverDecks) {
+        if (d && d.id) byId.set(d.id, d);
+      }
+      const merged = Array.from(byId.values()).sort((a, b) =>
+        a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
+      );
+      return { decks: merged, mode: 'server' };
+    } catch {
+      markServerUnavailable();
+      const cloudList = await loadCloudDecks().catch(() => readCachedCloudDecks());
+      return { decks: cloudList, mode: 'cloud' };
     }
-    for (const d of serverDecks) {
-      if (d && d.id) byId.set(d.id, d);
-    }
-    const merged = Array.from(byId.values()).sort((a, b) =>
-      a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
-    );
-    return { decks: merged, mode: 'server' };
-  } catch {
-    markServerUnavailable();
-    const cloudList = await loadCloudDecks().catch(() => readCachedCloudDecks());
-    return { decks: cloudList, mode: 'cloud' };
-  }
+  };
+
+  const promise = run()
+    .then((result) => {
+      lastDecksResult = { ...result, ts: Date.now() };
+      return result;
+    })
+    .finally(() => {
+      if (inflightDecksFetch === promise) {
+        inflightDecksFetch = null;
+      }
+    });
+
+  inflightDecksFetch = promise;
+  return promise;
 }
 
 export async function persistMcqDeckApi(
@@ -338,7 +371,7 @@ export async function loadMcqDeckCardsApi(
   }
 
   try {
-    const res = await fetchWithTimeout(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {}, 2200);
+    const res = await fetchWithTimeout(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {}, 1500);
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       const data = (await res.json()) as { deck?: CloudQuizDeck };

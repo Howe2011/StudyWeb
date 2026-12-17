@@ -264,24 +264,112 @@ function isBoilerplateNoiseLine(line: string): boolean {
   return false;
 }
 
-const GLUED_MONTH_WORDS_RE =
-  /^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/;
+const GLUED_EXCLUDED_WORDS_RE =
+  /^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|Watts?|Volts?|Amps?|Ohms?|Joules?|Newtons?|Pascals?|Hertz|Grams?|Litres?|Liters?|Metres?|Meters?|Miles?|Feet|Inches|Yards?|Hours?|Mins?|Minutes?|Secs?|Seconds?|Days?|Weeks?|Months?|Years?|Moles?|Cals?|Calories?|Bytes?|Bits?|Decibels?|Kelvins?|Lux)\b/;
+
+const GLUED_EXCLUDED_ACRONYMS = new Set([
+  'AM', 'PM', 'BC', 'AD', 'BCE', 'CE', 'KB', 'MB', 'GB', 'TB', 'PB',
+  'HZ', 'KHZ', 'MHZ', 'GHZ', 'MV', 'KV', 'MA', 'KW', 'MW', 'KJ', 'MJ',
+  'PA', 'KPA', 'MPA', 'ML', 'DL', 'CL', 'HP', 'MP', 'RPM', 'FPS', 'PSI',
+  'ATM', 'DPI', 'PPI', 'RGB', 'CMYK', 'LED', 'LCD', 'OLED', 'USB', 'HDMI',
+  'WIFI', 'LAN', 'WAN', 'VPN', 'DNS', 'SSH', 'FTP', 'TCP', 'UDP', 'CPU',
+  'GPU', 'RAM', 'ROM', 'SSD', 'HDD', 'ISO', 'PDF', 'PNG', 'JPG', 'GIF',
+  'SVG', 'CSV', 'TXT', 'DOC', 'DOCX', 'XLS', 'PPT', 'ZIP', 'JSON', 'XML',
+  'HTML', 'CSS', 'JS', 'TS', 'SQL', 'API', 'HTTP', 'HTTPS', 'URL', 'URI',
+  'ID', 'IP', 'OS', 'UI', 'UX', 'VS', 'OK', 'TV', 'PC', 'AI', 'VR', 'AR',
+  'PH', 'UV', 'IR', 'AC', 'DC', 'CO', 'NO', 'SO', 'PO', 'OH', 'NA', 'CL',
+  'FE', 'CU', 'ZN', 'CA', 'MG', 'AU', 'AG', 'HE', 'NE', 'AR', 'BR', 'SI',
+  'AL', 'PB', 'HG', 'SN', 'LI', 'BE', 'USD', 'EUR', 'GBP', 'JPY', 'CAD',
+  'AUD', 'CHF', 'CNY', 'INR',
+]);
+
+/**
+ * Returns true when a capitalized word or acronym directly following a 1-2 digit
+ * number (e.g. `1` + `Weimar`, `2` + `USA`, `12` + `Treaty`) should be separated
+ * into a numbered prefix (`1. Weimar`) rather than kept glued (dates, units,
+ * ordinals, 3D/4K, chemical formulas like 2H2O / 2NaCl).
+ */
+export function isGluedNumberWordSeparable(word: string): boolean {
+  if (!word) return false;
+  if (/^[A-Z][a-z]{2,}/.test(word)) {
+    const leadWord = word.match(/^[A-Za-z]+/)?.[0] || word;
+    if (GLUED_EXCLUDED_WORDS_RE.test(leadWord)) return false;
+    return true;
+  }
+  const acro = word.match(/^([A-Z]{2,}(?:\d|[A-Z])*)(?=$|[^A-Za-z\d])/)?.[1];
+  if (acro && acro.length >= 2 && !GLUED_EXCLUDED_ACRONYMS.has(acro)) {
+    // Skip chemical formulas like H2O / CO2 / O2 / SO4 / NH3 / NO2 / CH4 / HCl
+    if (/^[A-Z]{1,2}\d+[A-Z]?\d*$/.test(acro) && !/^WW\d$/i.test(acro)) return false;
+    return true;
+  }
+  return false;
+}
 
 export function normalizeNumberedHeadingPrefix(raw: string): string {
-  let s = String(raw || '').trim();
-  if (!s) return s;
-  s = s.replace(/^(\d+(?:\.\d+)*\.)([A-Za-z])/, '$1 $2');
-  s = s.replace(/^(\d+\))([A-Za-z])/, '$1 $2');
-  const glued = s.match(/^(\d{1,2})([A-Z][a-z]{2,}\b.*)$/);
-  if (glued && !GLUED_MONTH_WORDS_RE.test(glued[2])) {
-    s = `${glued[1]}. ${glued[2]}`;
+  const input = String(raw || '');
+  const trimmed = input.trim();
+  if (!trimmed) return trimmed;
+  // Fast exit when string doesn't begin with a digit, markdown bold, or heading marker
+  const firstCh = trimmed.charCodeAt(0);
+  if (!(firstCh >= 48 && firstCh <= 57) && firstCh !== 42) {
+    return trimmed;
   }
+
+  let s = trimmed;
+
+  // 1) Bold-split glued numbers: `**1**Weimar`, `**1.**Weimar`, `**1)**Weimar`, `**1.1**Weimar`
+  s = s.replace(
+    /^(\*{1,2})(\d{1,2}(?:\.\d{1,2})*)([.)]?)(\1)([A-Z][a-z]{2,}\S*|[A-Z]{2,}\S*)/,
+    (m, stars, num, sep, _close, rest) => {
+      if (sep) return `${stars}${num}${sep}${stars} ${rest}`;
+      if (!isGluedNumberWordSeparable(rest)) return m;
+      const outSep = num.includes('.') ? '' : '.';
+      return `${stars}${num}${outSep}${stars} ${rest}`;
+    }
+  );
+
+  // 2) Number right before bold word: `1**Weimar**`, `1.**Weimar**`, `1)**Weimar**`, `1.1**Weimar**`
+  s = s.replace(
+    /^(\d{1,2}(?:\.\d{1,2})*)([.)]?)(\*{1,2})([A-Z][a-z]{2,}\S*|[A-Z]{2,}\S*)/,
+    (m, num, sep, stars, rest) => {
+      if (sep) return `${num}${sep} ${stars}${rest}`;
+      if (!isGluedNumberWordSeparable(rest)) return m;
+      const outSep = num.includes('.') ? '' : '.';
+      return `${num}${outSep} ${stars}${rest}`;
+    }
+  );
+
+  // 3) Dotted / parenthesized prefixes missing a space: `1.Weimar`, `**1.Weimar**`, `1)Weimar`, `1.1.Weimar`
+  s = s.replace(/^(\*{0,2}\d+(?:\.\d+)*\.)([A-Za-z])/, '$1 $2');
+  s = s.replace(/^(\*{0,2}\d+\))([A-Za-z])/, '$1 $2');
+
+  // 4) Multi-level decimal without trailing dot: `1.1Weimar` -> `1.1 Weimar`, `**1.1Weimar**` -> `**1.1 Weimar**`
+  s = s.replace(
+    /^(\*{0,2})(\d{1,2}(?:\.\d{1,2})+)([A-Za-z]\S*)/,
+    (m, stars, num, rest) => {
+      if (/^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/i.test(rest)) return m;
+      if (/^[a-z]/.test(rest) && !isGluedNumberWordSeparable(rest)) return m;
+      if (!isGluedNumberWordSeparable(rest)) return m;
+      return `${stars}${num} ${rest}`;
+    }
+  );
+
+  // 5) Bare 1-2 digit number glued directly to word: `1Weimar` -> `1. Weimar`, `**1Weimar**` -> `**1. Weimar**`
+  s = s.replace(
+    /^(\*{0,2})(\d{1,2})([A-Z][a-z]{2,}\S*|[A-Z]{2,}\S*)/,
+    (m, stars, num, rest) => {
+      if (!isGluedNumberWordSeparable(rest)) return m;
+      return `${stars}${num}. ${rest}`;
+    }
+  );
+
   return s;
 }
 
 /**
  * Cleans messy real-world copy-paste artifacts (NotebookLM citations, PDF soft hyphens,
- * academic bracket citations, weird dashes/bullets) while keeping code, math, URLs & image tokens safe.
+ * academic bracket citations, weird dashes/bullets, glued numbered headings like `1Weimar`)
+ * while keeping code, math, URLs & image tokens safe.
  */
 export function cleanMessyNoteArtifacts(raw: string): string {
   const tokens: string[] = [];
@@ -309,11 +397,15 @@ export function cleanMessyNoteArtifacts(raw: string): string {
   s = s.replace(/([.,;:)"'”])[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g, '$1');
   s = s.replace(/([A-Za-z])[¹²³⁴⁵⁶⁷⁸⁹⁰]{2,}\b/g, '$1');
 
-  // Ensure numbered headings/list prefixes keep a clean space after '.' or ')' (e.g. `1.Weimar` -> `1. Weimar`)
-  s = s.replace(/^([ \t]*(?:#{1,4}\s+)?\d+(?:\.\d+)*\.)([A-Za-z])/gm, '$1 $2');
-  s = s.replace(/^([ \t]*(?:#{1,4}\s+)?\d+\))([A-Za-z])/gm, '$1 $2');
-  s = s.replace(/^([ \t]*#{1,4}\s+)(\d{1,2})([A-Z][a-z]{2,}\b)/gm, (_m, h, num, word) =>
-    GLUED_MONTH_WORDS_RE.test(word) ? `${h}${num}${word}` : `${h}${num}. ${word}`
+  // Normalize glued numbered prefixes on any line (plain, indented, bold, or markdown heading):
+  // e.g. `1Weimar` -> `1. Weimar`, `## 1Weimar` -> `## 1. Weimar`, `**1Weimar**` -> `**1. Weimar**`,
+  // `1.Weimar` -> `1. Weimar`, `1)Weimar` -> `1) Weimar`, `1.1Weimar` -> `1.1 Weimar`
+  s = s.replace(
+    /^([ \t]*(?:#{1,6}\s+)?)(\*{0,2}\d{1,2}(?:\.\d{1,2})*[.)]?\*{0,2}[A-Za-z][^\n]*)$/gm,
+    (m, lead, body) => {
+      const fixed = normalizeNumberedHeadingPrefix(body);
+      return fixed === body ? m : `${lead}${fixed}`;
+    }
   );
 
   // Normalize curly quotes and extra horizontal spaces (keep leading indent)
@@ -481,7 +573,7 @@ function isStructuredLineBoundary(line: string): boolean {
     return true;
   }
   if (/^@(?:image|math|code|callout|table-color|ol|check|divider)/i.test(t)) return true;
-  if (/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\[[ xX✓✔]?\]|[☐☑✓✔✅]|\d+[.)])\s+/.test(t)) return true;
+  if (/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\[[ xX✓✔]?\]|[☐☑✓✔✅]|\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+)\s+/.test(t)) return true;
   if (/^(?:summary|overview|introduction|key\s*idea|exam(?:iner)?\s*tip|top\s*tip|pro\s*tip|worked\s*example|model\s*answer|key\s*fact|quick\s*fact|formula\s*box)\s*[:–—-]/i.test(t)) {
     return true;
   }
@@ -538,7 +630,12 @@ export function stitchWrappedLines(rawLines: string[]): string[] {
           !prevTrim.includes(':') &&
           !/^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|\d+[.)])\s+/.test(prevTrim) &&
           (prevIdx === 0 || !stitched[prevIdx - 1].trim()) &&
-          /^[A-Z]/.test(currTrim));
+          /^[A-Z]/.test(currTrim)) ||
+        /^\d+(?:\.\d+)*[.)]?\s+[A-Z]/.test(prevTrim) &&
+          prevTrim.length <= 72 &&
+          prevTrim.split(/\s+/).length <= 10 &&
+          !/[.,;!?]$/.test(prevTrim) &&
+          !prevTrim.includes(':');
 
       const prevIsTableOrColumns =
         prevTrim.startsWith('|') ||
@@ -1029,10 +1126,12 @@ export function parseTextIntoStructuredNote(
     }
 
     // Numbered heading ("1. Weimar Republic", "1.1 Causes") vs Ordered list item ("1. First reason")
-    const orderedMatch = line.match(/^(\*{0,2})(\d+(?:\.\d+)*)([.)])\s+(.+)$/);
+    const orderedMatch =
+      line.match(/^(\*{0,2})(\d+(?:\.\d+)*)([.)])\s+(.+)$/) ||
+      line.match(/^(\*{0,2})(\d+(?:\.\d+)+)()\s+(.+)$/);
     if (orderedMatch && !/^19\d{2}|20\d{2}/.test(line) && !line.includes('|')) {
       const numToken = orderedMatch[2];
-      const sep = orderedMatch[3];
+      const sep = orderedMatch[3] || '.';
       const rawBody = orderedMatch[4].trim();
       const bodyClean = rawBody.replace(/\*\*/g, '').replace(/:$/, '').trim();
       const words = bodyClean.split(/\s+/).filter(Boolean).length;
@@ -1045,6 +1144,7 @@ export function parseTextIntoStructuredNote(
         !nextLine ||
         /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|#{1,4}\s|¶\s|\||⇒\s|📌\s|\d+\.\d+)/.test(nextLine);
       const isBoldWrapped = Boolean(orderedMatch[1]) || /^\*\*[^*]+\*\*$/.test(rawBody);
+      const currentSectionIsNumbered = /^\d+(?:\.\d+)*[.)]\s/.test(currentSec.heading);
 
       const treatAsNumberedHeading =
         !strictHeadings &&
@@ -1056,7 +1156,8 @@ export function parseTextIntoStructuredNote(
         (numToken.includes('.') ||
           isBoldWrapped ||
           (nextIsStructOrBullet && !prevWasOrdered && !nextIsSimpleOrdered) ||
-          (precededByBlank && !nextIsSimpleOrdered && !prevWasOrdered));
+          (precededByBlank && !nextIsSimpleOrdered && !prevWasOrdered) ||
+          (currentSectionIsNumbered && words <= 8 && !prevWasOrdered && !nextIsSimpleOrdered));
 
       if (treatAsNumberedHeading && bodyClean) {
         const preservedHeading = `${numToken}${numToken.includes('.') ? '' : sep} ${bodyClean}`;
@@ -1248,7 +1349,7 @@ export function parseTextIntoStructuredNote(
         !line.startsWith('•') &&
         !line.includes('|')
       ) {
-        const headingTxt = line.slice(0, -1).replace(/\*\*/g, '').trim();
+        const headingTxt = normalizeNumberedHeadingPrefix(line.slice(0, -1).replace(/\*\*/g, '').trim());
         if (SUBHEADING_CUES.test(headingTxt)) {
           currentSec.points.push(`### ${headingTxt}`);
         } else {
@@ -1290,9 +1391,11 @@ export function parseTextIntoStructuredNote(
         pushCurrentSection();
         currentSec = {
           id: makeNoteId('sec'),
-          heading: line
-            .toLowerCase()
-            .replace(/\b\w/g, (ch) => ch.toUpperCase()),
+          heading: normalizeNumberedHeadingPrefix(
+            line
+              .toLowerCase()
+              .replace(/\b\w/g, (ch) => ch.toUpperCase())
+          ),
           points: [],
         };
         continue;
@@ -1318,7 +1421,7 @@ export function parseTextIntoStructuredNote(
         );
 
       if (looksLikePlainHeading) {
-        const cleanHead = line.replace(/\*\*/g, '').replace(/:$/, '').trim();
+        const cleanHead = normalizeNumberedHeadingPrefix(line.replace(/\*\*/g, '').replace(/:$/, '').trim());
         if (SUBHEADING_CUES.test(cleanHead) || (line.endsWith('?') && currentSec.points.length > 0)) {
           currentSec.points.push(`### ${cleanHead}`);
         } else {
@@ -1818,9 +1921,9 @@ export function legacyHtmlToStructuredNote(html: string): StructuredNoteData {
           }
         }
       } else if (tag === 'li') {
-        addFormattedLine(extractInlineFormattedText(el), false);
+        addFormattedLine(normalizeNumberedHeadingPrefix(extractInlineFormattedText(el)), false);
       } else if (tag === 'p') {
-        addFormattedLine(extractInlineFormattedText(el), true);
+        addFormattedLine(normalizeNumberedHeadingPrefix(extractInlineFormattedText(el)), true);
       } else if (tag === 'ul' || tag === 'ol' || tag === 'div' || tag === 'body' || tag === 'section') {
         Array.from(el.children).forEach(walk);
       }

@@ -177,7 +177,7 @@ export function TopBar({
     : 'Encrypted sync active';
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[color-mix(in_srgb,var(--card)_88%,transparent)] px-3 backdrop-blur-md sm:gap-3 sm:px-5">
+    <header className="sticky top-0 z-30 flex h-14 w-full shrink-0 items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_82%,transparent)] bg-[var(--card)] px-3 sm:gap-3 sm:px-5">
       {/* Left: Page Drop-In Sidebar Toggle (only on pages with a sidebar) + Mobile Workspace Nav */}
       <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
         {hasPageSidebar && onTogglePageSidebar && (

@@ -64,7 +64,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import { sanitizeDocumentHtml } from '../lib/documentRenderer';
+import { normalizeDocumentHtmlNumbering, sanitizeDocumentHtml } from '../lib/documentRenderer';
 import {
   encodeNoteImagePoint,
   extractClipboardImageFiles,
@@ -94,6 +94,7 @@ import {
   groupSectionPoints,
   isNoteEmpty,
   legacyHtmlToStructuredNote,
+  normalizeNumberedHeadingPrefix,
   reformatStructuredNote,
 } from '../lib/noteFormat';
 import { parseBulkTimelineNodes } from '../lib/smartImporter';
@@ -187,6 +188,7 @@ function cleanSectionTitle(heading: string): {
   if (isCaseStudy) {
     raw = raw.replace(/^case\s+study\s*[–—:-]?\s*/i, '').trim() || raw;
   }
+  raw = normalizeNumberedHeadingPrefix(raw);
   return { title: raw || 'Key Points', isCaseStudy, contextTag };
 }
 
@@ -618,7 +620,8 @@ export function NotesStudioView({
 
   const activeDocHtml = useMemo(() => {
     if (!activeTopic) return '';
-    return (activeTopic.notes.originalHtml || activeTopic.notes.legacyHtml || '').trim();
+    const raw = (activeTopic.notes.originalHtml || activeTopic.notes.legacyHtml || '').trim();
+    return raw ? normalizeDocumentHtmlNumbering(raw) : '';
   }, [activeTopic]);
 
   const renderedDocHtmlMemo = useMemo(
@@ -4081,7 +4084,7 @@ export function NotesStudioView({
                                           i > 0 ? 'mt-7 border-t border-[var(--line)]/70 pt-5' : ''
                                         }`}
                                       >
-                                        {renderRichInline(blk.text)}
+                                        {renderRichInline(normalizeNumberedHeadingPrefix(blk.text))}
                                       </h3>
                                     );
                                   }

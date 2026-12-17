@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   Check,
@@ -57,6 +57,7 @@ import {
   joinCloudRoom,
   leaveCloudRoom,
   prepareFreshCloudQuestions,
+  readCachedCloudDecks,
   shuffleCards,
   submitCloudAnswer,
   submitCloudBrawlProgress,
@@ -77,7 +78,7 @@ import {
 import { dedupeSimilarCards, dedupeSimilarFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
-import { ARENA_MAP_URL, MONSTER_ARCHETYPES } from '../lib/monsterAssets';
+import { ARENA_MAP_URL, MONSTER_ARCHETYPES, preloadMonsterAssets } from '../lib/monsterAssets';
 import {
   BOLD_MCQ_TEMPLATE,
   type BrawlPlayMode,
@@ -105,11 +106,14 @@ import {
   WorkspaceData,
 } from '../types';
 import { ByokQuickModal } from './ByokQuickModal';
-import {
+import type {
   BrawlAnswerFeedback,
   BrawlCoopChannel,
-  MonsterBrawlArena,
 } from './MonsterBrawlArena';
+
+const LazyMonsterBrawlArena = lazy(() =>
+  import('./MonsterBrawlArena').then((m) => ({ default: m.MonsterBrawlArena }))
+);
 
 import { QuizLaunchRequest } from './QuizView';
 
@@ -208,7 +212,7 @@ function playQuizTone(kind: 'submit' | 'correct' | 'wrong' | 'finish', muted: bo
   }
 }
 
-export function LiveQuizView({
+function LiveQuizViewInner({
   isActiveTab = true,
   embedded = false,
   externalRefreshNonce,
@@ -228,8 +232,8 @@ export function LiveQuizView({
   const byokConfig = useByokConfig();
   const [byokModalOpen, setByokModalOpen] = useState(false);
   const [subTab, setSubTab] = useState<QuizSubTab>('flashcards');
-  const [decks, setDecks] = useState<QuizDeckSummary[]>([]);
-  const [loadingDecks, setLoadingDecks] = useState(true);
+  const [decks, setDecks] = useState<QuizDeckSummary[]>(() => readCachedCloudDecks());
+  const [loadingDecks, setLoadingDecks] = useState(() => readCachedCloudDecks().length === 0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
@@ -350,6 +354,7 @@ export function LiveQuizView({
   const [joiningRoom, setJoiningRoom] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsConnectPromiseRef = useRef<Promise<WebSocket> | null>(null);
   const pendingRoomActionRef = useRef<{
     resolve: () => void;
     reject: (err: Error) => void;
@@ -385,10 +390,20 @@ export function LiveQuizView({
   }>({});
 
   const wasActiveTabRef = useRef<boolean>(Boolean(isActiveTab));
+  const onRequestDecksRef = useRef(onRequestDecks);
+  onRequestDecksRef.current = onRequestDecks;
+  const selectedDeckIdRef = useRef(selectedDeckId);
+  selectedDeckIdRef.current = selectedDeckId;
+  const snapshotCardCountRef = useRef(deckSnapshot.cards.length);
+  snapshotCardCountRef.current = deckSnapshot.cards.length;
+  const backendModeRef = useRef<'server' | 'cloud'>(backendMode);
+  backendModeRef.current = backendMode;
+  const decksRef = useRef<QuizDeckSummary[]>(decks);
+  decksRef.current = decks;
 
   useEffect(() => {
-    onRequestDecks();
-  }, [onRequestDecks]);
+    onRequestDecksRef.current();
+  }, []);
 
   useEffect(() => {
     if (defaultNickname && defaultNickname !== 'Guest Student') {
@@ -397,28 +412,32 @@ export function LiveQuizView({
     }
   }, [defaultNickname]);
 
-  const applyFetchedDecks = useCallback(
-    (list: QuizDeckSummary[]) => {
-      setDecks(list);
-      const validIds = new Set(list.map((d) => d.id));
-      setSelectedMcqDeckIds((prev) => prev.filter((id) => validIds.has(id)));
-      if (list.length > 0 && (!selectedDeckId || !validIds.has(selectedDeckId))) {
-        setSelectedDeckId(list[0].id);
-        setSelectedSections(list[0].sections.map((s) => s.name));
-      }
-      if (list.length === 0 && deckSnapshot.cards.length > 0) {
-        setShowMcqCreator(true);
-      }
-    },
-    [selectedDeckId, deckSnapshot.cards.length]
-  );
+  const applyFetchedDecks = useCallback((list: QuizDeckSummary[]) => {
+    setDecks(list);
+    const validIds = new Set(list.map((d) => d.id));
+    setSelectedMcqDeckIds((prev) => {
+      if (prev.length === 0) return prev;
+      const filtered = prev.filter((id) => validIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+    const curSelected = selectedDeckIdRef.current;
+    if (list.length > 0 && (!curSelected || !validIds.has(curSelected))) {
+      setSelectedDeckId(list[0].id);
+      setSelectedSections(list[0].sections.map((s) => s.name));
+    }
+    if (list.length === 0 && snapshotCardCountRef.current > 0) {
+      setShowMcqCreator(true);
+    }
+  }, []);
 
   const fetchDecks = useCallback(
-    async (modeOverride?: McqBackendMode) => {
-      const targetMode = modeOverride ?? backendMode;
-      setLoadingDecks(true);
+    async (modeOverride?: McqBackendMode, opts?: { force?: boolean }) => {
+      const targetMode = modeOverride ?? backendModeRef.current;
+      if (decksRef.current.length === 0) {
+        setLoadingDecks(true);
+      }
       try {
-        const { decks: loadedDecks, mode } = await fetchMcqDecksApi(targetMode);
+        const { decks: loadedDecks, mode } = await fetchMcqDecksApi(targetMode, opts);
         setBackendMode(mode);
         applyFetchedDecks(loadedDecks);
         setErrorMsg(null);
@@ -428,24 +447,24 @@ export function LiveQuizView({
         setLoadingDecks(false);
       }
     },
-    [backendMode, applyFetchedDecks]
+    [applyFetchedDecks]
   );
 
   useEffect(() => {
-    void fetchDecks();
+    void fetchDecks(undefined, externalRefreshNonce ? { force: true } : undefined);
   }, [fetchDecks, externalRefreshNonce]);
 
   useEffect(() => {
     const wasActive = wasActiveTabRef.current;
     wasActiveTabRef.current = Boolean(isActiveTab);
     if (isActiveTab && !wasActive) {
-      onRequestDecks();
+      onRequestDecksRef.current();
       void fetchDecks();
     }
-  }, [isActiveTab, onRequestDecks, fetchDecks]);
+  }, [isActiveTab, fetchDecks]);
 
   const attachCloudSubscription = useCallback(
-    (code: string, pId: string, hostQuestions?: CloudQuizCard[]) => {
+    (code: string, pId: string, hostQuestions?: CloudQuizCard[], initialRoom?: QuizRoomState) => {
       if (cloudUnsubRef.current) {
         cloudUnsubRef.current();
         cloudUnsubRef.current = null;
@@ -457,6 +476,13 @@ export function LiveQuizView({
       cloudRevealingRoundRef.current = null;
       setPlayerId(pId);
       setWsConnected(true);
+      if (initialRoom) {
+        clockOffsetRef.current = 0;
+        cloudRoundIndexRef.current = initialRoom.currentIndex;
+        cloudRoundIdRef.current = initialRoom.roundId || `r_${initialRoom.currentIndex}`;
+        cloudRoundStatusRef.current = initialRoom.status;
+        setRoom(initialRoom);
+      }
       setErrorMsg(null);
       setInfoMsg(null);
 
@@ -579,26 +605,36 @@ export function LiveQuizView({
     []
   );
 
-  // Connect WebSocket once and keep clean heartbeat/reconnect awareness
+  // Connect WebSocket once, sharing any in-flight handshake for instant room creation
   const connectWebSocket = useCallback((): Promise<WebSocket> => {
     const existing = wsRef.current;
     if (existing && existing.readyState === WebSocket.OPEN) {
       return Promise.resolve(existing);
     }
+    if (wsConnectPromiseRef.current && existing && existing.readyState === WebSocket.CONNECTING) {
+      return wsConnectPromiseRef.current;
+    }
     if (!isServerReachable()) {
       return Promise.reject(new Error('Live Quiz server unreachable; using Cloud mode.'));
     }
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws/quiz`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
+      const clearInflight = () => {
+        if (wsConnectPromiseRef.current === promise) {
+          wsConnectPromiseRef.current = null;
+        }
+      };
+
       const timeout = window.setTimeout(() => {
         if (!settled && ws.readyState !== WebSocket.OPEN) {
           settled = true;
+          clearInflight();
           markServerUnavailable();
           if (wsRef.current === ws) wsRef.current = null;
           try {
@@ -608,12 +644,13 @@ export function LiveQuizView({
           }
           reject(new Error('Timed out connecting to Live Quiz server.'));
         }
-      }, 2500);
+      }, 1500);
 
       ws.onopen = () => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timeout);
+        clearInflight();
         setWsConnected(true);
         resolve(ws);
       };
@@ -722,8 +759,14 @@ export function LiveQuizView({
 
       ws.onclose = () => {
         setWsConnected(false);
+        clearInflight();
         if (wsRef.current === ws) {
           wsRef.current = null;
+        }
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          reject(new Error('Live Quiz connection closed.'));
         }
         if (pendingRoomActionRef.current) {
           const pending = pendingRoomActionRef.current;
@@ -737,6 +780,7 @@ export function LiveQuizView({
         if (!settled) {
           settled = true;
           window.clearTimeout(timeout);
+          clearInflight();
           markServerUnavailable();
           if (wsRef.current === ws) wsRef.current = null;
           setWsConnected(false);
@@ -744,10 +788,12 @@ export function LiveQuizView({
         }
       };
     });
+    wsConnectPromiseRef.current = promise;
+    return promise;
   }, []);
 
   const sendWsAndWaitForJoin = useCallback(
-    (ws: WebSocket, payload: Record<string, unknown>, timeoutMs = 3500): Promise<void> => {
+    (ws: WebSocket, payload: Record<string, unknown>, timeoutMs = 2000): Promise<void> => {
       if (pendingRoomActionRef.current) {
         const prev = pendingRoomActionRef.current;
         pendingRoomActionRef.current = null;
@@ -824,9 +870,22 @@ export function LiveQuizView({
     }
   }, [connectWebSocket, attachCloudSubscription]);
 
+  // Pre-warm WebSocket and Monster Brawl assets shortly after entering Live Quiz
+  useEffect(() => {
+    if (!isActiveTab) return;
+    const timer = window.setTimeout(() => {
+      if (backendModeRef.current === 'server' && isServerReachable()) {
+        void connectWebSocket().catch(() => {});
+      }
+      void preloadMonsterAssets().catch(() => {});
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [isActiveTab, connectWebSocket]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      wsConnectPromiseRef.current = null;
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -908,11 +967,17 @@ export function LiveQuizView({
       };
     }
 
+    let lastBucket = -1;
     const update = () => {
-      setTimeLeftMs(Math.max(0, localDeadlineRef.current.endsAt - Date.now()));
+      const next = Math.max(0, localDeadlineRef.current.endsAt - Date.now());
+      const bucket = next === 0 ? 0 : Math.ceil(next / 200);
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        setTimeLeftMs(next);
+      }
     };
     update();
-    const id = window.setInterval(update, 100);
+    const id = window.setInterval(update, 250);
     return () => window.clearInterval(id);
   }, [room?.code, room?.status, room?.currentIndex, room?.roundId, room?.questionEndsAt, room?.timerSeconds]);
 
@@ -2801,6 +2866,8 @@ export function LiveQuizView({
     }
 
     setCreatingRoom(true);
+    // Yield one frame so the button spinner paints immediately before loading/shuffling cards
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
     try {
       const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
       const effectiveFormat: QuizQuestionFormat =
@@ -3011,7 +3078,7 @@ export function LiveQuizView({
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
                 };
-          await sendWsAndWaitForJoin(ws, wsPayload, 3500);
+          await sendWsAndWaitForJoin(ws, wsPayload, 2000);
           return;
         } catch {
           setBackendMode('cloud');
@@ -3035,7 +3102,7 @@ export function LiveQuizView({
         nickname: hostNickname.trim(),
         cards: resolvedCards,
       });
-      attachCloudSubscription(created.code, created.playerId, created.questions);
+      attachCloudSubscription(created.code, created.playerId, created.questions, created.initialRoom);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to create Live Quiz room.');
     } finally {
@@ -3070,7 +3137,7 @@ export function LiveQuizView({
               code: cleanCode,
               nickname: joinNickname.trim(),
             },
-            3500
+            2000
           );
           return;
         } catch (wsErr) {
@@ -3379,19 +3446,30 @@ export function LiveQuizView({
   if (room) {
     if (room.gameMode === 'monster-brawl' && room.status === 'question') {
       return (
-        <MonsterBrawlArena
-          isActiveTab={isActiveTab}
-          room={room}
-          playerId={playerId}
-          isHost={isHost}
-          muted={muted}
-          coopChannel={brawlCoopChannel}
-          onToggleMute={() => setMuted((m) => !m)}
-          onReportProgress={(stats) => void handleReportBrawlProgress(stats)}
-          onSubmitBrawlAnswer={handleSubmitBrawlAnswer}
-          onFinishMatch={() => void sendHostAction('finish-brawl')}
-          onLeaveRoom={() => void handleLeaveRoom()}
-        />
+        <Suspense
+          fallback={
+            <div className="flex h-full w-full items-center justify-center bg-slate-950 text-slate-200">
+              <div className="flex items-center gap-2.5 text-sm font-semibold">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" aria-hidden="true" />
+                <span>Loading arena…</span>
+              </div>
+            </div>
+          }
+        >
+          <LazyMonsterBrawlArena
+            isActiveTab={isActiveTab}
+            room={room}
+            playerId={playerId}
+            isHost={isHost}
+            muted={muted}
+            coopChannel={brawlCoopChannel}
+            onToggleMute={() => setMuted((m) => !m)}
+            onReportProgress={(stats) => void handleReportBrawlProgress(stats)}
+            onSubmitBrawlAnswer={handleSubmitBrawlAnswer}
+            onFinishMatch={() => void sendHostAction('finish-brawl')}
+            onLeaveRoom={() => void handleLeaveRoom()}
+          />
+        </Suspense>
       );
     }
 
@@ -3404,7 +3482,7 @@ export function LiveQuizView({
     return (
       <div className="h-full overflow-y-auto bg-[var(--bg)]">
         {/* Pinned Host & Arena Control Bar */}
-        <div className="sticky top-0 z-20 border-b border-[var(--line)] bg-[var(--card)]/95 px-4 py-2.5 backdrop-blur sm:px-6">
+        <div className="sticky top-0 z-20 border-b border-[var(--line)] bg-[var(--card)] px-4 py-2.5 sm:px-6">
           <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <div className="flex items-center gap-2">
@@ -3736,7 +3814,7 @@ export function LiveQuizView({
                 {/* Countdown Progress Bar */}
                 <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg)]">
                   <div
-                    className={`h-full transition-[width] duration-100 ${
+                    className={`h-full transition-[width] duration-200 ease-linear ${
                       secondsRemaining <= 5 ? 'bg-[var(--bad)]' : 'bg-[var(--e3)]'
                     }`}
                     style={{ width: `${Math.round(timerRatio * 100)}%` }}
@@ -3780,7 +3858,7 @@ export function LiveQuizView({
                               key={`${idx}_${choice}`}
                               type="button"
                               onClick={() => void submitAnswerValue(choice)}
-                              className={`group flex cursor-pointer items-center gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-5 text-left transition-all sm:p-6 ${accentClasses}`}
+                              className={`group flex cursor-pointer items-center gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-5 text-left transition-[background-color,border-color,color,transform] duration-100 active:scale-[0.99] sm:p-6 ${accentClasses}`}
                             >
                               <span
                                 className={`font-mono-num flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border text-base font-extrabold ${badgeClasses}`}
@@ -4198,7 +4276,7 @@ export function LiveQuizView({
             type="button"
             aria-pressed={gameMode === 'classic'}
             onClick={() => setGameMode('classic')}
-            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-colors duration-100 ${
               gameMode === 'classic'
                 ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] shadow-sm'
                 : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
@@ -4226,7 +4304,7 @@ export function LiveQuizView({
             type="button"
             aria-pressed={gameMode === 'monster-brawl'}
             onClick={() => setGameMode('monster-brawl')}
-            className={`relative flex cursor-pointer items-start gap-3 overflow-hidden rounded-xl border p-3.5 text-left transition-all ${
+            className={`relative flex cursor-pointer items-start gap-3 overflow-hidden rounded-xl border p-3.5 text-left transition-colors duration-100 ${
               gameMode === 'monster-brawl'
                 ? 'border-emerald-500 bg-slate-950 text-slate-100 shadow-sm'
                 : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
@@ -4347,7 +4425,7 @@ export function LiveQuizView({
                 type="button"
                 aria-pressed={brawlMode === 'collab'}
                 onClick={() => setBrawlMode('collab')}
-                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-colors duration-100 ${
                   brawlMode === 'collab'
                     ? 'border-emerald-500 bg-emerald-500/10 shadow-xs'
                     : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
@@ -4377,7 +4455,7 @@ export function LiveQuizView({
                 type="button"
                 aria-pressed={brawlMode === 'compete'}
                 onClick={() => setBrawlMode('compete')}
-                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all ${
+                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-colors duration-100 ${
                   brawlMode === 'compete'
                     ? 'border-rose-500 bg-rose-500/10 shadow-xs'
                     : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
@@ -4426,7 +4504,7 @@ export function LiveQuizView({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setBrawlDifficulty(diffId)}
-                    className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-all ${
+                    className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 text-left transition-colors duration-100 ${
                       active
                         ? 'border-[var(--ink)] bg-[var(--card)] shadow-sm'
                         : 'border-[var(--line)] bg-[var(--card)]/70 hover:border-[var(--mute)]'
@@ -7849,6 +7927,8 @@ D) Vacuole`}
     </div>
   );
 }
+
+export const LiveQuizView = memo(LiveQuizViewInner);
 
 interface LiveSubjectSelectProps {
   value: string;

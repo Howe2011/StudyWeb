@@ -462,18 +462,31 @@ function extractArticleMarkdownFromRoot(
     const tag = el.tagName?.toLowerCase() || '';
     const cls = ($(el).attr('class') || '').toLowerCase();
 
+    const fixWebHeadingNum = (txt: string): string =>
+      txt
+        .replace(/^(\d+(?:\.\d+)*\.)([A-Za-z])/, '$1 $2')
+        .replace(/^(\d+\))([A-Za-z])/, '$1 $2')
+        .replace(
+          /^(\d{1,2})([A-Z][a-z]{2,}\b)/,
+          (m, n, w) =>
+            /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Watt|Volt|Amp|Ohm|Joule|Newton|Pascal|Hertz|Gram|Litre|Liter|Metre|Meter|Mile|Foot|Feet|Inch|Yard|Hour|Min|Sec|Day|Week|Month|Year|Mole|Cal|Byte|Bit)/.test(
+              w
+            )
+              ? m
+              : `${n}. ${w}`
+        );
     if (tag === 'h1') {
-      const t = extractInlineText($, el).replace(/\*\*/g, '').trim();
+      const t = fixWebHeadingNum(extractInlineText($, el).replace(/\*\*/g, '').trim());
       if (t) pushLine(`# ${t}`);
       return;
     }
     if (tag === 'h2') {
-      const t = extractInlineText($, el).replace(/\*\*/g, '').trim();
+      const t = fixWebHeadingNum(extractInlineText($, el).replace(/\*\*/g, '').trim());
       if (t) pushLine(`## ${t}`);
       return;
     }
     if (tag === 'h3' || tag === 'h4') {
-      const t = extractInlineText($, el).replace(/\*\*/g, '').trim();
+      const t = fixWebHeadingNum(extractInlineText($, el).replace(/\*\*/g, '').trim());
       if (t) pushLine(`### ${t}`);
       return;
     }

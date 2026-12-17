@@ -1672,8 +1672,21 @@ export function cryptoRandomInt(maxExclusive: number): number {
 
 export function cryptoShuffle<T>(arr: readonly T[]): T[] {
   const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = cryptoRandomInt(i + 1);
+  const n = copy.length;
+  if (n <= 1) return copy;
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    // Batch all random values in a single call instead of allocating a Uint32Array per element
+    const buf = new Uint32Array(n);
+    cryptoObj.getRandomValues(buf);
+    for (let i = n - 1; i > 0; i--) {
+      const j = buf[i] % (i + 1);
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+  for (let i = n - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
@@ -1811,21 +1824,68 @@ export function buildMcqChoices(
     distractors.push(clean);
   };
 
-  // Rank deck candidates by structural/domain similarity + section match (with controlled tie shuffle)
+  // Rank deck candidates by structural/domain similarity + section match (bounded sample keeps O(1) per card)
   const cardSec = (card.section || '').trim().toLowerCase();
-  const rawCandidates = cards
-    .map((c, i) => ({
-      answer: c.answer,
-      sameSection: (c.section || '').trim().toLowerCase() === cardSec,
-      idx: i,
-    }))
-    .filter((entry) => entry.idx !== cardIndex && entry.answer?.trim());
+  const MAX_SAMPLE = 42;
+  let sampled: Array<{ answer: string; sameSection: boolean; idx: number }>;
 
-  const shuffled = seed
-    ? deterministicShuffle(rawCandidates, `${seed}:pool`)
-    : cryptoShuffle(rawCandidates);
+  if (cards.length <= MAX_SAMPLE + 1) {
+    const rawCandidates: Array<{ answer: string; sameSection: boolean; idx: number }> = [];
+    for (let i = 0; i < cards.length; i++) {
+      if (i === cardIndex) continue;
+      const ans = cards[i].answer;
+      if (!ans?.trim()) continue;
+      rawCandidates.push({
+        answer: ans,
+        sameSection: (cards[i].section || '').trim().toLowerCase() === cardSec,
+        idx: i,
+      });
+    }
+    sampled = seed ? deterministicShuffle(rawCandidates, `${seed}:pool`) : cryptoShuffle(rawCandidates);
+  } else {
+    // Fast bounded random/seeded sampling without shuffling or scanning all N cards
+    sampled = [];
+    const picked = new Set<number>([cardIndex]);
+    const sameSecList: number[] = [];
+    for (let i = 0; i < cards.length && sameSecList.length < 60; i++) {
+      if (i !== cardIndex && cards[i].answer?.trim() && (cards[i].section || '').trim().toLowerCase() === cardSec) {
+        sameSecList.push(i);
+      }
+    }
+    let s = seed ? hashSeed(`${seed}:pool`) : (Math.random() * 0xffffffff) >>> 0;
+    const nextIdx = (limit: number) => {
+      s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+      return s % limit;
+    };
+    // Pick up to 24 same-section candidates first
+    const sameTarget = Math.min(24, sameSecList.length);
+    for (let k = 0; k < sameTarget; k++) {
+      const pickPos = k + nextIdx(sameSecList.length - k);
+      const tmp = sameSecList[k];
+      sameSecList[k] = sameSecList[pickPos];
+      sameSecList[pickPos] = tmp;
+      const idx = sameSecList[k];
+      picked.add(idx);
+      sampled.push({ answer: cards[idx].answer, sameSection: true, idx });
+    }
+    // Fill remainder from whole deck
+    let attempts = 0;
+    while (sampled.length < MAX_SAMPLE && attempts < MAX_SAMPLE * 4) {
+      attempts++;
+      const idx = nextIdx(cards.length);
+      if (picked.has(idx)) continue;
+      picked.add(idx);
+      const ans = cards[idx].answer;
+      if (!ans?.trim()) continue;
+      sampled.push({
+        answer: ans,
+        sameSection: (cards[idx].section || '').trim().toLowerCase() === cardSec,
+        idx,
+      });
+    }
+  }
 
-  const ranked = shuffled
+  const ranked = sampled
     .map((entry, tieOrder) => ({
       answer: entry.answer,
       score: scoreDistractorSimilarity(official, entry.answer, entry.sameSection),

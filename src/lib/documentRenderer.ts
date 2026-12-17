@@ -4,6 +4,8 @@
  * while stripping scripts/handlers and scoping embedded stylesheet rules inside `.sd-doc-sheet`.
  */
 
+import { isGluedNumberWordSeparable, normalizeNumberedHeadingPrefix } from './noteFormat';
+
 const ALLOWED_TAGS = new Set([
   'a',
   'b',
@@ -337,6 +339,8 @@ export function sanitizeDocumentHtml(rawHtml: string, baseUrl?: string): string 
       cleanElement(child);
     }
 
+    normalizeDomBlockNumbering(doc.body, styleChunks.length > 0);
+
     const bodyHtml = doc.body.innerHTML.trim();
     if (!bodyHtml) return '';
     return styleChunks.length > 0
@@ -344,6 +348,153 @@ export function sanitizeDocumentHtml(rawHtml: string, baseUrl?: string): string 
       : bodyHtml;
   } catch {
     return '';
+  }
+}
+
+const NUMBERING_BLOCK_TAGS = new Set([
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'p', 'li', 'dt', 'dd', 'th', 'td', 'blockquote', 'div',
+]);
+
+function isStyledNumberBadge(el: Element | null, hasScopedStyles: boolean): boolean {
+  if (!el) return false;
+  const cls = el.getAttribute('class') || '';
+  if (hasScopedStyles && /\bnb\b/.test(cls)) return true;
+  const style = (el.getAttribute('style') || '').toLowerCase();
+  if (style && /(?:border-radius|background(?:-color)?|margin-right|padding-right|padding:)/.test(style)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Fixes glued leading numbers inside HTML block elements without using AI:
+ * `<h2>1Weimar</h2>` -> `<h2>1. Weimar</h2>`
+ * `<h2><span>1</span>Weimar</h2>` -> `<h2><span>1. </span>Weimar</h2>`
+ * `<p><strong>1</strong>Weimar</p>` -> `<p><strong>1. </strong>Weimar</p>`
+ * `<h2>1.Weimar</h2>` -> `<h2>1. Weimar</h2>`
+ */
+function normalizeDomBlockNumbering(root: Element, hasScopedStyles: boolean): void {
+  const blocks = root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, dt, dd, th, td, blockquote, div');
+  const candidates: Element[] = [root, ...Array.from(blocks)];
+
+  for (const block of candidates) {
+    const tag = block.tagName.toLowerCase();
+    if (block !== root && !NUMBERING_BLOCK_TAGS.has(tag)) continue;
+    // Skip container divs/blockquotes that hold nested block elements (handled by their children)
+    if (
+      (tag === 'div' || tag === 'blockquote' || tag === 'li' || block === root) &&
+      Array.from(block.children).some((c) => NUMBERING_BLOCK_TAGS.has(c.tagName.toLowerCase()))
+    ) {
+      continue;
+    }
+
+    // Collect leading non-empty text nodes (up to 2) skipping code/pre/katex/pdf-span
+    const leadingTexts: Text[] = [];
+    let skipped = false;
+    const stack: Node[] = [];
+    for (let i = block.childNodes.length - 1; i >= 0; i--) {
+      stack.push(block.childNodes[i]);
+    }
+    while (stack.length > 0 && leadingTexts.length < 2) {
+      const node = stack.pop()!;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const val = node.nodeValue || '';
+        if (leadingTexts.length === 0) {
+          if (!val.trim()) continue;
+          leadingTexts.push(node as Text);
+        } else {
+          // If there is already whitespace separating the two nodes, stop
+          if (/^\s/.test(val)) break;
+          if (!val) continue;
+          leadingTexts.push(node as Text);
+        }
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as Element;
+        const eTag = el.tagName.toLowerCase();
+        if (
+          eTag === 'br' ||
+          eTag === 'code' ||
+          eTag === 'pre' ||
+          eTag === 'script' ||
+          eTag === 'style' ||
+          eTag === 'img' ||
+          eTag === 'svg' ||
+          eTag === 'table' ||
+          el.classList.contains('katex') ||
+          el.classList.contains('sd-pdf-span')
+        ) {
+          if (leadingTexts.length === 0) skipped = true;
+          break;
+        }
+        if (NUMBERING_BLOCK_TAGS.has(eTag)) break;
+        for (let i = el.childNodes.length - 1; i >= 0; i--) {
+          stack.push(el.childNodes[i]);
+        }
+      }
+    }
+
+    if (skipped || leadingTexts.length === 0) continue;
+
+    const first = leadingTexts[0];
+    const firstVal = first.nodeValue || '';
+    const leadWsMatch = firstVal.match(/^(\s*)/);
+    const leadWs = leadWsMatch ? leadWsMatch[1] : '';
+    const trimmedFirst = firstVal.slice(leadWs.length);
+
+    // Case 1: Glued inside a single text node (`1Weimar`, `1.Weimar`, `1)Weimar`, `1.1Weimar`)
+    if (/^\d{1,2}(?:\.\d{1,2})*[.)]?[A-Za-z]/.test(trimmedFirst)) {
+      const trailWsMatch = trimmedFirst.match(/(\s*)$/);
+      const trailWs = trailWsMatch ? trailWsMatch[1] : '';
+      const core = trimmedFirst.slice(0, trimmedFirst.length - trailWs.length);
+      const fixed = normalizeNumberedHeadingPrefix(core);
+      if (fixed !== core) {
+        first.nodeValue = `${leadWs}${fixed}${trailWs}`;
+      }
+      continue;
+    }
+
+    // Case 2: Split across adjacent inline nodes (`<span>1</span>Weimar`, `<strong>1</strong><span>Weimar</span>`, `<span>1.</span>Weimar`)
+    if (leadingTexts.length >= 2 && !/\s$/.test(firstVal)) {
+      const numMatch = trimmedFirst.match(/^(\d{1,2}(?:\.\d{1,2})*)([.)]?)$/);
+      if (numMatch) {
+        const num = numMatch[1];
+        const sep = numMatch[2];
+        const secondVal = leadingTexts[1].nodeValue || '';
+        const parentEl = first.parentElement;
+        if (isStyledNumberBadge(parentEl === block ? null : parentEl, hasScopedStyles)) {
+          continue;
+        }
+        if (sep && /^[A-Za-z]/.test(secondVal)) {
+          first.nodeValue = `${leadWs}${num}${sep} `;
+        } else if (!sep && isGluedNumberWordSeparable(secondVal)) {
+          const outSep = num.includes('.') ? '' : '.';
+          first.nodeValue = `${leadWs}${num}${outSep} `;
+        }
+      }
+    }
+  }
+}
+
+const FAST_HTML_GLUED_CHECK_RE = /\d{1,2}(?:\.\d{1,2})*[.)]?(?:<\/?(?:span|strong|b|em|i|u|mark|small|font)[^>]*>)*[A-Za-z]/;
+
+/**
+ * Fast, deterministic normalizer for stored HTML notes so already-imported
+ * `1Weimar` headings immediately display as `1. Weimar` without re-importing.
+ */
+export function normalizeDocumentHtmlNumbering(rawHtml: string): string {
+  const input = String(rawHtml || '').trim();
+  if (!input || typeof DOMParser === 'undefined') return input;
+  if (input.includes('sd-pdf-page-img') && !/<(?:h[1-6]|p|li)\b/i.test(input)) return input;
+  if (!FAST_HTML_GLUED_CHECK_RE.test(input)) return input;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(`<!DOCTYPE html><html><body>${input}</body></html>`, 'text/html');
+    const hasScopedStyles = Boolean(doc.body.querySelector('style'));
+    normalizeDomBlockNumbering(doc.body, hasScopedStyles);
+    return doc.body.innerHTML.trim();
+  } catch {
+    return input;
   }
 }
 

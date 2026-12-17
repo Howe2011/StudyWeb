@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
 import {
   onAuthStateChanged,
@@ -9,11 +9,8 @@ import {
 } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import { AppLaunchScreen } from './components/AppLaunchScreen';
-import { AuthVaultModal } from './components/AuthVaultModal';
 import { CalendarView } from './components/CalendarView';
 import { CommunityTypeFilter, CommunityView } from './components/CommunityView';
-import { CustomizeModal } from './components/CustomizeModal';
-import { DailyBriefingModal } from './components/DailyBriefingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
 import { HomeDashboardView } from './components/HomeDashboardView';
@@ -24,14 +21,12 @@ import { PracticeSubMode, PracticeView } from './components/PracticeView';
 import { ProfileVaultView, VaultSection } from './components/ProfileVaultView';
 import { ProgressView } from './components/ProgressView';
 import type { QuizLaunchRequest } from './components/QuizView';
-import { ShareItemModal, ShareTargetConfig } from './components/ShareItemModal';
+import type { ShareTargetConfig } from './components/ShareItemModal';
 import { Sidebar } from './components/Sidebar';
 import { SubjectsView } from './components/SubjectsView';
 import { TimerEngineMode, TimerView } from './components/TimerView';
 import { TopBar } from './components/TopBar';
 import { OfflineIndicator } from './components/PwaControls';
-import { NotebookLmImportModal } from './components/NotebookLmImportModal';
-import { UniversalImportModal } from './components/UniversalImportModal';
 import { FloatingTimerPipController } from './lib/floatingTimerPip';
 import { preloadMonsterAssets } from './lib/monsterAssets';
 import {
@@ -96,6 +91,37 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from './types';
+
+const LazyAuthVaultModal = lazy(() =>
+  import('./components/AuthVaultModal').then((m) => ({ default: m.AuthVaultModal }))
+);
+const LazyCustomizeModal = lazy(() =>
+  import('./components/CustomizeModal').then((m) => ({ default: m.CustomizeModal }))
+);
+const LazyDailyBriefingModal = lazy(() =>
+  import('./components/DailyBriefingModal').then((m) => ({ default: m.DailyBriefingModal }))
+);
+const LazyNotebookLmImportModal = lazy(() =>
+  import('./components/NotebookLmImportModal').then((m) => ({ default: m.NotebookLmImportModal }))
+);
+const LazyShareItemModal = lazy(() =>
+  import('./components/ShareItemModal').then((m) => ({ default: m.ShareItemModal }))
+);
+const LazyUniversalImportModal = lazy(() =>
+  import('./components/UniversalImportModal').then((m) => ({ default: m.UniversalImportModal }))
+);
+
+const MemoSidebar = memo(Sidebar);
+const MemoTopBar = memo(TopBar);
+const MemoHomeDashboardView = memo(HomeDashboardView);
+const MemoSubjectsView = memo(SubjectsView);
+const MemoNotesStudioView = memo(NotesStudioView);
+const MemoCalendarView = memo(CalendarView);
+const MemoPlannerView = memo(PlannerView);
+const MemoCommunityView = memo(CommunityView);
+const MemoProgressView = memo(ProgressView);
+const MemoProfileVaultView = memo(ProfileVaultView);
+const MemoMobileBottomNav = memo(MobileBottomNav);
 
 const DEFAULT_LOOK: AppearanceSettings = {
   th: '',
@@ -533,20 +559,16 @@ export default function App() {
   const latestWorkspaceRef = useRef<WorkspaceData>(workspace);
   latestWorkspaceRef.current = workspace;
 
-  // Startup preloading gate (fonts, auth, initial encrypted cloud sync, Monster Brawl asset cache)
+  // Startup preloading gate (fonts, auth, initial encrypted cloud sync)
   const [fontsReady, setFontsReady] = useState<boolean>(false);
   const [authResolved, setAuthResolved] = useState<boolean>(false);
   const [cloudSettled, setCloudSettled] = useState<boolean>(false);
-  const [assetsWarmed, setAssetsWarmed] = useState<boolean>(false);
   const [bootTimedOut, setBootTimedOut] = useState<boolean>(false);
   const [bootReady, setBootReady] = useState<boolean>(false);
   const [bootMounted, setBootMounted] = useState<boolean>(true);
 
   useEffect(() => {
     let alive = true;
-    const minSplashTimer = window.setTimeout(() => {
-      if (alive) setFontsReady((v) => v);
-    }, 0);
 
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready
@@ -560,62 +582,71 @@ export default function App() {
       setFontsReady(true);
     }
 
-    // Warm Monster Brawl sprites & arena backdrop in the background (soft-capped at 1150ms)
-    const assetSoftCap = window.setTimeout(() => {
-      if (alive) setAssetsWarmed(true);
-    }, 1150);
-    void preloadMonsterAssets()
-      .then(() => {
-        if (alive) setAssetsWarmed(true);
-      })
-      .catch(() => {
-        if (alive) setAssetsWarmed(true);
-      });
-
     // Hard startup fail-safe so slow/offline connections never hang on splash
     const hardCap = window.setTimeout(() => {
       if (alive) setBootTimedOut(true);
-    }, 2200);
+    }, 1400);
 
     return () => {
       alive = false;
-      window.clearTimeout(minSplashTimer);
-      window.clearTimeout(assetSoftCap);
       window.clearTimeout(hardCap);
     };
   }, []);
 
   useEffect(() => {
     if (bootReady) return;
-    if (bootTimedOut || (fontsReady && authResolved && cloudSettled && assetsWarmed)) {
+    if (bootTimedOut || (fontsReady && authResolved && cloudSettled)) {
       setBootReady(true);
     }
-  }, [bootReady, bootTimedOut, fontsReady, authResolved, cloudSettled, assetsWarmed]);
+  }, [bootReady, bootTimedOut, fontsReady, authResolved, cloudSettled]);
+
+  // Warm Monster Brawl sprites only on idle after startup so landing is instantaneous
+  useEffect(() => {
+    if (!bootReady) return;
+    let cancelled = false;
+    const warm = () => {
+      if (!cancelled) void preloadMonsterAssets().catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(warm, { timeout: 2500 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(warm, 1800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [bootReady]);
 
   useEffect(() => {
     if (!bootReady || !bootMounted) return;
-    const timer = window.setTimeout(() => setBootMounted(false), 260);
+    const timer = window.setTimeout(() => setBootMounted(false), 200);
     return () => window.clearTimeout(timer);
   }, [bootReady, bootMounted]);
 
   const bootProgress = useMemo(() => {
     if (bootReady) return 1;
-    let p = 0.16;
-    if (fontsReady) p += 0.2;
-    if (authResolved) p += 0.28;
-    if (cloudSettled) p += 0.2;
-    if (assetsWarmed) p += 0.14;
+    let p = 0.2;
+    if (fontsReady) p += 0.24;
+    if (authResolved) p += 0.3;
+    if (cloudSettled) p += 0.24;
     return Math.min(0.98, p);
-  }, [bootReady, fontsReady, authResolved, cloudSettled, assetsWarmed]);
+  }, [bootReady, fontsReady, authResolved, cloudSettled]);
 
   const bootStatusLabel = useMemo(() => {
     if (bootReady) return 'Workspace ready';
     if (!fontsReady) return 'Loading typography & theme…';
     if (!authResolved) return 'Checking account & encrypted sync…';
     if (!cloudSettled) return 'Hydrating study library…';
-    if (!assetsWarmed) return 'Preparing Monster Brawl arena…';
     return 'Opening workspace…';
-  }, [bootReady, fontsReady, authResolved, cloudSettled, assetsWarmed]);
+  }, [bootReady, fontsReady, authResolved, cloudSettled]);
 
   // Keep selectedSubjectId valid (preserve 'ALL' for All Subjects view in Flashcards)
   useEffect(() => {
@@ -729,19 +760,83 @@ export default function App() {
     dek,
   ]);
 
-  // Workspace updater: saves locally and queues encrypted cloud sync
-  const updateWorkspace = useCallback(
-    (updater: (prev: WorkspaceData) => WorkspaceData) => {
-      setWorkspace((prev) => {
-        const next = normalizeWorkspace(updater(prev));
-        next.updatedAt = new Date().toISOString();
-        saveWorkspaceToLocal(next, firebaseUser?.uid || null);
-        setHasGuestData(detectHasGuestWorkspaceData());
-        return next;
-      });
-    },
-    [firebaseUser?.uid]
-  );
+  const latestUidRef = useRef<string | null>(firebaseUser?.uid || null);
+  latestUidRef.current = firebaseUser?.uid || null;
+  const localSaveTimerRef = useRef<number | null>(null);
+  const pendingLocalSaveRef = useRef<{ workspace: WorkspaceData; uid: string | null } | null>(null);
+
+  const flushPendingLocalSave = useCallback((expectedUid?: string | null) => {
+    const toSave = pendingLocalSaveRef.current;
+    if (!toSave) return;
+    if (expectedUid !== undefined && toSave.uid !== expectedUid) return;
+    if (localSaveTimerRef.current) {
+      window.clearTimeout(localSaveTimerRef.current);
+      localSaveTimerRef.current = null;
+    }
+    pendingLocalSaveRef.current = null;
+    if (toSave.workspace === latestWorkspaceRef.current) {
+      saveWorkspaceToLocal(toSave.workspace, toSave.uid);
+    }
+  }, []);
+
+  // Workspace updater: debounces localStorage writes so clicks/typing never block on JSON.stringify
+  const updateWorkspace = useCallback((updater: (prev: WorkspaceData) => WorkspaceData) => {
+    setWorkspace((prev) => {
+      const rawNext = updater(prev);
+      if (rawNext === prev) return prev;
+      const next = normalizeWorkspace(rawNext);
+      next.updatedAt = new Date().toISOString();
+      latestWorkspaceRef.current = next;
+      pendingLocalSaveRef.current = { workspace: next, uid: latestUidRef.current };
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const pending = pendingLocalSaveRef.current;
+    if (!pending) return;
+    if (pending.uid === null) {
+      const w = pending.workspace;
+      const hasGuest =
+        w.subjects.length > 0 ||
+        w.flashcards.length > 0 ||
+        w.todos.length > 0 ||
+        w.topics.length > 0 ||
+        (w.calendarBlocks?.length ?? 0) > 0 ||
+        (w.studyLog?.length ?? 0) > 0;
+      setHasGuestData((prev) => (prev === hasGuest ? prev : hasGuest));
+    }
+    if (localSaveTimerRef.current) {
+      window.clearTimeout(localSaveTimerRef.current);
+    }
+    localSaveTimerRef.current = window.setTimeout(() => {
+      flushPendingLocalSave();
+    }, 300);
+  }, [workspace, flushPendingLocalSave]);
+
+  useEffect(() => {
+    const prevPending = pendingLocalSaveRef.current;
+    const nextUid = firebaseUser?.uid || null;
+    if (prevPending && prevPending.uid !== nextUid) {
+      if (localSaveTimerRef.current) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+      pendingLocalSaveRef.current = null;
+      saveWorkspaceToLocal(prevPending.workspace, prevPending.uid);
+    }
+  }, [firebaseUser?.uid]);
+
+  useEffect(() => {
+    const onHide = () => flushPendingLocalSave();
+    window.addEventListener('pagehide', onHide);
+    window.addEventListener('beforeunload', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      window.removeEventListener('beforeunload', onHide);
+      flushPendingLocalSave();
+    };
+  }, [flushPendingLocalSave]);
 
   const isAccountSuspended = Boolean(
     account?.disabled &&
@@ -931,11 +1026,26 @@ export default function App() {
     }
   }, [swState]);
 
+  const swStateRef = useRef(swState);
+  swStateRef.current = swState;
+
   useEffect(() => {
     if (!swState.running) return;
-    setSwNowMs(Date.now());
+    const computeSec = (now: number) => {
+      const s = swStateRef.current;
+      const activeMs = s.running && s.startedAtMs ? Math.max(0, now - s.startedAtMs) : 0;
+      return Math.max(0, Math.floor((s.accumulatedMs + activeMs) / 1000));
+    };
+    const initialNow = Date.now();
+    let lastSec = computeSec(initialNow);
+    setSwNowMs(initialNow);
     const id = window.setInterval(() => {
-      setSwNowMs(Date.now());
+      const now = Date.now();
+      const sec = computeSec(now);
+      if (sec !== lastSec) {
+        lastSec = sec;
+        setSwNowMs(now);
+      }
     }, 250);
     return () => window.clearInterval(id);
   }, [swState.running]);
@@ -1483,7 +1593,16 @@ export default function App() {
     };
   }, [firebaseUser, account, dek, extractReadableFirestoreError]);
 
-  const deckSnapshot = useMemo(() => buildDeckSnapshot(workspace), [workspace]);
+  const deckSnapshot = useMemo(
+    () =>
+      buildDeckSnapshot({
+        ...latestWorkspaceRef.current,
+        subjects: workspace.subjects,
+        topics: workspace.topics,
+        flashcards: workspace.flashcards,
+      }),
+    [workspace.subjects, workspace.topics, workspace.flashcards]
+  );
 
   const accountDisplayName = useMemo(
     () =>
@@ -2567,28 +2686,96 @@ export default function App() {
     []
   );
 
+  const timerRunningRef = useRef(timerRunning);
+  timerRunningRef.current = timerRunning;
+  const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
+  const handleOpenMobileSidebar = useCallback(() => setMobileSidebarOpen(true), []);
+  const handleOpenImportModal = useCallback(() => setImportModalOpen(true), []);
+  const handleCloseImportModal = useCallback(() => setImportModalOpen(false), []);
+  const handleToggleCustomize = useCallback(() => setCustomizeOpen((v) => !v), []);
+  const handleOpenCustomizeModal = useCallback(() => setCustomizeOpen(true), []);
+  const handleCloseCustomizeModal = useCallback(() => setCustomizeOpen(false), []);
+  const handleOpenAuthModal = useCallback(() => setAuthModalOpen(true), []);
+  const handleCloseAuthModal = useCallback(() => setAuthModalOpen(false), []);
+  const handleCloseNotebookLmModal = useCallback(() => setNotebookLmModalOpen(false), []);
+  const handleCloseShareModal = useCallback(() => setShareTarget(null), []);
+  const handleResetToHome = useCallback(() => setActiveTab('home'), []);
+  const handleConsumeLaunchTopic = useCallback(() => setFlashcardTopicLaunch(null), []);
+  const handleConsumeQuizLaunch = useCallback(() => setPendingQuizLaunch(null), []);
+  const handleOpenSubjectNotes = useCallback(
+    (subjectId: string, topicId?: string) => handleNavigate('notes', { subjectId, topicId }),
+    [handleNavigate]
+  );
+  const handleOpenSubjectCards = useCallback(
+    (subjectId: string) => handleNavigate('flashcards', { subjectId }),
+    [handleNavigate]
+  );
+  const handleOpenTopicCards = useCallback(
+    (subjectId: string, topicId: string) =>
+      handleNavigate('flashcards', { subjectId, topicId, startTopicFlashcards: true }),
+    [handleNavigate]
+  );
+  const handleBrowseCommunityNotes = useCallback(
+    () => handleNavigate('community', { communityTypeFilter: 'notes' }),
+    [handleNavigate]
+  );
+  const handleOpenSubjectChecklist = useCallback(
+    (subjectId: string) => handleNavigate('subjects', { subjectId }),
+    [handleNavigate]
+  );
+  const handleOpenPlanner = useCallback(() => handleNavigate('planner'), [handleNavigate]);
+  const handleOpenCalendar = useCallback(
+    (dateIso?: string) => handleNavigate('calendar', { dateIso }),
+    [handleNavigate]
+  );
+  const handleStartCalendarSession = useCallback(
+    (subjectName?: string) => {
+      setTimerSubject(subjectName || 'General Study');
+      if (!timerRunningRef.current) handleToggleTimer();
+      setActiveTab('timer');
+    },
+    [handleToggleTimer]
+  );
+  const handleStartPlannerSession = useCallback(
+    (subjectName?: string) => {
+      if (subjectName) setTimerSubject(subjectName);
+      if (!timerRunningRef.current) handleToggleTimer();
+      setActiveTab('timer');
+    },
+    [handleToggleTimer]
+  );
+  const handleOpenRevisionCards = useCallback(() => handleNavigate('flashcards'), [handleNavigate]);
+  const handleOpenPlannerOptions = useCallback(() => handleNavigate('timer'), [handleNavigate]);
+  const handleOpenShareCode = useCallback(
+    (shareCode: string) => handleNavigate('community', { shareCode }),
+    [handleNavigate]
+  );
+
+  const showDailyBriefing =
+    dailyBriefingOpen && bootReady && !authModalOpen && !importModalOpen && !customizeOpen;
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
-      <Sidebar
+      <MemoSidebar
         activeTab={activeTab}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileSidebarOpen}
         onToggleCollapse={handleToggleSidebarCollapse}
-        onCloseMobile={() => setMobileSidebarOpen(false)}
-        onSelectTab={(tab) => handleNavigate(tab)}
+        onCloseMobile={handleCloseMobileSidebar}
+        onSelectTab={handleNavigate}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar
+        <MemoTopBar
           activeTab={activeTab}
           plannerSubTab={plannerSubTab}
           selectedSubjectName={selectedSubjectName}
-          onSelectTab={(tab, opts) => handleNavigate(tab, opts)}
-          onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          onSelectTab={handleNavigate}
+          onOpenMobileSidebar={handleOpenMobileSidebar}
           hasPageSidebar={hasPageSidebar}
           pageSidebarOpen={pageSidebarOpen}
           onTogglePageSidebar={handleTogglePageSidebar}
-          onOpenImport={() => setImportModalOpen(true)}
+          onOpenImport={handleOpenImportModal}
           firebaseUser={firebaseUser}
           account={account}
           profile={profile}
@@ -2600,8 +2787,8 @@ export default function App() {
           isDark={isDark}
           onToggleLightDark={handleToggleLightDark}
           customizeOpen={customizeOpen}
-          onOpenCustomize={() => setCustomizeOpen((v) => !v)}
-          onOpenAuth={() => setAuthModalOpen(true)}
+          onOpenCustomize={handleToggleCustomize}
+          onOpenAuth={handleOpenAuthModal}
           onForceSync={handleForceSync}
           onLockVault={handleLockVault}
           onSignOut={handleSignOut}
@@ -2640,14 +2827,14 @@ export default function App() {
           <ErrorBoundary
             key={activeTab}
             contextLabel={activeTab === 'vault' || activeTab === 'admin' ? 'Account & Data' : activeTab}
-            onReset={() => setActiveTab('home')}
+            onReset={handleResetToHome}
           >
           {activeTab === 'home' && (
-            <HomeDashboardView
+            <MemoHomeDashboardView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
               onNavigate={handleNavigate}
-              onOpenImport={() => setImportModalOpen(true)}
+              onOpenImport={handleOpenImportModal}
               liveTimer={liveTimer}
               timerRemainingSec={timerRemainingSec}
               timerDurationMins={timerDurationMins}
@@ -2657,7 +2844,7 @@ export default function App() {
           )}
 
           {activeTab === 'subjects' && (
-            <SubjectsView
+            <MemoSubjectsView
               workspace={workspace}
               selectedSubjectId={selectedSubjectId}
               onSelectSubjectId={setSelectedSubjectId}
@@ -2666,24 +2853,16 @@ export default function App() {
               stopwatch={stopwatch}
               onStartStopwatch={handleStartStopwatch}
               onUpdateWorkspace={updateWorkspace}
-              onOpenSubjectNotes={(subjectId, topicId) =>
-                handleNavigate('notes', { subjectId, topicId })
-              }
-              onOpenSubjectCards={(subjectId) => handleNavigate('flashcards', { subjectId })}
-              onOpenTopicCards={(subjectId, topicId) =>
-                handleNavigate('flashcards', {
-                  subjectId,
-                  topicId,
-                  startTopicFlashcards: true,
-                })
-              }
+              onOpenSubjectNotes={handleOpenSubjectNotes}
+              onOpenSubjectCards={handleOpenSubjectCards}
+              onOpenTopicCards={handleOpenTopicCards}
               onShareSubject={handleShareSubject}
-              onNavigate={(tab) => handleNavigate(tab)}
+              onNavigate={handleNavigate}
             />
           )}
 
           {activeTab === 'notes' && (
-            <NotesStudioView
+            <MemoNotesStudioView
               workspace={workspace}
               selectedSubjectId={selectedSubjectId}
               initialTopicId={selectedTopicId}
@@ -2691,53 +2870,35 @@ export default function App() {
               sidebarOpen={!pageSidebarsCollapsed.notes}
               onEnsureSidebarOpen={handleEnsureNotesSidebarOpen}
               onUpdateWorkspace={updateWorkspace}
-              onOpenImport={() => setImportModalOpen(true)}
+              onOpenImport={handleOpenImportModal}
               onShareTopic={handleShareTopic}
               sharedNoteByTopicId={sharedNoteByTopicId}
               onPublishTopicChanges={handlePublishTopicChanges}
-              onBrowseCommunityNotes={() =>
-                handleNavigate('community', { communityTypeFilter: 'notes' })
-              }
-              onStudyTopicFlashcards={(subjectId, topicId) =>
-                handleNavigate('flashcards', {
-                  subjectId,
-                  topicId,
-                  startTopicFlashcards: true,
-                })
-              }
-              onOpenSubjectChecklist={(subjectId) =>
-                handleNavigate('subjects', { subjectId })
-              }
-              onNavigate={(tab) => handleNavigate(tab)}
+              onBrowseCommunityNotes={handleBrowseCommunityNotes}
+              onStudyTopicFlashcards={handleOpenTopicCards}
+              onOpenSubjectChecklist={handleOpenSubjectChecklist}
+              onNavigate={handleNavigate}
             />
           )}
 
           {activeTab === 'calendar' && (
-            <CalendarView
+            <MemoCalendarView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
               focusDate={calendarFocusDate}
               sidebarOpen={!pageSidebarsCollapsed.calendar}
-              onOpenPlanner={() => handleNavigate('planner')}
-              onStartSession={(subjectName) => {
-                setTimerSubject(subjectName || 'General Study');
-                if (!timerRunning) handleToggleTimer();
-                setActiveTab('timer');
-              }}
+              onOpenPlanner={handleOpenPlanner}
+              onStartSession={handleStartCalendarSession}
             />
           )}
 
           {activeTab === 'planner' && (
-            <PlannerView
+            <MemoPlannerView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
               sidebarOpen={!pageSidebarsCollapsed.planner}
-              onOpenCalendar={(dateIso) => handleNavigate('calendar', { dateIso })}
-              onStartStudySession={(subjectName) => {
-                if (subjectName) setTimerSubject(subjectName);
-                if (!timerRunning) handleToggleTimer();
-                setActiveTab('timer');
-              }}
+              onOpenCalendar={handleOpenCalendar}
+              onStartStudySession={handleStartPlannerSession}
             />
           )}
 
@@ -2780,7 +2941,7 @@ export default function App() {
           )}
 
           {activeTab === 'community' && (
-            <CommunityView
+            <MemoCommunityView
               workspace={workspace}
               firebaseUser={firebaseUser}
               isAdmin={Boolean(
@@ -2791,7 +2952,7 @@ export default function App() {
               initialShareCode={initialShareCode}
               initialTypeFilter={communityTypeFilter}
               onUpdateWorkspace={updateWorkspace}
-              onOpenAuth={() => setAuthModalOpen(true)}
+              onOpenAuth={handleOpenAuthModal}
               onRequestClearInitialShareCode={() => setInitialShareCode(null)}
               onRequestClearInitialTypeFilter={() => setCommunityTypeFilter(null)}
               onDeletedSharedItem={(deletedId) => {
@@ -2815,24 +2976,20 @@ export default function App() {
                   };
                 });
               }}
-              onOpenCopiedNotes={(subjectId, topicId) =>
-                handleNavigate('notes', { subjectId, topicId })
-              }
-              onOpenCopiedFlashcards={(subjectId) =>
-                handleNavigate('flashcards', { subjectId })
-              }
+              onOpenCopiedNotes={handleOpenSubjectNotes}
+              onOpenCopiedFlashcards={handleOpenSubjectCards}
             />
           )}
 
           {activeTab === 'progress' && (
-            <ProgressView
+            <MemoProgressView
               workspace={workspace}
-              onNavigate={(tab, opts) => handleNavigate(tab, opts)}
+              onNavigate={handleNavigate}
             />
           )}
 
           {(activeTab === 'vault' || activeTab === 'admin') && (
-            <ProfileVaultView
+            <MemoProfileVaultView
               workspace={workspace}
               firebaseUser={firebaseUser}
               account={account}
@@ -2846,7 +3003,7 @@ export default function App() {
               syncError={syncErrorMessage}
               hasGuestData={hasGuestData}
               initialSection={activeTab === 'admin' ? 'admin' : vaultSection}
-              onOpenAuth={() => setAuthModalOpen(true)}
+              onOpenAuth={handleOpenAuthModal}
               onRetryAccountLoad={
                 firebaseUser ? () => loadSignedInAccount(firebaseUser) : undefined
               }
@@ -2863,11 +3020,11 @@ export default function App() {
               onImportGuestData={handleImportGuestNow}
               onRemoveDevice={handleRemoveDevice}
               onDeviceRenamed={handleDeviceRenamed}
-              onOpenCustomize={() => setCustomizeOpen(true)}
-              onOpenUniversalImport={() => setImportModalOpen(true)}
-              onOpenRevisionCards={() => handleNavigate('flashcards')}
-              onOpenPlannerOptions={() => handleNavigate('timer')}
-              onOpenShareCode={(shareCode) => handleNavigate('community', { shareCode })}
+              onOpenCustomize={handleOpenCustomizeModal}
+              onOpenUniversalImport={handleOpenImportModal}
+              onOpenRevisionCards={handleOpenRevisionCards}
+              onOpenPlannerOptions={handleOpenPlannerOptions}
+              onOpenShareCode={handleOpenShareCode}
               onImportWorkspaceData={handleImportWorkspaceData}
               onResetWorkspace={handleResetWorkspace}
             />
@@ -2880,7 +3037,7 @@ export default function App() {
             <div className={activeTab === 'practice' ? 'h-full w-full' : 'hidden'}>
               <ErrorBoundary
                 contextLabel="practice"
-                onReset={() => setActiveTab('home')}
+                onReset={handleResetToHome}
               >
                 <PracticeView
                   workspace={workspace}
@@ -2889,20 +3046,20 @@ export default function App() {
                   sidebarOpen={!pageSidebarsCollapsed.practice}
                   onLibrarySidebarActiveChange={setPracticeLibrarySidebarActive}
                   onUpdateWorkspace={updateWorkspace}
-                  onOpenImport={() => setImportModalOpen(true)}
+                  onOpenImport={handleOpenImportModal}
                   onShareDeck={handleShareDeck}
                   getExistingDeckShare={findExistingDeckShare}
                   onPublishDeckChanges={handlePublishDeckChanges}
                   launchTopicFilter={flashcardTopicLaunch}
-                  onConsumeLaunchTopic={() => setFlashcardTopicLaunch(null)}
+                  onConsumeLaunchTopic={handleConsumeLaunchTopic}
                   deckSnapshot={deckSnapshot}
                   defaultNickname={accountDisplayName}
                   initialMode={practiceMode}
                   modeNonce={practiceModeNonce}
                   isActiveTab={activeTab === 'practice'}
                   pendingQuizLaunch={pendingQuizLaunch}
-                  onConsumeQuizLaunch={() => setPendingQuizLaunch(null)}
-                  onNavigate={(tab) => handleNavigate(tab)}
+                  onConsumeQuizLaunch={handleConsumeQuizLaunch}
+                  onNavigate={handleNavigate}
                 />
               </ErrorBoundary>
             </div>
@@ -2911,69 +3068,77 @@ export default function App() {
       </div>
 
       {importModalOpen && (
-        <UniversalImportModal
-          open={importModalOpen}
-          onClose={() => setImportModalOpen(false)}
-          workspace={workspace}
-          defaultSubjectId={
-            selectedSubjectId === 'ALL' ? workspace.subjects[0]?.id || '' : selectedSubjectId
-          }
-          onOpenApiKeySettings={() => {
-            setImportModalOpen(false);
-            handleNavigate('vault', { vaultSection: 'data' });
-          }}
-          onOpenNotebookLm={() => {
-            setImportModalOpen(false);
-            setNotebookLmModalOpen(true);
-          }}
-          onApplyImport={(updater, msg, targetSubjectId, targetTopicId) => {
-            updateWorkspace(updater);
-            setImportModalOpen(false);
-            if (targetTopicId) {
-              handleNavigate('notes', {
-                subjectId: targetSubjectId || undefined,
-                topicId: targetTopicId,
-              });
-            } else {
-              if (targetSubjectId) setSelectedSubjectId(targetSubjectId);
-              if (activeTab !== 'practice') {
-                handleNavigate('practice', {
-                  subjectId: targetSubjectId || undefined,
-                });
-              }
+        <Suspense fallback={null}>
+          <LazyUniversalImportModal
+            open={importModalOpen}
+            onClose={handleCloseImportModal}
+            workspace={workspace}
+            defaultSubjectId={
+              selectedSubjectId === 'ALL' ? workspace.subjects[0]?.id || '' : selectedSubjectId
             }
-            if (msg) setImportToast(msg);
-          }}
-        />
+            onOpenApiKeySettings={() => {
+              setImportModalOpen(false);
+              handleNavigate('vault', { vaultSection: 'data' });
+            }}
+            onOpenNotebookLm={() => {
+              setImportModalOpen(false);
+              setNotebookLmModalOpen(true);
+            }}
+            onApplyImport={(updater, msg, targetSubjectId, targetTopicId) => {
+              updateWorkspace(updater);
+              setImportModalOpen(false);
+              if (targetTopicId) {
+                handleNavigate('notes', {
+                  subjectId: targetSubjectId || undefined,
+                  topicId: targetTopicId,
+                });
+              } else {
+                if (targetSubjectId) setSelectedSubjectId(targetSubjectId);
+                if (activeTab !== 'practice') {
+                  handleNavigate('practice', {
+                    subjectId: targetSubjectId || undefined,
+                  });
+                }
+              }
+              if (msg) setImportToast(msg);
+            }}
+          />
+        </Suspense>
       )}
 
-      <NotebookLmImportModal
-        open={notebookLmModalOpen}
-        onClose={() => setNotebookLmModalOpen(false)}
-        workspace={workspace}
-        defaultSubjectId={
-          selectedSubjectId === 'ALL' ? workspace.subjects[0]?.id || '' : selectedSubjectId
-        }
-        activeTopic={
-          selectedTopicId
-            ? workspace.topics.find((t) => t.id === selectedTopicId) || null
-            : null
-        }
-        onUpdateWorkspace={updateWorkspace}
-        onImported={(subjId, topicId) => {
-          setNotebookLmModalOpen(false);
-          handleNavigate('notes', {
-            subjectId: subjId || undefined,
-            topicId: topicId || undefined,
-          });
-          setImportToast('Imported NotebookLM notes into your study notebook.');
-        }}
-      />
+      {notebookLmModalOpen && (
+        <Suspense fallback={null}>
+          <LazyNotebookLmImportModal
+            open={notebookLmModalOpen}
+            onClose={handleCloseNotebookLmModal}
+            workspace={workspace}
+            defaultSubjectId={
+              selectedSubjectId === 'ALL' ? workspace.subjects[0]?.id || '' : selectedSubjectId
+            }
+            activeTopic={
+              selectedTopicId
+                ? workspace.topics.find((t) => t.id === selectedTopicId) || null
+                : null
+            }
+            onUpdateWorkspace={updateWorkspace}
+            onImported={(subjId, topicId) => {
+              setNotebookLmModalOpen(false);
+              handleNavigate('notes', {
+                subjectId: subjId || undefined,
+                topicId: topicId || undefined,
+              });
+              setImportToast('Imported NotebookLM notes into your study notebook.');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ShareItemModal
-        open={Boolean(shareTarget)}
-        onClose={() => setShareTarget(null)}
-        target={shareTarget}
+      {Boolean(shareTarget) && (
+        <Suspense fallback={null}>
+          <LazyShareItemModal
+            open={Boolean(shareTarget)}
+            onClose={handleCloseShareModal}
+            target={shareTarget}
         firebaseUser={firebaseUser}
         authorName={accountDisplayName}
         onOpenAuth={() => {
@@ -3047,33 +3212,43 @@ export default function App() {
           }
         }}
       />
+        </Suspense>
+      )}
 
-      <CustomizeModal
-        open={customizeOpen}
-        onClose={() => setCustomizeOpen(false)}
-        look={look}
-        onChangeLook={(next) => setLook(normalizeLook(next))}
-        onResetLook={() => setLook({ ...DEFAULT_LOOK })}
-      />
+      {customizeOpen && (
+        <Suspense fallback={null}>
+          <LazyCustomizeModal
+            open={customizeOpen}
+            onClose={handleCloseCustomizeModal}
+            look={look}
+            onChangeLook={(next) => setLook(normalizeLook(next))}
+            onResetLook={() => setLook({ ...DEFAULT_LOOK })}
+          />
+        </Suspense>
+      )}
 
-      <AuthVaultModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        firebaseUser={firebaseUser}
-        account={account}
-        accountError={accountLoadError}
-        vaultUnlocked={vaultUnlocked}
-        hasGuestData={hasGuestData}
-        onRetryAccountLoad={firebaseUser ? () => loadSignedInAccount(firebaseUser) : undefined}
-        onSendVerificationEmail={
-          firebaseUser && !firebaseUser.emailVerified ? handleSendVerificationEmail : undefined
-        }
-        onSignInGoogle={handleSignInGoogle}
-        onSignOut={handleSignOut}
-        onCreateVault={handleCreateVault}
-        onUnlockWithPassphrase={handleUnlockWithPassphrase}
-        onUnlockWithRecovery={handleUnlockWithRecovery}
-      />
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <LazyAuthVaultModal
+            open={authModalOpen}
+            onClose={handleCloseAuthModal}
+            firebaseUser={firebaseUser}
+            account={account}
+            accountError={accountLoadError}
+            vaultUnlocked={vaultUnlocked}
+            hasGuestData={hasGuestData}
+            onRetryAccountLoad={firebaseUser ? () => loadSignedInAccount(firebaseUser) : undefined}
+            onSendVerificationEmail={
+              firebaseUser && !firebaseUser.emailVerified ? handleSendVerificationEmail : undefined
+            }
+            onSignInGoogle={handleSignInGoogle}
+            onSignOut={handleSignOut}
+            onCreateVault={handleCreateVault}
+            onUnlockWithPassphrase={handleUnlockWithPassphrase}
+            onUnlockWithRecovery={handleUnlockWithRecovery}
+          />
+        </Suspense>
+      )}
 
       <FloatingStopwatchTab
         stopwatch={stopwatch}
@@ -3094,8 +3269,10 @@ export default function App() {
         }}
       />
 
-      <DailyBriefingModal
-        open={dailyBriefingOpen && bootReady && !authModalOpen && !importModalOpen && !customizeOpen}
+      {showDailyBriefing && (
+        <Suspense fallback={null}>
+          <LazyDailyBriefingModal
+            open={showDailyBriefing}
         todayIso={briefingTodayIso}
         workspace={workspace}
         displayName={accountDisplayName}
@@ -3130,7 +3307,9 @@ export default function App() {
         }}
         onOpenCalendar={() => handleNavigate('calendar')}
         onOpenFlashcards={() => handleNavigate('flashcards')}
-      />
+          />
+        </Suspense>
+      )}
 
       {importToast && (
         <div
@@ -3151,7 +3330,7 @@ export default function App() {
         </div>
       )}
 
-      <MobileBottomNav activeTab={activeTab} onSelectTab={(tab) => handleNavigate(tab)} />
+      <MemoMobileBottomNav activeTab={activeTab} onSelectTab={handleNavigate} />
 
       <OfflineIndicator />
 

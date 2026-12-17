@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, memo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   BookOpen,
@@ -46,6 +46,7 @@ import {
   resetAdaptiveDeckProgress,
 } from '../lib/adaptivePractice';
 import { useByokConfig } from '../lib/byokStore';
+import { readCachedCloudDecks } from '../lib/liveQuizCloud';
 import {
   deleteMcqDeckApi,
   fetchMcqDecksApi,
@@ -110,6 +111,8 @@ import { LiveQuizView } from './LiveQuizView';
 import { ProgressivePracticePlayer } from './ProgressivePracticePlayer';
 import type { QuizLaunchRequest } from './QuizView';
 
+const MemoFlashcardsView = memo(FlashcardsView);
+
 export type PracticeSubMode = 'library' | 'flashcards' | 'live';
 
 interface PracticeViewProps {
@@ -164,7 +167,7 @@ interface SubjectOptionItem {
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
 
-export function PracticeView({
+function PracticeViewInner({
   workspace,
   selectedSubjectId,
   onSelectSubjectId,
@@ -252,27 +255,30 @@ export function PracticeView({
     if (mode === 'live') setLiveMounted(true);
   }, [mode]);
 
-  // MCQ Decks backend state
-  const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>([]);
+  // MCQ Decks backend state (seeded synchronously from local cache for instant render)
+  const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>(() => readCachedCloudDecks());
   const [backendMode, setBackendMode] = useState<McqBackendMode>('server');
-  const [loadingMcqs, setLoadingMcqs] = useState(true);
+  const [loadingMcqs, setLoadingMcqs] = useState(() => readCachedCloudDecks().length === 0);
+  const backendModeRef = useRef<McqBackendMode>(backendMode);
+  backendModeRef.current = backendMode;
+  const mcqDecksRef = useRef<QuizDeckSummary[]>(mcqDecks);
+  mcqDecksRef.current = mcqDecks;
 
-  const refreshMcqDecks = useCallback(
-    async (modeOverride?: McqBackendMode) => {
-      const target = modeOverride ?? backendMode;
+  const refreshMcqDecks = useCallback(async (modeOverride?: McqBackendMode) => {
+    const target = modeOverride ?? backendModeRef.current;
+    if (mcqDecksRef.current.length === 0) {
       setLoadingMcqs(true);
-      try {
-        const { decks: loaded, mode: resolvedMode } = await fetchMcqDecksApi(target);
-        setMcqDecks(loaded);
-        setBackendMode(resolvedMode);
-      } catch {
-        // non-fatal; user still sees flashcards
-      } finally {
-        setLoadingMcqs(false);
-      }
-    },
-    [backendMode]
-  );
+    }
+    try {
+      const { decks: loaded, mode: resolvedMode } = await fetchMcqDecksApi(target);
+      setMcqDecks(loaded);
+      setBackendMode(resolvedMode);
+    } catch {
+      // non-fatal; user still sees flashcards
+    } finally {
+      setLoadingMcqs(false);
+    }
+  }, []);
 
   useEffect(() => {
     void refreshMcqDecks();
@@ -3391,6 +3397,41 @@ export function PracticeView({
     onConsumeQuizLaunch?.();
   }, [onConsumeQuizLaunch]);
 
+  const handleRequestDecksForLive = useCallback(() => {
+    void refreshMcqDecks();
+  }, [refreshMcqDecks]);
+
+  const handleOpenDecksFromLive = useCallback(() => {
+    setProgressiveSession(null);
+    setMode('library');
+  }, []);
+
+  const handleConsumeExternalFcLaunch = useCallback(() => {
+    setFcExternalLaunch(null);
+  }, []);
+
+  const handleMcqDeckCreatedFromFc = useCallback(() => {
+    void refreshMcqDecks();
+    setMcqRefreshNonce((n) => n + 1);
+  }, [refreshMcqDecks]);
+
+  const handleNavigateFromFlashcards = useCallback(
+    (tab: WorkspaceTab) => {
+      if (tab === 'mcq') {
+        setProgressiveSession(null);
+        setMode('library');
+      } else if (tab === 'quiz') {
+        setProgressiveSession(null);
+        setLiveMounted(true);
+        setLiveResetNonce((n) => n + 1);
+        setMode('live');
+      } else {
+        onNavigate(tab);
+      }
+    },
+    [onNavigate]
+  );
+
   // Subject quick-study stats
   const activeSubjectSummary = useMemo(() => {
     let totalItems = 0;
@@ -3487,7 +3528,7 @@ export function PracticeView({
           setDragPayload(null);
           setDropTargetKey(null);
         }}
-        className={`group flex flex-col justify-between rounded-xl border p-4 transition-all ${
+        className={`group flex flex-col justify-between rounded-xl border p-4 transition-[border-color,background-color,transform,opacity] duration-100 ${
           isSelected
             ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))]'
             : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
@@ -5082,7 +5123,7 @@ export function PracticeView({
       {/* Mode 2: Flashcards Studio (Synced with Decks & Live Arena) */}
       {mode === 'flashcards' && (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <FlashcardsView
+          <MemoFlashcardsView
             workspace={workspace}
             selectedSubjectId={selectedSubjectId}
             onSelectSubjectId={onSelectSubjectId}
@@ -5094,11 +5135,8 @@ export function PracticeView({
             launchTopicFilter={launchTopicFilter}
             onConsumeLaunchTopic={onConsumeLaunchTopic}
             externalDeckLaunch={fcExternalLaunch}
-            onConsumeExternalDeckLaunch={() => setFcExternalLaunch(null)}
-            onMcqDeckCreated={() => {
-              void refreshMcqDecks();
-              setMcqRefreshNonce((n) => n + 1);
-            }}
+            onConsumeExternalDeckLaunch={handleConsumeExternalFcLaunch}
+            onMcqDeckCreated={handleMcqDeckCreatedFromFc}
             onLaunchProgressive={(sectionNames, label) => {
               const matching = unifiedSubjectDecks.filter((d) =>
                 sectionNames.includes(d.title)
@@ -5123,19 +5161,7 @@ export function PracticeView({
             }}
             embedded
             isActiveTab={Boolean(isActiveTab && mode === 'flashcards')}
-            onNavigate={(tab) => {
-              if (tab === 'mcq') {
-                setProgressiveSession(null);
-                setMode('library');
-              } else if (tab === 'quiz') {
-                setProgressiveSession(null);
-                setLiveMounted(true);
-                setLiveResetNonce((n) => n + 1);
-                setMode('live');
-              } else {
-                onNavigate(tab);
-              }
-            }}
+            onNavigate={handleNavigateFromFlashcards}
           />
         </div>
       )}
@@ -5155,13 +5181,8 @@ export function PracticeView({
             activeSubjectId={activeSubject?.id}
             activeSubjectName={activeSubject?.name}
             onSelectSubjectId={onSelectSubjectId}
-            onOpenDecks={() => {
-              setProgressiveSession(null);
-              setMode('library');
-            }}
-            onRequestDecks={() => {
-              void refreshMcqDecks();
-            }}
+            onOpenDecks={handleOpenDecksFromLive}
+            onRequestDecks={handleRequestDecksForLive}
             launchRequest={effectiveLiveLaunch}
             onConsumeLaunchRequest={consumeLiveLaunch}
           />
@@ -6608,3 +6629,5 @@ export function PracticeView({
     </div>
   );
 }
+
+export const PracticeView = memo(PracticeViewInner);

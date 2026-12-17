@@ -183,13 +183,58 @@ export async function gradeAnswerViaVercelOrLocal(
   }
 }
 
+function rejectAfter<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error(message));
+            }
+          }, ms)
+        : setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error(message));
+            }
+          }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+  });
+}
+
 export async function ensureQuizAuthUid(): Promise<string> {
-  await auth.authStateReady();
-  if (auth.currentUser) {
-    return auth.currentUser.uid;
+  const readUid = (): string | undefined => auth.currentUser?.uid;
+  const existingUid = readUid();
+  if (existingUid) {
+    return existingUid;
+  }
+  await withTimeout(auth.authStateReady().catch(() => undefined), 2200, undefined);
+  const readyUid = readUid();
+  if (readyUid) {
+    return readyUid;
   }
   try {
-    const cred = await signInAnonymously(auth);
+    const cred = await rejectAfter(
+      signInAnonymously(auth),
+      4500,
+      'Timed out signing in for multiplayer. Please try again or sign in with Google.'
+    );
     return cred.user.uid;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -349,7 +394,9 @@ export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
   if (inflightLoadCloudDecks) return inflightLoadCloudDecks;
 
   inflightLoadCloudDecks = (async () => {
-    await withTimeout(auth.authStateReady().catch(() => undefined), 1800, undefined);
+    if (!auth.currentUser) {
+      await withTimeout(auth.authStateReady().catch(() => undefined), 1500, undefined);
+    }
     const byId = new Map<string, CloudQuizDeck>();
     for (const d of readLocalDecks()) {
       if (d && d.id) {
@@ -364,7 +411,7 @@ export async function loadCloudDecks(): Promise<CloudQuizDeck[]> {
     if (uid) {
       try {
         const q = query(collection(db, 'quizDecks'), where('ownerId', '==', uid));
-        const snap = await withTimeout(getDocs(q), 4500, null);
+        const snap = await withTimeout(getDocs(q), 2500, null);
         if (snap) {
           const remoteIds = new Set<string>();
           snap.forEach((docSnap) => {
@@ -728,33 +775,20 @@ export async function createCloudRoom(params: {
   code: string;
   playerId: string;
   questions: CloudQuizCard[];
+  initialRoom: QuizRoomState;
 }> {
   const uid = await ensureQuizAuthUid();
   const cleanNickname = params.nickname.trim().slice(0, 40);
   if (!cleanNickname) throw new Error('Enter your host nickname first.');
   if (!params.cards.length) throw new Error('Select at least one question to start.');
 
-  // Generate 5 unique candidate codes and check availability in parallel (1 RTT instead of up to 15 sequential RTTs)
+  // Generate 3 distinct 4-letter codes (331,776 space; collision probability is negligible).
+  // Commit directly in 1 RTT instead of waiting on a pre-flight getDoc round-trip; retry on collision.
   const candidateSet = new Set<string>();
-  while (candidateSet.size < 5) {
+  while (candidateSet.size < 3) {
     candidateSet.add(generateCandidateCode());
   }
   const candidates = Array.from(candidateSet);
-  let code = '';
-  try {
-    const snaps = await Promise.all(
-      candidates.map((cand) => getDoc(doc(db, 'quizRooms', cand)).catch(() => null))
-    );
-    const freeIdx = snaps.findIndex((s) => s !== null && !s.exists());
-    if (freeIdx >= 0) {
-      code = candidates[freeIdx];
-    }
-  } catch {
-    // fallback to fresh code below
-  }
-  if (!code) {
-    code = candidates[0] || `QZ${Math.floor(10 + Math.random() * 89)}`;
-  }
 
   const gameMode: QuizGameMode = params.gameMode === 'monster-brawl' ? 'monster-brawl' : 'classic';
   const questionFormat: QuizQuestionFormat = params.questionFormat === 'mcq' ? 'mcq' : 'typed';
@@ -835,61 +869,136 @@ export async function createCloudRoom(params: {
 
   const playerId = makeId('p');
   const initialRoundId = makeRoundId(-1);
+  const safeDeckId = (params.deckId || 'inline_deck').slice(0, 128);
+  const safeDeckTitle = (params.deckTitle || 'Live Flashcards').slice(0, 140);
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'quizRooms', code), {
-      code,
-      hostUid: uid,
-      deckId: (params.deckId || 'inline_deck').slice(0, 128),
-      deckTitle: (params.deckTitle || 'Live Flashcards').slice(0, 140),
-      selectedSectionsJson,
-      timerSeconds: params.timerSeconds,
-      gameMode,
-      questionFormat,
-      brawlDifficulty,
-      brawlMode,
-      status: 'lobby',
-      totalQuestions: questions.length,
-      currentIndex: 0,
-      roundId: initialRoundId,
-      questionStartedAt: null,
-      questionEndsAt: null,
-      currentQuestionJson,
-      ...(gameMode === 'monster-brawl' && brawlDeckJsonStr
-        ? { brawlDeckJson: brawlDeckJsonStr }
-        : {}),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  let code = candidates[0];
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < candidates.length; attempt++) {
+    code = candidates[attempt];
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'quizRooms', code), {
+        code,
+        hostUid: uid,
+        deckId: safeDeckId,
+        deckTitle: safeDeckTitle,
+        selectedSectionsJson,
+        timerSeconds: params.timerSeconds,
+        gameMode,
+        questionFormat,
+        brawlDifficulty,
+        brawlMode,
+        status: 'lobby',
+        totalQuestions: questions.length,
+        currentIndex: 0,
+        roundId: initialRoundId,
+        questionStartedAt: null,
+        questionEndsAt: null,
+        currentQuestionJson,
+        ...(gameMode === 'monster-brawl' && brawlDeckJsonStr
+          ? { brawlDeckJson: brawlDeckJsonStr }
+          : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
 
-    batch.set(doc(db, 'quizRooms', code, 'players', playerId), {
-      id: playerId,
-      uid,
-      nickname: cleanNickname,
-      isHost: true,
-      score: 0,
-      streak: 0,
-      bestStreak: 0,
-      correctCount: 0,
-      connected: true,
-      hasSubmitted: false,
-      gradingStatus: null,
-      pendingAnswer: '',
-      pendingSubmittedAt: 0,
-      pendingQuestionIndex: -1,
-      pendingRoundId: '',
-      lastSubmissionJson: null,
-      brawlStatsJson: null,
-      updatedAt: serverTimestamp(),
-    });
+      batch.set(doc(db, 'quizRooms', code, 'players', playerId), {
+        id: playerId,
+        uid,
+        nickname: cleanNickname,
+        isHost: true,
+        score: 0,
+        streak: 0,
+        bestStreak: 0,
+        correctCount: 0,
+        connected: true,
+        hasSubmitted: false,
+        gradingStatus: null,
+        pendingAnswer: '',
+        pendingSubmittedAt: 0,
+        pendingQuestionIndex: -1,
+        pendingRoundId: '',
+        lastSubmissionJson: null,
+        brawlStatsJson: null,
+        updatedAt: serverTimestamp(),
+      });
 
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `quizRooms/${code}`);
+      await rejectAfter(
+        batch.commit(),
+        6500,
+        'Timed out creating room. Check your internet connection and try again.'
+      );
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const errCode = (err as { code?: string } | null)?.code || '';
+      if (errCode === 'permission-denied' && attempt + 1 < candidates.length) {
+        continue;
+      }
+      break;
+    }
   }
 
-  return { code, playerId, questions };
+  if (lastErr) {
+    handleFirestoreError(lastErr, OperationType.CREATE, `quizRooms/${code}`);
+  }
+
+  const initialBrawlDeck: QuizBrawlQuestion[] | undefined =
+    gameMode === 'monster-brawl'
+      ? questions.map((q) => ({
+          id: q.id,
+          question: q.question,
+          section: q.section,
+          answer: q.answer,
+          ...(Array.isArray(q.options) && q.options.length >= 2 ? { hasAuthoredOptions: true } : {}),
+          ...(q.choices ? { choices: q.choices } : {}),
+        }))
+      : undefined;
+
+  const initialRoom: QuizRoomState = {
+    code,
+    deckId: safeDeckId,
+    deckTitle: safeDeckTitle,
+    selectedSections: activeSections,
+    timerSeconds: params.timerSeconds,
+    gameMode,
+    questionFormat,
+    brawlDifficulty,
+    brawlMode,
+    status: 'lobby',
+    totalQuestions: questions.length,
+    currentIndex: 0,
+    roundId: initialRoundId,
+    questionStartedAt: null,
+    questionEndsAt: null,
+    serverNow: Date.now(),
+    currentQuestion: {
+      id: questions[0].id,
+      question: questions[0].question,
+      section: questions[0].section,
+      ...(questions[0].choices ? { choices: questions[0].choices } : {}),
+    },
+    ...(initialBrawlDeck ? { brawlDeck: initialBrawlDeck } : {}),
+    players: [
+      {
+        id: playerId,
+        nickname: cleanNickname,
+        isHost: true,
+        score: 0,
+        streak: 0,
+        bestStreak: 0,
+        correctCount: 0,
+        connected: true,
+        hasSubmitted: false,
+        gradingStatus: null,
+        lastSubmission: null,
+      },
+    ],
+  };
+
+  return { code, playerId, questions, initialRoom };
 }
 
 export async function joinCloudRoom(params: {
@@ -907,12 +1016,20 @@ export async function joinCloudRoom(params: {
     throw new Error('Enter the 4-letter room code.');
   }
 
-  const roomSnap = await getDoc(doc(db, 'quizRooms', cleanCode));
+  const roomSnap = await rejectAfter(
+    getDoc(doc(db, 'quizRooms', cleanCode)),
+    5000,
+    'Timed out looking up quiz room. Please try again.'
+  );
   if (!roomSnap.exists()) {
     throw new Error(`No active quiz room found with code "${cleanCode}".`);
   }
 
-  const playersSnap = await getDocs(collection(db, 'quizRooms', cleanCode, 'players'));
+  const playersSnap = await rejectAfter(
+    getDocs(collection(db, 'quizRooms', cleanCode, 'players')),
+    5000,
+    'Timed out loading room players. Please try again.'
+  );
   const players = playersSnap.docs.map((d) => d.data() as CloudPlayerDoc);
 
   if (params.prevPlayerId) {
@@ -993,49 +1110,74 @@ export function subscribeCloudRoom(
   let latestRoomData: Record<string, unknown> | null = null;
   let latestPlayers: CloudPlayerDoc[] = [];
 
+  // Cache parsed JSON payloads across player/room snapshot updates to avoid re-parsing 400KB decks
+  let cachedSectionsRaw = '';
+  let cachedSections: string[] = [];
+  let cachedQuestionRaw = '';
+  let cachedQuestionStatus = '';
+  let cachedQuestion: QuizRoomState['currentQuestion'] = null;
+  let cachedBrawlDeckRaw = '';
+  let cachedBrawlDeck: QuizBrawlQuestion[] | undefined;
+  const cachedBrawlStatsByPlayer = new Map<string, { raw: string; val: QuizBrawlStats | undefined }>();
+
   const emit = () => {
     if (!latestRoomData) return;
     const status = String(latestRoomData.status || 'lobby') as QuizRoomState['status'];
     const currentIndex = Number(latestRoomData.currentIndex || 0);
     const roundId = String(latestRoomData.roundId || `r_${currentIndex}`);
 
-    let selectedSections: string[] = [];
-    try {
-      selectedSections = JSON.parse(String(latestRoomData.selectedSectionsJson || '[]')) as string[];
-    } catch {
-      selectedSections = [];
-    }
-
-    let currentQuestion: QuizRoomState['currentQuestion'] = null;
-    try {
-      const parsed = JSON.parse(String(latestRoomData.currentQuestionJson || 'null'));
-      if (parsed && typeof parsed === 'object') {
-        currentQuestion = {
-          id: String(parsed.id || ''),
-          question: String(parsed.question || ''),
-          section: String(parsed.section || 'General'),
-          ...(Array.isArray(parsed.choices) ? { choices: parsed.choices.map(String) } : {}),
-          officialAnswer:
-            status === 'reveal' || status === 'finished'
-              ? String(parsed.officialAnswer || '')
-              : undefined,
-        };
-      }
-    } catch {
-      currentQuestion = null;
-    }
-
-    let brawlDeck: QuizBrawlQuestion[] | undefined;
-    if (latestRoomData.brawlDeckJson) {
+    const sectionsRaw = String(latestRoomData.selectedSectionsJson || '[]');
+    if (sectionsRaw !== cachedSectionsRaw) {
+      cachedSectionsRaw = sectionsRaw;
       try {
-        const parsedDeck = JSON.parse(String(latestRoomData.brawlDeckJson));
-        if (Array.isArray(parsedDeck)) {
-          brawlDeck = parsedDeck as QuizBrawlQuestion[];
+        cachedSections = JSON.parse(sectionsRaw) as string[];
+      } catch {
+        cachedSections = [];
+      }
+    }
+    const selectedSections = cachedSections;
+
+    const questionRaw = String(latestRoomData.currentQuestionJson || 'null');
+    if (questionRaw !== cachedQuestionRaw || status !== cachedQuestionStatus) {
+      cachedQuestionRaw = questionRaw;
+      cachedQuestionStatus = status;
+      cachedQuestion = null;
+      try {
+        const parsed = JSON.parse(questionRaw);
+        if (parsed && typeof parsed === 'object') {
+          cachedQuestion = {
+            id: String(parsed.id || ''),
+            question: String(parsed.question || ''),
+            section: String(parsed.section || 'General'),
+            ...(Array.isArray(parsed.choices) ? { choices: parsed.choices.map(String) } : {}),
+            officialAnswer:
+              status === 'reveal' || status === 'finished'
+                ? String(parsed.officialAnswer || '')
+                : undefined,
+          };
         }
       } catch {
-        brawlDeck = undefined;
+        cachedQuestion = null;
       }
     }
+    const currentQuestion = cachedQuestion;
+
+    const brawlRaw = latestRoomData.brawlDeckJson ? String(latestRoomData.brawlDeckJson) : '';
+    if (brawlRaw !== cachedBrawlDeckRaw) {
+      cachedBrawlDeckRaw = brawlRaw;
+      cachedBrawlDeck = undefined;
+      if (brawlRaw) {
+        try {
+          const parsedDeck = JSON.parse(brawlRaw);
+          if (Array.isArray(parsedDeck)) {
+            cachedBrawlDeck = parsedDeck as QuizBrawlQuestion[];
+          }
+        } catch {
+          cachedBrawlDeck = undefined;
+        }
+      }
+    }
+    const brawlDeck = cachedBrawlDeck;
 
     const mappedPlayers: QuizPlayerState[] = latestPlayers
       .map((p) => {
@@ -1069,10 +1211,16 @@ export function subscribeCloudRoom(
 
         let brawlStats: QuizBrawlStats | undefined;
         if (p.brawlStatsJson) {
-          try {
-            brawlStats = JSON.parse(p.brawlStatsJson) as QuizBrawlStats;
-          } catch {
-            brawlStats = undefined;
+          const prev = cachedBrawlStatsByPlayer.get(p.id);
+          if (prev && prev.raw === p.brawlStatsJson) {
+            brawlStats = prev.val;
+          } else {
+            try {
+              brawlStats = JSON.parse(p.brawlStatsJson) as QuizBrawlStats;
+            } catch {
+              brawlStats = undefined;
+            }
+            cachedBrawlStatsByPlayer.set(p.id, { raw: p.brawlStatsJson, val: brawlStats });
           }
         }
 

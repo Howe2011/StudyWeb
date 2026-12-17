@@ -6,6 +6,7 @@ import {
   User,
 } from 'firebase/auth';
 import { auth, GOOGLE_DOCS_SCOPES, googleDocsProvider } from '../firebase';
+import { normalizeNumberedHeadingPrefix } from './noteFormat';
 
 export interface GoogleDocListItem {
   id: string;
@@ -368,7 +369,7 @@ export function convertGoogleDocJsonToMarkdown(docJson: {
       const ps = block.paragraph.paragraphStyle;
       const styleType = ps?.namedStyleType || 'NORMAL_TEXT';
       const bullet = block.paragraph.bullet;
-      const plain = formatted.replace(/\*\*/g, '').trim();
+      const plain = normalizeNumberedHeadingPrefix(formatted.replace(/\*\*/g, '').trim());
       const pStyleAttr = buildParaStyleAttr(ps, Boolean(bullet));
 
       if (styleType === 'TITLE' || styleType === 'HEADING_1') {

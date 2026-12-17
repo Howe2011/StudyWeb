@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { isGluedNumberWordSeparable, normalizeNumberedHeadingPrefix } from './noteFormat';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -258,17 +259,30 @@ export async function parsePdfFile(
           const gap = i > 0 ? sp.x - prevEndX : 0;
           const plainTrim = plain.trim();
           const spTrim = sp.str.trim();
-          const leadingNumBeforeWord =
+          const leadingBareNum =
             i > 0 &&
-            /^\d{1,2}(?:\.\d{1,2})*[.)]?$/.test(plainTrim) &&
-            /^[A-Z("'“]/.test(spTrim);
+            /^\d{1,2}(?:\.\d{1,2})*$/.test(plainTrim) &&
+            isGluedNumberWordSeparable(spTrim);
+          const leadingPunctNum =
+            i > 0 &&
+            /^\d{1,2}(?:\.\d{1,2})*[.)]$/.test(plainTrim) &&
+            /^[A-Za-z("'“]/.test(spTrim);
+          const leadingNumBeforeWord = leadingBareNum || leadingPunctNum;
+          const isGluedGap = gap <= Math.max(1.8, sp.height * 0.22);
+          const insertDotBeforeWord =
+            leadingBareNum &&
+            isGluedGap &&
+            !plain.endsWith(' ') &&
+            !sp.str.startsWith(' ') &&
+            !plainTrim.includes('.');
           const spaceNeeded =
             i > 0 &&
-            (gap > Math.max(1.8, sp.height * 0.22) || leadingNumBeforeWord) &&
+            (!isGluedGap || leadingNumBeforeWord) &&
             !plain.endsWith(' ') &&
             !sp.str.startsWith(' ');
 
-          const chunk = (spaceNeeded ? ' ' : '') + sp.str;
+          const sepStr = insertDotBeforeWord ? '. ' : spaceNeeded ? ' ' : '';
+          const chunk = sepStr + sp.str;
           plain += chunk;
 
           if (sp.str.trim()) {
@@ -288,11 +302,23 @@ export async function parsePdfFile(
                 visGap < sp.height * 0.75 &&
                 visGap > -sp.height * 0.35
               ) {
-                const needGapSpace =
-                  visGap > Math.max(1.5, sp.height * 0.2) &&
+                const lastVisTrim = lastVis.text.trim();
+                const visLeadingBareNum =
+                  /^\d{1,2}(?:\.\d{1,2})*$/.test(lastVisTrim) &&
+                  isGluedNumberWordSeparable(spTrim) &&
                   !lastVis.text.endsWith(' ') &&
                   !sp.str.startsWith(' ');
-                lastVis.text += (needGapSpace ? ' ' : '') + sp.str;
+                const needGapSpace =
+                  (visGap > Math.max(1.5, sp.height * 0.2) || visLeadingBareNum) &&
+                  !lastVis.text.endsWith(' ') &&
+                  !sp.str.startsWith(' ');
+                const visSep =
+                  visLeadingBareNum && visGap <= Math.max(1.5, sp.height * 0.2) && !lastVisTrim.includes('.')
+                    ? '. '
+                    : needGapSpace
+                    ? ' '
+                    : '';
+                lastVis.text += visSep + sp.str;
                 lastVis.endX = Math.max(lastVis.endX, sp.x + sp.width);
               } else {
                 mergedVisual.push({
@@ -419,16 +445,16 @@ export async function parsePdfFile(
 
   const outLines: string[] = [];
 
-  const monthNamesRe =
-    /^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/;
+  const countHeadWordsRe =
+    /^(?:Causes|Effects|Factors|Reasons|Ways|Steps|Types|Kinds|Forms|Points|Facts|Rules|Laws|Parts|Stages|Phases|Features|Examples|Themes|Changes|Events|Key|Main|Major|Primary|Top|Core|Basic|Essential|Different|Important|Big|Great|Best|Worst|Tips|Tricks|Questions|Answers|Signs|Stages|Levels|Groups|Areas|Issues|Problems|Solutions|Benefits|Advantages|Disadvantages|Risks|Goals|Aims|Pillars|Principles|Methods|Techniques|Models|Theories)\b/;
   const fixHeadingNumbering = (raw: string): string => {
-    let s = raw.trim().replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
-    const glued = s.match(/^(\d{1,2})([A-Z][a-z]{2,}\b.*)$/);
-    if (glued && !monthNamesRe.test(glued[2])) {
-      s = `${glued[1]}. ${glued[2]}`;
-    }
+    let s = normalizeNumberedHeadingPrefix(raw);
     const bareSpaced = s.match(/^(\d{1,2})\s+([A-Z][a-z]{2,}\b.*)$/);
-    if (bareSpaced && !monthNamesRe.test(bareSpaced[2])) {
+    if (
+      bareSpaced &&
+      isGluedNumberWordSeparable(bareSpaced[2]) &&
+      !countHeadWordsRe.test(bareSpaced[2])
+    ) {
       s = `${bareSpaced[1]}. ${bareSpaced[2]}`;
     }
     return s;
@@ -497,10 +523,11 @@ export async function parsePdfFile(
         i > 0 &&
         Math.abs(pageLines[i - 1].y - ln.y) <= bodyFontSize * 1.75;
 
+      const normalizedMd = normalizeNumberedHeadingPrefix(ln.markdown);
       if (prevWasRegularText && !/^[A-Z0-9\s&/()-]{4,50}$/.test(ln.plain)) {
-        outLines[outLines.length - 1] = `${prevLine} ${ln.markdown}`;
+        outLines[outLines.length - 1] = `${prevLine} ${normalizedMd}`;
       } else {
-        outLines.push(ln.markdown);
+        outLines.push(normalizedMd);
       }
     }
   }

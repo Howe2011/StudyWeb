@@ -3,6 +3,7 @@ import {
   AutoFormatOptions,
   extractTimelineEventsFromNote,
   isNoteEmpty,
+  normalizeNumberedHeadingPrefix,
   parseTextIntoStructuredNote,
 } from './noteFormat';
 import { isNoteImagePoint } from './imageUtils';
@@ -683,7 +684,7 @@ export async function parseDocxFile(
       if (hm || isTitleStyle) {
         closeActiveList();
         const lvl = isTitleStyle ? (/subtitle/i.test(p.styleNameOrId) ? 2 : 1) : Math.min(4, Math.max(1, Number(hm?.[1] || 2)));
-        let headingTxt = p.cleanTxt.replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
+        let headingTxt = normalizeNumberedHeadingPrefix(p.cleanTxt);
         if (p.hasNum && p.isOrderedList && !/^\d+(?:\.\d+)*[.)]\s/.test(headingTxt)) {
           const n = nextOrderedNumber(p.numId, p.ilvlVal);
           headingTxt = `${n}. ${headingTxt}`;
@@ -692,7 +693,7 @@ export async function parseDocxFile(
         htmlParts.push(`<h${lvl}${p.pStyleAttr}>${p.lineHtml}</h${lvl}>`);
       } else if (isStandaloneBoldHeading) {
         closeActiveList();
-        const headingTxt = p.cleanTxt.replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
+        const headingTxt = normalizeNumberedHeadingPrefix(p.cleanTxt);
         textLines.push(`## ${headingTxt}`);
         htmlParts.push(`<h2${p.pStyleAttr}>${p.lineHtml}</h2>`);
       } else if (p.hasNum) {
