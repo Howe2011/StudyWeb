@@ -615,7 +615,7 @@ export async function parseDocxFile(
       processNodeChild(ch);
     }
 
-    const pStyles: string[] = [];
+      const pStyles: string[] = [];
     if (textAlign && textAlign !== 'left') pStyles.push(`text-align: ${textAlign}`);
     if (leftPt > 0) pStyles.push(`margin-left: ${Math.min(140, Math.round(leftPt * 1.25))}px`);
     if (pShdHex) pStyles.push(`background-color: ${pShdHex}; padding: 8px 12px; border-radius: 6px`);
@@ -629,6 +629,7 @@ export async function parseDocxFile(
       cleanMd: markdownLine.replace(/\*\*\s*\*\*/g, ' ').trim(),
       styleNameOrId,
       hasNum,
+      numId,
       isOrderedList,
       ilvlVal,
       hasTextRun,
@@ -640,6 +641,21 @@ export async function parseDocxFile(
   const textLines: string[] = [];
   const htmlParts: string[] = [];
   let activeListTag: 'ul' | 'ol' | null = null;
+  const orderedCounters = new Map<string, number>();
+
+  const nextOrderedNumber = (numId: string, ilvl: number): number => {
+    const key = `${numId || 'default'}:${ilvl}`;
+    const nextVal = (orderedCounters.get(key) || 0) + 1;
+    orderedCounters.set(key, nextVal);
+    // Reset deeper nested counters under this list when parent advances
+    for (const k of Array.from(orderedCounters.keys())) {
+      const [kId, kLvlStr] = k.split(':');
+      if (kId === (numId || 'default') && Number(kLvlStr) > ilvl) {
+        orderedCounters.delete(k);
+      }
+    }
+    return nextVal;
+  };
 
   const closeActiveList = () => {
     if (activeListTag) {
@@ -667,11 +683,17 @@ export async function parseDocxFile(
       if (hm || isTitleStyle) {
         closeActiveList();
         const lvl = isTitleStyle ? (/subtitle/i.test(p.styleNameOrId) ? 2 : 1) : Math.min(4, Math.max(1, Number(hm?.[1] || 2)));
-        textLines.push(`${'#'.repeat(Math.min(3, lvl))} ${p.cleanTxt}`);
+        let headingTxt = p.cleanTxt.replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
+        if (p.hasNum && p.isOrderedList && !/^\d+(?:\.\d+)*[.)]\s/.test(headingTxt)) {
+          const n = nextOrderedNumber(p.numId, p.ilvlVal);
+          headingTxt = `${n}. ${headingTxt}`;
+        }
+        textLines.push(`${'#'.repeat(Math.min(3, lvl))} ${headingTxt}`);
         htmlParts.push(`<h${lvl}${p.pStyleAttr}>${p.lineHtml}</h${lvl}>`);
       } else if (isStandaloneBoldHeading) {
         closeActiveList();
-        textLines.push(`## ${p.cleanTxt}`);
+        const headingTxt = p.cleanTxt.replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
+        textLines.push(`## ${headingTxt}`);
         htmlParts.push(`<h2${p.pStyleAttr}>${p.lineHtml}</h2>`);
       } else if (p.hasNum) {
         const listTag: 'ul' | 'ol' = p.isOrderedList ? 'ol' : 'ul';
@@ -682,10 +704,17 @@ export async function parseDocxFile(
           htmlParts.push(`<${listTag}>`);
           activeListTag = listTag;
         }
-        const prefix = p.ilvlVal >= 1 ? '  - ' : '- ';
-        textLines.push(
-          p.cleanMd.startsWith('-') ? `${p.ilvlVal >= 1 ? '  ' : ''}${p.cleanMd}` : `${prefix}${p.cleanMd}`
-        );
+        const indent = p.ilvlVal >= 1 ? '  ' : '';
+        if (p.isOrderedList) {
+          const n = nextOrderedNumber(p.numId, p.ilvlVal);
+          const cleanBody = p.cleanMd.replace(/^\d+[.)]\s*/, '').trim();
+          textLines.push(`${indent}${n}. ${cleanBody}`);
+        } else {
+          const prefix = `${indent}- `;
+          textLines.push(
+            p.cleanMd.startsWith('-') ? `${indent}${p.cleanMd}` : `${prefix}${p.cleanMd}`
+          );
+        }
         const liStyle = p.ilvlVal >= 1 ? ` style="margin-left: ${p.ilvlVal * 20}px"` : '';
         htmlParts.push(`<li${liStyle}>${p.lineHtml}</li>`);
       } else {

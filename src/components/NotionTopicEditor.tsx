@@ -1641,8 +1641,8 @@ export function NotionTopicEditor({
 
     e.preventDefault();
     const lines = stitchWrappedLines(cleanMessyNoteArtifacts(pasted).replace(/\r/g, '').split('\n'));
-    const bulletGlyphRe =
-      /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣]|\d+[.)])\s+/;
+    const bulletGlyphRe = /^[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣]\s+/;
+    const orderedPrefixRe = /^(\d+)[.)]\s+(.+)$/;
     const newBlocks: NotionBlock[] = [];
     for (let li = 0; li < lines.length; li++) {
       const rawLine = lines[li];
@@ -1691,6 +1691,7 @@ export function NotionTopicEditor({
         }
       }
 
+      const orderedMatch = trimmed.match(orderedPrefixRe);
       if (/^#{1,2}\s+/.test(trimmed)) {
         newBlocks.push(makeDefaultBlock('heading', trimmed.replace(/^#{1,2}\s+/, '')));
       } else if (/^###\s+/.test(trimmed)) {
@@ -1714,9 +1715,25 @@ export function NotionTopicEditor({
         } else {
           newBlocks.push(makeDefaultBlock('factbox', rest));
         }
+      } else if (orderedMatch && !/^(?:19\d{2}|20\d{2})/.test(orderedMatch[1])) {
+        const nextTrim = (lines[li + 1] || '').trim();
+        const prevType = newBlocks[newBlocks.length - 1]?.type;
+        if (
+          prevType !== 'ordered' &&
+          !orderedPrefixRe.test(nextTrim) &&
+          bulletGlyphRe.test(nextTrim) &&
+          orderedMatch[2].split(/\s+/).length <= 12
+        ) {
+          newBlocks.push(makeDefaultBlock('heading', trimmed));
+        } else {
+          newBlocks.push({
+            ...makeDefaultBlock('ordered', orderedMatch[2].trim()),
+            orderNum: parseInt(orderedMatch[1], 10) || 1,
+          });
+        }
       } else if (
         trimmed.startsWith('↳ ') ||
-        /^(?:\s{2,}|\t+)(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣]|\d+[.)])\s+/.test(rawLine)
+        /^(?:\s{2,}|\t+)(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣])\s+/.test(rawLine)
       ) {
         const cleanedSub = trimmed.replace(/^↳\s*/, '').replace(bulletGlyphRe, '');
         const nb = makeDefaultBlock('bullet', cleanedSub);

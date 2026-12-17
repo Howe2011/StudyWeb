@@ -256,9 +256,15 @@ export async function parsePdfFile(
         for (let i = 0; i < row.length; i++) {
           const sp = row[i];
           const gap = i > 0 ? sp.x - prevEndX : 0;
+          const plainTrim = plain.trim();
+          const spTrim = sp.str.trim();
+          const leadingNumBeforeWord =
+            i > 0 &&
+            /^\d{1,2}(?:\.\d{1,2})*[.)]?$/.test(plainTrim) &&
+            /^[A-Z("'“]/.test(spTrim);
           const spaceNeeded =
             i > 0 &&
-            gap > Math.max(1.8, sp.height * 0.22) &&
+            (gap > Math.max(1.8, sp.height * 0.22) || leadingNumBeforeWord) &&
             !plain.endsWith(' ') &&
             !sp.str.startsWith(' ');
 
@@ -413,17 +419,53 @@ export async function parsePdfFile(
 
   const outLines: string[] = [];
 
+  const monthNamesRe =
+    /^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/;
+  const fixHeadingNumbering = (raw: string): string => {
+    let s = raw.trim().replace(/^(\d+(?:\.\d+)*[.)])([A-Za-z])/, '$1 $2');
+    const glued = s.match(/^(\d{1,2})([A-Z][a-z]{2,}\b.*)$/);
+    if (glued && !monthNamesRe.test(glued[2])) {
+      s = `${glued[1]}. ${glued[2]}`;
+    }
+    const bareSpaced = s.match(/^(\d{1,2})\s+([A-Z][a-z]{2,}\b.*)$/);
+    if (bareSpaced && !monthNamesRe.test(bareSpaced[2])) {
+      s = `${bareSpaced[1]}. ${bareSpaced[2]}`;
+    }
+    return s;
+  };
+
   for (const pageLines of allPageLines) {
     for (let i = 0; i < pageLines.length; i++) {
       const ln = pageLines[i];
-      const bulletMatch = ln.markdown.match(/^(?:[•▪◦‣–—*-]|\d+[.)])\s+(.+)$/);
+      const bulletMatch = ln.markdown.match(/^[•▪◦‣–—*-]\s+(.+)$/);
+      const orderedMatch = ln.markdown.match(/^(?:\*\*)?(\d+(?:\.\d+)*)([.)])\s*(.+)$/);
 
       if (ln.fontSize >= bodyFontSize * 1.32 && ln.plain.length <= 120) {
-        outLines.push(`# ${ln.plain}`);
+        outLines.push(`# ${fixHeadingNumbering(ln.plain)}`);
         continue;
       }
       if (ln.fontSize >= bodyFontSize * 1.14 && ln.plain.length <= 120 && !/[.!?]$/.test(ln.plain)) {
-        outLines.push(`## ${ln.plain}`);
+        outLines.push(`## ${fixHeadingNumbering(ln.plain)}`);
+        continue;
+      }
+      if (orderedMatch) {
+        const numTok = orderedMatch[1];
+        const sep = orderedMatch[2];
+        const body = orderedMatch[3].trim();
+        const plainBody = body.replace(/\*\*/g, '').trim();
+        if (
+          ln.allBold &&
+          plainBody.length >= 2 &&
+          plainBody.length <= 85 &&
+          !/[.!?]$/.test(plainBody)
+        ) {
+          outLines.push(
+            `${numTok.includes('.') ? '###' : '##'} ${numTok}${numTok.includes('.') ? '' : sep} ${plainBody}`
+          );
+        } else {
+          const isNested = ln.xStart >= baseLeftX + 18;
+          outLines.push(`${isNested ? '  ' : ''}${numTok}${sep} ${body}`);
+        }
         continue;
       }
       if (
@@ -434,7 +476,7 @@ export async function parsePdfFile(
         !/[.!?]$/.test(ln.plain) &&
         !ln.plain.includes(':')
       ) {
-        outLines.push(`### ${ln.plain}`);
+        outLines.push(`### ${fixHeadingNumbering(ln.plain)}`);
         continue;
       }
 

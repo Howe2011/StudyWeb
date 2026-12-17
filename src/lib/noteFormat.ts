@@ -264,6 +264,21 @@ function isBoilerplateNoiseLine(line: string): boolean {
   return false;
 }
 
+const GLUED_MONTH_WORDS_RE =
+  /^(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/;
+
+export function normalizeNumberedHeadingPrefix(raw: string): string {
+  let s = String(raw || '').trim();
+  if (!s) return s;
+  s = s.replace(/^(\d+(?:\.\d+)*\.)([A-Za-z])/, '$1 $2');
+  s = s.replace(/^(\d+\))([A-Za-z])/, '$1 $2');
+  const glued = s.match(/^(\d{1,2})([A-Z][a-z]{2,}\b.*)$/);
+  if (glued && !GLUED_MONTH_WORDS_RE.test(glued[2])) {
+    s = `${glued[1]}. ${glued[2]}`;
+  }
+  return s;
+}
+
 /**
  * Cleans messy real-world copy-paste artifacts (NotebookLM citations, PDF soft hyphens,
  * academic bracket citations, weird dashes/bullets) while keeping code, math, URLs & image tokens safe.
@@ -293,6 +308,13 @@ export function cleanMessyNoteArtifacts(raw: string): string {
   // Remove citation superscripts attached after punctuation or 2+ superscript digits
   s = s.replace(/([.,;:)"'”])[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g, '$1');
   s = s.replace(/([A-Za-z])[¹²³⁴⁵⁶⁷⁸⁹⁰]{2,}\b/g, '$1');
+
+  // Ensure numbered headings/list prefixes keep a clean space after '.' or ')' (e.g. `1.Weimar` -> `1. Weimar`)
+  s = s.replace(/^([ \t]*(?:#{1,4}\s+)?\d+(?:\.\d+)*\.)([A-Za-z])/gm, '$1 $2');
+  s = s.replace(/^([ \t]*(?:#{1,4}\s+)?\d+\))([A-Za-z])/gm, '$1 $2');
+  s = s.replace(/^([ \t]*#{1,4}\s+)(\d{1,2})([A-Z][a-z]{2,}\b)/gm, (_m, h, num, word) =>
+    GLUED_MONTH_WORDS_RE.test(word) ? `${h}${num}${word}` : `${h}${num}. ${word}`
+  );
 
   // Normalize curly quotes and extra horizontal spaces (keep leading indent)
   s = s
@@ -1006,15 +1028,59 @@ export function parseTextIntoStructuredNote(
       continue;
     }
 
-    // Ordered list item: 1. text
-    const orderedMatch = line.match(/^(\d+)[.)]\s+(.+)$/);
+    // Numbered heading ("1. Weimar Republic", "1.1 Causes") vs Ordered list item ("1. First reason")
+    const orderedMatch = line.match(/^(\*{0,2})(\d+(?:\.\d+)*)([.)])\s+(.+)$/);
     if (orderedMatch && !/^19\d{2}|20\d{2}/.test(line) && !line.includes('|')) {
-      const num = parseInt(orderedMatch[1], 10) || 1;
-      const itemText = orderedMatch[2].trim();
-      currentSec.points.push(
-        isNestedBullet ? `↳ @ol:${num}|${itemText}` : `@ol:${num}|${itemText}`
-      );
-      continue;
+      const numToken = orderedMatch[2];
+      const sep = orderedMatch[3];
+      const rawBody = orderedMatch[4].trim();
+      const bodyClean = rawBody.replace(/\*\*/g, '').replace(/:$/, '').trim();
+      const words = bodyClean.split(/\s+/).filter(Boolean).length;
+      const isYearLike = /^(?:1[0-9]{3}|20[0-9]{2})$/.test(numToken);
+      const nextLine = getNextNonEmptyLine(i);
+      const lastPt = currentSec.points[currentSec.points.length - 1] || '';
+      const prevWasOrdered = lastPt.startsWith('@ol:') || lastPt.startsWith('↳ @ol:');
+      const nextIsSimpleOrdered = /^\d+[.)]\s+/.test(nextLine) && !/^\d+\.\d+/.test(nextLine);
+      const nextIsStructOrBullet =
+        !nextLine ||
+        /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]|#{1,4}\s|¶\s|\||⇒\s|📌\s|\d+\.\d+)/.test(nextLine);
+      const isBoldWrapped = Boolean(orderedMatch[1]) || /^\*\*[^*]+\*\*$/.test(rawBody);
+
+      const treatAsNumberedHeading =
+        !strictHeadings &&
+        !isNestedBullet &&
+        !isYearLike &&
+        !/[.!?]$/.test(bodyClean) &&
+        words >= 1 &&
+        words <= 12 &&
+        (numToken.includes('.') ||
+          isBoldWrapped ||
+          (nextIsStructOrBullet && !prevWasOrdered && !nextIsSimpleOrdered) ||
+          (precededByBlank && !nextIsSimpleOrdered && !prevWasOrdered));
+
+      if (treatAsNumberedHeading && bodyClean) {
+        const preservedHeading = `${numToken}${numToken.includes('.') ? '' : sep} ${bodyClean}`;
+        if (numToken.includes('.')) {
+          currentSec.points.push(`### ${preservedHeading}`);
+        } else {
+          pushCurrentSection();
+          currentSec = {
+            id: makeNoteId('sec'),
+            heading: preservedHeading,
+            points: [],
+          };
+        }
+        continue;
+      }
+
+      if (!numToken.includes('.')) {
+        const num = parseInt(numToken, 10) || 1;
+        const itemText = rawBody.replace(/^\*\*|\*\*$/g, (m) => (isBoldWrapped ? '' : m)).trim();
+        currentSec.points.push(
+          isNestedBullet ? `↳ @ol:${num}|${itemText}` : `@ol:${num}|${itemText}`
+        );
+        continue;
+      }
     }
 
     // Extract Gizmo / revision cloze deletions `{{answer}}` or `==answer==` into flashcards
@@ -1103,7 +1169,7 @@ export function parseTextIntoStructuredNote(
     const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
-      const headingText = hMatch[2].replace(/\*\*/g, '').trim();
+      const headingText = normalizeNumberedHeadingPrefix(hMatch[2].replace(/\*\*/g, '').trim());
       if (level <= 2) {
         // Avoid leaving an empty initial H1-title-only section before an H2 if there are no points yet
         if (
@@ -1129,10 +1195,10 @@ export function parseTextIntoStructuredNote(
     }
 
     if (!strictHeadings) {
-      // Whole-line bold heading e.g. **Causes of Urban Growth**
+      // Whole-line bold heading e.g. **Causes of Urban Growth** or **1. Weimar Republic**
       const boldHeading = line.match(/^\*\*([^*]{3,80})\*\*$/);
       if (boldHeading) {
-        const headingTxt = boldHeading[1].replace(/:$/, '').trim();
+        const headingTxt = normalizeNumberedHeadingPrefix(boldHeading[1].replace(/:$/, '').trim());
         if (SUBHEADING_CUES.test(headingTxt)) {
           currentSec.points.push(`### ${headingTxt}`);
         } else {
@@ -1156,9 +1222,10 @@ export function parseTextIntoStructuredNote(
         line.split(/\s+/).length <= 12 &&
         !/^\d{3,4}\s/.test(line)
       ) {
-        const cleanHead = /^case\s+study/i.test(line)
-          ? line.trim()
-          : structSec[1].replace(/:$/, '').trim();
+        const cleanHead =
+          /^case\s+study/i.test(line) || /^\d/.test(line)
+            ? normalizeNumberedHeadingPrefix(line.replace(/:$/, '').trim())
+            : structSec[1].replace(/:$/, '').trim();
         if (/^\d+\.\d+/.test(line)) {
           currentSec.points.push(`### ${cleanHead}`);
         } else {
@@ -1710,14 +1777,19 @@ export function legacyHtmlToStructuredNote(html: string): StructuredNoteData {
         if (current.points.length > 0 || current.heading !== 'Study Notes') {
           pushCur();
         }
-        const headingTxt = extractInlineFormattedText(el).replace(/\*\*/g, '').trim() || 'Section';
+        const headingTxt =
+          normalizeNumberedHeadingPrefix(
+            extractInlineFormattedText(el).replace(/\*\*/g, '').trim()
+          ) || 'Section';
         current = {
           id: makeNoteId('sec'),
           heading: headingTxt,
           points: [],
         };
       } else if (tag === 'h3' || tag === 'h4') {
-        const subTxt = extractInlineFormattedText(el).replace(/\*\*/g, '').trim();
+        const subTxt = normalizeNumberedHeadingPrefix(
+          extractInlineFormattedText(el).replace(/\*\*/g, '').trim()
+        );
         if (subTxt) {
           current.points.push(`### ${subTxt}`);
         }

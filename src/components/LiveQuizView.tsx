@@ -19,6 +19,7 @@ import {
   KeyRound,
   Layers,
   ListChecks,
+  Loader2,
   LogOut,
   Merge,
   Pencil,
@@ -64,7 +65,9 @@ import {
 import {
   deleteMcqDeckApi,
   fetchMcqDecksApi,
+  isServerReachable,
   loadMcqDeckCardsApi,
+  markServerUnavailable,
   McqBackendMode,
   notifyMcqDecksUpdated,
   persistMcqDeckApi,
@@ -343,8 +346,15 @@ export function LiveQuizView({
 
   const [backendMode, setBackendMode] = useState<'server' | 'cloud'>('server');
   const [hostActionBusy, setHostActionBusy] = useState(false);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [joiningRoom, setJoiningRoom] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pendingRoomActionRef = useRef<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: number;
+  } | null>(null);
   const clockOffsetRef = useRef<number>(0);
   const lastSoundStatusRef = useRef<string>('');
   const lastRoundKeyRef = useRef<string>('');
@@ -575,20 +585,34 @@ export function LiveQuizView({
     if (existing && existing.readyState === WebSocket.OPEN) {
       return Promise.resolve(existing);
     }
+    if (!isServerReachable()) {
+      return Promise.reject(new Error('Live Quiz server unreachable; using Cloud mode.'));
+    }
 
     return new Promise((resolve, reject) => {
+      let settled = false;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws/quiz`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
       const timeout = window.setTimeout(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
+        if (!settled && ws.readyState !== WebSocket.OPEN) {
+          settled = true;
+          markServerUnavailable();
+          if (wsRef.current === ws) wsRef.current = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
           reject(new Error('Timed out connecting to Live Quiz server.'));
         }
-      }, 6000);
+      }, 2500);
 
       ws.onopen = () => {
+        if (settled) return;
+        settled = true;
         window.clearTimeout(timeout);
         setWsConnected(true);
         resolve(ws);
@@ -613,7 +637,14 @@ export function LiveQuizView({
           };
 
           if (msg.type === 'quiz:error') {
-            setErrorMsg(msg.message || 'Quiz error occurred.');
+            if (pendingRoomActionRef.current) {
+              const pending = pendingRoomActionRef.current;
+              pendingRoomActionRef.current = null;
+              window.clearTimeout(pending.timer);
+              pending.reject(new Error(msg.message || 'Quiz error occurred.'));
+            } else {
+              setErrorMsg(msg.message || 'Quiz error occurred.');
+            }
             return;
           }
 
@@ -652,6 +683,12 @@ export function LiveQuizView({
             setRoom(msg.room);
             setErrorMsg(null);
             setInfoMsg(null);
+            if (pendingRoomActionRef.current) {
+              const pending = pendingRoomActionRef.current;
+              pendingRoomActionRef.current = null;
+              window.clearTimeout(pending.timer);
+              pending.resolve();
+            }
             brawlStatsTrackRef.current = {
               correctCount: 0,
               streak: 0,
@@ -688,15 +725,55 @@ export function LiveQuizView({
         if (wsRef.current === ws) {
           wsRef.current = null;
         }
+        if (pendingRoomActionRef.current) {
+          const pending = pendingRoomActionRef.current;
+          pendingRoomActionRef.current = null;
+          window.clearTimeout(pending.timer);
+          pending.reject(new Error('Live Quiz connection closed.'));
+        }
       };
 
       ws.onerror = () => {
-        window.clearTimeout(timeout);
-        setWsConnected(false);
-        reject(new Error('WebSocket connection error.'));
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          markServerUnavailable();
+          if (wsRef.current === ws) wsRef.current = null;
+          setWsConnected(false);
+          reject(new Error('WebSocket connection error.'));
+        }
       };
     });
   }, []);
+
+  const sendWsAndWaitForJoin = useCallback(
+    (ws: WebSocket, payload: Record<string, unknown>, timeoutMs = 3500): Promise<void> => {
+      if (pendingRoomActionRef.current) {
+        const prev = pendingRoomActionRef.current;
+        pendingRoomActionRef.current = null;
+        window.clearTimeout(prev.timer);
+        prev.reject(new Error('Superseded by new request.'));
+      }
+      return new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          if (pendingRoomActionRef.current) {
+            pendingRoomActionRef.current = null;
+          }
+          markServerUnavailable();
+          reject(new Error('Live Quiz server did not respond in time.'));
+        }, timeoutMs);
+        pendingRoomActionRef.current = { resolve, reject, timer };
+        try {
+          ws.send(JSON.stringify(payload));
+        } catch (err) {
+          window.clearTimeout(timer);
+          pendingRoomActionRef.current = null;
+          reject(err instanceof Error ? err : new Error('Failed to send room request.'));
+        }
+      });
+    },
+    []
+  );
 
   // Reconnect if user refreshed inside an active room
   useEffect(() => {
@@ -2716,59 +2793,126 @@ export function LiveQuizView({
 
   const handleCreateRoom = async (e: FormEvent) => {
     e.preventDefault();
+    if (creatingRoom) return;
     setErrorMsg(null);
     if (!hostNickname.trim()) {
       setErrorMsg('Enter your nickname so you can play alongside friends.');
       return;
     }
 
-    const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
-    const effectiveFormat: QuizQuestionFormat =
-      !embedded && subTab === 'multiple-choice' ? 'mcq' : questionFormat;
+    setCreatingRoom(true);
+    try {
+      const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
+      const effectiveFormat: QuizQuestionFormat =
+        !embedded && subTab === 'multiple-choice' ? 'mcq' : questionFormat;
 
-    let deckIdToUse = selectedDeck?.id || '';
-    let deckTitleToUse = selectedDeck?.title || '';
-    let sectionsToUse = selectedSections;
-    let inlineCards: Array<{
-      question: string;
-      answer: string;
-      section: string;
-      options?: string[];
-      cardId?: string;
-    }> | null = null;
+      let deckIdToUse = selectedDeck?.id || '';
+      let deckTitleToUse = selectedDeck?.title || '';
+      let sectionsToUse = selectedSections;
+      let inlineCards: Array<{
+        question: string;
+        answer: string;
+        section: string;
+        options?: string[];
+        cardId?: string;
+      }> | null = null;
 
-    if (embedded) {
-      if (selectedMcqDeckIds.length === 0 && selectedCurrentCards.length === 0) {
-        setErrorMsg('Select at least one deck to start a match.');
-        return;
-      }
-      if (selectedMcqDeckIds.length === 1 && selectedCurrentCards.length === 0) {
-        const targetDeck = decks.find((d) => d.id === selectedMcqDeckIds[0]);
-        if (!targetDeck) {
-          setErrorMsg('Selected MCQ deck could not be found.');
+      if (embedded) {
+        if (selectedMcqDeckIds.length === 0 && selectedCurrentCards.length === 0) {
+          setErrorMsg('Select at least one deck to start a match.');
           return;
         }
-        deckIdToUse = targetDeck.id;
-        deckTitleToUse = currentQuizTitle.trim() || targetDeck.title;
-        sectionsToUse = targetDeck.sections.map((s) => s.name);
-      } else {
-        const combined: Array<{
-          question: string;
-          answer: string;
-          section: string;
-          options?: string[];
-          cardId?: string;
-        }> = [];
-        const seenQuestions = new Set<string>();
-        const chosenMcqs = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+        if (selectedMcqDeckIds.length === 1 && selectedCurrentCards.length === 0) {
+          const targetDeck = decks.find((d) => d.id === selectedMcqDeckIds[0]);
+          if (!targetDeck) {
+            setErrorMsg('Selected MCQ deck could not be found.');
+            return;
+          }
+          deckIdToUse = targetDeck.id;
+          deckTitleToUse = currentQuizTitle.trim() || targetDeck.title;
+          sectionsToUse = targetDeck.sections.map((s) => s.name);
+        } else {
+          const combined: Array<{
+            question: string;
+            answer: string;
+            section: string;
+            options?: string[];
+            cardId?: string;
+          }> = [];
+          const seenQuestions = new Set<string>();
+          const chosenMcqs = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+          try {
+            const loadedGroups = await Promise.all(
+              chosenMcqs.map(async (d) => ({ deck: d, cards: await loadDeckCards(d.id) }))
+            );
+            for (const { deck: d, cards: dCards } of loadedGroups) {
+              dCards.forEach((c) => {
+                const qKey = c.question.trim().toLowerCase();
+                if (!qKey || seenQuestions.has(qKey)) return;
+                seenQuestions.add(qKey);
+                combined.push({
+                  question: c.question,
+                  answer: c.answer,
+                  section: c.section || d.title,
+                  ...(c.options?.length ? { options: c.options } : {}),
+                });
+              });
+            }
+          } catch (err) {
+            setErrorMsg(err instanceof Error ? err.message : 'Could not load selected MCQ sets.');
+            return;
+          }
+          const fcBuilt =
+            selectedCurrentCards.length > 0
+              ? buildQuizCardsFromFlashcards(selectedCurrentCards)
+              : [];
+          fcBuilt.forEach((c) => {
+            const qKey = c.question.trim().toLowerCase();
+            if (!qKey || seenQuestions.has(qKey)) return;
+            seenQuestions.add(qKey);
+            combined.push(c);
+          });
+          if (!combined.length) {
+            setErrorMsg('No matching questions found in the selected decks.');
+            return;
+          }
+          inlineCards = shuffleCards(combined);
+          const titles = [
+            ...chosenMcqs.map((d) => d.title),
+            ...Array.from(new Set(fcBuilt.map((c) => c.section))),
+          ];
+          deckTitleToUse =
+            currentQuizTitle.trim() ||
+            (titles.length > 0
+              ? titles.slice(0, 2).join(' + ') + (titles.length > 2 ? ` +${titles.length - 2}` : '')
+              : `${embeddedActiveSubjectName} Live Match`);
+          deckIdToUse = `live_${Date.now().toString(36)}`;
+          sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
+        }
+      } else if (useFlashcardsSource) {
+        if (!selectedCurrentCards.length) {
+          setErrorMsg('Select at least one flashcard deck with matching cards to play.');
+          return;
+        }
+        inlineCards = buildQuizCardsFromFlashcards(selectedCurrentCards);
+        deckTitleToUse = derivedCurrentQuizTitle;
+        deckIdToUse = `live_${Date.now().toString(36)}`;
+        sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
+      } else if (selectedMcqDeckIds.length >= 2) {
         try {
-          for (const d of chosenMcqs) {
-            const dCards = await loadDeckCards(d.id);
+          const chosenDecks = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+          const allCards: Array<{
+            question: string;
+            answer: string;
+            section: string;
+            options?: string[];
+          }> = [];
+          const loadedGroups = await Promise.all(
+            chosenDecks.map(async (d) => ({ deck: d, cards: await loadDeckCards(d.id) }))
+          );
+          for (const { deck: d, cards: dCards } of loadedGroups) {
             dCards.forEach((c) => {
-              const qKey = c.question.trim().toLowerCase();
-              if (!qKey || seenQuestions.has(qKey)) return;
-              seenQuestions.add(qKey);
-              combined.push({
+              allCards.push({
                 question: c.question,
                 answer: c.answer,
                 section: c.section || d.title,
@@ -2776,112 +2920,77 @@ export function LiveQuizView({
               });
             });
           }
+          if (!allCards.length) {
+            setErrorMsg('No questions found in the selected Multiple Choice sets.');
+            return;
+          }
+          inlineCards = shuffleCards(allCards);
+          deckTitleToUse =
+            chosenDecks.map((d) => d.title).slice(0, 2).join(' + ') +
+            (chosenDecks.length > 2 ? ` +${chosenDecks.length - 2}` : '');
+          deckIdToUse = `mcq_${Date.now().toString(36)}`;
+          sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
         } catch (err) {
           setErrorMsg(err instanceof Error ? err.message : 'Could not load selected MCQ sets.');
           return;
         }
-        const fcBuilt =
-          selectedCurrentCards.length > 0
-            ? buildQuizCardsFromFlashcards(selectedCurrentCards)
-            : [];
-        fcBuilt.forEach((c) => {
-          const qKey = c.question.trim().toLowerCase();
-          if (!qKey || seenQuestions.has(qKey)) return;
-          seenQuestions.add(qKey);
-          combined.push(c);
-        });
-        if (!combined.length) {
-          setErrorMsg('No matching questions found in the selected decks.');
+      } else {
+        const targetDeck =
+          selectedMcqDeckIds.length === 1
+            ? decks.find((d) => d.id === selectedMcqDeckIds[0]) || selectedDeck
+            : selectedDeck;
+        if (!targetDeck) {
+          setErrorMsg('Create or pick a Multiple Choice set first, or switch to StudyWeb Flashcards.');
           return;
         }
-        inlineCards = shuffleCards(combined);
-        const titles = [
-          ...chosenMcqs.map((d) => d.title),
-          ...Array.from(new Set(fcBuilt.map((c) => c.section))),
-        ];
-        deckTitleToUse =
-          currentQuizTitle.trim() ||
-          (titles.length > 0
-            ? titles.slice(0, 2).join(' + ') + (titles.length > 2 ? ` +${titles.length - 2}` : '')
-            : `${embeddedActiveSubjectName} Live Match`);
-        deckIdToUse = `live_${Date.now().toString(36)}`;
-        sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
+        deckIdToUse = targetDeck.id;
+        deckTitleToUse = targetDeck.title;
+        sectionsToUse =
+          selectedMcqDeckIds.length === 1
+            ? targetDeck.sections.map((s) => s.name)
+            : selectedSections.length > 0
+              ? selectedSections
+              : targetDeck.sections.map((s) => s.name);
+        if (!sectionsToUse.length && targetDeck.cardCount === 0) {
+          setErrorMsg('The selected Multiple Choice set has no questions.');
+          return;
+        }
       }
-    } else if (useFlashcardsSource) {
-      if (!selectedCurrentCards.length) {
-        setErrorMsg('Select at least one flashcard deck with matching cards to play.');
-        return;
-      }
-      inlineCards = buildQuizCardsFromFlashcards(selectedCurrentCards);
-      deckTitleToUse = derivedCurrentQuizTitle;
-      deckIdToUse = `live_${Date.now().toString(36)}`;
-      sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
-    } else if (selectedMcqDeckIds.length >= 2) {
-      try {
-        const chosenDecks = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
-        const allCards: Array<{
-          question: string;
-          answer: string;
-          section: string;
-          options?: string[];
-        }> = [];
-        for (const d of chosenDecks) {
-          const dCards = await loadDeckCards(d.id);
-          dCards.forEach((c) => {
-            allCards.push({
+
+      // Resolve single-deck cards once (0ms from local cache if available) so both WS and Cloud never fail on missing SQLite rows
+      let resolvedCards: Array<{
+        question: string;
+        answer: string;
+        section: string;
+        options?: string[];
+        cardId?: string;
+      }> = inlineCards ? shuffleCards(inlineCards) : [];
+
+      if (!resolvedCards.length && deckIdToUse) {
+        const loaded = await loadDeckCards(deckIdToUse);
+        const secSet = new Set(sectionsToUse);
+        resolvedCards = shuffleCards(
+          loaded
+            .filter((c) => secSet.size === 0 || secSet.has(c.section))
+            .map((c) => ({
               question: c.question,
               answer: c.answer,
-              section: c.section || d.title,
+              section: c.section,
               ...(c.options?.length ? { options: c.options } : {}),
-            });
-          });
-        }
-        if (!allCards.length) {
-          setErrorMsg('No questions found in the selected Multiple Choice sets.');
-          return;
-        }
-        inlineCards = shuffleCards(allCards);
-        deckTitleToUse = chosenDecks.map((d) => d.title).slice(0, 2).join(' + ') + (chosenDecks.length > 2 ? ` +${chosenDecks.length - 2}` : '');
-        deckIdToUse = `mcq_${Date.now().toString(36)}`;
-        sectionsToUse = Array.from(new Set(inlineCards.map((c) => c.section)));
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not load selected MCQ sets.');
-        return;
+            }))
+        );
       }
-    } else {
-      const targetDeck =
-        selectedMcqDeckIds.length === 1
-          ? decks.find((d) => d.id === selectedMcqDeckIds[0]) || selectedDeck
-          : selectedDeck;
-      if (!targetDeck) {
-        setErrorMsg('Create or pick a Multiple Choice set first, or switch to StudyWeb Flashcards.');
-        return;
-      }
-      deckIdToUse = targetDeck.id;
-      deckTitleToUse = targetDeck.title;
-      sectionsToUse =
-        selectedMcqDeckIds.length === 1
-          ? targetDeck.sections.map((s) => s.name)
-          : selectedSections.length > 0
-            ? selectedSections
-            : targetDeck.sections.map((s) => s.name);
-      if (!sectionsToUse.length && targetDeck.cardCount === 0) {
-        setErrorMsg('The selected Multiple Choice set has no questions.');
-        return;
-      }
-    }
 
-    if (backendMode === 'server') {
-      try {
-        const ws = await connectWebSocket();
-        const byok = getByokConfig();
-        ws.send(
-          JSON.stringify(
-            inlineCards
+      if (backendMode === 'server' && isServerReachable()) {
+        try {
+          const ws = await connectWebSocket();
+          const byok = getByokConfig();
+          const wsPayload =
+            resolvedCards.length > 0
               ? {
                   type: 'quiz:create',
                   inlineDeckTitle: deckTitleToUse,
-                  inlineCards,
+                  inlineCards: resolvedCards,
                   timerSeconds,
                   gameMode,
                   questionFormat: effectiveFormat,
@@ -2901,41 +3010,19 @@ export function LiveQuizView({
                   brawlMode,
                   nickname: hostNickname.trim(),
                   ...(byok ? { byok } : {}),
-                }
-          )
-        );
-        return;
-      } catch {
-        setBackendMode('cloud');
+                };
+          await sendWsAndWaitForJoin(ws, wsPayload, 3500);
+          return;
+        } catch {
+          setBackendMode('cloud');
+        }
       }
-    }
 
-    try {
-      let cardsForCloud: Array<{
-        question: string;
-        answer: string;
-        section: string;
-        options?: string[];
-        cardId?: string;
-      }> = inlineCards ? shuffleCards(inlineCards) : [];
-      if (!inlineCards && deckIdToUse) {
-        const loaded = await loadDeckCards(deckIdToUse);
-        const secSet = new Set(sectionsToUse);
-        cardsForCloud = shuffleCards(
-          loaded
-            .filter((c) => secSet.size === 0 || secSet.has(c.section))
-            .map((c) => ({
-              question: c.question,
-              answer: c.answer,
-              section: c.section,
-              ...(c.options?.length ? { options: c.options } : {}),
-            }))
-        );
-      }
-      if (!cardsForCloud.length) {
+      if (!resolvedCards.length) {
         setErrorMsg('No questions found in the selected set/sections.');
         return;
       }
+
       const created = await createCloudRoom({
         deckId: deckIdToUse,
         deckTitle: deckTitleToUse,
@@ -2946,16 +3033,19 @@ export function LiveQuizView({
         brawlDifficulty,
         brawlMode,
         nickname: hostNickname.trim(),
-        cards: cardsForCloud,
+        cards: resolvedCards,
       });
       attachCloudSubscription(created.code, created.playerId, created.questions);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to create Live Quiz room.');
+    } finally {
+      setCreatingRoom(false);
     }
   };
 
   const handleJoinRoom = async (e: FormEvent) => {
     e.preventDefault();
+    if (joiningRoom) return;
     setErrorMsg(null);
     const cleanCode = joinCode.trim().toUpperCase();
     if (cleanCode.length < 4) {
@@ -2967,31 +3057,44 @@ export function LiveQuizView({
       return;
     }
 
-    if (backendMode === 'server') {
-      try {
-        const ws = await connectWebSocket();
-        ws.send(
-          JSON.stringify({
-            type: 'quiz:join',
-            code: cleanCode,
-            nickname: joinNickname.trim(),
-          })
-        );
-        return;
-      } catch {
-        setBackendMode('cloud');
-      }
-    }
-
+    setJoiningRoom(true);
     try {
-      const joined = await joinCloudRoom({
-        code: cleanCode,
-        nickname: joinNickname.trim(),
-      });
-      cloudQuestionsRef.current = [];
-      attachCloudSubscription(joined.code, joined.playerId);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not join quiz room.');
+      let wsJoinError: string | null = null;
+      if (backendMode === 'server' && isServerReachable()) {
+        try {
+          const ws = await connectWebSocket();
+          await sendWsAndWaitForJoin(
+            ws,
+            {
+              type: 'quiz:join',
+              code: cleanCode,
+              nickname: joinNickname.trim(),
+            },
+            3500
+          );
+          return;
+        } catch (wsErr) {
+          wsJoinError = wsErr instanceof Error ? wsErr.message : null;
+        }
+      }
+
+      try {
+        const joined = await joinCloudRoom({
+          code: cleanCode,
+          nickname: joinNickname.trim(),
+        });
+        setBackendMode('cloud');
+        cloudQuestionsRef.current = [];
+        attachCloudSubscription(joined.code, joined.playerId);
+      } catch (cloudErr) {
+        if (wsJoinError && /already taken/i.test(wsJoinError)) {
+          setErrorMsg(wsJoinError);
+        } else {
+          setErrorMsg(cloudErr instanceof Error ? cloudErr.message : wsJoinError || 'Could not join quiz room.');
+        }
+      }
+    } finally {
+      setJoiningRoom(false);
     }
   };
 
@@ -5757,16 +5860,22 @@ export function LiveQuizView({
                 </span>
                 <button
                   type="submit"
-                  disabled={embeddedSelectedQuestionCount === 0}
+                  disabled={creatingRoom || embeddedSelectedQuestionCount === 0}
                   className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
                 >
-                  {gameMode === 'monster-brawl' ? (
+                  {creatingRoom ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : gameMode === 'monster-brawl' ? (
                     <Swords className="h-4 w-4" aria-hidden="true" />
                   ) : (
                     <Play className="h-4 w-4" aria-hidden="true" />
                   )}
                   <span>
-                    {gameMode === 'monster-brawl'
+                    {creatingRoom
+                      ? gameMode === 'monster-brawl'
+                        ? 'Launching Monster Brawl…'
+                        : 'Creating Lobby…'
+                      : gameMode === 'monster-brawl'
                       ? `Launch Monster Brawl (${embeddedSelectedQuestionCount} Qs)`
                       : `Create Lobby (${embeddedSelectedQuestionCount} Qs)`}
                   </span>
@@ -5884,16 +5993,22 @@ export function LiveQuizView({
                   </span>
                   <button
                     type="submit"
-                    disabled={selectedCurrentCards.length === 0}
+                    disabled={creatingRoom || selectedCurrentCards.length === 0}
                     className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
                   >
-                    {gameMode === 'monster-brawl' ? (
+                    {creatingRoom ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : gameMode === 'monster-brawl' ? (
                       <Swords className="h-4 w-4" aria-hidden="true" />
                     ) : (
                       <Play className="h-4 w-4" aria-hidden="true" />
                     )}
                     <span>
-                      {gameMode === 'monster-brawl'
+                      {creatingRoom
+                        ? gameMode === 'monster-brawl'
+                          ? 'Launching Monster Brawl…'
+                          : 'Creating Lobby…'
+                        : gameMode === 'monster-brawl'
                         ? `Launch Monster Brawl (${selectedCurrentCards.length} Qs)`
                         : `Create Lobby (${selectedCurrentCards.length} Qs)`}
                     </span>
@@ -6005,16 +6120,22 @@ export function LiveQuizView({
                       </span>
                       <button
                         type="submit"
-                        disabled={selectedCurrentCards.length === 0}
+                        disabled={creatingRoom || selectedCurrentCards.length === 0}
                         className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
                       >
-                        {gameMode === 'monster-brawl' ? (
+                        {creatingRoom ? (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        ) : gameMode === 'monster-brawl' ? (
                           <Swords className="h-4 w-4" aria-hidden="true" />
                         ) : (
                           <Play className="h-4 w-4" aria-hidden="true" />
                         )}
                         <span>
-                          {gameMode === 'monster-brawl'
+                          {creatingRoom
+                            ? gameMode === 'monster-brawl'
+                              ? 'Launching Monster Brawl…'
+                              : 'Creating Lobby…'
+                            : gameMode === 'monster-brawl'
                             ? `Launch Monster Brawl MCQ (${selectedCurrentCards.length} Qs)`
                             : `Create MCQ Lobby (${selectedCurrentCards.length} Qs)`}
                         </span>
@@ -7635,15 +7756,22 @@ D) Vacuole`}
                       </span>
                       <button
                         type="submit"
-                        className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap"
+                        disabled={creatingRoom || selectedMcqCombinedCardCount === 0}
+                        className="sd-btn-pri px-5 py-2.5 text-sm whitespace-nowrap disabled:opacity-50"
                       >
-                        {gameMode === 'monster-brawl' ? (
+                        {creatingRoom ? (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        ) : gameMode === 'monster-brawl' ? (
                           <Swords className="h-4 w-4" aria-hidden="true" />
                         ) : (
                           <Play className="h-4 w-4" aria-hidden="true" />
                         )}
                         <span>
-                          {gameMode === 'monster-brawl'
+                          {creatingRoom
+                            ? gameMode === 'monster-brawl'
+                              ? 'Launching Monster Brawl…'
+                              : 'Creating Lobby…'
+                            : gameMode === 'monster-brawl'
                             ? `Launch Monster Brawl (${selectedMcqCombinedCardCount} Qs)`
                             : `Create MCQ Lobby (${selectedMcqCombinedCardCount} Qs)`}
                         </span>
@@ -7695,8 +7823,19 @@ D) Vacuole`}
               />
             </label>
 
-            <button type="submit" className="sd-btn-pri w-full py-2.5 text-sm">
-              Join Room Lobby
+            <button
+              type="submit"
+              disabled={joiningRoom}
+              className="sd-btn-pri w-full py-2.5 text-sm disabled:opacity-60"
+            >
+              {joiningRoom ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Joining Lobby…</span>
+                </>
+              ) : (
+                <span>Join Room Lobby</span>
+              )}
             </button>
           </form>
         )}

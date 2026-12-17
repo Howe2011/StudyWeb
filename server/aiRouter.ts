@@ -1001,7 +1001,15 @@ function preserveWellFormattedText(
       continue;
     }
 
-    const bulletRe = /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣↳]|\d+[.)])\s+/;
+    const orderedMatch = line.match(/^(\d+)[.)]\s+(.+)$/);
+    if (orderedMatch && !/^(?:19\d{2}|20\d{2})$/.test(orderedMatch[1])) {
+      const num = parseInt(orderedMatch[1], 10) || 1;
+      const body = orderedMatch[2].trim();
+      current.points.push(isSub ? `↳ @ol:${num}|${body}` : `@ol:${num}|${body}`);
+      continue;
+    }
+
+    const bulletRe = /^(?:[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣↳])\s+/;
     const cleanedBullet = line
       .replace(bulletRe, '')
       .replace(/^\[[ ]\]\s+/, '☐ ')

@@ -17,11 +17,11 @@ export type McqBackendMode = 'server' | 'cloud';
 
 let serverBlockedUntil = 0;
 
-function isServerReachable(): boolean {
+export function isServerReachable(): boolean {
   return Date.now() >= serverBlockedUntil;
 }
 
-function markServerUnavailable() {
+export function markServerUnavailable() {
   serverBlockedUntil = Date.now() + 45_000;
 }
 

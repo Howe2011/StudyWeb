@@ -732,19 +732,28 @@ export async function createCloudRoom(params: {
   const uid = await ensureQuizAuthUid();
   const cleanNickname = params.nickname.trim().slice(0, 40);
   if (!cleanNickname) throw new Error('Enter your host nickname first.');
-  if (!params.cards.length) throw new Error('Select at least one flashcard to start.');
+  if (!params.cards.length) throw new Error('Select at least one question to start.');
 
+  // Generate 5 unique candidate codes and check availability in parallel (1 RTT instead of up to 15 sequential RTTs)
+  const candidateSet = new Set<string>();
+  while (candidateSet.size < 5) {
+    candidateSet.add(generateCandidateCode());
+  }
+  const candidates = Array.from(candidateSet);
   let code = '';
-  for (let i = 0; i < 15; i++) {
-    const candidate = generateCandidateCode();
-    const snap = await getDoc(doc(db, 'quizRooms', candidate));
-    if (!snap.exists()) {
-      code = candidate;
-      break;
+  try {
+    const snaps = await Promise.all(
+      candidates.map((cand) => getDoc(doc(db, 'quizRooms', cand)).catch(() => null))
+    );
+    const freeIdx = snaps.findIndex((s) => s !== null && !s.exists());
+    if (freeIdx >= 0) {
+      code = candidates[freeIdx];
     }
+  } catch {
+    // fallback to fresh code below
   }
   if (!code) {
-    code = `QZ${Math.floor(10 + Math.random() * 89)}`;
+    code = candidates[0] || `QZ${Math.floor(10 + Math.random() * 89)}`;
   }
 
   const gameMode: QuizGameMode = params.gameMode === 'monster-brawl' ? 'monster-brawl' : 'classic';
@@ -755,16 +764,18 @@ export async function createCloudRoom(params: {
   const baseShuffled = shuffleCards(
     params.cards.map((c, idx) => ({
       id: makeId('q'),
-      question: c.question.trim(),
-      answer: c.answer.trim(),
-      section: c.section.trim() || 'General',
+      question: c.question.trim().slice(0, 1200),
+      answer: c.answer.trim().slice(0, 800),
+      section: (c.section.trim() || 'General').slice(0, 120),
       position: idx,
-      ...(Array.isArray(c.options) && c.options.length >= 2 ? { options: c.options } : {}),
+      ...(Array.isArray(c.options) && c.options.length >= 2
+        ? { options: c.options.map((o) => String(o).slice(0, 400)) }
+        : {}),
       ...(c.cardId ? { cardId: c.cardId } : {}),
     }))
-  );
+  ).slice(0, 1000);
 
-  const questions: CloudQuizCard[] = baseShuffled.map((q, idx) => ({
+  let questions: CloudQuizCard[] = baseShuffled.map((q, idx) => ({
     ...q,
     ...(questionFormat === 'mcq'
       ? {
@@ -773,17 +784,66 @@ export async function createCloudRoom(params: {
       : {}),
   }));
 
-  const playerId = makeId('p');
+  // Respect Firestore rule size bounds (brawlDeckJson <= 400_000, selectedSectionsJson <= 50_000, currentQuestionJson <= 50_000)
+  let brawlDeckJsonStr: string | undefined;
+  if (gameMode === 'monster-brawl') {
+    const serializeBrawl = (list: CloudQuizCard[]) =>
+      JSON.stringify(
+        list.map((q) => ({
+          id: q.id,
+          question: q.question,
+          section: q.section,
+          answer: q.answer,
+          ...(Array.isArray(q.options) && q.options.length >= 2 ? { hasAuthoredOptions: true } : {}),
+          ...(q.choices ? { choices: q.choices } : {}),
+        }))
+      );
+    brawlDeckJsonStr = serializeBrawl(questions);
+    if (brawlDeckJsonStr.length > 390_000) {
+      const ratio = 370_000 / brawlDeckJsonStr.length;
+      questions = questions.slice(0, Math.max(10, Math.floor(questions.length * ratio)));
+      brawlDeckJsonStr = serializeBrawl(questions);
+      while (questions.length > 1 && brawlDeckJsonStr.length > 395_000) {
+        questions = questions.slice(0, Math.max(1, Math.floor(questions.length * 0.85)));
+        brawlDeckJsonStr = serializeBrawl(questions);
+      }
+    }
+  }
+
   const activeSections = Array.from(new Set(questions.map((q) => q.section)));
+  let selectedSectionsJson = JSON.stringify(activeSections);
+  if (selectedSectionsJson.length > 48_000) {
+    selectedSectionsJson = JSON.stringify(activeSections.slice(0, 100));
+  }
+
+  let currentQuestionJson = JSON.stringify({
+    id: questions[0].id,
+    question: questions[0].question,
+    section: questions[0].section,
+    ...(questions[0].choices ? { choices: questions[0].choices } : {}),
+  });
+  if (currentQuestionJson.length > 48_000) {
+    currentQuestionJson = JSON.stringify({
+      id: questions[0].id,
+      question: questions[0].question.slice(0, 2000),
+      section: questions[0].section.slice(0, 120),
+      ...(questions[0].choices
+        ? { choices: questions[0].choices.map((c) => c.slice(0, 400)) }
+        : {}),
+    });
+  }
+
+  const playerId = makeId('p');
   const initialRoundId = makeRoundId(-1);
 
   try {
-    await setDoc(doc(db, 'quizRooms', code), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'quizRooms', code), {
       code,
       hostUid: uid,
       deckId: (params.deckId || 'inline_deck').slice(0, 128),
       deckTitle: (params.deckTitle || 'Live Flashcards').slice(0, 140),
-      selectedSectionsJson: JSON.stringify(activeSections),
+      selectedSectionsJson,
       timerSeconds: params.timerSeconds,
       gameMode,
       questionFormat,
@@ -795,33 +855,15 @@ export async function createCloudRoom(params: {
       roundId: initialRoundId,
       questionStartedAt: null,
       questionEndsAt: null,
-      currentQuestionJson: JSON.stringify({
-        id: questions[0].id,
-        question: questions[0].question,
-        section: questions[0].section,
-        ...(questions[0].choices ? { choices: questions[0].choices } : {}),
-      }),
-      ...(gameMode === 'monster-brawl'
-        ? {
-            brawlDeckJson: JSON.stringify(
-              questions.map((q) => ({
-                id: q.id,
-                question: q.question,
-                section: q.section,
-                answer: q.answer,
-                ...(Array.isArray(q.options) && q.options.length >= 2
-                  ? { hasAuthoredOptions: true }
-                  : {}),
-                ...(q.choices ? { choices: q.choices } : {}),
-              }))
-            ),
-          }
+      currentQuestionJson,
+      ...(gameMode === 'monster-brawl' && brawlDeckJsonStr
+        ? { brawlDeckJson: brawlDeckJsonStr }
         : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
-    await setDoc(doc(db, 'quizRooms', code, 'players', playerId), {
+    batch.set(doc(db, 'quizRooms', code, 'players', playerId), {
       id: playerId,
       uid,
       nickname: cleanNickname,
@@ -841,6 +883,8 @@ export async function createCloudRoom(params: {
       brawlStatsJson: null,
       updatedAt: serverTimestamp(),
     });
+
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `quizRooms/${code}`);
   }
