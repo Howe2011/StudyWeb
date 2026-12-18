@@ -41,6 +41,9 @@
           if (typeof look.pal === 'string' && look.pal) {
             root.setAttribute('data-pal', look.pal);
           }
+          if (typeof look.uiStyle === 'string' && look.uiStyle) {
+            root.setAttribute('data-style', look.uiStyle);
+          }
           if (look.pal === 'custom' && look.customTheme && typeof look.customTheme === 'object') {
             var wantsDark = look.th === 'dark' || (!look.th && mq);
             var ct = look.customTheme;
@@ -51,6 +54,14 @@
             if (tok && typeof tok.line === 'string') root.style.setProperty('--line', tok.line);
             if (tok && typeof tok.accent === 'string') root.style.setProperty('--e3', tok.accent);
           }
+          if (typeof look.mw === 'string' && look.mw) root.style.setProperty('--mw', look.mw);
+          if (typeof look.ff === 'string' && look.ff) root.style.setProperty('--ff', look.ff);
+          if (typeof look.lh === 'number' && look.lh >= 12 && look.lh <= 24 && look.lh !== 15) {
+            root.style.setProperty('--lh', (look.lh / 10).toFixed(2));
+          }
+          var zm = typeof look.zm === 'number' && look.zm >= 85 && look.zm <= 150 ? look.zm : 100;
+          var styleScale = look.uiStyle === 'big-study' ? 1.18 : 1;
+          root.style.fontSize = Math.min(25, Math.max(13, Math.round((zm / 100) * 16 * styleScale))) + 'px';
         } catch (e) {}
       })();
     </script>

@@ -37,11 +37,13 @@ import {
 } from '../lib/subjectCatalog';
 import {
   buildTopicTreeList,
-  deleteTopicPromotingChildren,
   deleteTopicsPromotingChildren,
+  getEffectiveNoteParentId,
   getTopicDescendantIds,
   makeId,
   moveTopicInList,
+  moveTopicsToParent,
+  snapshotSubjectNoteLayout,
   TopicDropPosition,
   TopicTreeNode,
 } from '../lib/workspaceStore';
@@ -236,16 +238,22 @@ export function SubjectsView({
   const [movingTopicId, setMovingTopicId] = useState<string | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Mass-delete selection mode (Specification tab)
+  // Mass-action selection mode (Specification tab)
   const [selectTopicsMode, setSelectTopicsMode] = useState(false);
   const [selectedTopicIds, setSelectedTopicIds] = useState<Set<string>>(() => new Set());
   const [confirmBulkDeleteTopics, setConfirmBulkDeleteTopics] = useState(false);
+  const [bulkActionMenu, setBulkActionMenu] = useState<null | 'move' | 'status'>(null);
+  const [bulkMoveTarget, setBulkMoveTarget] = useState<string>('');
+  const [bulkNewFolderName, setBulkNewFolderName] = useState('');
   const lastSelectedTopicIdRef = useRef<string | null>(null);
 
   const exitSelectTopicsMode = () => {
     setSelectTopicsMode(false);
     setSelectedTopicIds(new Set());
     setConfirmBulkDeleteTopics(false);
+    setBulkActionMenu(null);
+    setBulkMoveTarget('');
+    setBulkNewFolderName('');
     lastSelectedTopicIdRef.current = null;
   };
 
@@ -291,15 +299,21 @@ export function SubjectsView({
     };
   }, [openMenuTopicId]);
 
-  // Exit mass-delete selection mode on Escape
+  // Close open bulk popover or exit mass-action selection mode on Escape
   useEffect(() => {
     if (!selectTopicsMode || openMenuTopicId || editingTopicId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') exitSelectTopicsMode();
+      if (e.key !== 'Escape') return;
+      if (bulkActionMenu || confirmBulkDeleteTopics) {
+        setBulkActionMenu(null);
+        setConfirmBulkDeleteTopics(false);
+        return;
+      }
+      exitSelectTopicsMode();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectTopicsMode, openMenuTopicId, editingTopicId]);
+  }, [selectTopicsMode, openMenuTopicId, editingTopicId, bulkActionMenu, confirmBulkDeleteTopics]);
 
   const selectSubject = (subjId: string | null) => {
     setActiveSubjId(subjId);
@@ -1198,8 +1212,9 @@ export function SubjectsView({
     targetId: string | null,
     position: TopicDropPosition
   ): StudyTopic[] => {
-    const specTopics = allTopics.filter((t) => !t.noteOnly);
-    const noteOnlyTopics = allTopics.filter((t) => t.noteOnly);
+    const pinned = snapshotSubjectNoteLayout(allTopics, subjId);
+    const specTopics = pinned.filter((t) => !t.noteOnly);
+    const noteOnlyTopics = pinned.filter((t) => t.noteOnly);
     return [...moveTopicInList(specTopics, subjId, dragId, targetId, position), ...noteOnlyTopics];
   };
 
@@ -1243,8 +1258,14 @@ export function SubjectsView({
     subjId: string,
     rawIdsToDelete: Set<string>
   ): WorkspaceData => {
-    const specTopics = prev.topics.filter((t) => !t.noteOnly);
-    const noteOnlyTopics = prev.topics.filter((t) => t.noteOnly);
+    const hasValidDelete = Array.from(rawIdsToDelete).some((id) =>
+      prev.topics.some((t) => t.id === id && t.subjectId === subjId && !t.noteOnly)
+    );
+    if (!hasValidDelete) return prev;
+
+    const pinned = snapshotSubjectNoteLayout(prev.topics, subjId);
+    const specTopics = pinned.filter((t) => !t.noteOnly);
+    const noteOnlyTopics = pinned.filter((t) => t.noteOnly);
     const specById = new Map(specTopics.map((t) => [t.id, t]));
     const validDeleteIds = new Set<string>();
     const detachedNotes: StudyTopic[] = [];
@@ -1254,16 +1275,29 @@ export function SubjectsView({
       const target = specById.get(id);
       if (!target || target.subjectId !== subjId) continue;
       validDeleteIds.add(id);
-      // Keep legacy shared topics' existing study notes safe by detaching them as standalone notes
-      if (!target.taskOnly && topicHasRealNotes(target)) {
+      // Keep legacy shared topics' existing study notes (or note-side parent folders) safe by detaching them as standalone notes
+      const hasNoteChildren =
+        !target.taskOnly &&
+        pinned.some(
+          (n) =>
+            n.subjectId === subjId &&
+            !n.taskOnly &&
+            n.id !== target.id &&
+            (n.noteOnly || topicHasRealNotes(n)) &&
+            getEffectiveNoteParentId(n) === target.id
+        );
+      if (!target.taskOnly && (topicHasRealNotes(target) || hasNoteChildren)) {
+        const effNoteParent = getEffectiveNoteParentId(target) || '';
         const { parentTopicId: _drop, ...rest } = target;
-        detachedNotes.push({ ...rest, noteOnly: true });
+        detachedNotes.push({
+          ...rest,
+          noteOnly: true,
+          noteParentTopicId: effNoteParent,
+        });
       } else {
         permanentlyDeletedIds.add(id);
       }
     }
-
-    if (validDeleteIds.size === 0) return prev;
 
     // Collect nearest surviving ancestor of each deleted topic so parent rollups recompute cleanly
     const affectedSurvivingParents = new Set<string>();
@@ -1332,6 +1366,189 @@ export function SubjectsView({
         ? `${base} (${keptNotesCount} note${keptNotesCount === 1 ? '' : 's'} kept in Study Notes)`
         : base
     );
+  };
+
+  const handleBulkMoveTopics = (
+    subjId: string,
+    idsToMove: Set<string>,
+    rawTargetParentId: string,
+    newFolderName?: string
+  ) => {
+    if (idsToMove.size === 0) return;
+    const creatingNew = rawTargetParentId === '__new__';
+    const cleanNewName = (newFolderName || '').trim();
+    if (creatingNew && !cleanNewName) return;
+
+    const newParentId = creatingNew ? makeId('top') : rawTargetParentId || null;
+    const existingTarget = newParentId && !creatingNew
+      ? workspace.topics.find((t) => t.id === newParentId && t.subjectId === subjId && !t.noteOnly)
+      : null;
+
+    let movedCount = 0;
+    onUpdateWorkspace((prev) => {
+      const pinned = snapshotSubjectNoteLayout(prev.topics, subjId);
+      const specTopics = pinned.filter((t) => !t.noteOnly);
+      const noteOnlyTopics = pinned.filter((t) => t.noteOnly);
+      const specById = new Map(specTopics.map((t) => [t.id, t]));
+
+      const validIds = new Set(
+        Array.from(idsToMove).filter((id) => specById.get(id)?.subjectId === subjId)
+      );
+      if (validIds.size === 0) return prev;
+      movedCount = validIds.size;
+
+      const oldParents = new Set<string>();
+      for (const id of validIds) {
+        const pid = specById.get(id)?.parentTopicId;
+        if (pid && !validIds.has(pid) && pid !== newParentId) {
+          oldParents.add(pid);
+        }
+      }
+
+      let workingSpec = specTopics;
+      if (creatingNew && newParentId) {
+        const createdParent: StudyTopic = {
+          id: newParentId,
+          subjectId: subjId,
+          name: cleanNewName,
+          taskOnly: true,
+          completed: false,
+          confidence: 0,
+          notes: createEmptyStructuredNote(),
+          createdAt: new Date().toISOString(),
+        };
+        workingSpec = [...workingSpec, createdParent];
+      }
+
+      let nextSpec = moveTopicsToParent(workingSpec, subjId, validIds, newParentId);
+
+      if (newParentId) {
+        const movedChild = nextSpec.find(
+          (t) => t.subjectId === subjId && t.parentTopicId === newParentId
+        );
+        if (movedChild) {
+          nextSpec = recomputeAncestorConfidence(nextSpec, subjId, movedChild.id);
+        }
+      }
+      for (const oldPid of oldParents) {
+        const remainingChild = nextSpec.find(
+          (t) => t.subjectId === subjId && t.parentTopicId === oldPid
+        );
+        if (remainingChild) {
+          nextSpec = recomputeAncestorConfidence(nextSpec, subjId, remainingChild.id);
+        }
+      }
+
+      return {
+        ...prev,
+        topics: [...nextSpec, ...noteOnlyTopics],
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    if (newParentId) {
+      setCollapsedParentIds((prev) => {
+        if (!prev.has(newParentId)) return prev;
+        const next = new Set(prev);
+        next.delete(newParentId);
+        return next;
+      });
+    }
+    exitSelectTopicsMode();
+    const count = movedCount || idsToMove.size;
+    const destLabel = creatingNew
+      ? `"${cleanNewName}"`
+      : existingTarget
+      ? `"${existingTarget.name}"`
+      : 'top level';
+    showToast(`Moved ${count} topic${count === 1 ? '' : 's'} to ${destLabel}`);
+  };
+
+  const handleBulkSetConfidence = (
+    subjId: string,
+    idsToUpdate: Set<string>,
+    confidence: 0 | 1 | 2 | 3
+  ) => {
+    if (idsToUpdate.size === 0) return;
+    let updatedCount = 0;
+    onUpdateWorkspace((prev) => {
+      const targetIds = new Set(
+        Array.from(idsToUpdate).filter((id) =>
+          prev.topics.some((t) => t.id === id && t.subjectId === subjId && !t.noteOnly)
+        )
+      );
+      if (targetIds.size === 0) return prev;
+      updatedCount = targetIds.size;
+
+      let nextTopics = prev.topics.map((t) =>
+        targetIds.has(t.id)
+          ? { ...t, confidence, completed: confidence === 3 }
+          : t
+      );
+      const parents = new Set<string>();
+      for (const t of nextTopics) {
+        if (targetIds.has(t.id) && t.parentTopicId && !targetIds.has(t.parentTopicId)) {
+          parents.add(t.parentTopicId);
+        }
+      }
+      for (const pid of parents) {
+        const child = nextTopics.find((t) => t.subjectId === subjId && t.parentTopicId === pid && !t.noteOnly);
+        if (child) {
+          nextTopics = recomputeAncestorConfidence(nextTopics, subjId, child.id);
+        }
+      }
+      return {
+        ...prev,
+        topics: nextTopics,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setBulkActionMenu(null);
+    const label = confidence === 0 ? 'Not started' : CONFIDENCE_META[confidence].short;
+    showToast(`Marked ${updatedCount || idsToUpdate.size} topic${(updatedCount || idsToUpdate.size) === 1 ? '' : 's'} as ${label}`);
+  };
+
+  const handleBulkAddToTasks = (subj: StudySubject, idsToAdd: Set<string>) => {
+    if (idsToAdd.size === 0) return;
+    const today = getTodayIso();
+    const selectedTopics = workspace.topics.filter(
+      (t) => t.subjectId === subj.id && !t.noteOnly && idsToAdd.has(t.id)
+    );
+    if (selectedTopics.length === 0) return;
+    const toCreate = selectedTopics.filter((tp) => {
+      const title = `Revise ${tp.name}`.toLowerCase();
+      return !workspace.todos.some(
+        (td) =>
+          !td.done &&
+          td.subjectId === subj.id &&
+          (td.topicId === tp.id || td.title.trim().toLowerCase() === title)
+      );
+    });
+    if (toCreate.length === 0) {
+      showToast('Selected topics are already in tasks');
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: [
+        ...toCreate.map((tp) => ({
+          id: makeId('todo'),
+          title: `Revise ${tp.name}`,
+          subjectId: subj.id,
+          topicId: tp.id,
+          subjectOnly: true,
+          dueDate: today,
+          priority: 2 as const,
+          done: false,
+          createdAt: nowIso,
+        })),
+        ...prev.todos,
+      ],
+      updatedAt: nowIso,
+    }));
+    exitSelectTopicsMode();
+    showToast(`Added ${toCreate.length} topic${toCreate.length === 1 ? '' : 's'} to ${subj.name} tasks`);
   };
 
   const toggleSelectTopic = (
@@ -2973,114 +3190,286 @@ export function SubjectsView({
                     />
                   ) : (
                     <>
-                      {/* Mass-Delete Selection Bar OR Specification Quick-Add Row */}
-                      {selectTopicsMode && topics.length > 0 ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] px-3.5 py-2.5 sm:px-4">
-                          <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmBulkDeleteTopics(false);
-                                if (allSelectableSelected) {
-                                  setSelectedTopicIds((prev) => {
-                                    const next = new Set(prev);
-                                    for (const id of selectableIds) next.delete(id);
-                                    return next;
-                                  });
-                                } else {
-                                  setSelectedTopicIds((prev) => {
-                                    const next = new Set(prev);
-                                    for (const id of selectableIds) next.add(id);
-                                    return next;
-                                  });
-                                }
-                              }}
-                              className="inline-flex cursor-pointer items-center gap-2 font-semibold text-[var(--ink)] hover:text-[var(--e3)] whitespace-nowrap"
-                            >
-                              <span
-                                className={`flex h-4.5 w-4.5 items-center justify-center rounded border transition-colors ${
-                                  allSelectableSelected
-                                    ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
-                                    : validSelectedIds.size > 0
-                                    ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
-                                    : 'border-[var(--line)] bg-[var(--card)]'
-                                }`}
-                                aria-hidden="true"
-                              >
-                                {allSelectableSelected ? (
-                                  <Check className="h-3 w-3" strokeWidth={3} />
-                                ) : validSelectedIds.size > 0 ? (
-                                  <Minus className="h-3 w-3" strokeWidth={3} />
-                                ) : null}
-                              </span>
-                              <span>
-                                {allSelectableSelected
-                                  ? 'Deselect all'
-                                  : isSearchingOrFiltering
-                                  ? `Select matching (${selectableIds.length})`
-                                  : `Select all (${selectableIds.length})`}
-                              </span>
-                            </button>
-                            <span aria-hidden="true" className="text-[var(--line)]">
-                              ·
-                            </span>
-                            <span className="font-mono-num text-[var(--mute)] tabular-nums">
-                              {validSelectedIds.size > 0
-                                ? `${validSelectedIds.size} selected`
-                                : 'Shift-click for range'}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {validSelectedIds.size > 0 && !confirmBulkDeleteTopics && (
+                      {/* Mass-Action Selection Bar OR Specification Quick-Add Row */}
+                      {selectTopicsMode && topics.length > 0 ? (() => {
+                        const excludedMoveTargets = new Set<string>(validSelectedIds);
+                        for (const id of validSelectedIds) {
+                          for (const d of getTopicDescendantIds(topics, id)) {
+                            excludedMoveTargets.add(d);
+                          }
+                        }
+                        const bulkMoveOptions = topicTree.filter(
+                          (n) => !excludedMoveTargets.has(n.topic.id)
+                        );
+                        const safeBulkMoveTarget =
+                          bulkMoveTarget === '' ||
+                          bulkMoveTarget === '__new__' ||
+                          bulkMoveOptions.some((o) => o.topic.id === bulkMoveTarget)
+                            ? bulkMoveTarget
+                            : '';
+                        return (
+                        <div className="border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] px-3.5 py-2.5 sm:px-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2.5 text-xs">
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setSelectedTopicIds(new Set());
-                                  lastSelectedTopicIdRef.current = null;
+                                  setConfirmBulkDeleteTopics(false);
+                                  setBulkActionMenu(null);
+                                  if (allSelectableSelected) {
+                                    setSelectedTopicIds((prev) => {
+                                      const next = new Set(prev);
+                                      for (const id of selectableIds) next.delete(id);
+                                      return next;
+                                    });
+                                  } else {
+                                    setSelectedTopicIds((prev) => {
+                                      const next = new Set(prev);
+                                      for (const id of selectableIds) next.add(id);
+                                      return next;
+                                    });
+                                  }
                                 }}
-                                className="sd-btn px-2.5 py-1 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap shrink-0"
+                                className="inline-flex cursor-pointer items-center gap-2 font-semibold text-[var(--ink)] hover:text-[var(--e3)] whitespace-nowrap"
                               >
-                                Clear
+                                <span
+                                  className={`flex h-4.5 w-4.5 items-center justify-center rounded border transition-colors ${
+                                    allSelectableSelected || validSelectedIds.size > 0
+                                      ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
+                                      : 'border-[var(--line)] bg-[var(--card)]'
+                                  }`}
+                                  aria-hidden="true"
+                                >
+                                  {allSelectableSelected ? (
+                                    <Check className="h-3 w-3" strokeWidth={3} />
+                                  ) : validSelectedIds.size > 0 ? (
+                                    <Minus className="h-3 w-3" strokeWidth={3} />
+                                  ) : null}
+                                </span>
+                                <span>
+                                  {allSelectableSelected
+                                    ? 'Deselect all'
+                                    : isSearchingOrFiltering
+                                    ? `Select matching (${selectableIds.length})`
+                                    : `Select all (${selectableIds.length})`}
+                                </span>
                               </button>
-                            )}
-                            {confirmBulkDeleteTopics && validSelectedIds.size > 0 ? (
-                              <>
+                              <span aria-hidden="true" className="text-[var(--line)]">
+                                ·
+                              </span>
+                              <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                                {validSelectedIds.size > 0
+                                  ? `${validSelectedIds.size} selected`
+                                  : 'Shift-click for range'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {validSelectedIds.size > 0 && !confirmBulkDeleteTopics && (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmBulkDeleteTopics(false)}
+                                  onClick={() => {
+                                    setSelectedTopicIds(new Set());
+                                    setBulkActionMenu(null);
+                                    lastSelectedTopicIdRef.current = null;
+                                  }}
+                                  className="sd-btn-ghost px-2 py-1 text-xs whitespace-nowrap shrink-0"
+                                >
+                                  Clear
+                                </button>
+                              )}
+
+                              {!confirmBulkDeleteTopics && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={validSelectedIds.size === 0}
+                                    aria-expanded={bulkActionMenu === 'move'}
+                                    onClick={() => {
+                                      setConfirmBulkDeleteTopics(false);
+                                      setBulkActionMenu((cur) => (cur === 'move' ? null : 'move'));
+                                    }}
+                                    className={`${
+                                      bulkActionMenu === 'move' ? 'sd-btn-soft' : 'sd-btn'
+                                    } px-2.5 py-1 text-xs whitespace-nowrap shrink-0`}
+                                  >
+                                    <FolderInput className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Move</span>
+                                  </button>
+
+                                  <div className="relative">
+                                    <button
+                                      type="button"
+                                      disabled={validSelectedIds.size === 0}
+                                      aria-expanded={bulkActionMenu === 'status'}
+                                      onClick={() => {
+                                        setConfirmBulkDeleteTopics(false);
+                                        setBulkActionMenu((cur) =>
+                                          cur === 'status' ? null : 'status'
+                                        );
+                                      }}
+                                      className={`${
+                                        bulkActionMenu === 'status' ? 'sd-btn-soft' : 'sd-btn'
+                                      } px-2.5 py-1 text-xs whitespace-nowrap shrink-0`}
+                                    >
+                                      <span>Set status</span>
+                                      <ChevronDown className="h-3 w-3 opacity-75" aria-hidden="true" />
+                                    </button>
+                                    {bulkActionMenu === 'status' && validSelectedIds.size > 0 && (
+                                      <div
+                                        role="menu"
+                                        aria-label="Set status for selected topics"
+                                        className="sd-card absolute right-0 top-[calc(100%+6px)] z-30 w-40 p-1 shadow-lg"
+                                      >
+                                        {([1, 2, 3, 0] as const).map((lvl) => (
+                                          <button
+                                            key={lvl}
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() =>
+                                              handleBulkSetConfidence(subj.id, validSelectedIds, lvl)
+                                            }
+                                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold hover:bg-[var(--bg)]"
+                                            style={{
+                                              color:
+                                                lvl === 0
+                                                  ? 'var(--mute)'
+                                                  : CONFIDENCE_META[lvl].color,
+                                            }}
+                                          >
+                                            <span>
+                                              {lvl === 0
+                                                ? 'Not started'
+                                                : CONFIDENCE_META[lvl].short}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={validSelectedIds.size === 0}
+                                    onClick={() => handleBulkAddToTasks(subj, validSelectedIds)}
+                                    className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap shrink-0"
+                                  >
+                                    <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Add to tasks</span>
+                                  </button>
+                                </>
+                              )}
+
+                              {confirmBulkDeleteTopics && validSelectedIds.size > 0 ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmBulkDeleteTopics(false)}
+                                    className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap shrink-0"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleBulkDeleteTopics(subj.id, validSelectedIds)}
+                                    className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-3 py-1 text-xs font-bold text-white hover:opacity-90 whitespace-nowrap shrink-0"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span className="font-mono-num tabular-nums">
+                                      Confirm delete ({validSelectedIds.size})
+                                    </span>
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={validSelectedIds.size === 0}
+                                  onClick={() => {
+                                    setBulkActionMenu(null);
+                                    setConfirmBulkDeleteTopics(true);
+                                  }}
+                                  className="sd-btn border-[var(--bad)]/45 px-3 py-1 text-xs font-semibold text-[var(--bad)] hover:border-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] whitespace-nowrap shrink-0 disabled:border-[var(--line)] disabled:text-[var(--mute)] disabled:opacity-45"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span className="font-mono-num tabular-nums">
+                                    {validSelectedIds.size > 0
+                                      ? `Delete (${validSelectedIds.size})`
+                                      : 'Delete'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Inline Bulk Move Bar */}
+                          {bulkActionMenu === 'move' && validSelectedIds.size > 0 && (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleBulkMoveTopics(
+                                  subj.id,
+                                  validSelectedIds,
+                                  safeBulkMoveTarget,
+                                  bulkNewFolderName
+                                );
+                              }}
+                              className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--line)]/70 pt-2.5 text-xs"
+                            >
+                              <span className="font-semibold text-[var(--ink)] whitespace-nowrap">
+                                Move {validSelectedIds.size} under:
+                              </span>
+                              <select
+                                value={safeBulkMoveTarget}
+                                onChange={(e) => setBulkMoveTarget(e.target.value)}
+                                aria-label="Destination parent topic"
+                                className="sd-input min-w-[200px] max-w-xs flex-1 py-1 text-xs"
+                              >
+                                <option value="">Top-level (no parent)</option>
+                                {bulkMoveOptions.map((opt) => (
+                                  <option key={opt.topic.id} value={opt.topic.id}>
+                                    {'\u00A0\u00A0'.repeat(opt.depth)}
+                                    {opt.depth > 0 ? '↳ ' : ''}
+                                    {opt.topic.specCode ? `${opt.topic.specCode} ` : ''}
+                                    {opt.topic.name}
+                                  </option>
+                                ))}
+                                <option value="__new__">+ Create new parent topic…</option>
+                              </select>
+                              {safeBulkMoveTarget === '__new__' && (
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={bulkNewFolderName}
+                                  onChange={(e) => setBulkNewFolderName(e.target.value)}
+                                  placeholder="New section or folder name…"
+                                  aria-label="New parent topic name"
+                                  className="sd-input min-w-[180px] flex-1 py-1 text-xs"
+                                />
+                              )}
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="submit"
+                                  disabled={safeBulkMoveTarget === '__new__' && !bulkNewFolderName.trim()}
+                                  className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap shrink-0"
+                                >
+                                  Move here
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBulkActionMenu(null);
+                                    setBulkNewFolderName('');
+                                  }}
                                   className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap shrink-0"
                                 >
                                   Cancel
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleBulkDeleteTopics(subj.id, validSelectedIds)}
-                                  className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-3 py-1 text-xs font-bold text-white hover:opacity-90 whitespace-nowrap shrink-0"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span className="font-mono-num tabular-nums">
-                                    Confirm delete ({validSelectedIds.size})
-                                  </span>
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={validSelectedIds.size === 0}
-                                onClick={() => setConfirmBulkDeleteTopics(true)}
-                                className="sd-btn border-[var(--bad)]/45 px-3 py-1 text-xs font-semibold text-[var(--bad)] hover:border-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] whitespace-nowrap shrink-0 disabled:border-[var(--line)] disabled:text-[var(--mute)] disabled:opacity-45"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span className="font-mono-num tabular-nums">
-                                  {validSelectedIds.size > 0
-                                    ? `Delete (${validSelectedIds.size})`
-                                    : 'Delete'}
-                                </span>
-                              </button>
-                            )}
-                          </div>
+                              </div>
+                            </form>
+                          )}
                         </div>
-                      ) : (
+                        );
+                      })() : (
                       <div className="border-b border-[var(--line)] bg-[var(--bg)]/45 p-3.5 sm:p-4">
                         <form
                           onSubmit={(e) => handleAddTopic(e, subj.id)}

@@ -343,17 +343,21 @@ export function moveTopicInList(
   const dragged = subjectTopics.find((t) => t.id === draggedId);
   if (!dragged) return allTopics;
 
-  const withoutDragged = subjectTopics.filter((t) => t.id !== draggedId);
-  const orderedWithout = buildTopicTreeList(withoutDragged).map((n) => n.topic);
+  if (targetId === draggedId) return allTopics;
+  const descendants = getTopicDescendantIds(subjectTopics, draggedId);
+  if (targetId && descendants.has(targetId)) return allTopics;
+
+  const subtreeIds = new Set<string>([draggedId, ...descendants]);
+  const fullOrdered = buildTopicTreeList(subjectTopics).map((n) => n.topic);
+  const orderedDescendants = fullOrdered.filter((t) => descendants.has(t.id));
+  const orderedWithout = buildTopicTreeList(
+    subjectTopics.filter((t) => !subtreeIds.has(t.id))
+  ).map((n) => n.topic);
 
   if (position === 'root-end' || !targetId) {
     const { parentTopicId: _drop, ...asRoot } = dragged;
-    return sanitizeTopicParents([...otherTopics, ...orderedWithout, asRoot]);
+    return sanitizeTopicParents([...otherTopics, ...orderedWithout, asRoot, ...orderedDescendants]);
   }
-
-  if (targetId === draggedId) return allTopics;
-  const descendants = getTopicDescendantIds(subjectTopics, draggedId);
-  if (descendants.has(targetId)) return allTopics;
 
   const target = orderedWithout.find((t) => t.id === targetId);
   if (!target) return allTopics;
@@ -384,9 +388,259 @@ export function moveTopicInList(
   }
 
   const nextSubjectTopics = [...orderedWithout];
-  nextSubjectTopics.splice(insertAt, 0, updatedDragged);
+  nextSubjectTopics.splice(insertAt, 0, updatedDragged, ...orderedDescendants);
 
   return sanitizeTopicParents([...otherTopics, ...nextSubjectTopics]);
+}
+
+/**
+ * Moves multiple selected topics under `targetParentId` (or to top-level when null).
+ * Preserves relative order and keeps internal parent-child structure intact when a
+ * parent and its descendants are both selected.
+ */
+export function moveTopicsToParent(
+  allTopics: StudyTopic[],
+  subjectId: string,
+  topicIds: Set<string>,
+  targetParentId: string | null
+): StudyTopic[] {
+  if (topicIds.size === 0) return allTopics;
+  const subjectTopics = allTopics.filter((t) => t.subjectId === subjectId);
+  const byId = new Map(subjectTopics.map((t) => [t.id, t]));
+
+  const validSelected = new Set(Array.from(topicIds).filter((id) => byId.has(id)));
+  if (validSelected.size === 0) return allTopics;
+  if (targetParentId && !byId.has(targetParentId)) return allTopics;
+
+  // Keep only top-most selected roots so selected children stay nested under their selected parent
+  const selectedRoots = buildTopicTreeList(subjectTopics)
+    .map((n) => n.topic.id)
+    .filter((id) => {
+      if (!validSelected.has(id)) return false;
+      let cur = byId.get(id)?.parentTopicId;
+      const seen = new Set<string>([id]);
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (validSelected.has(cur)) return false;
+        cur = byId.get(cur)?.parentTopicId;
+      }
+      return true;
+    });
+
+  if (selectedRoots.length === 0) return allTopics;
+
+  let next = allTopics;
+  for (const rootId of selectedRoots) {
+    if (targetParentId) {
+      if (rootId === targetParentId) continue;
+      const curSubject = next.filter((t) => t.subjectId === subjectId);
+      if (getTopicDescendantIds(curSubject, rootId).has(targetParentId)) continue;
+      next = moveTopicInList(next, subjectId, rootId, targetParentId, 'inside');
+    } else {
+      next = moveTopicInList(next, subjectId, rootId, null, 'root-end');
+    }
+  }
+  return next;
+}
+
+export function getEffectiveNoteParentId(topic: StudyTopic): string | undefined {
+  if (topic.noteParentTopicId !== undefined) {
+    const trimmed = topic.noteParentTopicId.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  const trimmed = typeof topic.parentTopicId === 'string' ? topic.parentTopicId.trim() : '';
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Returns a topic list sorted by independent Study Notes order (`noteOrder`, falling
+ * back to original array order) with `parentTopicId` projected to `getEffectiveNoteParentId`.
+ */
+export function getOrderedNoteTopics(subjectNoteTopics: StudyTopic[]): StudyTopic[] {
+  return subjectNoteTopics
+    .map((topic, index) => ({ topic, index }))
+    .sort((a, b) => {
+      const ao = typeof a.topic.noteOrder === 'number' && Number.isFinite(a.topic.noteOrder) ? a.topic.noteOrder : null;
+      const bo = typeof b.topic.noteOrder === 'number' && Number.isFinite(b.topic.noteOrder) ? b.topic.noteOrder : null;
+      if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+      if (ao !== null && bo === null) return -1;
+      if (ao === null && bo !== null) return 1;
+      return a.index - b.index;
+    })
+    .map(({ topic }) => {
+      const effParent = getEffectiveNoteParentId(topic);
+      if (effParent) {
+        return topic.parentTopicId === effParent ? topic : { ...topic, parentTopicId: effParent };
+      }
+      if (topic.parentTopicId !== undefined) {
+        const { parentTopicId: _drop, ...rest } = topic;
+        return rest;
+      }
+      return topic;
+    });
+}
+
+/**
+ * Pins `noteOrder` and `noteParentTopicId` for all non-spec-only topics in a subject
+ * so subsequent ordering/hierarchy changes in Subjects never shift Study Notes.
+ */
+export function snapshotSubjectNoteLayout(
+  allTopics: StudyTopic[],
+  subjectId: string
+): StudyTopic[] {
+  const candidates = allTopics.filter((t) => t.subjectId === subjectId && !t.taskOnly);
+  if (candidates.length === 0) return allTopics;
+  const needsSnapshot = candidates.some(
+    (t) => t.noteOrder === undefined || t.noteParentTopicId === undefined
+  );
+  if (!needsSnapshot) return allTopics;
+
+  const ordered = getOrderedNoteTopics(candidates);
+  const metaById = new Map<string, { noteOrder: number; noteParentTopicId: string }>();
+  ordered.forEach((t, idx) => {
+    metaById.set(t.id, {
+      noteOrder: idx,
+      noteParentTopicId: t.parentTopicId || '',
+    });
+  });
+
+  return allTopics.map((t) => {
+    const meta = metaById.get(t.id);
+    if (!meta) return t;
+    if (t.noteOrder === meta.noteOrder && t.noteParentTopicId === meta.noteParentTopicId) return t;
+    return {
+      ...t,
+      noteOrder: meta.noteOrder,
+      noteParentTopicId: meta.noteParentTopicId,
+    };
+  });
+}
+
+/**
+ * Reorders or re-parents a note (and its full subtree) strictly inside Study Notes.
+ * Never alters `allTopics` array order or `parentTopicId` of legacy shared spec topics.
+ */
+export function moveNoteTopicInWorkspace(
+  allTopics: StudyTopic[],
+  subjectId: string,
+  draggedId: string,
+  targetId: string | null,
+  position: TopicDropPosition
+): StudyTopic[] {
+  const candidates = allTopics.filter((t) => t.subjectId === subjectId && !t.taskOnly);
+  if (!candidates.some((t) => t.id === draggedId)) return allTopics;
+
+  const projected = getOrderedNoteTopics(candidates);
+  const movedProjected = moveTopicInList(projected, subjectId, draggedId, targetId, position);
+  if (movedProjected === projected) return allTopics;
+
+  const finalOrder = buildTopicTreeList(movedProjected).map((n) => n.topic);
+  const updateById = new Map<string, { noteOrder: number; noteParentTopicId: string }>();
+  finalOrder.forEach((t, idx) => {
+    updateById.set(t.id, {
+      noteOrder: idx,
+      noteParentTopicId: t.parentTopicId || '',
+    });
+  });
+
+  return allTopics.map((t) => {
+    const upd = updateById.get(t.id);
+    if (!upd) return t;
+    if (t.noteOnly) {
+      if (upd.noteParentTopicId) {
+        return {
+          ...t,
+          parentTopicId: upd.noteParentTopicId,
+          noteParentTopicId: upd.noteParentTopicId,
+          noteOrder: upd.noteOrder,
+        };
+      }
+      const { parentTopicId: _drop, ...rest } = t;
+      return {
+        ...rest,
+        noteParentTopicId: '',
+        noteOrder: upd.noteOrder,
+      };
+    }
+    return {
+      ...t,
+      noteParentTopicId: upd.noteParentTopicId,
+      noteOrder: upd.noteOrder,
+    };
+  });
+}
+
+/**
+ * Deletes a note from Study Notes while keeping legacy shared spec topics intact and
+ * promoting note-side children via `noteParentTopicId` without altering Subjects hierarchy.
+ */
+export function deleteNoteTopicInWorkspace(
+  allTopics: StudyTopic[],
+  subjectId: string,
+  topicId: string,
+  emptyNote: StudyTopic['notes']
+): { topics: StudyTopic[]; permanentlyDeleted: boolean } {
+  const target = allTopics.find((t) => t.id === topicId && t.subjectId === subjectId);
+  if (!target) return { topics: allTopics, permanentlyDeleted: false };
+
+  const candidates = allTopics.filter((t) => t.subjectId === subjectId && !t.taskOnly);
+  const projected = getOrderedNoteTopics(candidates);
+  const remainingProjected = deleteTopicsPromotingChildren(projected, new Set([topicId]));
+  const finalOrder = buildTopicTreeList(remainingProjected).map((n) => n.topic);
+  const updateById = new Map<string, { noteOrder: number; noteParentTopicId: string }>();
+  finalOrder.forEach((t, idx) => {
+    updateById.set(t.id, {
+      noteOrder: idx,
+      noteParentTopicId: t.parentTopicId || '',
+    });
+  });
+
+  const permanentlyDeleted = Boolean(target.noteOnly);
+  const nextTopics: StudyTopic[] = [];
+  for (const t of allTopics) {
+    if (t.id === topicId) {
+      if (!permanentlyDeleted) {
+        const { noteParentTopicId: _np, noteOrder: _no, ...rest } = t;
+        nextTopics.push({
+          ...rest,
+          taskOnly: true,
+          notes: emptyNote,
+          timelineEvents: undefined,
+          sharedRef: undefined,
+        });
+      }
+      continue;
+    }
+    const upd = updateById.get(t.id);
+    if (!upd) {
+      nextTopics.push(t);
+      continue;
+    }
+    if (t.noteOnly) {
+      if (upd.noteParentTopicId) {
+        nextTopics.push({
+          ...t,
+          parentTopicId: upd.noteParentTopicId,
+          noteParentTopicId: upd.noteParentTopicId,
+          noteOrder: upd.noteOrder,
+        });
+      } else {
+        const { parentTopicId: _drop, ...rest } = t;
+        nextTopics.push({
+          ...rest,
+          noteParentTopicId: '',
+          noteOrder: upd.noteOrder,
+        });
+      }
+    } else {
+      nextTopics.push({
+        ...t,
+        noteParentTopicId: upd.noteParentTopicId,
+        noteOrder: upd.noteOrder,
+      });
+    }
+  }
+  return { topics: nextTopics, permanentlyDeleted };
 }
 
 export function normalizeWorkspace(raw: unknown): WorkspaceData {

@@ -128,11 +128,21 @@ const MemoMobileBottomNav = memo(MobileBottomNav);
 const DEFAULT_LOOK: AppearanceSettings = {
   th: '',
   pal: '',
+  uiStyle: '',
   zm: 100,
-  lh: 14,
+  lh: 15,
   mw: '',
   ff: '',
 };
+
+const VALID_UI_STYLES = new Set([
+  '',
+  'big-study',
+  'tactile',
+  'floating',
+  'editorial',
+  'brutalist',
+]);
 
 const VALID_PALETTES = new Set([
   '',
@@ -230,8 +240,12 @@ function normalizeLook(raw: Partial<AppearanceSettings> | null | undefined): App
     typeof raw?.pal === 'string' && VALID_PALETTES.has(raw.pal)
       ? (raw.pal as AppearanceSettings['pal'])
       : '';
+  const uiStyle =
+    typeof raw?.uiStyle === 'string' && VALID_UI_STYLES.has(raw.uiStyle)
+      ? (raw.uiStyle as AppearanceSettings['uiStyle'])
+      : '';
   const zm = typeof raw?.zm === 'number' && raw.zm >= 85 && raw.zm <= 150 ? raw.zm : 100;
-  const lh = typeof raw?.lh === 'number' && raw.lh >= 12 && raw.lh <= 24 ? raw.lh : 14;
+  const lh = typeof raw?.lh === 'number' && raw.lh >= 12 && raw.lh <= 24 ? raw.lh : 15;
   const mw = typeof raw?.mw === 'string' ? raw.mw : '';
   const ff = typeof raw?.ff === 'string' ? raw.ff : '';
   const customTheme = normalizeCustomThemeTokens(raw?.customTheme);
@@ -254,6 +268,7 @@ function normalizeLook(raw: Partial<AppearanceSettings> | null | undefined): App
   return {
     th,
     pal,
+    uiStyle,
     zm,
     lh,
     mw,
@@ -706,6 +721,9 @@ export default function App() {
       if (look.pal) root.setAttribute('data-pal', look.pal);
       else root.removeAttribute('data-pal');
 
+      if (look.uiStyle) root.setAttribute('data-style', look.uiStyle);
+      else root.removeAttribute('data-style');
+
       if (look.pal === 'custom' && look.customTheme) {
         const ct = look.customTheme;
         const wantsDark = look.th === 'dark' || (look.th === '' && mq.matches);
@@ -749,7 +767,11 @@ export default function App() {
       if (look.ff) root.style.setProperty('--ff', look.ff);
       else root.style.removeProperty('--ff');
 
-      root.style.fontSize = `${Math.round((look.zm / 100) * 16)}px`;
+      if (look.lh !== 15) root.style.setProperty('--lh', (look.lh / 10).toFixed(2));
+      else root.style.removeProperty('--lh');
+
+      const styleScale = look.uiStyle === 'big-study' ? 1.18 : 1;
+      root.style.fontSize = `${Math.min(25, Math.max(13, Math.round((look.zm / 100) * 16 * styleScale)))}px`;
     };
 
     applyShellTheme();
@@ -2863,7 +2885,7 @@ export default function App() {
     dailyBriefingOpen && bootReady && !authModalOpen && !importModalOpen && !customizeOpen;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
+    <div className="sd-shell flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
       <MemoSidebar
         activeTab={activeTab}
         collapsed={sidebarCollapsed}
@@ -2873,7 +2895,7 @@ export default function App() {
         onSelectTab={handleNavigate}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="sd-shell-content flex min-w-0 flex-1 flex-col overflow-hidden">
         <MemoTopBar
           activeTab={activeTab}
           plannerSubTab={plannerSubTab}
@@ -2930,7 +2952,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="relative min-h-0 flex-1 overflow-hidden pb-[52px] md:pb-0">
+        <main className="sd-main relative min-h-0 flex-1 overflow-hidden pb-[52px] md:pb-0">
           {activeTab !== 'practice' && (
           <ErrorBoundary
             key={activeTab}

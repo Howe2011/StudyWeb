@@ -141,9 +141,18 @@ export interface SavedCustomTheme {
   tokens: CustomThemeTokens;
 }
 
+export type UiStyleId =
+  | ''
+  | 'big-study'
+  | 'tactile'
+  | 'floating'
+  | 'editorial'
+  | 'brutalist';
+
 export interface AppearanceSettings {
   th: '' | 'light' | 'dark';
   pal?: ColorPalette;
+  uiStyle?: UiStyleId;
   zm: number;
   lh: number;
   mw: string;
@@ -222,6 +231,8 @@ export interface StudyTopic {
   id: string;
   subjectId: string;
   parentTopicId?: string;
+  noteParentTopicId?: string; // Independent parent in Study Notes ('' = explicitly top-level, undefined = inherit parentTopicId)
+  noteOrder?: number; // Independent display order inside Study Notes
   name: string;
   specCode?: string;
   tags?: string[];

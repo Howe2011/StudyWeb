@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Laptop,
+  LayoutTemplate,
   Moon,
   Palette,
   Plus,
@@ -18,6 +19,7 @@ import {
   ColorPalette,
   SavedCustomTheme,
   ThemeColorSet,
+  UiStyleId,
 } from '../types';
 
 interface CustomizeModalProps {
@@ -28,7 +30,58 @@ interface CustomizeModalProps {
   onResetLook: () => void;
 }
 
-type CustomizeTab = 'themes' | 'custom' | 'typography';
+type CustomizeTab = 'themes' | 'styles' | 'custom' | 'typography';
+
+const UI_STYLES: ReadonlyArray<{
+  id: UiStyleId;
+  previewKey: string;
+  label: string;
+  traits: string;
+  desc: string;
+}> = [
+  {
+    id: '',
+    previewKey: 'simple',
+    label: 'Simple',
+    traits: 'Clean hairline · Default',
+    desc: 'Calm, balanced layout and crisp flat buttons for everyday revision.',
+  },
+  {
+    id: 'big-study',
+    previewKey: 'big-study',
+    label: 'Large Study',
+    traits: 'Bigger text · Roomy buttons',
+    desc: 'Extra-large readable type, relaxed spacing, and wider controls for long sessions.',
+  },
+  {
+    id: 'tactile',
+    previewKey: 'tactile',
+    label: 'Tactile 3D',
+    traits: 'Push buttons · Rounded',
+    desc: 'Chunky pressable 3D buttons and soft cards made for active drills and quizzes.',
+  },
+  {
+    id: 'floating',
+    previewKey: 'floating',
+    label: 'Floating',
+    traits: 'Detached panels · Pill buttons',
+    desc: 'Airy rounded sidebar and top bar with pill-shaped controls and soft depth.',
+  },
+  {
+    id: 'editorial',
+    previewKey: 'editorial',
+    label: 'Editorial',
+    traits: 'Serif type · Ruled paper',
+    desc: 'Flat textbook-inspired format with underline tabs for focused essay reading.',
+  },
+  {
+    id: 'brutalist',
+    previewKey: 'brutalist',
+    label: 'Crisp Ink',
+    traits: 'Bold outlines · Dot grid',
+    desc: 'Sharp studio ink borders and hard offset shadows so every control stands out.',
+  },
+];
 
 const PALETTES: ReadonlyArray<{
   id: Exclude<ColorPalette, 'custom'>;
@@ -376,6 +429,7 @@ export function CustomizeModal({
 
   const savedThemes: SavedCustomTheme[] = look.savedThemes || [];
   const activePal = look.pal || '';
+  const activeStyle: UiStyleId = look.uiStyle || '';
 
   const previewIsDark =
     look.th === 'dark' ||
@@ -502,8 +556,8 @@ export function CustomizeModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sd-card flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden">
-        {/* Clean Header + 3-Tab Switcher */}
+      <div className="sd-card flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden">
+        {/* Clean Header + 4-Tab Switcher */}
         <div className="border-b border-[var(--line)] px-5 pt-4 pb-3.5">
           <div className="flex items-center justify-between gap-3">
             <h2
@@ -524,6 +578,17 @@ export function CustomizeModal({
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <div className="sd-seg" role="tablist" aria-label="Appearance sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'styles'}
+                aria-pressed={activeTab === 'styles'}
+                onClick={() => setActiveTab('styles')}
+                className="sd-seg-btn px-3 py-1.5 text-xs"
+              >
+                <LayoutTemplate className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Styles</span>
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -595,6 +660,87 @@ export function CustomizeModal({
 
         {/* Scrollable Content */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {activeTab === 'styles' && (
+            <div className="space-y-3.5">
+              <p className="text-xs text-[var(--mute)]">
+                Switch button style, layout structure, and reading format independently of your color theme.
+              </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {UI_STYLES.map((styleOpt) => {
+                  const selected = activeStyle === styleOpt.id;
+                  return (
+                    <button
+                      key={styleOpt.previewKey}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => updateLook({ uiStyle: styleOpt.id })}
+                      className={`group flex cursor-pointer flex-col gap-2.5 rounded-xl border p-3 text-left transition-all duration-150 ${
+                        selected
+                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] ring-1 ring-[var(--e3)]/35'
+                          : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--mute)]'
+                      }`}
+                    >
+                      {/* Live miniature UI wireframe using active theme colors */}
+                      <span
+                        className="sd-sp"
+                        data-sp={styleOpt.previewKey}
+                        aria-hidden="true"
+                      >
+                        <span className="sd-sp-side">
+                          <span className="sd-sp-nav sd-sp-nav-on" />
+                          <span className="sd-sp-nav" />
+                          <span className="sd-sp-nav" />
+                        </span>
+                        <span className="sd-sp-body">
+                          <span className="sd-sp-top">
+                            <span className="sd-sp-line" style={{ width: '36%' }} />
+                            <span className="sd-sp-line" style={{ width: '16%' }} />
+                          </span>
+                          <span className="sd-sp-canvas">
+                            <span className="sd-sp-card">
+                              <span className="sd-sp-lines">
+                                <span className="sd-sp-title">Notes</span>
+                                <span className="sd-sp-line" />
+                              </span>
+                              <span className="sd-sp-btns">
+                                <span className="sd-sp-btn">Edit</span>
+                                <span className="sd-sp-btn sd-sp-btn-pri">Study</span>
+                              </span>
+                            </span>
+                          </span>
+                        </span>
+                      </span>
+
+                      <span className="flex items-start justify-between gap-2">
+                        <span className="min-w-0">
+                          <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                            <span className="text-sm font-bold text-[var(--ink)]">
+                              {styleOpt.label}
+                            </span>
+                            <span aria-hidden="true" className="text-xs text-[var(--line)]">
+                              ·
+                            </span>
+                            <span className="text-[11px] font-medium text-[var(--mute)]">
+                              {styleOpt.traits}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-snug text-[var(--mute)]">
+                            {styleOpt.desc}
+                          </span>
+                        </span>
+                        {selected && (
+                          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--e3)] text-[var(--pri-ink,#fff)]">
+                            <Check className="h-3 w-3 stroke-[2.5]" aria-hidden="true" />
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeTab === 'themes' && (
             <div className="space-y-4">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -927,7 +1073,14 @@ export function CustomizeModal({
               {/* Text Size */}
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[var(--ink)]">Text Size</span>
+                  <span className="text-xs font-semibold text-[var(--ink)]">
+                    Text Size
+                    {activeStyle === 'big-study' && (
+                      <span className="ml-1.5 font-normal text-[var(--mute)]">
+                        · +18% from Large Study
+                      </span>
+                    )}
+                  </span>
                   <div className="flex items-center gap-1.5">
                     {SIZE_PRESETS.map((p) => (
                       <button

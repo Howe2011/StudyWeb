@@ -56,7 +56,7 @@ export function Sidebar({
   const navContent = (isMobileDrawer: boolean) => {
     const compact = collapsed && !isMobileDrawer;
     return (
-      <div className="flex h-full flex-col bg-[var(--card)] text-[var(--ink)]">
+      <div className="sd-sidebar-inner flex h-full flex-col bg-[var(--card)] text-[var(--ink)]">
         {/* Sidebar Brand Header */}
         <div
           className={`flex h-14 shrink-0 items-center border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] ${
@@ -161,7 +161,8 @@ export function Sidebar({
     <>
       <aside
         aria-label="StudyWeb sidebar"
-        className={`hidden shrink-0 border-r border-[color-mix(in_srgb,var(--line)_72%,transparent)] lg:block ${
+        data-collapsed={collapsed ? 'true' : undefined}
+        className={`sd-sidebar hidden shrink-0 border-r border-[color-mix(in_srgb,var(--line)_72%,transparent)] lg:block ${
           collapsed ? 'w-[64px]' : 'w-[228px]'
         } transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]`}
       >

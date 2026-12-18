@@ -26,6 +26,7 @@ import {
   FileCheck2,
   FileText,
   Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -101,10 +102,12 @@ import { parseBulkTimelineNodes } from '../lib/smartImporter';
 import { FlowchartBlock } from './FlowchartBlock';
 import {
   buildTopicTreeList,
-  deleteTopicPromotingChildren,
+  deleteNoteTopicInWorkspace,
+  getEffectiveNoteParentId,
+  getOrderedNoteTopics,
   getTopicDescendantIds,
   makeId,
-  moveTopicInList,
+  moveNoteTopicInWorkspace,
   TopicDropPosition,
 } from '../lib/workspaceStore';
 import {
@@ -278,18 +281,30 @@ export function NotesStudioView({
     []
   );
 
-  const subjectTopics = useMemo(
-    () =>
-      activeSubject
-        ? workspace.topics.filter(
-            (t) =>
-              t.subjectId === activeSubject.id &&
-              !t.taskOnly &&
-              (hasTopicNotes(t) || sessionDraftTopicIds.has(t.id))
-          )
-        : [],
-    [workspace.topics, activeSubject, hasTopicNotes, sessionDraftTopicIds]
-  );
+  const subjectTopics = useMemo(() => {
+    if (!activeSubject) return [];
+    const candidates = workspace.topics.filter(
+      (t) => t.subjectId === activeSubject.id && !t.taskOnly
+    );
+    const byId = new Map(candidates.map((t) => [t.id, t]));
+    const visibleIds = new Set<string>();
+    for (const t of candidates) {
+      if (t.noteOnly || hasTopicNotes(t) || sessionDraftTopicIds.has(t.id)) {
+        visibleIds.add(t.id);
+        // Keep any legacy ancestor folder visible so nested hierarchies never collapse/flatten
+        let curPid = getEffectiveNoteParentId(t);
+        const seen = new Set<string>([t.id]);
+        while (curPid && !seen.has(curPid)) {
+          seen.add(curPid);
+          const anc = byId.get(curPid);
+          if (!anc) break;
+          visibleIds.add(anc.id);
+          curPid = getEffectiveNoteParentId(anc);
+        }
+      }
+    }
+    return getOrderedNoteTopics(candidates.filter((t) => visibleIds.has(t.id)));
+  }, [workspace.topics, activeSubject, hasTopicNotes, sessionDraftTopicIds]);
 
   const [sidebarSearch, setSidebarSearch] = useState('');
 
@@ -340,6 +355,7 @@ export function NotesStudioView({
     );
   }, [topicTreeNodes, sidebarSearch, collapsedTopicIds]);
   const [draggedTopicId, setDraggedTopicId] = useState<string | null>(null);
+  const draggedTopicIdRef = useRef<string | null>(null);
   const [topicDropTarget, setTopicDropTarget] = useState<{
     targetId: string | 'root-end';
     position: TopicDropPosition;
@@ -1384,29 +1400,53 @@ export function NotesStudioView({
     return !getTopicDescendantIds(subjectTopics, dragId).has(targetId);
   };
 
-  const handleDropTopic = (targetId: string | null, position: TopicDropPosition) => {
-    if (!activeSubject || !draggedTopicId) {
-      setDraggedTopicId(null);
-      setTopicDropTarget(null);
-      return;
+  const handleMoveNoteToParent = (topicId: string, targetParentId: string | null) => {
+    if (!activeSubject) return;
+    if (targetParentId && !canDropTopicOn(topicId, targetParentId)) return;
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      topics: moveNoteTopicInWorkspace(
+        prev.topics,
+        activeSubject.id,
+        topicId,
+        targetParentId,
+        targetParentId ? 'inside' : 'root-end'
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+    if (targetParentId) {
+      setCollapsedTopicIds((prev) => {
+        if (!prev.has(targetParentId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetParentId);
+        return next;
+      });
     }
-    const dragId = draggedTopicId;
+  };
+
+  const handleDropTopic = (
+    targetId: string | null,
+    position: TopicDropPosition,
+    explicitDragId?: string | null
+  ) => {
+    const dragId = explicitDragId || draggedTopicIdRef.current || draggedTopicId;
+    draggedTopicIdRef.current = null;
     setDraggedTopicId(null);
     setTopicDropTarget(null);
+    if (!activeSubject || !dragId) return;
     if (targetId && !canDropTopicOn(dragId, targetId)) return;
 
-    onUpdateWorkspace((prev) => {
-      const noteTopics = prev.topics.filter((t) => !t.taskOnly);
-      const specOnlyTopics = prev.topics.filter((t) => t.taskOnly);
-      return {
-        ...prev,
-        topics: [
-          ...moveTopicInList(noteTopics, activeSubject.id, dragId, targetId, position),
-          ...specOnlyTopics,
-        ],
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      topics: moveNoteTopicInWorkspace(
+        prev.topics,
+        activeSubject.id,
+        dragId,
+        targetId,
+        position
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
 
     if (position === 'inside' && targetId) {
       setCollapsedTopicIds((prev) => {
@@ -1443,10 +1483,15 @@ export function NotesStudioView({
       subjectTopics.some((t) => t.id === addingParentTopicId)
         ? addingParentTopicId
         : undefined;
+    const maxNoteOrder = workspace.topics
+      .filter((t) => t.subjectId === activeSubject.id && !t.taskOnly)
+      .reduce((acc, t) => (typeof t.noteOrder === 'number' && t.noteOrder >= acc ? t.noteOrder + 1 : acc), subjectTopics.length);
     const created: StudyTopic = {
       id: makeId('top'),
       subjectId: activeSubject.id,
       ...(validParentId ? { parentTopicId: validParentId } : {}),
+      noteParentTopicId: validParentId || '',
+      noteOrder: maxNoteOrder,
       name: newTopicName.trim(),
       noteOnly: true,
       completed: false,
@@ -1475,51 +1520,29 @@ export function NotesStudioView({
   };
 
   const handleDeleteTopic = (topicId: string) => {
+    if (!activeSubject) return;
     const idx = topicTreeNodes.findIndex((n) => n.topic.id === topicId);
     const nextFallback =
       topicTreeNodes[idx + 1]?.topic.id ||
       topicTreeNodes[idx - 1]?.topic.id ||
       '';
     onUpdateWorkspace((prev) => {
-      const target = prev.topics.find((t) => t.id === topicId);
-      if (!target) return prev;
-      const nowIso = new Date().toISOString();
-
-      // Legacy shared topic (also exists in Subjects spec): strip its note and keep the spec topic intact
-      if (!target.noteOnly) {
-        const nextTopics = prev.topics.map((t) => {
-          if (t.id === topicId) {
-            return {
-              ...t,
-              taskOnly: true,
-              notes: createEmptyStructuredNote(),
-              timelineEvents: undefined,
-              sharedRef: undefined,
-            };
-          }
-          // Promote standalone note-only children so they do not stay parented under a spec-only topic
-          if (t.noteOnly && t.parentTopicId === topicId) {
-            const { parentTopicId: _drop, ...rest } = t;
-            return rest;
-          }
-          return t;
-        });
-        return {
-          ...prev,
-          topics: nextTopics,
-          updatedAt: nowIso,
-        };
-      }
-
-      const noteTopics = prev.topics.filter((t) => !t.taskOnly);
-      const specOnlyTopics = prev.topics.filter((t) => t.taskOnly);
+      const { topics: nextTopics, permanentlyDeleted } = deleteNoteTopicInWorkspace(
+        prev.topics,
+        activeSubject.id,
+        topicId,
+        createEmptyStructuredNote()
+      );
+      if (nextTopics === prev.topics) return prev;
       return {
         ...prev,
-        topics: [...deleteTopicPromotingChildren(noteTopics, topicId), ...specOnlyTopics],
-        flashcards: prev.flashcards.map((c) =>
-          c.topicId === topicId ? { ...c, topicId: undefined } : c
-        ),
-        updatedAt: nowIso,
+        topics: nextTopics,
+        flashcards: permanentlyDeleted
+          ? prev.flashcards.map((c) =>
+              c.topicId === topicId ? { ...c, topicId: undefined } : c
+            )
+          : prev.flashcards,
+        updatedAt: new Date().toISOString(),
       };
     });
     setSessionDraftTopicIds((prev) => {
@@ -2021,7 +2044,7 @@ export function NotesStudioView({
       {/* Smooth Drop-In Subject & Topic Navigator (toggled by TopBar three-line button) */}
       <aside
         aria-hidden={!sidebarOpen}
-        className={`grid shrink-0 bg-[var(--card)] transition-[grid-template-rows,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-y-auto ${
+        className={`sd-notes-sidebar grid shrink-0 bg-[var(--card)] transition-[grid-template-rows,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-y-auto ${
           sidebarOpen
             ? 'grid-rows-[1fr] border-b border-[var(--line)] opacity-100 translate-y-0 lg:w-[272px] lg:border-b-0 lg:border-r lg:translate-x-0 lg:translate-y-0'
             : 'pointer-events-none grid-rows-[0fr] border-b-0 border-r-0 opacity-0 -translate-y-1.5 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
@@ -2039,7 +2062,7 @@ export function NotesStudioView({
                 >
                   {workspace.subjects.map((s) => {
                     const noteCount = workspace.topics.filter(
-                      (t) => t.subjectId === s.id && !t.taskOnly && hasTopicNotes(t)
+                      (t) => t.subjectId === s.id && !t.taskOnly && (t.noteOnly || hasTopicNotes(t))
                     ).length;
                     return (
                       <option key={s.id} value={s.id}>
@@ -2158,8 +2181,8 @@ export function NotesStudioView({
               </div>
             )}
 
-            {/* Hierarchical Topic Tree List (Drag & Drop to reorder or nest sub-topics) */}
-            <div className="flex gap-1.5 overflow-x-auto pb-1 lg:flex-col lg:overflow-x-visible lg:pb-0">
+            {/* Hierarchical Note & Folder Tree List (Drag & Drop to reorder or nest) */}
+            <div className="flex max-h-[38vh] flex-col gap-1 overflow-y-auto pb-1 lg:max-h-none lg:overflow-y-visible lg:pb-0">
               {visibleSidebarNodes.map((node) => {
                   const tp = node.topic;
                   const selected = tp.id === activeTopic?.id;
@@ -2167,15 +2190,8 @@ export function NotesStudioView({
                   const isDraggingThis = draggedTopicId === tp.id;
                   const isDropTarget = topicDropTarget?.targetId === tp.id;
                   const dropPos = isDropTarget ? topicDropTarget?.position : null;
-                  const hasVisibleChildren = node.childCount > 0 && !isCollapsed;
-                  const indentClass =
-                    node.depth === 0
-                      ? ''
-                      : node.depth === 1
-                      ? 'lg:pl-4'
-                      : node.depth === 2
-                      ? 'lg:pl-7'
-                      : 'lg:pl-9';
+                  const isFolderLike = node.childCount > 0 || (tp.noteOnly && !hasTopicNotes(tp));
+                  const visualDepth = Math.min(node.depth, 4);
 
                   return (
                     <div
@@ -2183,29 +2199,26 @@ export function NotesStudioView({
                       draggable
                       onDragStart={(e) => {
                         e.stopPropagation();
+                        draggedTopicIdRef.current = tp.id;
                         setDraggedTopicId(tp.id);
                         e.dataTransfer.effectAllowed = 'move';
                         e.dataTransfer.setData('text/plain', tp.id);
                       }}
                       onDragEnd={() => {
+                        draggedTopicIdRef.current = null;
                         setDraggedTopicId(null);
                         setTopicDropTarget(null);
                       }}
                       onDragOver={(e) => {
-                        if (!draggedTopicId || !canDropTopicOn(draggedTopicId, tp.id)) return;
+                        const activeDrag = draggedTopicIdRef.current || draggedTopicId;
+                        if (!activeDrag || !canDropTopicOn(activeDrag, tp.id)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         e.dataTransfer.dropEffect = 'move';
                         const rect = e.currentTarget.getBoundingClientRect();
                         const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
                         const nextPos: TopicDropPosition =
-                          relY < 0.28
-                            ? 'before'
-                            : hasVisibleChildren
-                            ? 'inside'
-                            : relY > 0.72
-                            ? 'after'
-                            : 'inside';
+                          relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'inside';
                         setTopicDropTarget((cur) =>
                           cur?.targetId === tp.id && cur.position === nextPos
                             ? cur
@@ -2220,16 +2233,21 @@ export function NotesStudioView({
                         }
                       }}
                       onDrop={(e) => {
-                        if (!draggedTopicId || !canDropTopicOn(draggedTopicId, tp.id)) return;
+                        const activeDrag =
+                          draggedTopicIdRef.current ||
+                          draggedTopicId ||
+                          e.dataTransfer.getData('text/plain');
+                        if (!activeDrag || !canDropTopicOn(activeDrag, tp.id)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         const pos =
                           topicDropTarget?.targetId === tp.id
                             ? topicDropTarget.position
                             : 'inside';
-                        handleDropTopic(tp.id, pos);
+                        handleDropTopic(tp.id, pos, activeDrag);
                       }}
-                      className={`group flex shrink-0 items-center gap-1 rounded-xl border pr-1 transition-colors lg:w-full ${indentClass} ${
+                      style={visualDepth > 0 ? { paddingLeft: `${visualDepth * 14}px` } : undefined}
+                      className={`group flex w-full shrink-0 items-center gap-1 rounded-xl border pr-1 transition-colors ${
                         isDraggingThis ? 'opacity-45' : ''
                       } ${
                         dropPos === 'inside'
@@ -2246,7 +2264,7 @@ export function NotesStudioView({
                       }`}
                     >
                       <span
-                        title="Drag to reorder or drop onto a topic to make sub-topic"
+                        title="Drag to reorder or drop onto a note to nest inside"
                         className="ml-0.5 hidden h-5 w-3.5 shrink-0 cursor-grab items-center justify-center text-[var(--mute)]/45 group-hover:text-[var(--mute)] active:cursor-grabbing lg:inline-flex"
                         aria-hidden="true"
                       >
@@ -2259,8 +2277,8 @@ export function NotesStudioView({
                           onClick={() => toggleTopicCollapsed(tp.id)}
                           aria-label={
                             isCollapsed
-                              ? `Expand sub-topics of ${tp.name}`
-                              : `Collapse sub-topics of ${tp.name}`
+                              ? `Expand sub-notes of ${tp.name}`
+                              : `Collapse sub-notes of ${tp.name}`
                           }
                           className="flex h-6 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:text-[var(--ink)]"
                         >
@@ -2276,7 +2294,7 @@ export function NotesStudioView({
                           aria-hidden="true"
                         />
                       ) : (
-                        <span className="hidden w-1 shrink-0 lg:block" aria-hidden="true" />
+                        <span className="w-1 shrink-0" aria-hidden="true" />
                       )}
 
                       <button
@@ -2288,7 +2306,26 @@ export function NotesStudioView({
                             : 'font-semibold text-[var(--mute)] hover:text-[var(--ink)]'
                         }`}
                       >
-                        <span className="truncate">{tp.name}</span>
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {isFolderLike && (
+                            isCollapsed || node.childCount === 0 ? (
+                              <Folder
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  selected ? 'text-[var(--e3)]' : 'text-[var(--mute)]/75'
+                                }`}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <FolderOpen
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  selected ? 'text-[var(--e3)]' : 'text-[var(--mute)]/85'
+                                }`}
+                                aria-hidden="true"
+                              />
+                            )
+                          )}
+                          <span className="truncate">{tp.name}</span>
+                        </span>
                         <span className="flex shrink-0 items-center gap-1">
                           {dropPos === 'inside' && (
                             <span className="text-[10px] font-bold text-[var(--e3)] whitespace-nowrap">
@@ -2297,8 +2334,8 @@ export function NotesStudioView({
                           )}
                           {node.childCount > 0 && dropPos !== 'inside' && (
                             <span
-                              title={`${node.childCount} sub-topic${node.childCount === 1 ? '' : 's'}`}
-                              className="font-mono-num rounded bg-[var(--bg)] px-1 py-0.5 text-[10px] font-semibold text-[var(--mute)]"
+                              title={`${node.childCount} nested note${node.childCount === 1 ? '' : 's'}`}
+                              className="font-mono-num text-[10px] font-semibold text-[var(--mute)] tabular-nums"
                             >
                               {node.childCount}
                             </span>
@@ -2309,10 +2346,10 @@ export function NotesStudioView({
                       <button
                         type="button"
                         onClick={() => startAddingTopic(tp.id)}
-                        title={`Add sub-topic under ${tp.name}`}
-                        aria-label={`Add sub-topic under ${tp.name}`}
-                        className={`hidden h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-opacity hover:bg-[var(--card)] hover:text-[var(--e3)] lg:flex ${
-                          selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                        title={`Add sub-note under ${tp.name}`}
+                        aria-label={`Add sub-note under ${tp.name}`}
+                        className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-opacity hover:bg-[var(--card)] hover:text-[var(--e3)] ${
+                          selected ? 'opacity-100' : 'opacity-65 lg:opacity-0 lg:group-hover:opacity-100'
                         }`}
                       >
                         <Plus className="h-3 w-3" aria-hidden="true" />
@@ -2334,7 +2371,11 @@ export function NotesStudioView({
                   }}
                   onDrop={(e) => {
                     e.preventDefault();
-                    handleDropTopic(null, 'root-end');
+                    const activeDrag =
+                      draggedTopicIdRef.current ||
+                      draggedTopicId ||
+                      e.dataTransfer.getData('text/plain');
+                    handleDropTopic(null, 'root-end', activeDrag);
                   }}
                   className={`mt-1 rounded-xl border border-dashed px-3 py-2 text-center text-[11px] font-semibold transition-colors ${
                     topicDropTarget?.targetId === 'root-end'
@@ -2347,7 +2388,7 @@ export function NotesStudioView({
               )}
               {subjectTopics.length === 0 && (
                 <div className="rounded-xl border border-dashed border-[var(--line)] p-3 text-xs text-[var(--mute)]">
-                  No study notes in {activeSubject?.name} yet. Click &ldquo;+ Topic&rdquo; to create one or attach to a syllabus task.
+                  No study notes in {activeSubject?.name} yet. Click &ldquo;+ Note&rdquo; to create one.
                 </div>
               )}
               {subjectTopics.length > 0 && visibleSidebarNodes.length === 0 && (
@@ -2439,7 +2480,7 @@ export function NotesStudioView({
                         onClick={onEnsureSidebarOpen}
                         className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
                       >
-                        Topics ({subjectTopics.length})
+                        Notes ({subjectTopics.length})
                       </button>
                       <span aria-hidden="true">·</span>
                     </>
@@ -2773,8 +2814,33 @@ export function NotesStudioView({
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
                       >
                         <FolderPlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                        <span>Add Sub-topic</span>
+                        <span>Add Sub-note</span>
                       </button>
+
+                      {parentTopicOptionsForEditor.length > 0 && (
+                        <label className="block rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-[var(--mute)]">
+                          <span className="flex items-center gap-2 text-xs text-[var(--ink)]">
+                            <FolderInput className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                            <span>Move under</span>
+                          </span>
+                          <select
+                            value={activeTopic.parentTopicId || ''}
+                            onChange={(e) => {
+                              handleMoveNoteToParent(activeTopic.id, e.target.value || null);
+                              setMoreActionsOpen(false);
+                            }}
+                            aria-label="Move note under parent"
+                            className="sd-input mt-1.5 py-1 text-xs font-medium"
+                          >
+                            <option value="">Top level</option>
+                            {parentTopicOptionsForEditor.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
 
                       {viewMode === 'read' && !isPdfPageDoc && (
                         <>
@@ -3793,16 +3859,19 @@ export function NotesStudioView({
                               draggable
                               onDragStart={(e) => {
                                 e.stopPropagation();
+                                draggedTopicIdRef.current = child.id;
                                 setDraggedTopicId(child.id);
                                 e.dataTransfer.effectAllowed = 'move';
                                 e.dataTransfer.setData('text/plain', child.id);
                               }}
                               onDragEnd={() => {
+                                draggedTopicIdRef.current = null;
                                 setDraggedTopicId(null);
                                 setTopicDropTarget(null);
                               }}
                               onDragOver={(e) => {
-                                if (!draggedTopicId || !canDropTopicOn(draggedTopicId, child.id)) return;
+                                const activeDrag = draggedTopicIdRef.current || draggedTopicId;
+                                if (!activeDrag || !canDropTopicOn(activeDrag, child.id)) return;
                                 e.preventDefault();
                                 const rect = e.currentTarget.getBoundingClientRect();
                                 const pos: TopicDropPosition =
@@ -3814,15 +3883,19 @@ export function NotesStudioView({
                                 );
                               }}
                               onDrop={(e) => {
-                                if (!draggedTopicId || !canDropTopicOn(draggedTopicId, child.id)) return;
+                                const activeDrag =
+                                  draggedTopicIdRef.current ||
+                                  draggedTopicId ||
+                                  e.dataTransfer.getData('text/plain');
+                                if (!activeDrag || !canDropTopicOn(activeDrag, child.id)) return;
                                 e.preventDefault();
                                 const pos =
                                   topicDropTarget?.targetId === child.id
                                     ? topicDropTarget.position
                                     : 'after';
-                                handleDropTopic(child.id, pos);
+                                handleDropTopic(child.id, pos, activeDrag);
                               }}
-                              onClick={() => setSelectedTopicId(child.id)}
+                              onClick={() => selectTopic(child.id)}
                               className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border bg-[var(--card)] px-4 py-3.5 text-left transition-colors hover:border-[var(--note-accent)] ${
                                 isCardDragging ? 'opacity-45' : ''
                               } ${
@@ -4690,23 +4763,18 @@ export function NotesStudioView({
                 parentTopicId={activeTopic.parentTopicId}
                 parentTopicOptions={parentTopicOptionsForEditor}
                 notes={activeTopic.notes}
-                onChangeTopicMeta={(fields) =>
-                  updateTopic(activeTopic.id, (t) => {
-                    const next: StudyTopic = {
+                onChangeTopicMeta={(fields) => {
+                  if (fields.name !== undefined || fields.specCode !== undefined) {
+                    updateTopic(activeTopic.id, (t) => ({
                       ...t,
                       ...(fields.name !== undefined ? { name: fields.name } : {}),
                       ...(fields.specCode !== undefined ? { specCode: fields.specCode } : {}),
-                    };
-                    if (fields.parentTopicId !== undefined) {
-                      if (fields.parentTopicId) {
-                        next.parentTopicId = fields.parentTopicId;
-                      } else {
-                        delete next.parentTopicId;
-                      }
-                    }
-                    return next;
-                  })
-                }
+                    }));
+                  }
+                  if (fields.parentTopicId !== undefined) {
+                    handleMoveNoteToParent(activeTopic.id, fields.parentTopicId || null);
+                  }
+                }}
                 onChangeNotes={replaceActiveNote}
                 onMakeFlashcards={handleMakeFlashcardsFromTerms}
               />

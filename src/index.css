@@ -320,7 +320,7 @@
 }
 
 .font-display {
-  font-family: "Bitter", Georgia, serif;
+  font-family: var(--ff-display, "Bitter", Georgia, serif);
 }
 
 .font-mono-num {
@@ -933,9 +933,9 @@
   border-radius: 14px;
   box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 5%, transparent);
   padding: clamp(1rem, 3.8vw, 3rem);
-  font-family: "Source Sans 3", Calibri, Arial, system-ui, sans-serif;
-  font-size: clamp(15px, 3.6vw, 16.5px);
-  line-height: 1.7;
+  font-family: var(--ff, "Source Sans 3", Calibri, Arial, system-ui, sans-serif);
+  font-size: clamp(0.95rem, 1.02rem, 1.06rem);
+  line-height: var(--lh, var(--style-lh, 1.68));
   overflow-x: auto;
   word-break: break-word;
 }
@@ -1014,7 +1014,7 @@ mark .sd-bold-term,
 }
 
 .sd-doc-sheet h1 {
-  font-family: "Bitter", Georgia, serif;
+  font-family: var(--ff-display, "Bitter", Georgia, serif);
   font-size: 2.1em;
   font-weight: 800;
   line-height: 1.18;
@@ -1111,7 +1111,7 @@ mark .sd-bold-term,
 }
 
 .sd-doc-sheet h2 {
-  font-family: "Bitter", Georgia, serif;
+  font-family: var(--ff-display, "Bitter", Georgia, serif);
   font-size: 1.55em;
   font-weight: 800;
   line-height: 1.24;
@@ -1124,7 +1124,7 @@ mark .sd-bold-term,
 
 .sd-doc-sheet h3,
 .sd-doc-sheet h4 {
-  font-family: "Bitter", Georgia, serif;
+  font-family: var(--ff-display, "Bitter", Georgia, serif);
   font-size: 1.2em;
   font-weight: 700;
   line-height: 1.32;
@@ -1558,4 +1558,881 @@ mark .sd-bold-term,
     padding: 1.25rem;
     border-radius: 16px;
   }
+}
+
+/* ============================================================================
+   UI Styles (Independent of Color Theme & Light/Dark Mode)
+   Default (no data-style attribute) = "Simple"
+   ============================================================================ */
+
+/* 1. Large Study — Extra-big legible text, roomy targets, calm reading measure */
+:root[data-style="big-study"] {
+  --ff-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --style-lh: 1.8;
+  --mw: 900px;
+}
+
+:root[data-style="big-study"] body {
+  font-family: var(--ff, "Lexend", "Source Sans 3", system-ui, sans-serif);
+  letter-spacing: 0.006em;
+  line-height: var(--lh, 1.65);
+}
+
+:root[data-style="big-study"] .sd-sidebar {
+  width: 264px;
+}
+
+:root[data-style="big-study"] .sd-sidebar[data-collapsed="true"] {
+  width: 72px;
+}
+
+:root[data-style="big-study"] .sd-topbar {
+  min-height: 3.75rem;
+  border-bottom-width: 1.5px;
+}
+
+:root[data-style="big-study"] .sd-card {
+  border-width: 1.5px;
+  border-radius: 16px;
+}
+
+:root[data-style="big-study"] .sd-btn,
+:root[data-style="big-study"] .sd-btn-pri,
+:root[data-style="big-study"] .sd-btn-soft,
+:root[data-style="big-study"] .sd-btn-ghost {
+  border-radius: 12px;
+  border-width: 1.5px;
+  font-weight: 700;
+  gap: 0.5rem;
+}
+
+:root[data-style="big-study"] .sd-btn:not(.p-0),
+:root[data-style="big-study"] .sd-btn-pri:not(.p-0),
+:root[data-style="big-study"] .sd-btn-soft:not(.p-0) {
+  min-height: 2.35rem;
+}
+
+:root[data-style="big-study"] .sd-input {
+  border-width: 1.5px;
+  border-radius: 12px;
+  padding: 0.62rem 0.9rem;
+  font-size: 1rem;
+}
+
+:root[data-style="big-study"] .sd-seg {
+  border-width: 1.5px;
+  border-radius: 14px;
+  padding: 4px;
+  gap: 4px;
+}
+
+:root[data-style="big-study"] .sd-seg-btn {
+  border-radius: 10px;
+  padding: 6px 14px;
+  font-weight: 700;
+}
+
+:root[data-style="big-study"] .sd-nav-item {
+  border-radius: 12px;
+  padding: 0.62rem 0.85rem;
+  font-weight: 700;
+}
+
+:root[data-style="big-study"] .sd-nav-item[aria-current="page"] {
+  background: var(--e3);
+  color: var(--pri-ink, #ffffff);
+  border-color: var(--e3);
+}
+
+:root[data-style="big-study"] .sd-doc-sheet {
+  font-family: var(--ff, "Lexend", "Source Sans 3", system-ui, sans-serif);
+  font-size: clamp(1rem, 1.08rem, 1.12rem);
+  padding: clamp(1.25rem, 4.4vw, 3.4rem);
+  border-width: 1.5px;
+  border-radius: 16px;
+}
+
+:root[data-style="big-study"] .sd-doc-sheet p,
+:root[data-style="big-study"] .sd-doc-sheet li {
+  margin: 0.72em 0;
+}
+
+/* 2. Tactile 3D — Pressable chunky push-buttons & lively rounded cards */
+:root[data-style="tactile"] {
+  --ff-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --sh: 0 3px 0 color-mix(in srgb, var(--ink) 12%, var(--line));
+}
+
+:root[data-style="tactile"] body {
+  font-family: var(--ff, "Plus Jakarta Sans", "Source Sans 3", system-ui, sans-serif);
+}
+
+:root[data-style="tactile"] .sd-topbar {
+  border-bottom: 2px solid var(--line);
+}
+
+:root[data-style="tactile"] .sd-sidebar {
+  border-right: 2px solid var(--line);
+}
+
+:root[data-style="tactile"] .sd-notes-sidebar {
+  border-color: var(--line);
+}
+
+:root[data-style="tactile"] .sd-bottom-nav {
+  border-top-width: 2px;
+}
+
+:root[data-style="tactile"] .sd-card,
+:root[data-style="tactile"] .sd-doc-sheet,
+:root[data-style="tactile"] .fc3-face {
+  border: 2px solid var(--line);
+  border-radius: 18px;
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--ink) 12%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-btn {
+  border: 2px solid var(--line);
+  border-radius: 13px;
+  font-weight: 700;
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--ink) 14%, var(--line));
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 100ms ease, border-color 100ms ease;
+}
+
+:root[data-style="tactile"] .sd-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 0 color-mix(in srgb, var(--ink) 18%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-btn:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow: 0 0 0 color-mix(in srgb, var(--ink) 14%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-btn-pri {
+  border: 2px solid color-mix(in srgb, #000000 22%, var(--e3));
+  border-radius: 13px;
+  font-weight: 700;
+  box-shadow: 0 3px 0 color-mix(in srgb, #000000 32%, var(--e3));
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 100ms ease;
+}
+
+:root[data-style="tactile"] .sd-btn-pri:hover:not(:disabled) {
+  background: color-mix(in srgb, #ffffff 8%, var(--e3));
+  transform: translateY(-1px);
+  box-shadow: 0 4px 0 color-mix(in srgb, #000000 34%, var(--e3));
+}
+
+:root[data-style="tactile"] .sd-btn-pri:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow: 0 0 0 color-mix(in srgb, #000000 32%, var(--e3));
+}
+
+:root[data-style="tactile"] .sd-btn-soft {
+  border: 2px solid color-mix(in srgb, var(--e3) 34%, var(--line));
+  border-radius: 13px;
+  font-weight: 700;
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--e3) 28%, var(--line));
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 100ms ease;
+}
+
+:root[data-style="tactile"] .sd-btn-soft:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--e3) 34%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-btn-soft:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 transparent;
+}
+
+:root[data-style="tactile"] .sd-btn-ghost {
+  border-radius: 13px;
+  font-weight: 700;
+}
+
+:root[data-style="tactile"] .sd-input {
+  border: 2px solid var(--line);
+  border-radius: 13px;
+  box-shadow: inset 0 2px 3px color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+:root[data-style="tactile"] .sd-seg {
+  border: 2px solid var(--line);
+  border-radius: 15px;
+  padding: 3px;
+}
+
+:root[data-style="tactile"] .sd-seg-btn {
+  border-radius: 11px;
+  font-weight: 700;
+}
+
+:root[data-style="tactile"] .sd-seg-btn[aria-pressed="true"] {
+  border-width: 1.5px;
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--ink) 12%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-nav-item {
+  border: 2px solid transparent;
+  border-radius: 13px;
+  font-weight: 700;
+}
+
+:root[data-style="tactile"] .sd-nav-item[aria-current="page"] {
+  border-color: color-mix(in srgb, var(--e3) 45%, var(--line));
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--e3) 26%, var(--line));
+}
+
+/* 3. Floating — Detached rounded island panels, soft elevation & pill buttons */
+:root[data-style="floating"] {
+  --ff-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --sh: 0 2px 8px color-mix(in srgb, var(--ink) 4%, transparent), 0 14px 32px -12px color-mix(in srgb, var(--ink) 11%, transparent);
+}
+
+@media (min-width: 1024px) {
+  :root[data-style="floating"] .sd-shell {
+    padding: 0.75rem;
+    gap: 0.75rem;
+  }
+
+  :root[data-style="floating"] .sd-sidebar {
+    border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    border-radius: 22px;
+    overflow: hidden;
+    box-shadow: var(--sh);
+  }
+
+  :root[data-style="floating"] .sd-shell-content {
+    gap: 0.65rem;
+  }
+
+  :root[data-style="floating"] .sd-topbar {
+    border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    border-radius: 20px;
+    background: color-mix(in srgb, var(--card) 88%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 4px 18px -6px color-mix(in srgb, var(--ink) 9%, transparent);
+  }
+
+  :root[data-style="floating"] .sd-main {
+    border-radius: 20px;
+  }
+
+  :root[data-style="floating"] .sd-notes-sidebar {
+    border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    border-radius: 20px;
+    box-shadow: var(--sh);
+  }
+}
+
+:root[data-style="floating"] .sd-card,
+:root[data-style="floating"] .sd-doc-canvas {
+  border-color: color-mix(in srgb, var(--line) 60%, transparent);
+  border-radius: 22px;
+  box-shadow: var(--sh);
+}
+
+:root[data-style="floating"] .sd-doc-sheet {
+  border-color: color-mix(in srgb, var(--line) 55%, transparent);
+  border-radius: 22px;
+  box-shadow: var(--sh);
+}
+
+:root[data-style="floating"] .fc3-face {
+  border-radius: 28px;
+}
+
+:root[data-style="floating"] .sd-btn,
+:root[data-style="floating"] .sd-btn-pri,
+:root[data-style="floating"] .sd-btn-soft,
+:root[data-style="floating"] .sd-btn-ghost {
+  border-radius: 999px;
+}
+
+:root[data-style="floating"] .sd-btn:hover:not(:disabled),
+:root[data-style="floating"] .sd-btn-pri:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--ink) 16%, transparent);
+}
+
+:root[data-style="floating"] .sd-btn-pri {
+  box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--e3) 45%, transparent);
+}
+
+:root[data-style="floating"] .sd-input {
+  border-radius: 14px;
+  border-color: color-mix(in srgb, var(--line) 72%, transparent);
+}
+
+:root[data-style="floating"] .sd-seg {
+  border-radius: 999px;
+  border-color: color-mix(in srgb, var(--line) 65%, transparent);
+  padding: 3px;
+}
+
+:root[data-style="floating"] .sd-seg-btn {
+  border-radius: 999px;
+}
+
+:root[data-style="floating"] .sd-nav-item {
+  border-radius: 999px;
+  padding-inline: 0.9rem;
+}
+
+:root[data-style="floating"] .sd-bottom-nav {
+  margin: 0 0.75rem 0.65rem;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: 22px;
+  box-shadow: var(--sh);
+}
+
+/* 4. Editorial — Book-like serif typography, sharp flat ruled paper format */
+:root[data-style="editorial"] {
+  --ff-display: "Playfair Display", "Bitter", Georgia, serif;
+  --style-lh: 1.76;
+  --mw: 840px;
+  --sh: none;
+}
+
+:root[data-style="editorial"] body {
+  font-family: var(--ff, "Lora", "Bitter", Georgia, serif);
+  line-height: var(--lh, 1.62);
+}
+
+:root[data-style="editorial"] .font-display {
+  letter-spacing: -0.015em;
+}
+
+:root[data-style="editorial"] .sd-sidebar-inner,
+:root[data-style="editorial"] .sd-topbar {
+  background: var(--bg);
+}
+
+:root[data-style="editorial"] .sd-topbar {
+  border-bottom: 1px solid var(--line);
+}
+
+:root[data-style="editorial"] .sd-sidebar {
+  border-right: 1px solid var(--line);
+}
+
+:root[data-style="editorial"] .sd-notes-sidebar {
+  background: var(--bg);
+}
+
+:root[data-style="editorial"] .sd-card {
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+
+:root[data-style="editorial"] .sd-doc-canvas {
+  border-radius: 2px;
+  border-color: var(--line);
+}
+
+:root[data-style="editorial"] .sd-doc-sheet {
+  font-family: var(--ff, "Lora", Georgia, serif);
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  border-top: 3px double var(--ink);
+  box-shadow: none;
+  padding: clamp(1.35rem, 4.5vw, 3.6rem);
+}
+
+:root[data-style="editorial"] .sd-doc-sheet h2 {
+  border-bottom-width: 1px;
+  border-bottom-color: var(--ink);
+}
+
+:root[data-style="editorial"] .fc3-face {
+  border-radius: 6px;
+  box-shadow: none;
+}
+
+:root[data-style="editorial"] .fc3-face::before {
+  border-radius: 6px 0 0 6px;
+}
+
+:root[data-style="editorial"] .sd-btn,
+:root[data-style="editorial"] .sd-btn-pri,
+:root[data-style="editorial"] .sd-btn-soft,
+:root[data-style="editorial"] .sd-btn-ghost {
+  border-radius: 3px;
+  box-shadow: none;
+  font-family: "Source Sans 3", system-ui, sans-serif;
+  letter-spacing: 0.01em;
+}
+
+:root[data-style="editorial"] .sd-btn {
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
+}
+
+:root[data-style="editorial"] .sd-btn:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 5%, var(--card));
+}
+
+:root[data-style="editorial"] .sd-input {
+  border-radius: 3px;
+  background: var(--card);
+  border-color: color-mix(in srgb, var(--ink) 25%, var(--line));
+}
+
+:root[data-style="editorial"] .sd-seg {
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 0;
+  gap: 2px;
+}
+
+:root[data-style="editorial"] .sd-seg-btn {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  font-family: "Source Sans 3", system-ui, sans-serif;
+}
+
+:root[data-style="editorial"] .sd-seg-btn[aria-pressed="true"] {
+  background: transparent;
+  color: var(--e3);
+  border-color: transparent;
+  border-bottom: 2px solid var(--e3);
+  box-shadow: none;
+}
+
+:root[data-style="editorial"] .sd-nav-item {
+  border-radius: 2px;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  font-family: "Source Sans 3", system-ui, sans-serif;
+}
+
+:root[data-style="editorial"] .sd-nav-item[aria-current="page"] {
+  background: transparent;
+  color: var(--e3);
+  border-color: transparent;
+  box-shadow: inset 0 -2px 0 var(--e3);
+  font-weight: 700;
+}
+
+/* 5. Crisp Ink — Bold neo-editorial outlines, hard offset shadows & dot grid */
+:root[data-style="brutalist"] {
+  --ff-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --ink-edge: color-mix(in srgb, var(--ink) 78%, var(--line));
+  --ink-sh: color-mix(in srgb, var(--ink) 68%, transparent);
+  --sh: 3px 3px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] body {
+  font-family: var(--ff, "Plus Jakarta Sans", "Source Sans 3", system-ui, sans-serif);
+}
+
+:root[data-style="brutalist"] .sd-main {
+  background-color: var(--bg);
+  background-image: radial-gradient(color-mix(in srgb, var(--ink) 11%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+:root[data-style="brutalist"] .sd-topbar {
+  border-bottom: 2px solid var(--ink-edge);
+}
+
+:root[data-style="brutalist"] .sd-sidebar {
+  border-right: 2px solid var(--ink-edge);
+}
+
+:root[data-style="brutalist"] .sd-notes-sidebar {
+  border-color: var(--ink-edge);
+}
+
+:root[data-style="brutalist"] .sd-bottom-nav {
+  border-top: 2px solid var(--ink-edge);
+}
+
+:root[data-style="brutalist"] .sd-card,
+:root[data-style="brutalist"] .sd-doc-sheet,
+:root[data-style="brutalist"] .fc3-face {
+  border: 2px solid var(--ink-edge);
+  border-radius: 6px;
+  box-shadow: 3px 3px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .fc3-face::before {
+  border-radius: 4px 0 0 4px;
+}
+
+:root[data-style="brutalist"] .sd-btn {
+  border: 2px solid var(--ink-edge);
+  border-radius: 6px;
+  font-weight: 700;
+  box-shadow: 2px 2px 0 var(--ink-sh);
+  transition: transform 70ms ease, box-shadow 70ms ease, background-color 90ms ease;
+}
+
+:root[data-style="brutalist"] .sd-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-btn-pri {
+  border: 2px solid var(--ink-edge);
+  border-radius: 6px;
+  font-weight: 800;
+  box-shadow: 3px 3px 0 var(--ink-sh);
+  transition: transform 70ms ease, box-shadow 70ms ease, background-color 90ms ease;
+}
+
+:root[data-style="brutalist"] .sd-btn-pri:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-btn-pri:active:not(:disabled) {
+  transform: translate(3px, 3px);
+  box-shadow: 0 0 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-btn-soft {
+  border: 2px solid var(--e3);
+  border-radius: 6px;
+  font-weight: 700;
+  box-shadow: 2px 2px 0 color-mix(in srgb, var(--e3) 45%, transparent);
+}
+
+:root[data-style="brutalist"] .sd-btn-soft:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 transparent;
+}
+
+:root[data-style="brutalist"] .sd-btn-ghost {
+  border-radius: 6px;
+  font-weight: 700;
+}
+
+:root[data-style="brutalist"] .sd-input {
+  border: 2px solid var(--ink-edge);
+  border-radius: 6px;
+  background: var(--card);
+}
+
+:root[data-style="brutalist"] .sd-input:focus {
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--e3) 55%, transparent);
+}
+
+:root[data-style="brutalist"] .sd-seg {
+  border: 2px solid var(--ink-edge);
+  border-radius: 7px;
+  background: var(--bg);
+}
+
+:root[data-style="brutalist"] .sd-seg-btn {
+  border-radius: 4px;
+  font-weight: 700;
+}
+
+:root[data-style="brutalist"] .sd-seg-btn[aria-pressed="true"] {
+  border: 1.5px solid var(--ink-edge);
+  box-shadow: 1.5px 1.5px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-nav-item {
+  border: 2px solid transparent;
+  border-radius: 6px;
+  font-weight: 700;
+}
+
+:root[data-style="brutalist"] .sd-nav-item:hover {
+  border-color: var(--ink-edge);
+}
+
+:root[data-style="brutalist"] .sd-nav-item[aria-current="page"] {
+  background: var(--e3);
+  color: var(--pri-ink, #ffffff);
+  border-color: var(--ink-edge);
+  box-shadow: 2px 2px 0 var(--ink-sh);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-style] .sd-btn,
+  :root[data-style] .sd-btn-pri,
+  :root[data-style] .sd-btn-soft {
+    transition: none;
+  }
+  :root[data-style] .sd-btn:hover:not(:disabled),
+  :root[data-style] .sd-btn:active:not(:disabled),
+  :root[data-style] .sd-btn-pri:hover:not(:disabled),
+  :root[data-style] .sd-btn-pri:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* ============================================================================
+   Customize Modal — Live Miniature Style Preview Wireframes
+   Always inherits the user's currently active color theme & light/dark mode
+   ============================================================================ */
+.sd-sp {
+  display: flex;
+  height: 78px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.sd-sp-side {
+  width: 28%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 6px;
+  background: var(--card);
+  border-right: 1px solid var(--line);
+}
+
+.sd-sp-nav {
+  height: 6px;
+  width: 78%;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 18%, transparent);
+}
+
+.sd-sp-nav-on {
+  width: 92%;
+  height: 8px;
+  background: color-mix(in srgb, var(--e3) 26%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--e3) 45%, transparent);
+}
+
+.sd-sp-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sd-sp-top {
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+
+.sd-sp-canvas {
+  flex: 1;
+  padding: 7px 8px;
+  display: flex;
+  align-items: center;
+}
+
+.sd-sp-card {
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sd-sp-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sd-sp-title {
+  font-size: 9px;
+  line-height: 1.1;
+  font-weight: 700;
+  color: var(--ink);
+  font-family: "Bitter", Georgia, serif;
+}
+
+.sd-sp-line {
+  height: 4px;
+  width: 72%;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--ink) 22%, transparent);
+}
+
+.sd-sp-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sd-sp-btn {
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: inline-flex;
+  align-items: center;
+  font-size: 7.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.sd-sp-btn-pri {
+  background: var(--e3);
+  border-color: var(--e3);
+  color: var(--pri-ink, #ffffff);
+}
+
+/* Preview variant: Large Study */
+.sd-sp[data-sp="big-study"] .sd-sp-side {
+  width: 31%;
+}
+.sd-sp[data-sp="big-study"] .sd-sp-nav-on {
+  height: 11px;
+  border-radius: 5px;
+  background: var(--e3);
+  border-color: var(--e3);
+}
+.sd-sp[data-sp="big-study"] .sd-sp-title {
+  font-size: 12px;
+  font-family: "Lexend", system-ui, sans-serif;
+}
+.sd-sp[data-sp="big-study"] .sd-sp-line {
+  height: 5px;
+}
+.sd-sp[data-sp="big-study"] .sd-sp-btn {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border-width: 1.5px;
+  font-size: 8.5px;
+}
+
+/* Preview variant: Tactile 3D */
+.sd-sp[data-sp="tactile"] .sd-sp-card {
+  border-width: 1.5px;
+  border-radius: 10px;
+  box-shadow: 0 2.5px 0 color-mix(in srgb, var(--ink) 16%, var(--line));
+}
+.sd-sp[data-sp="tactile"] .sd-sp-nav-on {
+  border-radius: 6px;
+  border-width: 1.5px;
+  box-shadow: 0 1.5px 0 color-mix(in srgb, var(--e3) 35%, var(--line));
+}
+.sd-sp[data-sp="tactile"] .sd-sp-btn {
+  border-width: 1.5px;
+  border-radius: 7px;
+  box-shadow: 0 2.5px 0 color-mix(in srgb, var(--ink) 20%, var(--line));
+}
+.sd-sp[data-sp="tactile"] .sd-sp-btn-pri {
+  border-color: color-mix(in srgb, #000 22%, var(--e3));
+  box-shadow: 0 2.5px 0 color-mix(in srgb, #000 35%, var(--e3));
+}
+.sd-sp[data-sp="tactile"] .sd-sp-title {
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
+/* Preview variant: Floating */
+.sd-sp[data-sp="floating"] {
+  padding: 5px;
+  gap: 5px;
+}
+.sd-sp[data-sp="floating"] .sd-sp-side {
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: 9px;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.sd-sp[data-sp="floating"] .sd-sp-nav-on {
+  border-radius: 999px;
+}
+.sd-sp[data-sp="floating"] .sd-sp-body {
+  gap: 4px;
+}
+.sd-sp[data-sp="floating"] .sd-sp-top {
+  height: 14px;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: 9px;
+}
+.sd-sp[data-sp="floating"] .sd-sp-canvas {
+  padding: 0;
+}
+.sd-sp[data-sp="floating"] .sd-sp-card {
+  border-radius: 10px;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.sd-sp[data-sp="floating"] .sd-sp-btn {
+  border-radius: 999px;
+}
+
+/* Preview variant: Editorial */
+.sd-sp[data-sp="editorial"] .sd-sp-side,
+.sd-sp[data-sp="editorial"] .sd-sp-top {
+  background: var(--bg);
+}
+.sd-sp[data-sp="editorial"] .sd-sp-nav-on {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--e3);
+}
+.sd-sp[data-sp="editorial"] .sd-sp-card {
+  border-radius: 1px;
+  border-top: 3px double var(--ink);
+}
+.sd-sp[data-sp="editorial"] .sd-sp-title {
+  font-family: "Playfair Display", Georgia, serif;
+  font-size: 10px;
+}
+.sd-sp[data-sp="editorial"] .sd-sp-btn {
+  border-radius: 1px;
+  border-color: var(--ink);
+}
+
+/* Preview variant: Crisp Ink */
+.sd-sp[data-sp="brutalist"] .sd-sp-canvas {
+  background-image: radial-gradient(color-mix(in srgb, var(--ink) 18%, transparent) 0.9px, transparent 0.9px);
+  background-size: 7px 7px;
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-side {
+  border-right: 1.5px solid color-mix(in srgb, var(--ink) 80%, var(--line));
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-top {
+  border-bottom: 1.5px solid color-mix(in srgb, var(--ink) 80%, var(--line));
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-nav-on {
+  border-radius: 2px;
+  background: var(--e3);
+  border: 1.5px solid color-mix(in srgb, var(--ink) 80%, var(--line));
+  box-shadow: 1.5px 1.5px 0 color-mix(in srgb, var(--ink) 70%, transparent);
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-card {
+  border-radius: 3px;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 80%, var(--line));
+  box-shadow: 2.5px 2.5px 0 color-mix(in srgb, var(--ink) 70%, transparent);
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-btn {
+  border-radius: 3px;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 80%, var(--line));
+  box-shadow: 2px 2px 0 color-mix(in srgb, var(--ink) 70%, transparent);
+}
+.sd-sp[data-sp="brutalist"] .sd-sp-title {
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+  font-weight: 800;
 }
