@@ -1,16 +1,15 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowUpRight,
   BookOpen,
   Calendar,
   CalendarPlus,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  CornerDownRight,
   Edit3,
   FilePlus2,
   FileText,
@@ -19,6 +18,7 @@ import {
   Layers,
   LayoutGrid,
   ListChecks,
+  ListTree,
   MoreHorizontal,
   Pause,
   Play,
@@ -46,11 +46,21 @@ import {
   TopicTreeNode,
 } from '../lib/workspaceStore';
 import {
+  computeTopicRollups,
+  getParentTopicIdSet,
+  getTopicConfidenceLevel,
+  parseBulkSpecLines,
+  recomputeAncestorConfidence,
+  TopicRollupStats,
+} from '../lib/subjectSpecHelpers';
+import {
   deleteMcqDeckApi,
   fetchMcqDecksApi,
   getStoredMcqBackendMode,
   notifyMcqDecksUpdated,
 } from '../lib/mcqDeckApi';
+import { SpecHierarchyPasteBox } from './SpecHierarchyPasteBox';
+import { SubjectTasksPanel } from './SubjectTasksPanel';
 import {
   StopwatchState,
   StudySubject,
@@ -76,41 +86,29 @@ interface SubjectsViewProps {
   onOpenSubjectCards: (subjectId: string) => void;
   onOpenTopicCards?: (subjectId: string, topicId: string) => void;
   onShareSubject: (subjectId: string) => void;
-  onNavigate: (tab: WorkspaceTab) => void;
+  onNavigate: (tab: WorkspaceTab, opts?: { plannerTab?: 'todo' | 'calendar' | 'timer' }) => void;
   sidebarOpen?: boolean;
 }
 
-type TopicScopeFilter = 'all' | 'notes' | 'tasks';
+type SubjectSectionTab = 'specification' | 'tasks';
 type TopicConfFilter = 'all' | 'needs-work' | 0 | 1 | 2 | 3;
-type TopicGroupMode = 'tree' | 'confidence' | 'kind';
+type TopicGroupMode = 'tree' | 'confidence';
 
 const CONFIDENCE_META: Record<
   0 | 1 | 2 | 3,
   { label: string; short: string; color: string }
 > = {
   0: { label: 'Not started', short: 'New', color: 'var(--line)' },
-  1: { label: 'Weak — needs review', short: 'Weak', color: 'var(--bad)' },
-  2: { label: 'Alright — getting there', short: 'OK', color: 'var(--e2)' },
-  3: { label: 'Mastered', short: 'Done', color: 'var(--ok)' },
+  1: { label: 'Weak', short: 'Weak', color: 'var(--bad)' },
+  2: { label: 'OK', short: 'OK', color: 'var(--e2)' },
+  3: { label: 'Done', short: 'Done', color: 'var(--ok)' },
 };
 
-function getTopicConfidence(t: StudyTopic): 0 | 1 | 2 | 3 {
-  if (t.confidence === 0 || t.confidence === 1 || t.confidence === 2 || t.confidence === 3) {
-    return t.confidence;
-  }
-  return t.completed ? 3 : 0;
-}
+const getTopicConfidence = getTopicConfidenceLevel;
 
 function topicHasRealNotes(t: StudyTopic): boolean {
   if (t.taskOnly) return false;
   return !isNoteEmpty(t.notes) || (t.timelineEvents?.length ?? 0) > 0;
-}
-
-function getPopulatedSectionHeadings(t: StudyTopic): string[] {
-  if (t.taskOnly) return [];
-  return (t.notes.sections || [])
-    .filter((s) => s.heading.trim() || s.points.length > 0)
-    .map((s) => s.heading.replace(/\s*\[[A-Za-z0-9 /&-]{2,14}\]\s*$/, '').trim() || 'Key points');
 }
 
 function isHistoryName(name: string): boolean {
@@ -150,6 +148,7 @@ export function SubjectsView({
   onOpenSubjectCards,
   onOpenTopicCards,
   onShareSubject,
+  onNavigate,
   sidebarOpen = true,
 }: SubjectsViewProps) {
   // Active subject view vs Overview ('overview' shows all subjects)
@@ -170,6 +169,7 @@ export function SubjectsView({
         setActiveSubjId(selectedSubjectId);
         setQuickAddOpen(false);
         setCustomOpen(false);
+        setBulkImportSubjOpen(false);
       }
     }
   }, [selectedSubjectId, workspace.subjects]);
@@ -194,33 +194,44 @@ export function SubjectsView({
   const [customColor, setCustomColor] = useState<string>(SUBJECT_COLOR_SWATCHES[0]);
   const [customTopicsRaw, setCustomTopicsRaw] = useState('');
 
+  // Multi-subject hierarchy paste import
+  const [bulkImportSubjOpen, setBulkImportSubjOpen] = useState(false);
+  const [bulkImportSubjText, setBulkImportSubjText] = useState('');
+  const [bulkImportSubjBoard, setBulkImportSubjBoard] = useState('');
+
   // Inline subject edit
   const [editingSubjId, setEditingSubjId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<Partial<StudySubject>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // Topic filters & grouping
-  const [scopeFilter, setScopeFilter] = useState<TopicScopeFilter>('all');
+  // Active subject section (Specification vs Tasks) & filters
+  const [activeSection, setActiveSection] = useState<SubjectSectionTab>('specification');
   const [topicFilterConf, setTopicFilterConf] = useState<TopicConfFilter>('all');
   const [groupMode, setGroupMode] = useState<TopicGroupMode>('tree');
   const [topicSearch, setTopicSearch] = useState('');
 
-  // Add topic state
+  // Add spec point state
   const [newSubtopicName, setNewSubtopicName] = useState('');
   const [newSubtopicSpec, setNewSubtopicSpec] = useState('');
-  const [newParentTopicId, setNewParentTopicId] = useState('');
   const [bulkTopicsOpen, setBulkTopicsOpen] = useState(false);
   const [bulkTopicsText, setBulkTopicsText] = useState('');
+  const [bulkPasteParentId, setBulkPasteParentId] = useState('');
   const addInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Inline sub-point add directly under any row
+  const [inlineAddParentId, setInlineAddParentId] = useState<string | null>(null);
+  const [inlineAddName, setInlineAddName] = useState('');
+  const [inlineAddSpec, setInlineAddSpec] = useState('');
+
+  // Brief highlight when jumping to a spec point from "Focus next"
+  const [highlightedTopicId, setHighlightedTopicId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   // Row interaction state
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [editingTopicName, setEditingTopicName] = useState('');
   const [editingTopicSpec, setEditingTopicSpec] = useState('');
   const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(() => new Set());
-  const [expandedNoteSectionsIds, setExpandedNoteSectionsIds] = useState<Set<string>>(
-    () => new Set()
-  );
   const [openMenuTopicId, setOpenMenuTopicId] = useState<string | null>(null);
   const [movingTopicId, setMovingTopicId] = useState<string | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -244,6 +255,7 @@ export function SubjectsView({
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
     };
   }, []);
 
@@ -271,11 +283,15 @@ export function SubjectsView({
     if (subjId && onSelectSubjectId) {
       onSelectSubjectId(subjId);
     }
-    setScopeFilter('all');
+    setActiveSection('specification');
     setTopicFilterConf('all');
     setTopicSearch('');
-    setNewParentTopicId('');
+    setInlineAddParentId(null);
+    setInlineAddName('');
+    setInlineAddSpec('');
+    setHighlightedTopicId(null);
     setBulkTopicsOpen(false);
+    setBulkPasteParentId('');
     setOpenMenuTopicId(null);
     setMovingTopicId(null);
     setEditingTopicId(null);
@@ -284,6 +300,7 @@ export function SubjectsView({
     if (subjId) {
       setQuickAddOpen(false);
       setCustomOpen(false);
+      setBulkImportSubjOpen(false);
     }
   };
 
@@ -310,60 +327,75 @@ export function SubjectsView({
       string,
       {
         total: number;
+        leafTotal: number;
         withNotes: number;
-        tasksOnly: number;
+        openTasks: number;
         confCounts: [number, number, number, number];
         readinessPct: number;
         cardsCount: number;
       }
     >();
+    const openTasksBySubj = new Map<string, number>();
+    for (const td of workspace.todos) {
+      if (!td.done && td.subjectId) {
+        openTasksBySubj.set(td.subjectId, (openTasksBySubj.get(td.subjectId) || 0) + 1);
+      }
+    }
+    const cardsBySubj = new Map<string, number>();
+    for (const c of workspace.flashcards) {
+      cardsBySubj.set(c.subjectId, (cardsBySubj.get(c.subjectId) || 0) + 1);
+    }
+
     for (const s of workspace.subjects) {
       const sTopics = workspace.topics.filter((t) => t.subjectId === s.id);
+      const parentSet = getParentTopicIdSet(sTopics);
+      const leaves = sTopics.filter((t) => !parentSet.has(t.id));
       const confCounts: [number, number, number, number] = [0, 0, 0, 0];
       let sum = 0;
       let withNotes = 0;
       for (const t of sTopics) {
+        if (topicHasRealNotes(t)) withNotes += 1;
+      }
+      for (const t of leaves) {
         const c = getTopicConfidence(t);
         confCounts[c] += 1;
         sum += c;
-        if (topicHasRealNotes(t)) withNotes += 1;
       }
-      const readinessPct = sTopics.length > 0 ? Math.round((sum / (sTopics.length * 3)) * 100) : 0;
-      const cardsCount = workspace.flashcards.filter((c) => c.subjectId === s.id).length;
+      const readinessPct = leaves.length > 0 ? Math.round((sum / (leaves.length * 3)) * 100) : 0;
       map.set(s.id, {
         total: sTopics.length,
+        leafTotal: leaves.length,
         withNotes,
-        tasksOnly: sTopics.length - withNotes,
+        openTasks: openTasksBySubj.get(s.id) || 0,
         confCounts,
         readinessPct,
-        cardsCount,
+        cardsCount: cardsBySubj.get(s.id) || 0,
       });
     }
     return map;
-  }, [workspace.subjects, workspace.topics, workspace.flashcards]);
+  }, [workspace.subjects, workspace.topics, workspace.flashcards, workspace.todos]);
 
   const globalTotals = useMemo(() => {
-    let totalTopics = 0;
-    let totalNotes = 0;
+    let totalLeaves = 0;
     let totalWeak = 0;
-    let totalMastered = 0;
+    let totalDone = 0;
+    let totalOpenTasks = 0;
     let confSum = 0;
-    for (const t of workspace.topics) {
-      totalTopics += 1;
-      const c = getTopicConfidence(t);
-      confSum += c;
-      if (c === 1) totalWeak += 1;
-      if (c === 3) totalMastered += 1;
-      if (topicHasRealNotes(t)) totalNotes += 1;
-    }
+    subjectStatsMap.forEach((st) => {
+      totalLeaves += st.leafTotal;
+      totalWeak += st.confCounts[1];
+      totalDone += st.confCounts[3];
+      totalOpenTasks += st.openTasks;
+      confSum += st.confCounts[1] * 1 + st.confCounts[2] * 2 + st.confCounts[3] * 3;
+    });
     return {
-      totalTopics,
-      totalNotes,
+      totalLeaves,
       totalWeak,
-      totalMastered,
-      readinessPct: totalTopics > 0 ? Math.round((confSum / (totalTopics * 3)) * 100) : 0,
+      totalDone,
+      totalOpenTasks,
+      readinessPct: totalLeaves > 0 ? Math.round((confSum / (totalLeaves * 3)) * 100) : 0,
     };
-  }, [workspace.topics]);
+  }, [subjectStatsMap]);
 
   const activeSubject = useMemo(
     () => (activeSubjId ? workspace.subjects.find((s) => s.id === activeSubjId) || null : null),
@@ -499,12 +531,10 @@ export function SubjectsView({
     const cleanName = customName.trim();
     if (!cleanName) return;
 
-    const topicNames = customTopicsRaw
-      .split(/[\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const parsedTopics = parseBulkSpecLines(customTopicsRaw, { splitSingleLineCommas: true });
 
     const newSubjId = makeId('subj');
+    const nowIso = new Date().toISOString();
     onUpdateWorkspace((prev) => {
       const subj: StudySubject = {
         id: newSubjId,
@@ -514,23 +544,41 @@ export function SubjectsView({
         examDate: customExamDate,
         weight: customWeight,
         hasTimeline: isHistoryName(cleanName),
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       };
-      const topics: StudyTopic[] = topicNames.map((tName) => ({
-        id: makeId('top'),
-        subjectId: newSubjId,
-        name: tName,
-        taskOnly: true,
-        completed: false,
-        confidence: 0,
-        notes: createEmptyStructuredNote(),
-        createdAt: new Date().toISOString(),
-      }));
+      const existingIdByKey = new Map<string, string>();
+      const createdIdByIndex = new Map<number, string>();
+      const topics: StudyTopic[] = [];
+      parsedTopics.forEach((entry, idx) => {
+        const key = `${(entry.specCode || '').toLowerCase()}::${entry.name.toLowerCase()}`;
+        const existingId = existingIdByKey.get(key);
+        if (existingId) {
+          createdIdByIndex.set(idx, existingId);
+          return;
+        }
+        const id = makeId('top');
+        existingIdByKey.set(key, id);
+        const parentTopicId =
+          entry.parentIndex !== null ? createdIdByIndex.get(entry.parentIndex) : undefined;
+        createdIdByIndex.set(idx, id);
+        topics.push({
+          id,
+          subjectId: newSubjId,
+          ...(parentTopicId ? { parentTopicId } : {}),
+          name: entry.name,
+          ...(entry.specCode ? { specCode: entry.specCode } : {}),
+          taskOnly: true,
+          completed: false,
+          confidence: 0,
+          notes: createEmptyStructuredNote(entry.summary),
+          createdAt: nowIso,
+        });
+      });
       return {
         ...prev,
         subjects: [...prev.subjects, subj],
         topics: [...prev.topics, ...topics],
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
     });
 
@@ -612,9 +660,11 @@ export function SubjectsView({
         : prev.mcqFolders,
       sharedFlashcardRefs: (prev.sharedFlashcardRefs || []).filter((r) => r.subjectId !== subjId),
       paperScores: (prev.paperScores || []).filter((p) => p.subjectId !== subjId),
-      todos: prev.todos.map((td) =>
-        td.subjectId === subjId ? { ...td, subjectId: undefined } : td
-      ),
+      todos: prev.todos
+        .filter((td) => !(td.subjectOnly && td.subjectId === subjId))
+        .map((td) =>
+          td.subjectId === subjId ? { ...td, subjectId: undefined, topicId: undefined } : td
+        ),
       calendarBlocks: prev.calendarBlocks.filter((b) => b.subjectId !== subjId),
       updatedAt: new Date().toISOString(),
     }));
@@ -626,46 +676,40 @@ export function SubjectsView({
     showToast(targetSubj ? `Deleted "${targetSubj.name}"` : 'Subject deleted');
   };
 
-  // Handlers: Topics
+  // Handlers: Specification points
   const handleSetTopicConfidence = (topicId: string, confidence: 0 | 1 | 2 | 3) => {
     onUpdateWorkspace((prev) => {
       const targetTopic = prev.topics.find((t) => t.id === topicId);
-      const subjTopics = targetTopic
-        ? prev.topics.filter((t) => t.subjectId === targetTopic.subjectId)
-        : prev.topics;
+      if (!targetTopic) return prev;
+      const subjTopics = prev.topics.filter((t) => t.subjectId === targetTopic.subjectId);
       const descendantIds = getTopicDescendantIds(subjTopics, topicId);
+      const updated = prev.topics.map((t) =>
+        t.id === topicId || descendantIds.has(t.id)
+          ? {
+              ...t,
+              confidence,
+              completed: confidence === 3,
+            }
+          : t
+      );
       return {
         ...prev,
-        topics: prev.topics.map((t) =>
-          t.id === topicId || descendantIds.has(t.id)
-            ? {
-                ...t,
-                confidence,
-                completed: confidence === 3,
-              }
-            : t
-        ),
+        topics: recomputeAncestorConfidence(updated, targetTopic.subjectId, topicId),
         updatedAt: new Date().toISOString(),
       };
     });
   };
 
-  const handleAddTopic = (e: FormEvent, subjId: string, asNote = false) => {
+  const handleAddTopic = (e: FormEvent, subjId: string) => {
     e.preventDefault();
     const clean = newSubtopicName.trim();
     if (!clean) return;
-    const validParent =
-      newParentTopicId &&
-      workspace.topics.some((t) => t.id === newParentTopicId && t.subjectId === subjId)
-        ? newParentTopicId
-        : undefined;
     const created: StudyTopic = {
       id: makeId('top'),
       subjectId: subjId,
-      ...(validParent ? { parentTopicId: validParent } : {}),
       name: clean,
       specCode: newSubtopicSpec.trim() || undefined,
-      taskOnly: !asNote,
+      taskOnly: true,
       completed: false,
       confidence: 0,
       notes: createEmptyStructuredNote(),
@@ -676,19 +720,50 @@ export function SubjectsView({
       topics: [...prev.topics, created],
       updatedAt: new Date().toISOString(),
     }));
-    if (validParent) {
-      setCollapsedParentIds((prev) => {
-        if (!prev.has(validParent)) return prev;
-        const next = new Set(prev);
-        next.delete(validParent);
-        return next;
-      });
-    }
     setNewSubtopicName('');
     setNewSubtopicSpec('');
-    if (asNote) {
-      onOpenSubjectNotes(subjId, created.id);
-    }
+  };
+
+  const handleOpenInlineAddChild = (parentId: string) => {
+    setGroupMode('tree');
+    setCollapsedParentIds((prev) => {
+      if (!prev.has(parentId)) return prev;
+      const next = new Set(prev);
+      next.delete(parentId);
+      return next;
+    });
+    setInlineAddParentId(parentId);
+    setInlineAddName('');
+    setInlineAddSpec('');
+    setOpenMenuTopicId(null);
+  };
+
+  const handleInlineAddChild = (e: FormEvent, subjId: string, parentId: string) => {
+    e.preventDefault();
+    const clean = inlineAddName.trim();
+    if (!clean) return;
+    const created: StudyTopic = {
+      id: makeId('top'),
+      subjectId: subjId,
+      parentTopicId: parentId,
+      name: clean,
+      specCode: inlineAddSpec.trim() || undefined,
+      taskOnly: true,
+      completed: false,
+      confidence: 0,
+      notes: createEmptyStructuredNote(),
+      createdAt: new Date().toISOString(),
+    };
+    onUpdateWorkspace((prev) => {
+      const nextTopics = [...prev.topics, created];
+      return {
+        ...prev,
+        topics: recomputeAncestorConfidence(nextTopics, subjId, created.id),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setInlineAddName('');
+    setInlineAddSpec('');
   };
 
   const handleStartNotesForTopic = (subjId: string, topic: StudyTopic) => {
@@ -702,26 +777,26 @@ export function SubjectsView({
     onOpenSubjectNotes(subjId, topic.id);
   };
 
-  const handleConvertToTaskOnly = (topicId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) => (t.id === topicId ? { ...t, taskOnly: true } : t)),
-      updatedAt: new Date().toISOString(),
-    }));
-    showToast('Converted to checklist task');
-  };
-
-  const handleAddTopicToTodo = (subj: StudySubject, topic: StudyTopic) => {
+  const handleAddTopicToTasks = (
+    subj: StudySubject,
+    topic: StudyTopic,
+    pushToPlanner: boolean
+  ) => {
     const today = getTodayIso();
     const title = `Revise ${topic.name}`;
     const alreadyExists = workspace.todos.some(
       (td) =>
         !td.done &&
         td.subjectId === subj.id &&
-        td.title.toLowerCase() === title.toLowerCase()
+        td.title.toLowerCase() === title.toLowerCase() &&
+        Boolean(td.subjectOnly) === !pushToPlanner
     );
     if (alreadyExists) {
-      showToast(`"${topic.name}" is already on your to-do list`);
+      showToast(
+        pushToPlanner
+          ? `"${topic.name}" is already in your Planner`
+          : `"${topic.name}" is already in subject tasks`
+      );
       return;
     }
     const conf = getTopicConfidence(topic);
@@ -732,11 +807,13 @@ export function SubjectsView({
           id: makeId('todo'),
           title,
           subjectId: subj.id,
-          dueDate: today,
+          topicId: topic.id,
+          ...(pushToPlanner ? {} : { subjectOnly: true }),
+          dueDate: pushToPlanner ? today : '',
           priority: conf === 1 ? 3 : 2,
           done: false,
           category: 'exam',
-          addedToday: today,
+          ...(pushToPlanner ? { addedToday: today } : {}),
           estMins: 25,
           createdAt: new Date().toISOString(),
         },
@@ -744,56 +821,297 @@ export function SubjectsView({
       ],
       updatedAt: new Date().toISOString(),
     }));
-    showToast(`Added "${topic.name}" to Today's To-Do`);
+    showToast(
+      pushToPlanner
+        ? `Added "${topic.name}" to Planner (today)`
+        : `Added "${topic.name}" to ${subj.name} tasks`
+    );
   };
 
   const handleBulkAddSubtopics = (e: FormEvent, subjId: string) => {
     e.preventDefault();
-    const lines = bulkTopicsText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (!lines.length) return;
-    const validParent =
-      newParentTopicId &&
-      workspace.topics.some((t) => t.id === newParentTopicId && t.subjectId === subjId)
-        ? newParentTopicId
-        : undefined;
-    let addedCount = 0;
+    const parsed = parseBulkSpecLines(bulkTopicsText);
+    if (!parsed.length) return;
+
+    const chosenParentId = bulkPasteParentId || undefined;
+    const preExistingKeys = new Set(
+      workspace.topics
+        .filter((t) => t.subjectId === subjId)
+        .map((t) => `${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`)
+    );
+    let expectedAdded = 0;
+    parsed.forEach((entry) => {
+      const key = `${(entry.specCode || '').toLowerCase()}::${entry.name.toLowerCase()}`;
+      if (!preExistingKeys.has(key)) {
+        preExistingKeys.add(key);
+        expectedAdded += 1;
+      }
+    });
+
     onUpdateWorkspace((prev) => {
-      const existingNames = new Set(
-        prev.topics.filter((t) => t.subjectId === subjId).map((t) => t.name.toLowerCase())
-      );
+      const existingIdByKey = new Map<string, string>();
+      const preExistingIds = new Set<string>();
+      prev.topics
+        .filter((t) => t.subjectId === subjId)
+        .forEach((t) => {
+          existingIdByKey.set(`${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`, t.id);
+          preExistingIds.add(t.id);
+        });
+      const rootParentId =
+        chosenParentId && preExistingIds.has(chosenParentId) ? chosenParentId : undefined;
       const added: StudyTopic[] = [];
-      for (const line of lines) {
-        const [rawName, ...rest] = line.split('|');
-        const cleanName = (rawName || '').trim();
-        if (!cleanName || existingNames.has(cleanName.toLowerCase())) continue;
-        existingNames.add(cleanName.toLowerCase());
-        const summary = rest.join('|').trim();
+      const createdIdByIndex = new Map<number, string>();
+      const nowIso = new Date().toISOString();
+
+      parsed.forEach((entry, idx) => {
+        const key = `${(entry.specCode || '').toLowerCase()}::${entry.name.toLowerCase()}`;
+        const existingId = existingIdByKey.get(key);
+        if (existingId) {
+          createdIdByIndex.set(idx, existingId);
+          return;
+        }
+        const id = makeId('top');
+        existingIdByKey.set(key, id);
+        const parentTopicId =
+          entry.parentIndex !== null ? createdIdByIndex.get(entry.parentIndex) : rootParentId;
+        createdIdByIndex.set(idx, id);
         added.push({
-          id: makeId('top'),
+          id,
           subjectId: subjId,
-          ...(validParent ? { parentTopicId: validParent } : {}),
-          name: cleanName,
+          ...(parentTopicId ? { parentTopicId } : {}),
+          name: entry.name,
+          ...(entry.specCode ? { specCode: entry.specCode } : {}),
           taskOnly: true,
           completed: false,
           confidence: 0,
-          notes: createEmptyStructuredNote(summary),
-          createdAt: new Date().toISOString(),
+          notes: createEmptyStructuredNote(entry.summary),
+          createdAt: nowIso,
         });
-      }
-      addedCount = added.length;
+      });
+
       if (!added.length) return prev;
+      let nextTopics = [...prev.topics, ...added];
+      const touchedParents = new Set<string>();
+      for (const item of added) {
+        if (item.parentTopicId && preExistingIds.has(item.parentTopicId) && !touchedParents.has(item.parentTopicId)) {
+          touchedParents.add(item.parentTopicId);
+          nextTopics = recomputeAncestorConfidence(nextTopics, subjId, item.id);
+        }
+      }
       return {
         ...prev,
-        topics: [...prev.topics, ...added],
-        updatedAt: new Date().toISOString(),
+        topics: nextTopics,
+        updatedAt: nowIso,
       };
     });
+
+    if (chosenParentId) {
+      setCollapsedParentIds((prev) => {
+        if (!prev.has(chosenParentId)) return prev;
+        const next = new Set(prev);
+        next.delete(chosenParentId);
+        return next;
+      });
+    }
     setBulkTopicsText('');
+    setBulkPasteParentId('');
     setBulkTopicsOpen(false);
-    if (addedCount > 0) showToast(`Added ${addedCount} topic${addedCount === 1 ? '' : 's'}`);
+    if (expectedAdded > 0) {
+      showToast(`Added ${expectedAdded} spec point${expectedAdded === 1 ? '' : 's'}`);
+    } else {
+      showToast('All pasted spec points already exist');
+    }
+  };
+
+  const handleBulkImportSubjects = (e: FormEvent) => {
+    e.preventDefault();
+    const parsed = parseBulkSpecLines(bulkImportSubjText);
+    if (!parsed.length) return;
+
+    const boardLabel = bulkImportSubjBoard.trim() || 'Custom';
+    const nowIso = new Date().toISOString();
+
+    // Pre-assign stable subject IDs & compute expected counts outside the state updater
+    const preSubjIdByLower = new Map<string, string>();
+    workspace.subjects.forEach((s) => preSubjIdByLower.set(s.name.trim().toLowerCase(), s.id));
+    const preTopicKeysBySubj = new Map<string, Set<string>>();
+    workspace.topics.forEach((t) => {
+      let set = preTopicKeysBySubj.get(t.subjectId);
+      if (!set) {
+        set = new Set<string>();
+        preTopicKeysBySubj.set(t.subjectId, set);
+      }
+      set.add(`${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`);
+    });
+
+    const plannedNewSubjIds = new Map<string, string>();
+    const preSubjIdByIdx = new Map<number, string>();
+    const touchedSubjIds = new Set<string>();
+    let expectedNewSubjs = 0;
+    let expectedNewTopics = 0;
+    let firstSubjId: string | null = null;
+
+    parsed.forEach((entry, idx) => {
+      if (entry.parentIndex === null) {
+        const clean = entry.name.trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        let subjId = preSubjIdByLower.get(lower);
+        if (!subjId) {
+          subjId = makeId('subj');
+          preSubjIdByLower.set(lower, subjId);
+          plannedNewSubjIds.set(lower, subjId);
+          expectedNewSubjs += 1;
+        }
+        preSubjIdByIdx.set(idx, subjId);
+        touchedSubjIds.add(subjId);
+        if (!firstSubjId) firstSubjId = subjId;
+      } else {
+        const subjId = preSubjIdByIdx.get(entry.parentIndex);
+        if (!subjId) return;
+        preSubjIdByIdx.set(idx, subjId);
+        let keys = preTopicKeysBySubj.get(subjId);
+        if (!keys) {
+          keys = new Set<string>();
+          preTopicKeysBySubj.set(subjId, keys);
+        }
+        const key = `${(entry.specCode || '').toLowerCase()}::${entry.name.toLowerCase()}`;
+        if (!keys.has(key)) {
+          keys.add(key);
+          expectedNewTopics += 1;
+        }
+      }
+    });
+
+    if (touchedSubjIds.size === 0) return;
+
+    onUpdateWorkspace((prev) => {
+      const subjIdByLower = new Map<string, string>();
+      prev.subjects.forEach((s) => subjIdByLower.set(s.name.trim().toLowerCase(), s.id));
+
+      const existingTopicIdBySubj = new Map<string, Map<string, string>>();
+      const preExistingTopicIdsBySubj = new Map<string, Set<string>>();
+      prev.topics.forEach((t) => {
+        let map = existingTopicIdBySubj.get(t.subjectId);
+        if (!map) {
+          map = new Map<string, string>();
+          existingTopicIdBySubj.set(t.subjectId, map);
+        }
+        map.set(`${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`, t.id);
+
+        let idSet = preExistingTopicIdsBySubj.get(t.subjectId);
+        if (!idSet) {
+          idSet = new Set<string>();
+          preExistingTopicIdsBySubj.set(t.subjectId, idSet);
+        }
+        idSet.add(t.id);
+      });
+
+      const addedSubjects: StudySubject[] = [];
+      const addedTopics: StudyTopic[] = [];
+      const subjectIdByIndex = new Map<number, string>();
+      const topicIdByIndex = new Map<number, string>();
+
+      parsed.forEach((entry, idx) => {
+        if (entry.parentIndex === null) {
+          const clean = entry.name.trim();
+          if (!clean) return;
+          const lower = clean.toLowerCase();
+          let subjId = subjIdByLower.get(lower);
+          if (!subjId) {
+            subjId = plannedNewSubjIds.get(lower) || makeId('subj');
+            subjIdByLower.set(lower, subjId);
+            const colorIdx = (prev.subjects.length + addedSubjects.length) % SUBJECT_COLOR_SWATCHES.length;
+            addedSubjects.push({
+              id: subjId,
+              name: clean,
+              examBoard: boardLabel,
+              color: SUBJECT_COLOR_SWATCHES[colorIdx],
+              examDate: '',
+              weight: 2,
+              hasTimeline: isHistoryName(clean),
+              createdAt: nowIso,
+            });
+          }
+          subjectIdByIndex.set(idx, subjId);
+          return;
+        }
+
+        const subjId = subjectIdByIndex.get(entry.parentIndex);
+        if (!subjId) return;
+        subjectIdByIndex.set(idx, subjId);
+
+        let keyMap = existingTopicIdBySubj.get(subjId);
+        if (!keyMap) {
+          keyMap = new Map<string, string>();
+          existingTopicIdBySubj.set(subjId, keyMap);
+        }
+        const key = `${(entry.specCode || '').toLowerCase()}::${entry.name.toLowerCase()}`;
+        const existingId = keyMap.get(key);
+        if (existingId) {
+          topicIdByIndex.set(idx, existingId);
+          return;
+        }
+
+        const id = makeId('top');
+        keyMap.set(key, id);
+        const parentTopicId = topicIdByIndex.get(entry.parentIndex);
+        topicIdByIndex.set(idx, id);
+        addedTopics.push({
+          id,
+          subjectId: subjId,
+          ...(parentTopicId ? { parentTopicId } : {}),
+          name: entry.name,
+          ...(entry.specCode ? { specCode: entry.specCode } : {}),
+          taskOnly: true,
+          completed: false,
+          confidence: 0,
+          notes: createEmptyStructuredNote(entry.summary),
+          createdAt: nowIso,
+        });
+      });
+
+      if (!addedSubjects.length && !addedTopics.length) return prev;
+      let nextTopics = [...prev.topics, ...addedTopics];
+      const touchedExistingParents = new Set<string>();
+      for (const item of addedTopics) {
+        const preIds = preExistingTopicIdsBySubj.get(item.subjectId);
+        if (
+          item.parentTopicId &&
+          preIds?.has(item.parentTopicId) &&
+          !touchedExistingParents.has(item.parentTopicId)
+        ) {
+          touchedExistingParents.add(item.parentTopicId);
+          nextTopics = recomputeAncestorConfidence(nextTopics, item.subjectId, item.id);
+        }
+      }
+      return {
+        ...prev,
+        subjects: [...prev.subjects, ...addedSubjects],
+        topics: nextTopics,
+        updatedAt: nowIso,
+      };
+    });
+
+    setBulkImportSubjText('');
+    setBulkImportSubjBoard('');
+    setBulkImportSubjOpen(false);
+
+    if (touchedSubjIds.size === 1 && firstSubjId) {
+      selectSubject(firstSubjId);
+    }
+
+    if (expectedNewSubjs === 0 && expectedNewTopics === 0) {
+      showToast('All pasted subjects and spec points already exist');
+    } else if (expectedNewSubjs > 0) {
+      showToast(
+        `Imported ${expectedNewSubjs} subject${expectedNewSubjs === 1 ? '' : 's'} and ${expectedNewTopics} spec point${expectedNewTopics === 1 ? '' : 's'}`
+      );
+    } else {
+      showToast(
+        `Added ${expectedNewTopics} spec point${expectedNewTopics === 1 ? '' : 's'} to ${touchedSubjIds.size} existing subject${touchedSubjIds.size === 1 ? '' : 's'}`
+      );
+    }
   };
 
   const handleRenameSubtopic = (topicId: string) => {
@@ -815,18 +1133,29 @@ export function SubjectsView({
   };
 
   const handleChangeTopicParent = (subjId: string, topicId: string, newParentId: string) => {
-    if (!newParentId) {
-      onUpdateWorkspace((prev) => ({
+    onUpdateWorkspace((prev) => {
+      const oldParentId = prev.topics.find((t) => t.id === topicId)?.parentTopicId;
+      let nextTopics = !newParentId
+        ? moveTopicInList(prev.topics, subjId, topicId, null, 'root-end')
+        : newParentId !== topicId
+        ? moveTopicInList(prev.topics, subjId, topicId, newParentId, 'inside')
+        : prev.topics;
+      if (newParentId && newParentId !== topicId) {
+        nextTopics = recomputeAncestorConfidence(nextTopics, subjId, topicId);
+      }
+      if (oldParentId && oldParentId !== newParentId) {
+        const oldSub = nextTopics.find((t) => t.parentTopicId === oldParentId);
+        if (oldSub) {
+          nextTopics = recomputeAncestorConfidence(nextTopics, subjId, oldSub.id);
+        }
+      }
+      return {
         ...prev,
-        topics: moveTopicInList(prev.topics, subjId, topicId, null, 'root-end'),
+        topics: nextTopics,
         updatedAt: new Date().toISOString(),
-      }));
-    } else if (newParentId !== topicId) {
-      onUpdateWorkspace((prev) => ({
-        ...prev,
-        topics: moveTopicInList(prev.topics, subjId, topicId, newParentId, 'inside'),
-        updatedAt: new Date().toISOString(),
-      }));
+      };
+    });
+    if (newParentId && newParentId !== topicId) {
       setCollapsedParentIds((prev) => {
         if (!prev.has(newParentId)) return prev;
         const next = new Set(prev);
@@ -839,21 +1168,67 @@ export function SubjectsView({
   };
 
   const handleDeleteSubtopic = (topicId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: deleteTopicPromotingChildren(prev.topics, topicId),
-      flashcards: prev.flashcards.map((c) =>
-        c.topicId === topicId ? { ...c, topicId: undefined } : c
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const target = prev.topics.find((t) => t.id === topicId);
+      let nextTopics = deleteTopicPromotingChildren(prev.topics, topicId);
+      if (target?.parentTopicId) {
+        const sibling = nextTopics.find((t) => t.parentTopicId === target.parentTopicId);
+        if (sibling) {
+          nextTopics = recomputeAncestorConfidence(nextTopics, target.subjectId, sibling.id);
+        }
+      }
+      return {
+        ...prev,
+        topics: nextTopics,
+        flashcards: prev.flashcards.map((c) =>
+          c.topicId === topicId ? { ...c, topicId: undefined } : c
+        ),
+        todos: prev.todos.map((td) =>
+          td.topicId === topicId ? { ...td, topicId: undefined } : td
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+    });
   };
 
-  // Helper to render a single clean topic row
+  const handleFocusTopic = (topicId: string, subjectTopics: StudyTopic[]) => {
+    const byId = new Map(subjectTopics.map((t) => [t.id, t]));
+    const ancestorsToOpen: string[] = [];
+    let cur = byId.get(topicId)?.parentTopicId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      ancestorsToOpen.push(cur);
+      cur = byId.get(cur)?.parentTopicId;
+    }
+    if (ancestorsToOpen.length > 0) {
+      setCollapsedParentIds((prev) => {
+        const next = new Set(prev);
+        ancestorsToOpen.forEach((id) => next.delete(id));
+        return next;
+      });
+    }
+    setActiveSection('specification');
+    setGroupMode('tree');
+    setTopicFilterConf('all');
+    setTopicSearch('');
+    setHighlightedTopicId(topicId);
+    if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedTopicId(null), 1800);
+    window.setTimeout(() => {
+      const el = document.querySelector(`[data-spec-topic-id="${CSS.escape(topicId)}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 60);
+  };
+
+  // Helper to render a single clean specification row (unit/parent or leaf spec point)
   const renderTopicRow = (
     node: TopicTreeNode,
     subj: StudySubject,
     allSubjectTopics: StudyTopic[],
+    rollups: Map<string, TopicRollupStats>,
     subjectCardsCountByTopic: Map<string, number>,
     allowDrag: boolean,
     showIndent: boolean
@@ -861,14 +1236,22 @@ export function SubjectsView({
     const tp = node.topic;
     const conf = getTopicConfidence(tp);
     const hasNotes = topicHasRealNotes(tp);
-    const sectionHeadings = getPopulatedSectionHeadings(tp);
     const cardsCount = subjectCardsCountByTopic.get(tp.id) || 0;
     const isParent = showIndent && node.childCount > 0;
+    const rollup = rollups.get(tp.id) || {
+      leafTotal: 1,
+      done: conf === 3 ? 1 : 0,
+      ok: conf === 2 ? 1 : 0,
+      weak: conf === 1 ? 1 : 0,
+      unstarted: conf === 0 ? 1 : 0,
+      pct: Math.round((conf / 3) * 100),
+    };
     const isCollapsed = collapsedParentIds.has(tp.id);
-    const isSectionsExpanded = expandedNoteSectionsIds.has(tp.id);
     const isEditing = editingTopicId === tp.id;
     const isMenuOpen = openMenuTopicId === tp.id;
     const isMoving = movingTopicId === tp.id;
+    const isInlineAdding = inlineAddParentId === tp.id;
+    const isHighlighted = highlightedTopicId === tp.id;
     const isDragging = draggedTopicId === tp.id;
     const isDropHere = dropTarget?.targetId === tp.id;
     const dropPos = isDropHere ? dropTarget?.position : null;
@@ -878,13 +1261,10 @@ export function SubjectsView({
       return !getTopicDescendantIds(allSubjectTopics, dragId).has(tp.id);
     };
 
-    const indentClass = !showIndent
-      ? 'pl-3 sm:pl-4'
-      : node.depth === 0
-      ? 'pl-3 sm:pl-4'
-      : node.depth === 1
-      ? 'pl-8 sm:pl-10'
-      : 'pl-12 sm:pl-14';
+    const visualDepth = showIndent ? Math.min(node.depth, 4) : 0;
+    const indentStyle =
+      visualDepth > 0 ? { paddingLeft: `${16 + visualDepth * 22}px` } : undefined;
+    const childIndentStyle = { paddingLeft: `${16 + Math.min(visualDepth + 1, 5) * 22}px` };
 
     const parentOptions = isMoving
       ? (() => {
@@ -894,10 +1274,22 @@ export function SubjectsView({
         })()
       : [];
 
+    const rowBgClass = isHighlighted
+      ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
+      : dropPos === 'inside'
+      ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] ring-1 ring-inset ring-[var(--e3)]'
+      : isParent && node.depth === 0
+      ? 'bg-[var(--bg)]/40 hover:bg-[var(--bg)]/65'
+      : 'hover:bg-[var(--bg)]/45';
+
+    const showMetaLine =
+      (!showIndent && node.ancestors.length > 0) || hasNotes || cardsCount > 0;
+
     return (
       <div
         key={tp.id}
-        draggable={allowDrag && !isEditing && !isMoving}
+        data-spec-topic-id={tp.id}
+        draggable={allowDrag && !isEditing && !isMoving && !isInlineAdding}
         onDragStart={(e: DragEvent<HTMLDivElement>) => {
           if (!allowDrag) return;
           e.stopPropagation();
@@ -936,11 +1328,20 @@ export function SubjectsView({
           const dragId = draggedTopicId;
           setDraggedTopicId(null);
           setDropTarget(null);
-          onUpdateWorkspace((prev) => ({
-            ...prev,
-            topics: moveTopicInList(prev.topics, subj.id, dragId, tp.id, pos),
-            updatedAt: new Date().toISOString(),
-          }));
+          onUpdateWorkspace((prev) => {
+            const oldParentId = prev.topics.find((t) => t.id === dragId)?.parentTopicId;
+            let nextTopics = moveTopicInList(prev.topics, subj.id, dragId, tp.id, pos);
+            nextTopics = recomputeAncestorConfidence(nextTopics, subj.id, dragId);
+            if (oldParentId) {
+              const sib = nextTopics.find((t) => t.parentTopicId === oldParentId);
+              if (sib) nextTopics = recomputeAncestorConfidence(nextTopics, subj.id, sib.id);
+            }
+            return {
+              ...prev,
+              topics: nextTopics,
+              updatedAt: new Date().toISOString(),
+            };
+          });
           if (pos === 'inside') {
             setCollapsedParentIds((prev) => {
               if (!prev.has(tp.id)) return prev;
@@ -950,11 +1351,7 @@ export function SubjectsView({
             });
           }
         }}
-        className={`group relative transition-colors ${isDragging ? 'opacity-45' : ''} ${
-          dropPos === 'inside'
-            ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] ring-1 ring-inset ring-[var(--e3)]'
-            : 'hover:bg-[var(--bg)]/60'
-        } ${
+        className={`group relative transition-colors ${isDragging ? 'opacity-45' : ''} ${rowBgClass} ${
           dropPos === 'before'
             ? 'border-t-2 border-t-[var(--e3)]'
             : dropPos === 'after'
@@ -962,26 +1359,33 @@ export function SubjectsView({
             : ''
         }`}
       >
+        {/* Subtle vertical hierarchy guide lines for nested levels */}
+        {visualDepth > 0 &&
+          Array.from({ length: visualDepth }).map((_, lvlIdx) => (
+            <span
+              key={lvlIdx}
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-[var(--line)]/70"
+              style={{ left: `${24 + lvlIdx * 22}px` }}
+            />
+          ))}
+
         <div
-          className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5 pr-3 sm:flex-nowrap sm:pr-4 ${indentClass}`}
+          className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5 pr-3 sm:flex-nowrap sm:pr-4 ${
+            visualDepth === 0 ? 'pl-3 sm:pl-4' : ''
+          }`}
+          style={indentStyle}
         >
-          {/* Left: Drag, Collapse, Check/Status, Title & Quiet Metadata */}
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Left: Drag, Collapse, Status Check, Spec Code & Title */}
+          <div className="flex min-w-0 flex-1 items-start gap-2">
             {allowDrag && (
               <span
-                title="Drag to reorder, or drop onto a topic to nest as a sub-topic"
-                className="hidden h-6 w-3.5 shrink-0 cursor-grab items-center justify-center text-[var(--mute)]/40 group-hover:text-[var(--mute)] active:cursor-grabbing sm:inline-flex"
+                title="Drag to reorder, or drop onto a row to nest"
+                className="mt-0.5 hidden h-5 w-3 shrink-0 cursor-grab items-center justify-center text-[var(--mute)]/35 group-hover:text-[var(--mute)] active:cursor-grabbing sm:inline-flex"
                 aria-hidden="true"
               >
                 <GripVertical className="h-3.5 w-3.5" />
               </span>
-            )}
-
-            {showIndent && node.depth > 0 && (
-              <CornerDownRight
-                className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]/70"
-                aria-hidden="true"
-              />
             )}
 
             {isParent ? (
@@ -997,7 +1401,7 @@ export function SubjectsView({
                 }
                 aria-expanded={!isCollapsed}
                 aria-label={isCollapsed ? `Expand ${tp.name}` : `Collapse ${tp.name}`}
-                className="flex h-6 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:text-[var(--ink)]"
+                className="mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:text-[var(--ink)]"
               >
                 {isCollapsed ? (
                   <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1005,31 +1409,51 @@ export function SubjectsView({
                   <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
               </button>
-            ) : (
-              showIndent && node.depth === 0 && <span className="hidden w-1 shrink-0 sm:block" />
-            )}
+            ) : null}
 
-            {/* Quick Done/Cycle Checkbox */}
+            {/* Quick Done/Reset Circle */}
             <button
               type="button"
-              onClick={() => handleSetTopicConfidence(tp.id, conf === 3 ? 0 : 3)}
-              title={
-                conf === 3
-                  ? 'Mastered — click to reset'
-                  : isParent
-                  ? 'Mark topic & sub-topics mastered'
-                  : 'Mark mastered'
+              onClick={() =>
+                handleSetTopicConfidence(
+                  tp.id,
+                  isParent ? (rollup.done === rollup.leafTotal ? 0 : 3) : conf === 3 ? 0 : 3
+                )
               }
-              aria-label={`Toggle mastered for ${tp.name}`}
-              className="flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-110"
-              style={{
-                borderColor: conf === 0 ? 'var(--line)' : CONFIDENCE_META[conf].color,
-                backgroundColor: conf === 3 ? 'var(--ok)' : 'transparent',
-              }}
+              title={
+                isParent
+                  ? rollup.done === rollup.leafTotal
+                    ? 'All done — click to reset section'
+                    : 'Mark all points in section done'
+                  : conf === 3
+                  ? 'Done — click to reset'
+                  : 'Mark done'
+              }
+              aria-label={`Toggle done for ${tp.name}`}
+              className="mt-0.5 flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
+              style={
+                isParent
+                  ? {
+                      borderColor:
+                        rollup.done === rollup.leafTotal
+                          ? 'var(--ok)'
+                          : rollup.done + rollup.ok + rollup.weak > 0
+                          ? 'var(--e2)'
+                          : 'var(--line)',
+                      backgroundColor:
+                        rollup.done === rollup.leafTotal ? 'var(--ok)' : 'transparent',
+                    }
+                  : {
+                      borderColor: conf === 0 ? 'var(--line)' : CONFIDENCE_META[conf].color,
+                      backgroundColor: conf === 3 ? 'var(--ok)' : 'transparent',
+                    }
+              }
             >
-              {conf === 3 ? (
+              {(isParent ? rollup.done === rollup.leafTotal : conf === 3) ? (
                 <Check className="h-2.5 w-2.5 text-white" strokeWidth={3} aria-hidden="true" />
-              ) : conf > 0 ? (
+              ) : isParent && rollup.done + rollup.ok + rollup.weak > 0 ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--e2)]" />
+              ) : !isParent && conf > 0 ? (
                 <span
                   className="h-2 w-2 rounded-full"
                   style={{ backgroundColor: CONFIDENCE_META[conf].color }}
@@ -1043,7 +1467,7 @@ export function SubjectsView({
                   type="text"
                   value={editingTopicSpec}
                   onChange={(e) => setEditingTopicSpec(e.target.value)}
-                  placeholder="Spec"
+                  placeholder="Code"
                   className="sd-input w-20 py-1 text-xs"
                 />
                 <input
@@ -1078,37 +1502,38 @@ export function SubjectsView({
               </div>
             ) : (
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-baseline gap-2">
                   {tp.specCode && (
                     <span className="font-mono-num shrink-0 text-xs font-semibold text-[var(--mute)] tabular-nums">
                       {tp.specCode}
                     </span>
                   )}
-                  {hasNotes ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
-                      className={`min-w-0 cursor-pointer truncate text-left text-sm font-semibold transition-colors hover:text-[var(--e3)] ${
-                        conf === 3 ? 'text-[var(--mute)]' : 'text-[var(--ink)]'
-                      }`}
-                      title={`Open Study Notes for ${tp.name}`}
-                    >
-                      {tp.name}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleSetTopicConfidence(tp.id, conf === 3 ? 0 : 3)}
-                      className={`min-w-0 cursor-pointer truncate text-left text-sm font-semibold transition-colors ${
-                        conf === 3
-                          ? 'text-[var(--mute)] line-through'
-                          : 'text-[var(--ink)] hover:text-[var(--ok)]'
-                      }`}
-                      title={conf === 3 ? 'Mark incomplete' : 'Mark mastered'}
-                    >
-                      {tp.name}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isParent) {
+                        setCollapsedParentIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(tp.id)) next.delete(tp.id);
+                          else next.add(tp.id);
+                          return next;
+                        });
+                      } else {
+                        handleSetTopicConfidence(tp.id, conf === 3 ? 0 : 3);
+                      }
+                    }}
+                    className={`min-w-0 cursor-pointer text-left leading-snug transition-colors ${
+                      isParent
+                        ? node.depth === 0
+                          ? 'text-sm font-bold text-[var(--ink)]'
+                          : 'text-[13.5px] font-semibold text-[var(--ink)]'
+                        : conf === 3
+                        ? 'text-[13.5px] font-medium text-[var(--mute)] line-through'
+                        : 'text-[13.5px] font-medium text-[var(--ink)] hover:text-[var(--e3)]'
+                    }`}
+                  >
+                    {tp.name}
+                  </button>
 
                   {dropPos === 'inside' && (
                     <span className="shrink-0 text-[11px] font-semibold text-[var(--e3)]">
@@ -1117,74 +1542,41 @@ export function SubjectsView({
                   )}
                 </div>
 
-                {/* Quiet unboxed metadata line */}
-                {(hasNotes ||
-                  (!showIndent && node.ancestors.length > 0) ||
-                  node.childCount > 0 ||
-                  cardsCount > 0) && (
+                {showMetaLine && (
                   <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--mute)]">
                     {!showIndent && node.ancestors.length > 0 && (
-                      <>
-                        <span className="truncate max-w-[200px]">
-                          {node.ancestors.map((a) => a.name).join(' › ')}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                      </>
+                      <span className="truncate max-w-[260px]">
+                        {node.ancestors.map((a) => a.name).join(' › ')}
+                      </span>
                     )}
-                    {hasNotes ? (
-                      sectionHeadings.length > 0 ? (
+                    {hasNotes && (
+                      <>
+                        {!showIndent && node.ancestors.length > 0 && (
+                          <span aria-hidden="true">·</span>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpandedNoteSectionsIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(tp.id)) next.delete(tp.id);
-                              else next.add(tp.id);
-                              return next;
-                            })
-                          }
-                          className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--e3)] hover:underline"
+                          onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
+                          title={`Open linked note for ${tp.name}`}
+                          className="inline-flex cursor-pointer items-center gap-1 text-[var(--mute)] transition-colors hover:text-[var(--e3)] hover:underline"
                         >
                           <FileText className="h-3 w-3" aria-hidden="true" />
-                          <span className="font-mono-num tabular-nums">
-                            {sectionHeadings.length} note section
-                            {sectionHeadings.length === 1 ? '' : 's'}
-                          </span>
-                          {isSectionsExpanded ? (
-                            <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                          ) : (
-                            <ChevronRight className="h-3 w-3" aria-hidden="true" />
-                          )}
+                          <span>Note</span>
                         </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 font-medium text-[var(--e3)]">
-                          <FileText className="h-3 w-3" aria-hidden="true" />
-                          <span>Study note</span>
-                        </span>
-                      )
-                    ) : (
-                      <span>Checklist task</span>
-                    )}
-
-                    {node.childCount > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-num tabular-nums">
-                          {node.childCount} sub-topic{node.childCount === 1 ? '' : 's'}
-                        </span>
                       </>
                     )}
-
                     {cardsCount > 0 && (
                       <>
-                        <span aria-hidden="true">·</span>
+                        {((!showIndent && node.ancestors.length > 0) || hasNotes) && (
+                          <span aria-hidden="true">·</span>
+                        )}
                         {onOpenTopicCards ? (
                           <button
                             type="button"
                             onClick={() => onOpenTopicCards(subj.id, tp.id)}
                             className="font-mono-num cursor-pointer tabular-nums hover:text-[var(--ink)] hover:underline"
                           >
-                            {cardsCount} flashcard{cardsCount === 1 ? '' : 's'}
+                            {cardsCount} card{cardsCount === 1 ? '' : 's'}
                           </button>
                         ) : (
                           <span className="font-mono-num tabular-nums">
@@ -1199,9 +1591,9 @@ export function SubjectsView({
             )}
           </div>
 
-          {/* Right: Direct 1-click Confidence Bar + Note Action + Overflow */}
+          {/* Right: Rolled-up progress (parent) OR Weak/OK/Done toggle (leaf) + Overflow */}
           {!isEditing && (
-            <div className="flex shrink-0 items-center gap-1.5 pl-6 sm:pl-0">
+            <div className="flex shrink-0 items-center gap-2 pl-6 sm:pl-0">
               {onStartStopwatch && stopwatch?.topicId === tp.id && (
                 <button
                   type="button"
@@ -1224,59 +1616,76 @@ export function SubjectsView({
                 </button>
               )}
 
-              {/* Direct 1-click Weak / OK / Done segmented control */}
-              <div
-                className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5"
-                role="group"
-                aria-label={`Confidence for ${tp.name}`}
-              >
-                {([1, 2, 3] as const).map((lvl) => {
-                  const active = conf === lvl;
-                  return (
-                    <button
-                      key={lvl}
-                      type="button"
-                      onClick={() => handleSetTopicConfidence(tp.id, active ? 0 : lvl)}
-                      title={
-                        isParent
-                          ? `${CONFIDENCE_META[lvl].label} (also sets sub-topics)`
-                          : CONFIDENCE_META[lvl].label
-                      }
-                      className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        active ? 'text-white' : 'text-[var(--mute)] hover:text-[var(--ink)]'
-                      }`}
-                      style={active ? { backgroundColor: CONFIDENCE_META[lvl].color } : undefined}
-                    >
-                      {CONFIDENCE_META[lvl].short}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Direct Study Note link / create */}
-              {hasNotes ? (
-                <button
-                  type="button"
-                  onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
-                  title={`Open Study Notes for ${tp.name}`}
-                  className="sd-btn px-2.5 py-1 text-[11px] font-semibold text-[var(--e3)] whitespace-nowrap shrink-0"
-                >
-                  <span>Notes</span>
-                  <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-                </button>
+              {isParent ? (
+                <div className="flex items-center gap-2.5">
+                  {rollup.weak > 0 && (
+                    <span className="font-mono-num hidden text-[11px] font-semibold text-[var(--bad)] tabular-nums sm:inline">
+                      {rollup.weak} weak
+                    </span>
+                  )}
+                  <span className="font-mono-num text-[11px] font-semibold text-[var(--mute)] tabular-nums whitespace-nowrap">
+                    {rollup.done}/{rollup.leafTotal}
+                  </span>
+                  <div
+                    className="flex h-1.5 w-16 overflow-hidden rounded-full bg-[var(--line)]"
+                    title={`${rollup.done} done · ${rollup.ok} OK · ${rollup.weak} weak · ${rollup.unstarted} new`}
+                  >
+                    <div
+                      style={{
+                        width: `${(rollup.done / Math.max(1, rollup.leafTotal)) * 100}%`,
+                        backgroundColor: 'var(--ok)',
+                      }}
+                    />
+                    <div
+                      style={{
+                        width: `${(rollup.ok / Math.max(1, rollup.leafTotal)) * 100}%`,
+                        backgroundColor: 'var(--e2)',
+                      }}
+                    />
+                    <div
+                      style={{
+                        width: `${(rollup.weak / Math.max(1, rollup.leafTotal)) * 100}%`,
+                        backgroundColor: 'var(--bad)',
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenInlineAddChild(tp.id)}
+                    title={`Add spec point under ${tp.name}`}
+                    aria-label={`Add spec point under ${tp.name}`}
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] opacity-75 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] hover:opacity-100 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => handleStartNotesForTopic(subj.id, tp)}
-                  title={`Start writing Study Notes for ${tp.name}`}
-                  className="sd-btn px-2.5 py-1 text-[11px] font-medium text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap shrink-0"
+                <div
+                  className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5"
+                  role="group"
+                  aria-label={`Status for ${tp.name}`}
                 >
-                  <FilePlus2 className="h-3 w-3" aria-hidden="true" />
-                  <span className="hidden md:inline">Add note</span>
-                </button>
+                  {([1, 2, 3] as const).map((lvl) => {
+                    const active = conf === lvl;
+                    return (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => handleSetTopicConfidence(tp.id, active ? 0 : lvl)}
+                        aria-pressed={active}
+                        className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                          active ? 'text-white' : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                        }`}
+                        style={active ? { backgroundColor: CONFIDENCE_META[lvl].color } : undefined}
+                      >
+                        {CONFIDENCE_META[lvl].short}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
 
-              {/* Overflow menu for secondary actions */}
+              {/* Overflow menu (includes hidden Add note / Open note action) */}
               <div className="relative" ref={isMenuOpen ? menuContainerRef : undefined}>
                 <button
                   type="button"
@@ -1296,41 +1705,86 @@ export function SubjectsView({
                     <button
                       type="button"
                       role="menuitem"
-                      onClick={() => {
-                        setNewParentTopicId(tp.id);
-                        setOpenMenuTopicId(null);
-                        window.setTimeout(() => addInputRef.current?.focus(), 40);
-                      }}
+                      onClick={() => handleOpenInlineAddChild(tp.id)}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
                       <Plus className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                      <span>Add sub-topic</span>
+                      <span>Add sub-point</span>
                     </button>
+
+                    {isParent && (
+                      <>
+                        <div className="my-1 h-px bg-[var(--line)]" />
+                        <div className="flex items-center justify-between gap-1 px-2.5 py-1 text-[11px]">
+                          <span className="font-medium text-[var(--mute)]">Set all:</span>
+                          <div className="flex items-center gap-1">
+                            {([1, 2, 3] as const).map((lvl) => (
+                              <button
+                                key={lvl}
+                                type="button"
+                                onClick={() => {
+                                  handleSetTopicConfidence(tp.id, lvl);
+                                  setOpenMenuTopicId(null);
+                                }}
+                                className="cursor-pointer rounded px-1.5 py-0.5 font-semibold hover:bg-[var(--bg)]"
+                                style={{ color: CONFIDENCE_META[lvl].color }}
+                              >
+                                {CONFIDENCE_META[lvl].short}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    <div className="my-1 h-px bg-[var(--line)]" />
 
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => {
-                        setMovingTopicId(tp.id);
+                        handleAddTopicToTasks(subj, tp, false);
                         setOpenMenuTopicId(null);
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
-                      <FolderInput className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                      <span>Move / nest under…</span>
+                      <CheckSquare className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                      <span>Add to tasks</span>
                     </button>
 
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => {
-                        handleAddTopicToTodo(subj, tp);
+                        handleAddTopicToTasks(subj, tp, true);
                         setOpenMenuTopicId(null);
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
                       <CalendarPlus className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                      <span>Add to Today&apos;s To-Do</span>
+                      <span>Add to Planner (today)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOpenMenuTopicId(null);
+                        handleStartNotesForTopic(subj.id, tp);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      {hasNotes ? (
+                        <>
+                          <FileText className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Open note</span>
+                        </>
+                      ) : (
+                        <>
+                          <FilePlus2 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                          <span>Add note</span>
+                        </>
+                      )}
                     </button>
 
                     {onStartStopwatch && (
@@ -1348,33 +1802,31 @@ export function SubjectsView({
                         }}
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                       >
-                        <Timer className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                        <Timer className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
                         <span>
                           {stopwatch?.topicId === tp.id
                             ? stopwatch.running
-                              ? 'Pause stopwatch'
-                              : 'Resume stopwatch'
-                            : 'Start stopwatch'}
+                              ? 'Pause timer'
+                              : 'Resume timer'
+                            : 'Start timer'}
                         </span>
                       </button>
                     )}
 
-                    {!tp.taskOnly && !hasNotes && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          handleConvertToTaskOnly(tp.id);
-                          setOpenMenuTopicId(null);
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
-                      >
-                        <ListChecks className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                        <span>Keep as checklist task</span>
-                      </button>
-                    )}
-
                     <div className="my-1 h-px bg-[var(--line)]" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMovingTopicId(tp.id);
+                        setOpenMenuTopicId(null);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
+                    >
+                      <FolderInput className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                      <span>Move under…</span>
+                    </button>
 
                     <button
                       type="button"
@@ -1388,7 +1840,7 @@ export function SubjectsView({
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
                       <Edit3 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                      <span>Rename / edit spec</span>
+                      <span>Rename / edit code</span>
                     </button>
 
                     <button
@@ -1401,7 +1853,7 @@ export function SubjectsView({
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--bad)] hover:bg-[var(--bg)]"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Delete topic</span>
+                      <span>Delete</span>
                     </button>
                   </div>
                 )}
@@ -1413,7 +1865,8 @@ export function SubjectsView({
         {/* Inline Parent Mover Bar */}
         {isMoving && (
           <div
-            className={`flex flex-wrap items-center gap-2 border-t border-[var(--line)]/70 bg-[var(--bg)] py-2 pr-4 text-xs ${indentClass}`}
+            className="flex flex-wrap items-center gap-2 border-t border-[var(--line)]/70 bg-[var(--bg)] py-2 pr-4 text-xs"
+            style={childIndentStyle}
           >
             <span className="font-semibold text-[var(--mute)]">Move under:</span>
             <select
@@ -1426,6 +1879,7 @@ export function SubjectsView({
                 <option key={opt.topic.id} value={opt.topic.id}>
                   {'\u00A0\u00A0'.repeat(opt.depth)}
                   {opt.depth > 0 ? '↳ ' : ''}
+                  {opt.topic.specCode ? `${opt.topic.specCode} ` : ''}
                   {opt.topic.name}
                 </option>
               ))}
@@ -1440,34 +1894,55 @@ export function SubjectsView({
           </div>
         )}
 
-        {/* Inline Expandable Study Note Sections Preview */}
-        {isSectionsExpanded && sectionHeadings.length > 0 && (
-          <div
-            className={`border-t border-[var(--line)]/60 bg-[var(--bg)]/60 py-2 pr-4 ${
-              showIndent
-                ? node.depth === 0
-                  ? 'pl-11 sm:pl-14'
-                  : 'pl-14 sm:pl-20'
-                : 'pl-10 sm:pl-12'
-            }`}
+        {/* Inline Add Sub-Point Bar */}
+        {isInlineAdding && (
+          <form
+            onSubmit={(e) => handleInlineAddChild(e, subj.id, tp.id)}
+            className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)]/70 bg-[var(--bg)]/70 py-2 pr-4"
+            style={childIndentStyle}
           >
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-              <span className="font-semibold text-[var(--mute)]">Sections in note:</span>
-              {sectionHeadings.map((heading, idx) => (
-                <button
-                  key={`${tp.id}-sec-${idx}`}
-                  type="button"
-                  onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-[var(--ink)] hover:text-[var(--e3)] hover:underline"
-                >
-                  <span className="font-mono-num text-[10px] text-[var(--mute)] tabular-nums">
-                    {idx + 1}.
-                  </span>
-                  <span>{heading}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+            <input
+              type="text"
+              value={inlineAddSpec}
+              onChange={(e) => setInlineAddSpec(e.target.value)}
+              placeholder="Code"
+              aria-label="Sub-point code"
+              className="sd-input w-20 py-1 text-xs"
+            />
+            <input
+              type="text"
+              autoFocus
+              value={inlineAddName}
+              onChange={(e) => setInlineAddName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setInlineAddParentId(null);
+                  setInlineAddName('');
+                  setInlineAddSpec('');
+                }
+              }}
+              placeholder={`Add sub-point under ${tp.name}…`}
+              className="sd-input min-w-[160px] flex-1 py-1 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={!inlineAddName.trim()}
+              className="sd-btn-pri px-2.5 py-1 text-xs whitespace-nowrap disabled:opacity-45"
+            >
+              Add
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInlineAddParentId(null);
+                setInlineAddName('');
+                setInlineAddSpec('');
+              }}
+              className="sd-btn px-2 py-1 text-xs whitespace-nowrap"
+            >
+              Done
+            </button>
+          </form>
         )}
       </div>
     );
@@ -1496,6 +1971,7 @@ export function SubjectsView({
                 onClick={() => {
                   setActiveSubjId(null);
                   setCustomOpen(false);
+                  setBulkImportSubjOpen(false);
                   setQuickAddOpen(true);
                 }}
                 title="Browse 22 preset subjects"
@@ -1509,6 +1985,7 @@ export function SubjectsView({
                 onClick={() => {
                   setActiveSubjId(null);
                   setQuickAddOpen(false);
+                  setBulkImportSubjOpen(false);
                   setCustomOpen(true);
                 }}
                 title="Create a custom subject"
@@ -1530,9 +2007,10 @@ export function SubjectsView({
                 selectSubject(null);
                 setQuickAddOpen(false);
                 setCustomOpen(false);
+                setBulkImportSubjOpen(false);
               }}
               className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs font-semibold transition-colors whitespace-nowrap lg:w-full ${
-                !activeSubject && !quickAddOpen && !customOpen
+                !activeSubject && !quickAddOpen && !customOpen && !bulkImportSubjOpen
                   ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--ink)]'
                   : 'border-transparent text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]'
               }`}
@@ -1554,7 +2032,9 @@ export function SubjectsView({
               const st = subjectStatsMap.get(s.id);
               const selected = activeSubject?.id === s.id;
               const countdown = formatExamCountdown(s.examDate);
-              const total = st?.total || 0;
+              const total = st?.leafTotal || 0;
+              const done = st?.confCounts[3] || 0;
+              const openTasks = st?.openTasks || 0;
               const pct = st?.readinessPct || 0;
               return (
                 <button
@@ -1588,7 +2068,8 @@ export function SubjectsView({
                   </div>
                   <div className="hidden items-center justify-between gap-2 text-[10px] text-[var(--mute)] lg:flex">
                     <span className="font-mono-num tabular-nums">
-                      {st?.withNotes || 0} notes · {total} topics
+                      {done}/{total} done
+                      {openTasks > 0 ? ` · ${openTasks} task${openTasks === 1 ? '' : 's'}` : ''}
                     </span>
                     {countdown && (
                       <span className="font-mono-num shrink-0 tabular-nums">{countdown}</span>
@@ -1598,7 +2079,7 @@ export function SubjectsView({
                     <div className="hidden h-1 w-full overflow-hidden rounded-full bg-[var(--line)] lg:flex">
                       <div
                         style={{
-                          width: `${((st?.confCounts[3] || 0) / total) * 100}%`,
+                          width: `${(done / total) * 100}%`,
                           backgroundColor: 'var(--ok)',
                         }}
                       />
@@ -1640,6 +2121,7 @@ export function SubjectsView({
           (() => {
             const subj = activeSubject;
             const topics = workspace.topics.filter((t) => t.subjectId === subj.id);
+            const subjectTodos = workspace.todos.filter((td) => td.subjectId === subj.id);
             const cards = workspace.flashcards.filter((c) => c.subjectId === subj.id);
             const cardsByTopic = new Map<string, number>();
             for (const c of cards) {
@@ -1650,14 +2132,16 @@ export function SubjectsView({
 
             const stats = subjectStatsMap.get(subj.id) || {
               total: 0,
+              leafTotal: 0,
               withNotes: 0,
-              tasksOnly: 0,
+              openTasks: 0,
               confCounts: [0, 0, 0, 0] as [number, number, number, number],
               readinessPct: 0,
               cardsCount: 0,
             };
-            const topicTotal = Math.max(1, topics.length);
+            const leafTotalSafe = Math.max(1, stats.leafTotal);
             const topicTree = buildTopicTreeList(topics);
+            const rollups = computeTopicRollups(topics);
             const parentIds = topicTree.filter((n) => n.childCount > 0).map((n) => n.topic.id);
             const allCollapsed =
               parentIds.length > 0 && parentIds.every((id) => collapsedParentIds.has(id));
@@ -1676,27 +2160,25 @@ export function SubjectsView({
             };
 
             const q = topicSearch.trim().toLowerCase();
-            const isSearchingOrFiltering =
-              Boolean(q) || scopeFilter !== 'all' || topicFilterConf !== 'all';
+            const isSearchingOrFiltering = Boolean(q) || topicFilterConf !== 'all';
 
             const filteredNodes = topicTree.filter((node) => {
               const t = node.topic;
-              const hasN = topicHasRealNotes(t);
-              if (scopeFilter === 'notes' && !hasN) return false;
-              if (scopeFilter === 'tasks' && hasN) return false;
-
+              const isLeaf = node.childCount === 0;
               const c = getTopicConfidence(t);
-              if (topicFilterConf === 'needs-work' && c !== 0 && c !== 1) return false;
-              if (typeof topicFilterConf === 'number' && c !== topicFilterConf) return false;
+
+              if (groupMode === 'confidence' && !isLeaf) return false;
+
+              if (topicFilterConf === 'needs-work') {
+                if (!isLeaf || (c !== 0 && c !== 1)) return false;
+              } else if (typeof topicFilterConf === 'number') {
+                if (!isLeaf || c !== topicFilterConf) return false;
+              }
 
               if (q) {
-                const secMatch = getPopulatedSectionHeadings(t).some((h) =>
-                  h.toLowerCase().includes(q)
-                );
                 return (
                   t.name.toLowerCase().includes(q) ||
-                  (t.specCode || '').toLowerCase().includes(q) ||
-                  secMatch
+                  (t.specCode || '').toLowerCase().includes(q)
                 );
               }
               if (groupMode === 'tree' && !isSearchingOrFiltering && hasCollapsedAncestor(t.id)) {
@@ -1705,31 +2187,28 @@ export function SubjectsView({
               return true;
             });
 
-            // Suggested next to revise: prioritise Weak (1) then Unstarted (0), preferring leaf topics or ones with notes
+            // Suggested next spec points: prioritise Weak (1) then New (0), leaf points only
+            const parentSet = getParentTopicIdSet(topics);
             const suggestedNext = topics
               .filter((t) => {
+                if (parentSet.has(t.id)) return false;
                 const c = getTopicConfidence(t);
                 return c === 1 || c === 0;
               })
               .sort((a, b) => {
                 const ca = getTopicConfidence(a);
                 const cb = getTopicConfidence(b);
-                if (ca !== cb) return ca === 1 ? -1 : 1; // Weak before Unstarted
-                const na = topicHasRealNotes(a) ? 1 : 0;
-                const nb = topicHasRealNotes(b) ? 1 : 0;
-                return nb - na;
+                if (ca !== cb) return ca === 1 ? -1 : 1;
+                return 0;
               })
               .slice(0, 3);
 
             const canDragReorder = groupMode === 'tree' && !isSearchingOrFiltering;
             const isEditingSubj = editingSubjId === subj.id;
             const countdown = formatExamCountdown(subj.examDate);
-            const activeParentTopic = newParentTopicId
-              ? topics.find((t) => t.id === newParentTopicId) || null
-              : null;
 
             return (
-              <div className="mx-auto max-w-5xl space-y-5 px-4 py-5 sm:px-6">
+              <div className="mx-auto max-w-5xl space-y-5 px-4 pt-5 pb-28 sm:px-6">
                 {/* Subject Header */}
                 <section className="sd-card p-5">
                   {isEditingSubj ? (
@@ -1858,11 +2337,11 @@ export function SubjectsView({
                             )}
                             <span aria-hidden="true">·</span>
                             <span className="font-mono-num tabular-nums">
-                              {stats.withNotes} study note{stats.withNotes === 1 ? '' : 's'}
+                              {stats.leafTotal} spec point{stats.leafTotal === 1 ? '' : 's'}
                             </span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono-num tabular-nums">
-                              {stats.tasksOnly} checklist task{stats.tasksOnly === 1 ? '' : 's'}
+                              {stats.openTasks} open task{stats.openTasks === 1 ? '' : 's'}
                             </span>
                             {countdown && (
                               <>
@@ -1879,10 +2358,10 @@ export function SubjectsView({
                           <button
                             type="button"
                             onClick={() => onOpenSubjectNotes(subj.id)}
-                            className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0"
+                            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                           >
-                            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Study Notes ({stats.withNotes})</span>
+                            <BookOpen className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                            <span>Notes</span>
                           </button>
                           <button
                             type="button"
@@ -1977,47 +2456,59 @@ export function SubjectsView({
                             </span>
                             <button
                               type="button"
-                              onClick={() =>
-                                setTopicFilterConf((cur) => (cur === 3 ? 'all' : 3))
-                              }
+                              onClick={() => {
+                                setActiveSection('specification');
+                                setTopicFilterConf((cur) => (cur === 3 ? 'all' : 3));
+                              }}
                               className={`cursor-pointer font-semibold text-[var(--ok)] hover:underline ${
-                                topicFilterConf === 3 ? 'underline' : ''
+                                topicFilterConf === 3 && activeSection === 'specification'
+                                  ? 'underline'
+                                  : ''
                               }`}
                             >
-                              {stats.confCounts[3]} mastered
+                              {stats.confCounts[3]} done
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                setTopicFilterConf((cur) => (cur === 2 ? 'all' : 2))
-                              }
+                              onClick={() => {
+                                setActiveSection('specification');
+                                setTopicFilterConf((cur) => (cur === 2 ? 'all' : 2));
+                              }}
                               className={`cursor-pointer font-semibold text-[var(--e2)] hover:underline ${
-                                topicFilterConf === 2 ? 'underline' : ''
+                                topicFilterConf === 2 && activeSection === 'specification'
+                                  ? 'underline'
+                                  : ''
                               }`}
                             >
-                              {stats.confCounts[2]} alright
+                              {stats.confCounts[2]} OK
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                setTopicFilterConf((cur) => (cur === 1 ? 'all' : 1))
-                              }
+                              onClick={() => {
+                                setActiveSection('specification');
+                                setTopicFilterConf((cur) => (cur === 1 ? 'all' : 1));
+                              }}
                               className={`cursor-pointer font-semibold text-[var(--bad)] hover:underline ${
-                                topicFilterConf === 1 ? 'underline' : ''
+                                topicFilterConf === 1 && activeSection === 'specification'
+                                  ? 'underline'
+                                  : ''
                               }`}
                             >
                               {stats.confCounts[1]} weak
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                setTopicFilterConf((cur) => (cur === 0 ? 'all' : 0))
-                              }
+                              onClick={() => {
+                                setActiveSection('specification');
+                                setTopicFilterConf((cur) => (cur === 0 ? 'all' : 0));
+                              }}
                               className={`cursor-pointer font-medium text-[var(--mute)] hover:underline ${
-                                topicFilterConf === 0 ? 'text-[var(--ink)] underline' : ''
+                                topicFilterConf === 0 && activeSection === 'specification'
+                                  ? 'text-[var(--ink)] underline'
+                                  : ''
                               }`}
                             >
-                              {stats.confCounts[0]} unstarted
+                              {stats.confCounts[0]} new
                             </button>
                           </div>
 
@@ -2041,25 +2532,25 @@ export function SubjectsView({
                           </label>
                         </div>
 
-                        {topics.length > 0 && (
+                        {stats.leafTotal > 0 && (
                           <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
                             <div
                               style={{
-                                width: `${(stats.confCounts[3] / topicTotal) * 100}%`,
+                                width: `${(stats.confCounts[3] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--ok)',
                               }}
-                              title={`${stats.confCounts[3]} Mastered`}
+                              title={`${stats.confCounts[3]} Done`}
                             />
                             <div
                               style={{
-                                width: `${(stats.confCounts[2] / topicTotal) * 100}%`,
+                                width: `${(stats.confCounts[2] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--e2)',
                               }}
-                              title={`${stats.confCounts[2]} Alright`}
+                              title={`${stats.confCounts[2]} OK`}
                             />
                             <div
                               style={{
-                                width: `${(stats.confCounts[1] / topicTotal) * 100}%`,
+                                width: `${(stats.confCounts[1] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--bad)',
                               }}
                               title={`${stats.confCounts[1]} Weak`}
@@ -2071,427 +2562,415 @@ export function SubjectsView({
                   )}
                 </section>
 
-                {/* Focus Next Quick Strip (only shown when topics need work) */}
-                {suggestedNext.length > 0 && !isSearchingOrFiltering && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-                      <span className="font-semibold text-[var(--mute)] whitespace-nowrap">
-                        Focus next:
-                      </span>
-                      {suggestedNext.map((t, idx) => {
-                        const c = getTopicConfidence(t);
-                        const hasN = topicHasRealNotes(t);
-                        return (
-                          <span key={t.id} className="inline-flex items-center gap-1.5">
-                            {idx > 0 && (
-                              <span aria-hidden="true" className="text-[var(--line)]">
-                                ·
+                {/* Focus Next Quick Strip (only shown on Specification when leaf points need work) */}
+                {activeSection === 'specification' &&
+                  suggestedNext.length > 0 &&
+                  !isSearchingOrFiltering && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2.5 text-xs">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="font-semibold text-[var(--mute)] whitespace-nowrap">
+                          Focus next:
+                        </span>
+                        {suggestedNext.map((t, idx) => {
+                          const c = getTopicConfidence(t);
+                          return (
+                            <span key={t.id} className="inline-flex items-center gap-1.5">
+                              {idx > 0 && (
+                                <span aria-hidden="true" className="text-[var(--line)]">
+                                  ·
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleFocusTopic(t.id, topics)}
+                                className="cursor-pointer font-semibold text-[var(--ink)] hover:text-[var(--e3)] hover:underline"
+                                title="Jump to spec point"
+                              >
+                                {t.specCode ? `${t.specCode} ` : ''}
+                                {t.name}
+                              </button>
+                              <span
+                                className="text-[10px] font-semibold"
+                                style={{ color: c === 1 ? 'var(--bad)' : 'var(--mute)' }}
+                              >
+                                {c === 1 ? 'Weak' : 'New'}
                               </span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTopicFilterConf('needs-work')}
+                        className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        Show all ({stats.confCounts[0] + stats.confCounts[1]})
+                      </button>
+                    </div>
+                  )}
+
+                {/* Specification & Tasks Card */}
+                <section className="sd-card">
+                  {/* Top Bar: Specification / Tasks Selector */}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] px-3.5 py-2.5 sm:px-4">
+                    <div
+                      className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5"
+                      role="tablist"
+                      aria-label="Subject section"
+                    >
+                      {(
+                        [
+                          ['specification', `Specification (${stats.leafTotal})`],
+                          ['tasks', `Tasks (${stats.openTasks})`],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeSection === key}
+                          onClick={() => setActiveSection(key)}
+                          className={`cursor-pointer rounded-md px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                            activeSection === key
+                              ? 'bg-[var(--card)] text-[var(--ink)] shadow-xs'
+                              : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {activeSection === 'specification' && (
+                      <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
+                        <select
+                          value={String(topicFilterConf)}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setTopicFilterConf(
+                              v === 'all' || v === 'needs-work'
+                                ? v
+                                : (Number(v) as 0 | 1 | 2 | 3)
+                            );
+                          }}
+                          aria-label="Filter by status"
+                          className="sd-input w-auto py-1 text-xs font-medium"
+                        >
+                          <option value="all">All levels</option>
+                          <option value="needs-work">
+                            Needs work ({stats.confCounts[0] + stats.confCounts[1]})
+                          </option>
+                          <option value="1">Weak ({stats.confCounts[1]})</option>
+                          <option value="0">New ({stats.confCounts[0]})</option>
+                          <option value="2">OK ({stats.confCounts[2]})</option>
+                          <option value="3">Done ({stats.confCounts[3]})</option>
+                        </select>
+
+                        <select
+                          value={groupMode}
+                          onChange={(e) => setGroupMode(e.target.value as TopicGroupMode)}
+                          aria-label="View mode"
+                          className="sd-input w-auto py-1 text-xs font-medium"
+                        >
+                          <option value="tree">Hierarchy</option>
+                          <option value="confidence">Group by status</option>
+                        </select>
+
+                        {groupMode === 'tree' && parentIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedParentIds(allCollapsed ? new Set() : new Set(parentIds))
+                            }
+                            title={allCollapsed ? 'Expand all sections' : 'Collapse all sections'}
+                            className="sd-btn h-[30px] px-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                          >
+                            {allCollapsed ? (
+                              <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
                             )}
+                          </button>
+                        )}
+
+                        <div className="relative flex-1 sm:w-44 sm:flex-none">
+                          <Search
+                            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={topicSearch}
+                            onChange={(e) => setTopicSearch(e.target.value)}
+                            placeholder="Search spec…"
+                            className="sd-input py-1 pl-8 pr-7 text-xs"
+                          />
+                          {topicSearch && (
                             <button
                               type="button"
-                              onClick={() => handleStartNotesForTopic(subj.id, t)}
-                              className="cursor-pointer font-semibold text-[var(--ink)] hover:text-[var(--e3)] hover:underline"
-                              title={hasN ? 'Open study note' : 'Start study note for this topic'}
+                              onClick={() => setTopicSearch('')}
+                              aria-label="Clear search"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
                             >
-                              {t.name}
+                              <X className="h-3 w-3" aria-hidden="true" />
                             </button>
-                            <span
-                              className="text-[10px] font-semibold"
-                              style={{ color: c === 1 ? 'var(--bad)' : 'var(--mute)' }}
-                            >
-                              {c === 1 ? 'Weak' : 'New'}
-                            </span>
-                          </span>
-                        );
-                      })}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setTopicFilterConf('needs-work')}
-                      className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      Show all ({stats.confCounts[0] + stats.confCounts[1]})
-                    </button>
-                  </div>
-                )}
-
-                {/* Unified Revision Checklist & Notes Sync Card */}
-                <section className="sd-card overflow-hidden">
-                  {/* Quick-Add Row */}
-                  <div className="border-b border-[var(--line)] bg-[var(--bg)]/45 p-3.5 sm:p-4">
-                    <form
-                      onSubmit={(e) => handleAddTopic(e, subj.id, false)}
-                      className="space-y-2"
-                    >
-                      {activeParentTopic && (
-                        <div className="flex items-center justify-between gap-2 text-xs text-[var(--e3)]">
-                          <span className="inline-flex items-center gap-1.5 font-semibold">
-                            <CornerDownRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            Adding sub-topic under {activeParentTopic.name}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setNewParentTopicId('')}
-                            className="cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
-                          >
-                            Clear
-                          </button>
+                          )}
                         </div>
-                      )}
-
-                      <div className="flex flex-wrap gap-2">
-                        <input
-                          type="text"
-                          value={newSubtopicSpec}
-                          onChange={(e) => setNewSubtopicSpec(e.target.value)}
-                          placeholder="Spec (opt.)"
-                          aria-label="Specification code"
-                          className="sd-input w-24 py-1.5 text-xs"
-                        />
-                        <input
-                          ref={addInputRef}
-                          type="text"
-                          value={newSubtopicName}
-                          onChange={(e) => setNewSubtopicName(e.target.value)}
-                          placeholder={
-                            activeParentTopic
-                              ? `Sub-topic name…`
-                              : `Add a topic to ${subj.name}…`
-                          }
-                          className="sd-input min-w-[180px] flex-1 py-1.5 text-sm"
-                        />
-                        <button
-                          type="submit"
-                          className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0"
-                          title="Add as a revision checklist task (stays out of Study Notes until you add notes)"
-                        >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Add Task</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => handleAddTopic(e, subj.id, true)}
-                          disabled={!newSubtopicName.trim()}
-                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
-                          title="Create this topic and open it right away in Study Notes"
-                        >
-                          <FilePlus2 className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>+ New Note</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setBulkTopicsOpen((v) => !v)}
-                          className="sd-btn px-2.5 py-1.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap shrink-0"
-                        >
-                          {bulkTopicsOpen ? 'Close Paste' : 'Bulk Paste'}
-                        </button>
                       </div>
-                    </form>
-
-                    {bulkTopicsOpen && (
-                      <form
-                        onSubmit={(e) => handleBulkAddSubtopics(e, subj.id)}
-                        className="mt-3 space-y-2 border-t border-[var(--line)] pt-3"
-                      >
-                        <label className="block text-xs font-semibold text-[var(--mute)]">
-                          Paste one topic per line (added as checklist tasks; optional summary after |)
-                          <textarea
-                            rows={4}
-                            value={bulkTopicsText}
-                            onChange={(e) => setBulkTopicsText(e.target.value)}
-                            placeholder={
-                              'Cell Structure | Eukaryotes vs prokaryotes\nTransport in Cells | Diffusion, osmosis and active transport'
-                            }
-                            className="sd-input mt-1.5 text-xs"
-                          />
-                        </label>
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setBulkTopicsOpen(false)}
-                            className="sd-btn px-3 py-1.5 text-xs"
-                          >
-                            Cancel
-                          </button>
-                          <button type="submit" className="sd-btn-pri px-3.5 py-1.5 text-xs">
-                            Add All Tasks
-                          </button>
-                        </div>
-                      </form>
                     )}
                   </div>
 
-                  {/* Filters, Grouping & Search Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] px-3.5 py-2.5 sm:px-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Scope Segmented Control */}
-                      <div
-                        className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5"
-                        role="tablist"
-                        aria-label="Filter by type"
-                      >
-                        {(
-                          [
-                            ['all', `All (${topics.length})`],
-                            ['notes', `With Notes (${stats.withNotes})`],
-                            ['tasks', `Tasks (${stats.tasksOnly})`],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            role="tab"
-                            aria-selected={scopeFilter === key}
-                            onClick={() => setScopeFilter(key)}
-                            className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                              scopeFilter === key
-                                ? 'bg-[var(--card)] text-[var(--ink)] shadow-xs'
-                                : 'text-[var(--mute)] hover:text-[var(--ink)]'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-
-                      {/* Confidence Filter Select */}
-                      <select
-                        value={String(topicFilterConf)}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setTopicFilterConf(
-                            v === 'all' || v === 'needs-work'
-                              ? v
-                              : (Number(v) as 0 | 1 | 2 | 3)
-                          );
-                        }}
-                        aria-label="Filter by confidence"
-                        className="sd-input w-auto py-1 text-xs font-medium"
-                      >
-                        <option value="all">All levels</option>
-                        <option value="needs-work">
-                          Needs work ({stats.confCounts[0] + stats.confCounts[1]})
-                        </option>
-                        <option value="1">Weak ({stats.confCounts[1]})</option>
-                        <option value="0">Unstarted ({stats.confCounts[0]})</option>
-                        <option value="2">Alright ({stats.confCounts[2]})</option>
-                        <option value="3">Mastered ({stats.confCounts[3]})</option>
-                      </select>
-
-                      {/* Group Mode Select */}
-                      <select
-                        value={groupMode}
-                        onChange={(e) => setGroupMode(e.target.value as TopicGroupMode)}
-                        aria-label="Group topics by"
-                        className="sd-input w-auto py-1 text-xs font-medium"
-                      >
-                        <option value="tree">View: Hierarchy</option>
-                        <option value="confidence">Group: Confidence</option>
-                        <option value="kind">Group: Notes vs Tasks</option>
-                      </select>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 w-full sm:w-auto">
-                      {groupMode === 'tree' && parentIds.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCollapsedParentIds(allCollapsed ? new Set() : new Set(parentIds))
-                          }
-                          title={allCollapsed ? 'Expand all sub-topics' : 'Collapse all sub-topics'}
-                          className="sd-btn h-[30px] px-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                  {activeSection === 'tasks' ? (
+                    <SubjectTasksPanel
+                      key={subj.id}
+                      subject={subj}
+                      topics={topics}
+                      todos={subjectTodos}
+                      onUpdateWorkspace={onUpdateWorkspace}
+                      onOpenPlanner={() => onNavigate('planner', { plannerTab: 'todo' })}
+                      showToast={showToast}
+                    />
+                  ) : (
+                    <>
+                      {/* Specification Quick-Add Row */}
+                      <div className="border-b border-[var(--line)] bg-[var(--bg)]/45 p-3.5 sm:p-4">
+                        <form
+                          onSubmit={(e) => handleAddTopic(e, subj.id)}
+                          className="flex flex-wrap gap-2"
                         >
-                          {allCollapsed ? (
-                            <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
-                          ) : (
-                            <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      )}
-                      <div className="relative flex-1 sm:w-48">
-                        <Search
-                          className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          value={topicSearch}
-                          onChange={(e) => setTopicSearch(e.target.value)}
-                          placeholder="Search topics or sections…"
-                          className="sd-input py-1 pl-8 pr-7 text-xs"
-                        />
-                        {topicSearch && (
+                          <input
+                            type="text"
+                            value={newSubtopicSpec}
+                            onChange={(e) => setNewSubtopicSpec(e.target.value)}
+                            placeholder="Code"
+                            aria-label="Specification code"
+                            className="sd-input w-20 py-1.5 text-xs"
+                          />
+                          <input
+                            ref={addInputRef}
+                            type="text"
+                            value={newSubtopicName}
+                            onChange={(e) => setNewSubtopicName(e.target.value)}
+                            placeholder={`Add a unit or spec point to ${subj.name}…`}
+                            className="sd-input min-w-[180px] flex-1 py-1.5 text-sm"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!newSubtopicName.trim()}
+                            className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Add</span>
+                          </button>
                           <button
                             type="button"
-                            onClick={() => setTopicSearch('')}
-                            aria-label="Clear search"
-                            className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
+                            onClick={() => setBulkTopicsOpen((v) => !v)}
+                            className="sd-btn px-2.5 py-1.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap shrink-0"
                           >
-                            <X className="h-3 w-3" aria-hidden="true" />
+                            {bulkTopicsOpen ? 'Close Paste' : 'Bulk Paste'}
                           </button>
+                        </form>
+
+                        {bulkTopicsOpen && (
+                          <form
+                            onSubmit={(e) => handleBulkAddSubtopics(e, subj.id)}
+                            className="mt-3 space-y-2.5 border-t border-[var(--line)] pt-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--mute)]">
+                                Paste a specification hierarchy — indentation, bullets, # headings, Unit/Topic labels, and numbered codes nest automatically.
+                              </span>
+                              {topicTree.length > 0 && (
+                                <label className="flex items-center gap-1.5 text-xs text-[var(--mute)]">
+                                  <span className="shrink-0 font-semibold">Nest under:</span>
+                                  <select
+                                    value={bulkPasteParentId}
+                                    onChange={(e) => setBulkPasteParentId(e.target.value)}
+                                    className="sd-input max-w-[220px] py-1 text-xs"
+                                  >
+                                    <option value="">Top level</option>
+                                    {topicTree.map((node) => (
+                                      <option key={node.topic.id} value={node.topic.id}>
+                                        {'— '.repeat(Math.min(node.depth, 4))}
+                                        {node.topic.specCode ? `${node.topic.specCode} ` : ''}
+                                        {node.topic.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              )}
+                            </div>
+                            <SpecHierarchyPasteBox
+                              value={bulkTopicsText}
+                              onChange={setBulkTopicsText}
+                              rows={6}
+                              ariaLabel={`Paste specification points for ${subj.name}`}
+                              placeholder={
+                                'Unit 1: Cell Biology\n  1.1 Cell structure\n    1.1.1 Eukaryotes and prokaryotes\n    1.1.2 Animal and plant cells\n  1.2 Cell division'
+                              }
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBulkTopicsOpen(false);
+                                  setBulkPasteParentId('');
+                                }}
+                                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={!bulkTopicsText.trim()}
+                                className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                              >
+                                Import Spec Points
+                              </button>
+                            </div>
+                          </form>
                         )}
                       </div>
-                    </div>
-                  </div>
 
-                  {/* Topic List Body */}
-                  {filteredNodes.length === 0 ? (
-                    <div className="px-6 py-12 text-center">
-                      <p className="text-sm font-medium text-[var(--ink)]">
-                        {topics.length === 0
-                          ? `No topics in ${subj.name} yet`
-                          : 'No topics match your filter'}
-                      </p>
-                      <p className="mt-1 text-xs text-[var(--mute)]">
-                        {topics.length === 0
-                          ? 'Add revision checklist tasks above, or click "+ New Note" to start writing Study Notes.'
-                          : 'Try clearing your search or switching back to All levels.'}
-                      </p>
-                      {isSearchingOrFiltering && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setScopeFilter('all');
-                            setTopicFilterConf('all');
-                            setTopicSearch('');
-                          }}
-                          className="sd-btn mt-3 px-3 py-1.5 text-xs"
-                        >
-                          Reset filters
-                        </button>
-                      )}
-                    </div>
-                  ) : groupMode === 'confidence' ? (
-                    <div>
-                      {([1, 0, 2, 3] as const).map((lvl) => {
-                        const groupItems = filteredNodes.filter(
-                          (n) => getTopicConfidence(n.topic) === lvl
-                        );
-                        if (groupItems.length === 0) return null;
-                        return (
-                          <div key={lvl} className="border-b border-[var(--line)] last:border-b-0">
-                            <div className="flex items-center justify-between bg-[var(--bg)]/65 px-4 py-2 text-xs font-semibold">
-                              <span
-                                style={{
-                                  color: lvl === 0 ? 'var(--mute)' : CONFIDENCE_META[lvl].color,
-                                }}
-                              >
-                                {CONFIDENCE_META[lvl].label}
-                              </span>
-                              <span className="font-mono-num text-[var(--mute)] tabular-nums">
-                                {groupItems.length}
-                              </span>
-                            </div>
-                            <div className="divide-y divide-[var(--line)]/70">
-                              {groupItems.map((node) =>
-                                renderTopicRow(node, subj, topics, cardsByTopic, false, false)
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : groupMode === 'kind' ? (
-                    <div>
-                      {(
-                        [
-                          {
-                            key: 'notes',
-                            title: 'Linked Study Notes',
-                            subtitle: 'Appears in your Study Notes sidebar',
-                            items: filteredNodes.filter((n) => topicHasRealNotes(n.topic)),
-                          },
-                          {
-                            key: 'tasks',
-                            title: 'Revision Checklist Tasks',
-                            subtitle: 'Stays here only until you add notes',
-                            items: filteredNodes.filter((n) => !topicHasRealNotes(n.topic)),
-                          },
-                        ] as const
-                      ).map((grp) => {
-                        if (grp.items.length === 0) return null;
-                        return (
-                          <div
-                            key={grp.key}
-                            className="border-b border-[var(--line)] last:border-b-0"
-                          >
-                            <div className="flex items-center justify-between bg-[var(--bg)]/65 px-4 py-2 text-xs">
-                              <div className="flex items-center gap-2">
-                                <span className="font-semibold text-[var(--ink)]">
-                                  {grp.title}
-                                </span>
-                                <span className="hidden text-[var(--mute)] sm:inline">
-                                  · {grp.subtitle}
-                                </span>
+                      {/* Specification List Body */}
+                      {filteredNodes.length === 0 ? (
+                        <div className="px-6 py-12 text-center">
+                          <p className="text-sm font-medium text-[var(--ink)]">
+                            {topics.length === 0
+                              ? `No specification points in ${subj.name} yet`
+                              : 'No spec points match your filter'}
+                          </p>
+                          <p className="mt-1 text-xs text-[var(--mute)]">
+                            {topics.length === 0
+                              ? 'Add a unit or spec point above, or paste your syllabus to build a hierarchy.'
+                              : 'Try clearing your search or switching back to All levels.'}
+                          </p>
+                          {isSearchingOrFiltering && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTopicFilterConf('all');
+                                setTopicSearch('');
+                              }}
+                              className="sd-btn mt-3 px-3 py-1.5 text-xs"
+                            >
+                              Reset filters
+                            </button>
+                          )}
+                        </div>
+                      ) : groupMode === 'confidence' ? (
+                        <div>
+                          {([1, 0, 2, 3] as const).map((lvl) => {
+                            const groupItems = filteredNodes.filter(
+                              (n) => n.childCount === 0 && getTopicConfidence(n.topic) === lvl
+                            );
+                            if (groupItems.length === 0) return null;
+                            return (
+                              <div key={lvl} className="border-b border-[var(--line)] last:border-b-0">
+                                <div className="flex items-center justify-between bg-[var(--bg)]/60 px-4 py-1.5 text-xs font-semibold">
+                                  <span
+                                    style={{
+                                      color: lvl === 0 ? 'var(--mute)' : CONFIDENCE_META[lvl].color,
+                                    }}
+                                  >
+                                    {CONFIDENCE_META[lvl].label}
+                                  </span>
+                                  <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                                    {groupItems.length}
+                                  </span>
+                                </div>
+                                <div className="divide-y divide-[var(--line)]/70">
+                                  {groupItems.map((node) =>
+                                    renderTopicRow(
+                                      node,
+                                      subj,
+                                      topics,
+                                      rollups,
+                                      cardsByTopic,
+                                      false,
+                                      false
+                                    )
+                                  )}
+                                </div>
                               </div>
-                              <span className="font-mono-num text-[var(--mute)] tabular-nums">
-                                {grp.items.length}
-                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-[var(--line)]/70">
+                          {filteredNodes.map((node) =>
+                            renderTopicRow(
+                              node,
+                              subj,
+                              topics,
+                              rollups,
+                              cardsByTopic,
+                              canDragReorder,
+                              !isSearchingOrFiltering
+                            )
+                          )}
+                          {draggedTopicId && canDragReorder && (
+                            <div
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDropTarget({ targetId: 'root-end', position: 'root-end' });
+                              }}
+                              onDragLeave={() =>
+                                setDropTarget((cur) => (cur?.targetId === 'root-end' ? null : cur))
+                              }
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const dragId = draggedTopicId;
+                                setDraggedTopicId(null);
+                                setDropTarget(null);
+                                onUpdateWorkspace((prev) => {
+                                  const oldParentId = prev.topics.find(
+                                    (t) => t.id === dragId
+                                  )?.parentTopicId;
+                                  let nextTopics = moveTopicInList(
+                                    prev.topics,
+                                    subj.id,
+                                    dragId,
+                                    null,
+                                    'root-end'
+                                  );
+                                  if (oldParentId) {
+                                    const sib = nextTopics.find(
+                                      (t) => t.parentTopicId === oldParentId
+                                    );
+                                    if (sib) {
+                                      nextTopics = recomputeAncestorConfidence(
+                                        nextTopics,
+                                        subj.id,
+                                        sib.id
+                                      );
+                                    }
+                                  }
+                                  return {
+                                    ...prev,
+                                    topics: nextTopics,
+                                    updatedAt: new Date().toISOString(),
+                                  };
+                                });
+                              }}
+                              className={`px-4 py-3 text-center text-xs font-semibold transition-colors ${
+                                dropTarget?.targetId === 'root-end'
+                                  ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
+                                  : 'text-[var(--mute)]'
+                              }`}
+                            >
+                              Drop here to move to top level
                             </div>
-                            <div className="divide-y divide-[var(--line)]/70">
-                              {grp.items.map((node) =>
-                                renderTopicRow(node, subj, topics, cardsByTopic, false, false)
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-[var(--line)]/70">
-                      {filteredNodes.map((node) =>
-                        renderTopicRow(
-                          node,
-                          subj,
-                          topics,
-                          cardsByTopic,
-                          canDragReorder,
-                          !isSearchingOrFiltering
-                        )
-                      )}
-                      {draggedTopicId && canDragReorder && (
-                        <div
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            setDropTarget({ targetId: 'root-end', position: 'root-end' });
-                          }}
-                          onDragLeave={() =>
-                            setDropTarget((cur) => (cur?.targetId === 'root-end' ? null : cur))
-                          }
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            const dragId = draggedTopicId;
-                            setDraggedTopicId(null);
-                            setDropTarget(null);
-                            onUpdateWorkspace((prev) => ({
-                              ...prev,
-                              topics: moveTopicInList(
-                                prev.topics,
-                                subj.id,
-                                dragId,
-                                null,
-                                'root-end'
-                              ),
-                              updatedAt: new Date().toISOString(),
-                            }));
-                          }}
-                          className={`px-4 py-3 text-center text-xs font-semibold transition-colors ${
-                            dropTarget?.targetId === 'root-end'
-                              ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
-                              : 'text-[var(--mute)]'
-                          }`}
-                        >
-                          Drop here to move to top level
+                          )}
                         </div>
                       )}
-                    </div>
+                    </>
                   )}
                 </section>
 
-                {canDragReorder && topics.length > 1 && (
+                {activeSection === 'specification' && canDragReorder && topics.length > 1 && (
                   <p className="text-center text-[11px] text-[var(--mute)]">
-                    Tip: Drag any row to reorder or drop it onto another topic to nest it. Checklist tasks stay out of Study Notes until you click &ldquo;Add note&rdquo;.
+                    Drag any row to reorder or nest under a unit. Use the ⋯ menu on a row to add a sub-point, task, or note.
                   </p>
                 )}
               </div>
@@ -2507,26 +2986,30 @@ export function SubjectsView({
                     ? 'Quick-Add Subject Library'
                     : customOpen
                     ? 'Create Custom Subject'
+                    : bulkImportSubjOpen
+                    ? 'Import Specification Hierarchy'
                     : 'All Subjects'}
                 </h1>
                 <p className="mt-1 text-xs text-[var(--mute)]">
                   {workspace.subjects.length > 0 ? (
                     <span className="font-mono-num tabular-nums">
                       {workspace.subjects.length} subjects · {globalTotals.readinessPct}% ready ·{' '}
-                      {globalTotals.totalNotes} study notes · {globalTotals.totalWeak} weak topics
+                      {globalTotals.totalOpenTasks} open task{globalTotals.totalOpenTasks === 1 ? '' : 's'} ·{' '}
+                      {globalTotals.totalWeak} weak
                     </span>
                   ) : (
-                    'Add a subject from the library or create your own to start organising revision.'
+                    'Add a subject from the library, create your own, or paste a specification hierarchy.'
                   )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {(quickAddOpen || customOpen) && workspace.subjects.length > 0 && (
+                {(quickAddOpen || customOpen || bulkImportSubjOpen) && workspace.subjects.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
                       setQuickAddOpen(false);
                       setCustomOpen(false);
+                      setBulkImportSubjOpen(false);
                     }}
                     className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                   >
@@ -2539,6 +3022,7 @@ export function SubjectsView({
                     type="button"
                     onClick={() => {
                       setCustomOpen(false);
+                      setBulkImportSubjOpen(false);
                       setQuickAddOpen(true);
                     }}
                     className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
@@ -2547,11 +3031,26 @@ export function SubjectsView({
                     <span>Quick-Add Library (22)</span>
                   </button>
                 )}
+                {!bulkImportSubjOpen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickAddOpen(false);
+                      setCustomOpen(false);
+                      setBulkImportSubjOpen(true);
+                    }}
+                    className="sd-btn px-3.5 py-1.5 text-xs whitespace-nowrap"
+                  >
+                    <ListTree className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Import Spec</span>
+                  </button>
+                )}
                 {!customOpen && (
                   <button
                     type="button"
                     onClick={() => {
                       setQuickAddOpen(false);
+                      setBulkImportSubjOpen(false);
                       setCustomOpen(true);
                     }}
                     className="sd-btn px-3.5 py-1.5 text-xs whitespace-nowrap"
@@ -2562,6 +3061,61 @@ export function SubjectsView({
                 )}
               </div>
             </div>
+
+            {/* Multi-Subject Specification Hierarchy Import */}
+            {bulkImportSubjOpen && (
+              <form onSubmit={handleBulkImportSubjects} className="sd-card space-y-4 p-5">
+                <div className="flex flex-wrap items-end justify-between gap-4">
+                  <div className="min-w-[220px] flex-1">
+                    <h2 className="text-sm font-bold text-[var(--ink)]">
+                      Paste subjects and nested specification points
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[var(--mute)]">
+                      Top-level lines become subjects (matching existing ones are updated rather than duplicated). Indented lines underneath become units, topics, and spec points.
+                    </p>
+                  </div>
+                  <label className="block w-full text-xs font-semibold text-[var(--mute)] sm:w-56">
+                    Exam Board / Level (optional)
+                    <input
+                      type="text"
+                      value={bulkImportSubjBoard}
+                      onChange={(e) => setBulkImportSubjBoard(e.target.value)}
+                      placeholder="e.g. GCSE AQA"
+                      className="sd-input mt-1 text-sm"
+                    />
+                  </label>
+                </div>
+
+                <SpecHierarchyPasteBox
+                  value={bulkImportSubjText}
+                  onChange={setBulkImportSubjText}
+                  rows={8}
+                  topLevelAsSubjects
+                  existingSubjectNamesLower={existingSubjectNames}
+                  ariaLabel="Paste subjects and specification hierarchy"
+                  placeholder={
+                    'Biology\n  Unit 1: Cell Biology\n    1.1 Cell structure\n    1.2 Cell division\nChemistry\n  1.1 Atomic structure\n  1.2 The periodic table'
+                  }
+                />
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkImportSubjOpen(false)}
+                    className="sd-btn px-3.5 py-2 text-xs whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!bulkImportSubjText.trim()}
+                    className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                  >
+                    Import Specification
+                  </button>
+                </div>
+              </form>
+            )}
 
             {/* Custom Subject Form */}
             {customOpen && (
@@ -2615,16 +3169,21 @@ export function SubjectsView({
                   </label>
                 </div>
 
-                <label className="block text-xs font-semibold text-[var(--mute)]">
-                  Initial Syllabus Topics (comma or new-line separated · optional)
-                  <textarea
-                    rows={3}
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-semibold text-[var(--mute)]">
+                    Initial Specification (optional — indented hierarchy or comma-separated)
+                  </span>
+                  <SpecHierarchyPasteBox
                     value={customTopicsRaw}
-                    onChange={(e) => setCustomTopicsRaw(e.target.value)}
-                    placeholder="Topic 1, Topic 2, Topic 3"
-                    className="sd-input mt-1 text-sm"
+                    onChange={setCustomTopicsRaw}
+                    rows={4}
+                    splitSingleLineCommas
+                    ariaLabel="Initial specification topics"
+                    placeholder={
+                      '1 Cell Biology\n  1.1 Cell structure\n  1.2 Cell division\n(or: Topic 1, Topic 2, Topic 3)'
+                    }
                   />
-                </label>
+                </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -2763,11 +3322,11 @@ export function SubjectsView({
             )}
 
             {/* Active Subjects Grid (Overview) */}
-            {!quickAddOpen && !customOpen && workspace.subjects.length > 0 && (
+            {!quickAddOpen && !customOpen && !bulkImportSubjOpen && workspace.subjects.length > 0 && (
               <div className="grid gap-4 md:grid-cols-2">
                 {workspace.subjects.map((subj) => {
                   const st = subjectStatsMap.get(subj.id)!;
-                  const topicTotal = Math.max(1, st.total);
+                  const leafTotalSafe = Math.max(1, st.leafTotal);
                   const countdown = formatExamCountdown(subj.examDate);
 
                   return (
@@ -2814,10 +3373,12 @@ export function SubjectsView({
 
                         <div className="font-mono-num mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--mute)] tabular-nums">
                           <span>
-                            {st.confCounts[3]}/{st.total} mastered
+                            {st.confCounts[3]}/{st.leafTotal} done
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span>{st.withNotes} notes</span>
+                          <span>
+                            {st.openTasks} task{st.openTasks === 1 ? '' : 's'}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span>{st.cardsCount} cards</span>
                           {st.confCounts[1] > 0 && (
@@ -2830,23 +3391,23 @@ export function SubjectsView({
                           )}
                         </div>
 
-                        {st.total > 0 && (
+                        {st.leafTotal > 0 && (
                           <div className="mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
                             <div
                               style={{
-                                width: `${(st.confCounts[3] / topicTotal) * 100}%`,
+                                width: `${(st.confCounts[3] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--ok)',
                               }}
                             />
                             <div
                               style={{
-                                width: `${(st.confCounts[2] / topicTotal) * 100}%`,
+                                width: `${(st.confCounts[2] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--e2)',
                               }}
                             />
                             <div
                               style={{
-                                width: `${(st.confCounts[1] / topicTotal) * 100}%`,
+                                width: `${(st.confCounts[1] / leafTotalSafe) * 100}%`,
                                 backgroundColor: 'var(--bad)',
                               }}
                             />
@@ -2864,15 +3425,15 @@ export function SubjectsView({
                           className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
                         >
                           <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Organise Topics</span>
+                          <span>Specification</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => onOpenSubjectNotes(subj.id)}
-                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          className="sd-btn px-3 py-1.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
                         >
                           <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Notes ({st.withNotes})</span>
+                          <span>Notes</span>
                         </button>
                         <button
                           type="button"

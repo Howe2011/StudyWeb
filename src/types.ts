@@ -279,6 +279,8 @@ export interface TodoTaskItem {
   id: string;
   title: string;
   subjectId?: string;
+  topicId?: string;
+  subjectOnly?: boolean; // When true, lives only in the subject's Tasks tab until pushed to Planner
   dueDate: string;
   priority: 0 | 1 | 2 | 3; // 0=None, 1=Low, 2=Normal, 3=High
   done: boolean;

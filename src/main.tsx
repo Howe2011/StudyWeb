@@ -5,7 +5,22 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 import 'katex/dist/katex.min.css';
 
-registerSW({ immediate: true });
+if (import.meta.env.PROD) {
+  registerSW({
+    immediate: false,
+    onNeedReload() {
+      // Never force-reload an active session; the update activates on the next visit.
+    },
+    onNeedRefresh() {
+      // Keep the current session uninterrupted; waiting update applies on next open.
+    },
+  });
+} else if ('serviceWorker' in navigator) {
+  navigator.serviceWorker
+    .getRegistrations()
+    .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+    .catch(() => {});
+}
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary

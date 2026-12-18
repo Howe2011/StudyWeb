@@ -484,18 +484,22 @@ export function PlannerView({
   };
 
   const handleClearCompleted = () => {
-    commitTodoChange('Completed tasks cleared', (todos) => todos.filter((t) => !t.done));
+    commitTodoChange('Completed tasks cleared', (todos) => todos.filter((t) => !t.done || t.subjectOnly));
   };
 
   const handleUndo = () => {
     if (!undoSnapshot) return;
     const restored = undoSnapshot.todos;
     setUndoSnapshot(null);
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos: restored,
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const subjectOnlyNow = prev.todos.filter((t) => t.subjectOnly);
+      const restoredPlanner = restored.filter((t) => !t.subjectOnly);
+      return {
+        ...prev,
+        todos: [...restoredPlanner, ...subjectOnlyNow],
+        updatedAt: new Date().toISOString(),
+      };
+    });
   };
 
   // Custom group management
@@ -609,8 +613,13 @@ export function PlannerView({
     setScheduleTodo(null);
   };
 
+  const plannerTodos = useMemo(
+    () => workspace.todos.filter((t) => !t.subjectOnly),
+    [workspace.todos]
+  );
+
   const counts = useMemo(() => {
-    const allOpen = workspace.todos.filter((t) => !t.done);
+    const allOpen = plannerTodos.filter((t) => !t.done);
     const byGroup: Record<string, number> = { exam: 0 };
     const bySubject: Record<string, number> = {};
     for (const g of plannerGroups) byGroup[g.id] = 0;
@@ -627,15 +636,15 @@ export function PlannerView({
       all: allOpen.length,
       star: allOpen.filter((t) => t.starred).length,
       today: allOpen.filter((t) => t.addedToday === todayStr || t.dueDate === todayStr).length,
-      done: workspace.todos.filter((t) => t.done).length,
+      done: plannerTodos.filter((t) => t.done).length,
       byGroup,
       bySubject,
     };
-  }, [workspace.todos, plannerGroups, todayStr]);
+  }, [plannerTodos, plannerGroups, todayStr]);
 
   const filteredTodos = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
-    return workspace.todos
+    return plannerTodos
       .filter((t) => {
         if (viewFilter === 'done') {
           if (!t.done) return false;
@@ -672,7 +681,7 @@ export function PlannerView({
         return da.localeCompare(db) || b.priority - a.priority;
       });
   }, [
-    workspace.todos,
+    plannerTodos,
     viewFilter,
     plannerGroups,
     searchQ,
@@ -734,14 +743,14 @@ export function PlannerView({
     return out;
   }, [filteredTodos, groupMode, viewFilter, todayStr, subjById, plannerGroups]);
 
-  const doneTodayCount = workspace.todos.filter((t) => t.done && t.doneAt === todayStr).length;
-  const leftTodayCount = workspace.todos.filter(
+  const doneTodayCount = plannerTodos.filter((t) => t.done && t.doneAt === todayStr).length;
+  const leftTodayCount = plannerTodos.filter(
     (t) => !t.done && ((t.dueDate && t.dueDate <= todayStr) || t.addedToday === todayStr)
   ).length;
-  const overdueCount = workspace.todos.filter(
+  const overdueCount = plannerTodos.filter(
     (t) => !t.done && t.dueDate && t.dueDate < todayStr
   ).length;
-  const nextExamTask = workspace.todos
+  const nextExamTask = plannerTodos
     .filter((t) => !t.done && isExamOrTestTask(t) && t.dueDate && t.dueDate >= todayStr)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
 
@@ -1289,7 +1298,7 @@ export function PlannerView({
               {filteredTodos.length === 0 ? (
                 <div className="py-14 text-center text-sm text-[var(--mute)]">
                   <CheckSquare className="mx-auto mb-2.5 h-8 w-8 text-[var(--ok)]" aria-hidden="true" />
-                  {workspace.todos.length === 0
+                  {plannerTodos.length === 0
                     ? 'No tasks yet. Type one above and press Enter.'
                     : 'Nothing matches the selected view.'}
                 </div>

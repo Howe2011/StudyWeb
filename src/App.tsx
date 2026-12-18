@@ -576,6 +576,7 @@ export default function App() {
   }, [importToast]);
 
   const cloudHydratedRef = useRef<boolean>(false);
+  const lastAuthUidRef = useRef<string | null | undefined>(undefined);
   const syncTimerRef = useRef<number | null>(null);
   const latestWorkspaceRef = useRef<WorkspaceData>(workspace);
   latestWorkspaceRef.current = workspace;
@@ -1482,6 +1483,18 @@ export default function App() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (rawUser) => {
       const user = rawUser && !rawUser.isAnonymous ? rawUser : null;
+      const nextUid = user?.uid ?? null;
+      const prevUid = lastAuthUidRef.current;
+
+      // Ignore duplicate auth emissions for the same user (prevents mid-session cache/UI resets)
+      if (prevUid !== undefined && prevUid === nextUid) {
+        setFirebaseUser(user);
+        setAuthResolved(true);
+        if (!user) setCloudSettled(true);
+        return;
+      }
+      lastAuthUidRef.current = nextUid;
+
       resetSyncMemoryCache();
       resetCloudDecksCache();
       notifyMcqDecksUpdated();
@@ -1499,7 +1512,10 @@ export default function App() {
         setAccount(null);
         setDek(null);
         setSyncState(navigator.onLine ? 'idle' : 'offline');
-        setWorkspace(migrateLegacyBrowserStorage().workspace);
+        // Initial mount already initialized guest workspace from local storage; only reload when signing out
+        if (prevUid !== undefined) {
+          setWorkspace(migrateLegacyBrowserStorage().workspace);
+        }
         setHasGuestData(detectHasGuestWorkspaceData());
         setCloudSettled(true);
         return;
@@ -1545,10 +1561,22 @@ export default function App() {
           if (!cloudHydratedRef.current || fromRemoteDevice) {
             try {
               const cloudWs = normalizeWorkspace(JSON.parse(workspaceV2Json));
+              const cur = latestWorkspaceRef.current;
+              const isSameSnapshot =
+                !fromRemoteDevice &&
+                Boolean(cloudWs.updatedAt) &&
+                cur.updatedAt === cloudWs.updatedAt &&
+                cur.subjects.length === cloudWs.subjects.length &&
+                cur.topics.length === cloudWs.topics.length &&
+                cur.todos.length === cloudWs.todos.length &&
+                cur.flashcards.length === cloudWs.flashcards.length &&
+                cur.calendarBlocks.length === cloudWs.calendarBlocks.length;
               cloudHydratedRef.current = true;
               setCloudSettled(true);
-              setWorkspace(cloudWs);
-              saveWorkspaceToLocal(cloudWs, uid);
+              if (!isSameSnapshot) {
+                setWorkspace(cloudWs);
+                saveWorkspaceToLocal(cloudWs, uid);
+              }
             } catch {
               cloudHydratedRef.current = true;
               setCloudSettled(true);

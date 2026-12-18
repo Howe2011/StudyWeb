@@ -595,6 +595,7 @@ export function HomeDashboardView({
     );
     const map = new Map<string, TodoTaskItem[]>();
     for (const t of workspace.todos) {
+      if (t.subjectOnly) continue;
       if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
       // Already represented as a scheduled Calendar block
       if (linkedTodoIds.has(t.id)) continue;
@@ -694,7 +695,7 @@ export function HomeDashboardView({
   const activeTodos = useMemo(
     () =>
       workspace.todos
-        .filter((t) => !t.done)
+        .filter((t) => !t.done && !t.subjectOnly)
         .sort(
           (a, b) =>
             b.priority - a.priority ||
@@ -1693,7 +1694,7 @@ export function HomeDashboardView({
                   onClick={() => onNavigate('planner', { plannerTab: 'todo' })}
                   className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
                 >
-                  Open To-Do ({workspace.todos.length}) →
+                  Open To-Do ({workspace.todos.filter((t) => !t.subjectOnly).length}) →
                 </button>
               </div>
 
@@ -2169,7 +2170,7 @@ export function HomeDashboardView({
       }
 
       case 'progTodo': {
-        const all = workspace.todos;
+        const all = workspace.todos.filter((t) => !t.subjectOnly);
         const done = all.filter((t) => t.done).length;
         const pctDone = all.length > 0 ? Math.round((done / all.length) * 100) : 0;
         const doneToday = all.filter(

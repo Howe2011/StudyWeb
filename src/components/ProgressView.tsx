@@ -442,7 +442,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
       .filter((r) => r.total > 0);
 
     // To-do summary
-    const todos = workspace.todos;
+    const todos = workspace.todos.filter((t) => !t.subjectOnly);
     const todosDone = todos.filter((t) => t.done).length;
     const todosDoneToday = todos.filter(
       (t) => t.done && (t.doneAt || '').slice(0, 10) === todayIso

@@ -80,6 +80,7 @@ export function DailyBriefingModal({
       .filter(
         (t) =>
           !t.done &&
+          !t.subjectOnly &&
           t.dueDate &&
           /^\d{4}-\d{2}-\d{2}$/.test(t.dueDate) &&
           t.dueDate < todayIso
@@ -88,7 +89,9 @@ export function DailyBriefingModal({
       .map((t) => ({ item: t, isOverdue: true }));
 
     const today = workspace.todos
-      .filter((t) => t.dueDate === todayIso || (t.addedToday === todayIso && !t.dueDate))
+      .filter(
+        (t) => !t.subjectOnly && (t.dueDate === todayIso || (t.addedToday === todayIso && !t.dueDate))
+      )
       .sort((a, b) => Number(a.done) - Number(b.done) || b.priority - a.priority)
       .map((t) => ({ item: t, isOverdue: false }));
 

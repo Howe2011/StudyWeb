@@ -267,7 +267,7 @@ export function CalendarView({
   const openTodos = useMemo(
     () =>
       workspace.todos
-        .filter((t) => !t.done)
+        .filter((t) => !t.done && !t.subjectOnly)
         .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999') || b.priority - a.priority),
     [workspace.todos]
   );
@@ -280,6 +280,7 @@ export function CalendarView({
   const todosByDate = useMemo(() => {
     const map = new Map<string, TodoTaskItem[]>();
     for (const t of workspace.todos) {
+      if (t.subjectOnly) continue;
       if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
       // If a task already has a linked Calendar block on ANY date, never double-render it
       if (linkedBlockByTodoId.has(t.id)) continue;
