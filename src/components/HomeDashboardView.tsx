@@ -394,7 +394,7 @@ function buildSmartDailyTasks(ws: WorkspaceData, limit = 4): DailyStudyTaskItem[
   for (const subj of ws.subjects) {
     const subjDays = daysUntilDate(subj.examDate);
     const urgency = subjDays !== null && subjDays >= 0 && subjDays <= 14 ? 1.5 : 1;
-    const topics = ws.topics.filter((t) => t.subjectId === subj.id && !t.completed && (t.confidence ?? 0) < 3);
+    const topics = ws.topics.filter((t) => t.subjectId === subj.id && !t.noteOnly && !t.completed && (t.confidence ?? 0) < 3);
     for (const tp of topics) {
       const conf = tp.confidence ?? 0;
       const sc = ((3 - conf) * 2 + (conf === 0 ? 1.5 : 0)) * (subj.weight || 2) * urgency;
@@ -715,6 +715,7 @@ export function HomeDashboardView({
     let sumConf = 0;
 
     for (const t of workspace.topics) {
+      if (t.noteOnly) continue;
       total += 1;
       const conf = t.confidence ?? (t.completed ? 3 : 0);
       sumConf += conf;
@@ -731,7 +732,7 @@ export function HomeDashboardView({
   const subjectStats = useMemo(() => {
     return workspace.subjects
       .map((subj) => {
-        const topics = workspace.topics.filter((t) => t.subjectId === subj.id);
+        const topics = workspace.topics.filter((t) => t.subjectId === subj.id && !t.noteOnly);
         let c3 = 0;
         let c2 = 0;
         let c1 = 0;
@@ -1292,7 +1293,7 @@ export function HomeDashboardView({
 
       case 'todayTasks': {
         const subjTopicsForPicker = workspace.topics.filter(
-          (t) => t.subjectId === addDailySubjId
+          (t) => t.subjectId === addDailySubjId && !t.noteOnly
         );
         return (
           <div className="flex h-full flex-col justify-between">
@@ -2878,7 +2879,8 @@ export function HomeDashboardView({
         );
 
       case 'weakTopics': {
-        const weakest = workspace.topics
+        const allSpecTopics = workspace.topics.filter((t) => !t.noteOnly);
+        const weakest = allSpecTopics
           .filter((t) => !t.completed && (t.confidence ?? 0) < 3)
           .sort((a, b) => (a.confidence ?? 0) - (b.confidence ?? 0))
           .slice(0, 6);
@@ -2900,7 +2902,7 @@ export function HomeDashboardView({
               </div>
               {weakest.length === 0 ? (
                 <p className="mt-3 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-xs text-[var(--mute)]">
-                  {workspace.topics.length === 0
+                  {allSpecTopics.length === 0
                     ? 'Add topics in Subjects to highlight your weakest areas here.'
                     : 'Every topic is mastered! Great work.'}
                 </p>
@@ -4062,6 +4064,7 @@ export function HomeDashboardView({
         const q = notesWidgetQuery.trim().toLowerCase();
         const noteTopics = workspace.topics
           .filter((t) => {
+            if (t.taskOnly) return false;
             if (notesWidgetSubjId !== 'ALL' && t.subjectId !== notesWidgetSubjId) return false;
             const hasContent = !isNoteEmpty(t.notes) || (t.timelineEvents?.length || 0) > 0;
             if (!hasContent) return false;
@@ -4248,6 +4251,7 @@ export function HomeDashboardView({
             ? checklistSubjId
             : workspace.subjects[0]?.id || '';
         const subjTopics = workspace.topics.filter((t) => {
+          if (t.noteOnly) return false;
           if (activeSubjId && t.subjectId !== activeSubjId) return false;
           const conf = String(t.confidence ?? (t.completed ? 3 : 0));
           if (checklistFilter !== 'all' && conf !== checklistFilter) return false;

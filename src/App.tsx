@@ -2831,10 +2831,6 @@ export default function App() {
     () => handleNavigate('community', { communityTypeFilter: 'notes' }),
     [handleNavigate]
   );
-  const handleOpenSubjectChecklist = useCallback(
-    (subjectId: string) => handleNavigate('subjects', { subjectId }),
-    [handleNavigate]
-  );
   const handleOpenPlanner = useCallback(() => handleNavigate('planner'), [handleNavigate]);
   const handleOpenCalendar = useCallback(
     (dateIso?: string) => handleNavigate('calendar', { dateIso }),
@@ -2989,7 +2985,6 @@ export default function App() {
               onPublishTopicChanges={handlePublishTopicChanges}
               onBrowseCommunityNotes={handleBrowseCommunityNotes}
               onStudyTopicFlashcards={handleOpenTopicCards}
-              onOpenSubjectChecklist={handleOpenSubjectChecklist}
               onNavigate={handleNavigate}
             />
           )}
@@ -3231,7 +3226,7 @@ export default function App() {
             }
             activeTopic={
               selectedTopicId
-                ? workspace.topics.find((t) => t.id === selectedTopicId) || null
+                ? workspace.topics.find((t) => t.id === selectedTopicId && !t.taskOnly) || null
                 : null
             }
             onUpdateWorkspace={updateWorkspace}

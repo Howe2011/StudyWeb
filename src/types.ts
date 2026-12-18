@@ -225,7 +225,8 @@ export interface StudyTopic {
   name: string;
   specCode?: string;
   tags?: string[];
-  taskOnly?: boolean;
+  taskOnly?: boolean; // When true, lives only in Subjects specification (not in Study Notes)
+  noteOnly?: boolean; // When true, lives only in Study Notes (not in Subjects specification)
   completed?: boolean;
   confidence?: 0 | 1 | 2 | 3; // 0=Not started, 1=Weak/Red, 2=Alright/Amber, 3=Mastered/Green
   notes: StructuredNoteData;

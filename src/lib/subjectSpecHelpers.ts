@@ -606,7 +606,7 @@ export function recomputeAncestorConfidence(
   subjectId: string,
   changedTopicId: string
 ): StudyTopic[] {
-  const subjTopics = allTopics.filter((t) => t.subjectId === subjectId);
+  const subjTopics = allTopics.filter((t) => t.subjectId === subjectId && !t.noteOnly);
   const byId = new Map(subjTopics.map((t) => [t.id, t]));
   const ancestorIds = new Set<string>();
   let cur = byId.get(changedTopicId)?.parentTopicId;

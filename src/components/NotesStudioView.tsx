@@ -134,7 +134,6 @@ interface NotesStudioViewProps {
   ) => Promise<{ ok: boolean; shareCode?: string; error?: string }>;
   onBrowseCommunityNotes?: () => void;
   onStudyTopicFlashcards?: (subjectId: string, topicId: string) => void;
-  onOpenSubjectChecklist?: (subjectId: string) => void;
   onNavigate: (tab: WorkspaceTab) => void;
   sidebarOpen?: boolean;
   onEnsureSidebarOpen?: () => void;
@@ -260,7 +259,6 @@ export function NotesStudioView({
   onPublishTopicChanges,
   onBrowseCommunityNotes,
   onStudyTopicFlashcards,
-  onOpenSubjectChecklist,
   onNavigate,
   sidebarOpen = true,
   onEnsureSidebarOpen,
@@ -288,19 +286,6 @@ export function NotesStudioView({
               t.subjectId === activeSubject.id &&
               !t.taskOnly &&
               (hasTopicNotes(t) || sessionDraftTopicIds.has(t.id))
-          )
-        : [],
-    [workspace.topics, activeSubject, hasTopicNotes, sessionDraftTopicIds]
-  );
-
-  const unnotedSubjectTasks = useMemo(
-    () =>
-      activeSubject
-        ? workspace.topics.filter(
-            (t) =>
-              t.subjectId === activeSubject.id &&
-              (t.taskOnly || !hasTopicNotes(t)) &&
-              !sessionDraftTopicIds.has(t.id)
           )
         : [],
     [workspace.topics, activeSubject, hasTopicNotes, sessionDraftTopicIds]
@@ -1410,11 +1395,18 @@ export function NotesStudioView({
     setTopicDropTarget(null);
     if (targetId && !canDropTopicOn(dragId, targetId)) return;
 
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: moveTopicInList(prev.topics, activeSubject.id, dragId, targetId, position),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const noteTopics = prev.topics.filter((t) => !t.taskOnly);
+      const specOnlyTopics = prev.topics.filter((t) => t.taskOnly);
+      return {
+        ...prev,
+        topics: [
+          ...moveTopicInList(noteTopics, activeSubject.id, dragId, targetId, position),
+          ...specOnlyTopics,
+        ],
+        updatedAt: new Date().toISOString(),
+      };
+    });
 
     if (position === 'inside' && targetId) {
       setCollapsedTopicIds((prev) => {
@@ -1456,6 +1448,7 @@ export function NotesStudioView({
       subjectId: activeSubject.id,
       ...(validParentId ? { parentTopicId: validParentId } : {}),
       name: newTopicName.trim(),
+      noteOnly: true,
       completed: false,
       notes: createEmptyStructuredNote(),
       createdAt: new Date().toISOString(),
@@ -1481,48 +1474,54 @@ export function NotesStudioView({
     setViewMode('edit');
   };
 
-  const handleStartNoteFromTask = (taskId: string) => {
-    if (!taskId) return;
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) => (t.id === taskId ? { ...t, taskOnly: false } : t)),
-      updatedAt: new Date().toISOString(),
-    }));
-    setSessionDraftTopicIds(new Set([taskId]));
-    setSelectedTopicId(taskId);
-    setNewTopicName('');
-    setAddingParentTopicId(null);
-    setAddingTopic(false);
-    setViewMode('edit');
-  };
-
-  const handleSetActiveTopicConfidence = (level: 0 | 1 | 2 | 3) => {
-    if (!activeTopic) return;
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) =>
-        t.id === activeTopic.id
-          ? { ...t, confidence: level, completed: level === 3 }
-          : t
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
-  };
-
   const handleDeleteTopic = (topicId: string) => {
     const idx = topicTreeNodes.findIndex((n) => n.topic.id === topicId);
     const nextFallback =
       topicTreeNodes[idx + 1]?.topic.id ||
       topicTreeNodes[idx - 1]?.topic.id ||
       '';
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: deleteTopicPromotingChildren(prev.topics, topicId),
-      flashcards: prev.flashcards.map((c) =>
-        c.topicId === topicId ? { ...c, topicId: undefined } : c
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const target = prev.topics.find((t) => t.id === topicId);
+      if (!target) return prev;
+      const nowIso = new Date().toISOString();
+
+      // Legacy shared topic (also exists in Subjects spec): strip its note and keep the spec topic intact
+      if (!target.noteOnly) {
+        const nextTopics = prev.topics.map((t) => {
+          if (t.id === topicId) {
+            return {
+              ...t,
+              taskOnly: true,
+              notes: createEmptyStructuredNote(),
+              timelineEvents: undefined,
+              sharedRef: undefined,
+            };
+          }
+          // Promote standalone note-only children so they do not stay parented under a spec-only topic
+          if (t.noteOnly && t.parentTopicId === topicId) {
+            const { parentTopicId: _drop, ...rest } = t;
+            return rest;
+          }
+          return t;
+        });
+        return {
+          ...prev,
+          topics: nextTopics,
+          updatedAt: nowIso,
+        };
+      }
+
+      const noteTopics = prev.topics.filter((t) => !t.taskOnly);
+      const specOnlyTopics = prev.topics.filter((t) => t.taskOnly);
+      return {
+        ...prev,
+        topics: [...deleteTopicPromotingChildren(noteTopics, topicId), ...specOnlyTopics],
+        flashcards: prev.flashcards.map((c) =>
+          c.topicId === topicId ? { ...c, topicId: undefined } : c
+        ),
+        updatedAt: nowIso,
+      };
+    });
     setSessionDraftTopicIds((prev) => {
       if (!prev.has(topicId)) return prev;
       const next = new Set(prev);
@@ -2050,22 +2049,6 @@ export function NotesStudioView({
                   })}
                 </select>
               </label>
-
-              {onOpenSubjectChecklist && activeSubject && (
-                <button
-                  type="button"
-                  onClick={() => onOpenSubjectChecklist(activeSubject.id)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[var(--e3)] hover:underline"
-                >
-                  <span>Revision checklist</span>
-                  {unnotedSubjectTasks.length > 0 && (
-                    <span className="font-mono-num text-[var(--mute)] tabular-nums">
-                      · {unnotedSubjectTasks.length} without notes
-                    </span>
-                  )}
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </button>
-              )}
             </div>
 
             <div className="flex items-center justify-between pt-1">
@@ -2094,7 +2077,7 @@ export function NotesStudioView({
                   className="sd-btn-pri px-2 py-1 text-[11px] whitespace-nowrap"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>Topic</span>
+                  <span>Note</span>
                 </button>
               </div>
             </div>
@@ -2104,29 +2087,6 @@ export function NotesStudioView({
                 onSubmit={handleAddTopic}
                 className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5"
               >
-                {!addingParentTopicId && unnotedSubjectTasks.length > 0 && (
-                  <label className="block text-[11px] font-semibold text-[var(--mute)]">
-                    Start from syllabus task
-                    <select
-                      defaultValue=""
-                      onChange={(e) => {
-                        if (e.target.value) handleStartNoteFromTask(e.target.value);
-                      }}
-                      className="sd-input mt-1 py-1 text-xs font-medium"
-                    >
-                      <option value="">Pick an existing task…</option>
-                      {unnotedSubjectTasks.map((ut) => (
-                        <option key={ut.id} value={ut.id}>
-                          {ut.specCode ? `${ut.specCode} ` : ''}
-                          {ut.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {!addingParentTopicId && unnotedSubjectTasks.length > 0 && (
-                  <div className="text-center text-[10px] text-[var(--mute)]">or create new</div>
-                )}
                 {topicTreeNodes.length > 0 && (
                   <label className="block text-[11px] font-semibold text-[var(--mute)]">
                     Parent note
@@ -2343,24 +2303,6 @@ export function NotesStudioView({
                               {node.childCount}
                             </span>
                           )}
-                          {(tp.confidence === 3 || tp.completed) ? (
-                            <CheckCircle2
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]"
-                              aria-label="Mastered"
-                            />
-                          ) : tp.confidence === 2 ? (
-                            <span
-                              title="Alright"
-                              aria-label="Alright"
-                              className="h-2 w-2 shrink-0 rounded-full bg-[var(--e2)]"
-                            />
-                          ) : tp.confidence === 1 ? (
-                            <span
-                              title="Weak — needs review"
-                              aria-label="Weak"
-                              className="h-2 w-2 shrink-0 rounded-full bg-[var(--bad)]"
-                            />
-                          ) : null}
                         </span>
                       </button>
 
@@ -2438,7 +2380,7 @@ export function NotesStudioView({
                 No study notes in {activeSubject?.name || 'this subject'} yet
               </h2>
               <p className="mt-1 text-xs text-[var(--mute)]">
-                Empty checklist tasks stay in Subjects so this space stays focused on real notes.
+                Create a new note or import a document to get started.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -2458,16 +2400,6 @@ export function NotesStudioView({
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Import Doc / PDF</span>
               </button>
-              {onOpenSubjectChecklist && activeSubject && (
-                <button
-                  type="button"
-                  onClick={() => onOpenSubjectChecklist(activeSubject.id)}
-                  className="sd-btn px-3.5 py-2 text-xs whitespace-nowrap"
-                >
-                  <span>View Checklist</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              )}
             </div>
           </div>
         ) : (() => {
@@ -2512,20 +2444,9 @@ export function NotesStudioView({
                       <span aria-hidden="true">·</span>
                     </>
                   )}
-                  {onOpenSubjectChecklist && activeSubject ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenSubjectChecklist(activeSubject.id)}
-                      title={`Open ${activeSubject.name} revision checklist`}
-                      className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline"
-                    >
-                      {activeSubject.name}
-                    </button>
-                  ) : (
-                    <span className="font-semibold text-[var(--note-accent)]">
-                      {activeSubject?.name}
-                    </span>
-                  )}
+                  <span className="font-semibold text-[var(--note-accent)]">
+                    {activeSubject?.name}
+                  </span>
                   {activeTreeNode?.ancestors.map((anc) => (
                     <span key={anc.id} className="inline-flex items-center gap-1.5">
                       <ChevronRight className="h-3 w-3 opacity-70" aria-hidden="true" />
@@ -2538,12 +2459,6 @@ export function NotesStudioView({
                       </button>
                     </span>
                   ))}
-                  {activeTopic.specCode && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-num">Spec {activeTopic.specCode}</span>
-                    </>
-                  )}
                   {activeTopic.tags && activeTopic.tags.length > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -2559,50 +2474,6 @@ export function NotesStudioView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {/* Inline Confidence Rating (synced with Subjects Revision Hub) */}
-                {(() => {
-                  const curConf =
-                    activeTopic.confidence === 0 ||
-                    activeTopic.confidence === 1 ||
-                    activeTopic.confidence === 2 ||
-                    activeTopic.confidence === 3
-                      ? activeTopic.confidence
-                      : activeTopic.completed
-                      ? 3
-                      : 0;
-                  const opts: Array<{ lvl: 1 | 2 | 3; label: string; color: string }> = [
-                    { lvl: 1, label: 'Weak', color: 'var(--bad)' },
-                    { lvl: 2, label: 'OK', color: 'var(--e2)' },
-                    { lvl: 3, label: 'Done', color: 'var(--ok)' },
-                  ];
-                  return (
-                    <div
-                      className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--card)] p-0.5"
-                      role="group"
-                      aria-label="Revision confidence"
-                      title="Rate your confidence (syncs with Subjects checklist)"
-                    >
-                      {opts.map((o) => {
-                        const active = curConf === o.lvl;
-                        return (
-                          <button
-                            key={o.lvl}
-                            type="button"
-                            onClick={() => handleSetActiveTopicConfidence(active ? 0 : o.lvl)}
-                            className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                              active
-                                ? 'text-white'
-                                : 'text-[var(--mute)] hover:text-[var(--ink)]'
-                            }`}
-                            style={active ? { backgroundColor: o.color } : undefined}
-                          >
-                            {o.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
 
                 {isHistorySubject && (
                   <div className="sd-seg" role="tablist" aria-label="Note mode">
@@ -3967,11 +3838,6 @@ export function NotesStudioView({
                                 />
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-2">
-                                    {child.specCode && (
-                                      <span className="font-mono-num shrink-0 text-xs font-bold text-[var(--note-accent)]">
-                                        {child.specCode}
-                                      </span>
-                                    )}
                                     <span className="truncate text-[15.5px] font-bold text-[var(--ink)]">
                                       {child.name}
                                     </span>
@@ -4820,6 +4686,7 @@ export function NotesStudioView({
                 topicId={activeTopic.id}
                 topicName={activeTopic.name}
                 specCode={activeTopic.specCode}
+                showSpecCode={false}
                 parentTopicId={activeTopic.parentTopicId}
                 parentTopicOptions={parentTopicOptionsForEditor}
                 notes={activeTopic.notes}

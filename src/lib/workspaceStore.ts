@@ -285,18 +285,34 @@ export function getTopicDescendantIds(topics: StudyTopic[], rootTopicId: string)
   return descendants;
 }
 
-export function deleteTopicPromotingChildren(
+export function deleteTopicsPromotingChildren(
   topics: StudyTopic[],
-  topicIdToDelete: string
+  topicIdsToDelete: Set<string>
 ): StudyTopic[] {
-  const target = topics.find((t) => t.id === topicIdToDelete);
-  if (!target) return topics;
-  const promotedParentId = target.parentTopicId;
+  if (topicIdsToDelete.size === 0) return topics;
+  const byId = new Map(topics.map((t) => [t.id, t]));
+  const hasAny = Array.from(topicIdsToDelete).some((id) => byId.has(id));
+  if (!hasAny) return topics;
+
+  const findSurvivingParent = (startParentId?: string): string | undefined => {
+    let cur = startParentId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (!topicIdsToDelete.has(cur)) {
+        return byId.has(cur) ? cur : undefined;
+      }
+      cur = byId.get(cur)?.parentTopicId;
+    }
+    return undefined;
+  };
+
   return sanitizeTopicParents(
     topics
-      .filter((t) => t.id !== topicIdToDelete)
+      .filter((t) => !topicIdsToDelete.has(t.id))
       .map((t) => {
-        if (t.parentTopicId !== topicIdToDelete) return t;
+        if (!t.parentTopicId || !topicIdsToDelete.has(t.parentTopicId)) return t;
+        const promotedParentId = findSurvivingParent(t.parentTopicId);
         if (promotedParentId) {
           return { ...t, parentTopicId: promotedParentId };
         }
@@ -304,6 +320,13 @@ export function deleteTopicPromotingChildren(
         return rest;
       })
   );
+}
+
+export function deleteTopicPromotingChildren(
+  topics: StudyTopic[],
+  topicIdToDelete: string
+): StudyTopic[] {
+  return deleteTopicsPromotingChildren(topics, new Set([topicIdToDelete]));
 }
 
 export type TopicDropPosition = 'before' | 'after' | 'inside' | 'root-end';
@@ -1506,7 +1529,11 @@ export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): W
   for (const t of incoming.topics) {
     const mappedSubjId = subjIdRemap.get(t.subjectId) || t.subjectId;
     const match = next.topics.find(
-      (x) => x.subjectId === mappedSubjId && x.name.toLowerCase() === t.name.toLowerCase()
+      (x) =>
+        x.subjectId === mappedSubjId &&
+        x.name.toLowerCase() === t.name.toLowerCase() &&
+        Boolean(x.noteOnly) === Boolean(t.noteOnly) &&
+        !(Boolean(x.taskOnly) && !t.taskOnly && Boolean(t.noteOnly))
     );
     if (match) {
       topicIdRemap.set(t.id, match.id);
@@ -2085,7 +2112,7 @@ export function autoGenerateStudySchedule(
   // Precompute weak topic count per subject (gentle priority signal)
   const weakRatioBySubj = new Map<string, number>();
   for (const s of activeSubjects) {
-    const sTopics = ws.topics.filter((t) => t.subjectId === s.id);
+    const sTopics = ws.topics.filter((t) => t.subjectId === s.id && !t.noteOnly);
     if (sTopics.length === 0) {
       weakRatioBySubj.set(s.id, 0);
     } else {

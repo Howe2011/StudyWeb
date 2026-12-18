@@ -767,6 +767,7 @@ interface NotionTopicEditorProps {
   topicId: string;
   topicName: string;
   specCode?: string;
+  showSpecCode?: boolean;
   parentTopicId?: string;
   parentTopicOptions?: Array<{ id: string; label: string }>;
   notes: StructuredNoteData;
@@ -809,6 +810,7 @@ export function NotionTopicEditor({
   topicId,
   topicName,
   specCode,
+  showSpecCode = true,
   parentTopicId,
   parentTopicOptions,
   notes,
@@ -2508,16 +2510,18 @@ export function NotionTopicEditor({
         <div className="mb-6 space-y-2.5 border-b border-[var(--line)] pb-5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
             <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-1.5">
-                <span>Spec:</span>
-                <input
-                  type="text"
-                  value={specCode || ''}
-                  onChange={(e) => onChangeTopicMeta({ specCode: e.target.value })}
-                  placeholder="e.g. 4.1.2"
-                  className="font-mono-num w-24 rounded border border-transparent bg-transparent px-1.5 py-0.5 text-xs text-[var(--ink)] outline-none transition-colors hover:border-[var(--line)] focus:border-[var(--e3)] focus:bg-[var(--bg)]"
-                />
-              </label>
+              {showSpecCode && (
+                <label className="flex items-center gap-1.5">
+                  <span>Spec:</span>
+                  <input
+                    type="text"
+                    value={specCode || ''}
+                    onChange={(e) => onChangeTopicMeta({ specCode: e.target.value })}
+                    placeholder="e.g. 4.1.2"
+                    className="font-mono-num w-24 rounded border border-transparent bg-transparent px-1.5 py-0.5 text-xs text-[var(--ink)] outline-none transition-colors hover:border-[var(--line)] focus:border-[var(--e3)] focus:bg-[var(--bg)]"
+                  />
+                </label>
+              )}
               {parentTopicOptions && parentTopicOptions.length > 0 && (
                 <label className="flex items-center gap-1.5">
                   <span>Parent:</span>

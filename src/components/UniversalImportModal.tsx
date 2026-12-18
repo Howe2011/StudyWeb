@@ -1086,6 +1086,7 @@ export function UniversalImportModal({
       ? workspace.topics.find(
           (t) =>
             t.subjectId === resolvedSubjId &&
+            !t.taskOnly &&
             t.name.toLowerCase() === finalTopicName.toLowerCase()
         )
       : undefined;
@@ -1323,6 +1324,7 @@ export function UniversalImportModal({
             let parentTopic = nextTopics.find(
               (t) =>
                 t.subjectId === subj.id &&
+                !t.taskOnly &&
                 t.name.toLowerCase() === fol.folderName.toLowerCase()
             );
             if (!parentTopic) {
@@ -1330,6 +1332,7 @@ export function UniversalImportModal({
                 id: makeId('top'),
                 subjectId: subj.id,
                 name: fol.folderName,
+                noteOnly: true,
                 completed: false,
                 notes: createEmptyStructuredNote(''),
                 createdAt: new Date().toISOString(),
@@ -1340,6 +1343,7 @@ export function UniversalImportModal({
               const childExists = nextTopics.some(
                 (t) =>
                   t.subjectId === subj.id &&
+                  !t.taskOnly &&
                   t.name.toLowerCase() === sub.toLowerCase() &&
                   t.parentTopicId === parentTopic!.id
               );
@@ -1349,6 +1353,7 @@ export function UniversalImportModal({
                   subjectId: subj.id,
                   parentTopicId: parentTopic.id,
                   name: sub,
+                  noteOnly: true,
                   completed: false,
                   notes: createEmptyStructuredNote(''),
                   createdAt: new Date().toISOString(),
@@ -1364,6 +1369,7 @@ export function UniversalImportModal({
             (t) =>
               t.id === resolvedTopicId ||
               (t.subjectId === subj.id &&
+                !t.taskOnly &&
                 t.name.toLowerCase() === finalTopicName.toLowerCase())
           );
 
@@ -1405,7 +1411,7 @@ export function UniversalImportModal({
           } else {
             const validParentId =
               targetParentTopicId &&
-              nextTopics.some((t) => t.id === targetParentTopicId && t.subjectId === subj.id)
+              nextTopics.some((t) => t.id === targetParentTopicId && t.subjectId === subj.id && !t.taskOnly)
                 ? targetParentTopicId
                 : undefined;
             finalTopicIdForCards = resolvedTopicId;
@@ -1414,6 +1420,7 @@ export function UniversalImportModal({
               subjectId: subj.id,
               ...(validParentId ? { parentTopicId: validParentId } : {}),
               name: finalTopicName,
+              noteOnly: true,
               tags: parsedTags.length ? parsedTags : undefined,
               completed: false,
               notes: includeNotes
@@ -3133,7 +3140,7 @@ export function UniversalImportModal({
                         targetSubjectId !== '__new__' &&
                         (() => {
                           const subjTopics = workspace.topics.filter(
-                            (t) => t.subjectId === targetSubjectId
+                            (t) => t.subjectId === targetSubjectId && !t.taskOnly
                           );
                           if (subjTopics.length === 0) return null;
                           const tree = buildTopicTreeList(subjTopics);
@@ -3160,7 +3167,7 @@ export function UniversalImportModal({
 
                       {!includeNotes && !includeTimeline && targetSubjectId !== '__new__' && (() => {
                         const subjTopics = workspace.topics.filter(
-                          (t) => t.subjectId === targetSubjectId
+                          (t) => t.subjectId === targetSubjectId && !t.taskOnly
                         );
                         const tree = buildTopicTreeList(subjTopics);
                         return (

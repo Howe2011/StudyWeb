@@ -920,7 +920,8 @@ export function NotebookLmImportModal({
     const canAppend =
       saveMode === 'append' &&
       Boolean(activeTopic) &&
-      workspace.topics.some((t) => t.id === activeTopic!.id);
+      !activeTopic?.taskOnly &&
+      workspace.topics.some((t) => t.id === activeTopic!.id && !t.taskOnly);
     if (canAppend && activeTopic) {
       finalSubjectId = activeTopic.subjectId;
     }
@@ -994,6 +995,7 @@ export function NotebookLmImportModal({
           id: finalTopicId,
           subjectId: subjIdInPrev,
           name: noteTitle,
+          noteOnly: true,
           tags: ['NotebookLM'],
           confidence: 0,
           notes: notesData,

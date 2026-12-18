@@ -323,16 +323,17 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
     const todayIso = toLocalIso(now);
 
     // Topics & readiness (3-level scale just like original planner.html)
-    const totalTopics = workspace.topics.length;
+    const specTopics = workspace.topics.filter((t) => !t.noteOnly);
+    const totalTopics = specTopics.length;
     const confCounts: Record<0 | 1 | 2 | 3, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
     let confSum = 0;
-    for (const t of workspace.topics) {
+    for (const t of specTopics) {
       const c = getConfidence(t);
       confCounts[c] += 1;
       confSum += c;
     }
     const syllabusPct = totalTopics > 0 ? Math.round((confSum / (totalTopics * 3)) * 100) : 0;
-    const topicsLeft = workspace.topics.filter((t) => getConfidence(t) < 3).length;
+    const topicsLeft = specTopics.filter((t) => getConfidence(t) < 3).length;
 
     // Earliest upcoming exam
     const upcomingExamDays = workspace.subjects
@@ -399,7 +400,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
     // Subjects (weakest first)
     const subjectRows = workspace.subjects
       .map((subj) => {
-        const sTopics = workspace.topics.filter((t) => t.subjectId === subj.id);
+        const sTopics = specTopics.filter((t) => t.subjectId === subj.id);
         const sSum = sTopics.reduce((acc, t) => acc + getConfidence(t), 0);
         const sMastered = sTopics.filter((t) => getConfidence(t) === 3).length;
         const pct = sTopics.length > 0 ? Math.round((sSum / (sTopics.length * 3)) * 100) : null;

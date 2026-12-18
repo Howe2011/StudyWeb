@@ -1,7 +1,6 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  BookOpen,
   Calendar,
   CalendarPlus,
   Check,
@@ -12,13 +11,13 @@ import {
   ChevronsUpDown,
   Edit3,
   FilePlus2,
-  FileText,
   FolderInput,
   GripVertical,
   Layers,
   LayoutGrid,
   ListChecks,
   ListTree,
+  Minus,
   MoreHorizontal,
   Pause,
   Play,
@@ -39,6 +38,7 @@ import {
 import {
   buildTopicTreeList,
   deleteTopicPromotingChildren,
+  deleteTopicsPromotingChildren,
   getTopicDescendantIds,
   makeId,
   moveTopicInList,
@@ -236,6 +236,19 @@ export function SubjectsView({
   const [movingTopicId, setMovingTopicId] = useState<string | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
+  // Mass-delete selection mode (Specification tab)
+  const [selectTopicsMode, setSelectTopicsMode] = useState(false);
+  const [selectedTopicIds, setSelectedTopicIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDeleteTopics, setConfirmBulkDeleteTopics] = useState(false);
+  const lastSelectedTopicIdRef = useRef<string | null>(null);
+
+  const exitSelectTopicsMode = () => {
+    setSelectTopicsMode(false);
+    setSelectedTopicIds(new Set());
+    setConfirmBulkDeleteTopics(false);
+    lastSelectedTopicIdRef.current = null;
+  };
+
   // Drag-and-drop state (in Hierarchy / Tree mode)
   const [draggedTopicId, setDraggedTopicId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
@@ -278,6 +291,16 @@ export function SubjectsView({
     };
   }, [openMenuTopicId]);
 
+  // Exit mass-delete selection mode on Escape
+  useEffect(() => {
+    if (!selectTopicsMode || openMenuTopicId || editingTopicId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') exitSelectTopicsMode();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectTopicsMode, openMenuTopicId, editingTopicId]);
+
   const selectSubject = (subjId: string | null) => {
     setActiveSubjId(subjId);
     if (subjId && onSelectSubjectId) {
@@ -297,6 +320,7 @@ export function SubjectsView({
     setEditingTopicId(null);
     setEditingSubjId(null);
     setConfirmDeleteId(null);
+    exitSelectTopicsMode();
     if (subjId) {
       setQuickAddOpen(false);
       setCustomOpen(false);
@@ -347,13 +371,14 @@ export function SubjectsView({
     }
 
     for (const s of workspace.subjects) {
-      const sTopics = workspace.topics.filter((t) => t.subjectId === s.id);
+      const allSubjTopics = workspace.topics.filter((t) => t.subjectId === s.id);
+      const sTopics = allSubjTopics.filter((t) => !t.noteOnly);
       const parentSet = getParentTopicIdSet(sTopics);
       const leaves = sTopics.filter((t) => !parentSet.has(t.id));
       const confCounts: [number, number, number, number] = [0, 0, 0, 0];
       let sum = 0;
       let withNotes = 0;
-      for (const t of sTopics) {
+      for (const t of allSubjTopics) {
         if (topicHasRealNotes(t)) withNotes += 1;
       }
       for (const t of leaves) {
@@ -439,7 +464,9 @@ export function SubjectsView({
 
       const newTopics: StudyTopic[] = [];
       const existingTopicNames = new Set(
-        prev.topics.filter((t) => t.subjectId === subjId).map((t) => t.name.toLowerCase())
+        prev.topics
+          .filter((t) => t.subjectId === subjId && !t.noteOnly)
+          .map((t) => t.name.toLowerCase())
       );
 
       for (const ct of chosenTopics) {
@@ -681,7 +708,7 @@ export function SubjectsView({
     onUpdateWorkspace((prev) => {
       const targetTopic = prev.topics.find((t) => t.id === topicId);
       if (!targetTopic) return prev;
-      const subjTopics = prev.topics.filter((t) => t.subjectId === targetTopic.subjectId);
+      const subjTopics = prev.topics.filter((t) => t.subjectId === targetTopic.subjectId && !t.noteOnly);
       const descendantIds = getTopicDescendantIds(subjTopics, topicId);
       const updated = prev.topics.map((t) =>
         t.id === topicId || descendantIds.has(t.id)
@@ -766,15 +793,45 @@ export function SubjectsView({
     setInlineAddSpec('');
   };
 
-  const handleStartNotesForTopic = (subjId: string, topic: StudyTopic) => {
-    if (topic.taskOnly) {
-      onUpdateWorkspace((prev) => ({
-        ...prev,
-        topics: prev.topics.map((t) => (t.id === topic.id ? { ...t, taskOnly: false } : t)),
-        updatedAt: new Date().toISOString(),
-      }));
+  const handleAddNoteForTopic = (subjId: string, topic: StudyTopic) => {
+    // Preserve access if this is an older legacy shared topic that already has notes attached
+    if (!topic.taskOnly && topicHasRealNotes(topic)) {
+      onOpenSubjectNotes(subjId, topic.id);
+      return;
     }
-    onOpenSubjectNotes(subjId, topic.id);
+    // Reuse an existing empty standalone note with the same title so accidental double-clicks do not create duplicates
+    const lower = topic.name.trim().toLowerCase();
+    const existingBlank = workspace.topics.find(
+      (t) =>
+        t.subjectId === subjId &&
+        t.noteOnly &&
+        t.name.trim().toLowerCase() === lower &&
+        isNoteEmpty(t.notes) &&
+        (t.timelineEvents?.length ?? 0) === 0
+    );
+    if (existingBlank) {
+      onOpenSubjectNotes(subjId, existingBlank.id);
+      return;
+    }
+    const newNoteId = makeId('top');
+    const nowIso = new Date().toISOString();
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      topics: [
+        ...prev.topics,
+        {
+          id: newNoteId,
+          subjectId: subjId,
+          name: topic.name,
+          noteOnly: true,
+          completed: false,
+          notes: createEmptyStructuredNote(),
+          createdAt: nowIso,
+        },
+      ],
+      updatedAt: nowIso,
+    }));
+    onOpenSubjectNotes(subjId, newNoteId);
   };
 
   const handleAddTopicToTasks = (
@@ -836,7 +893,7 @@ export function SubjectsView({
     const chosenParentId = bulkPasteParentId || undefined;
     const preExistingKeys = new Set(
       workspace.topics
-        .filter((t) => t.subjectId === subjId)
+        .filter((t) => t.subjectId === subjId && !t.noteOnly)
         .map((t) => `${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`)
     );
     let expectedAdded = 0;
@@ -852,7 +909,7 @@ export function SubjectsView({
       const existingIdByKey = new Map<string, string>();
       const preExistingIds = new Set<string>();
       prev.topics
-        .filter((t) => t.subjectId === subjId)
+        .filter((t) => t.subjectId === subjId && !t.noteOnly)
         .forEach((t) => {
           existingIdByKey.set(`${(t.specCode || '').toLowerCase()}::${t.name.toLowerCase()}`, t.id);
           preExistingIds.add(t.id);
@@ -936,6 +993,7 @@ export function SubjectsView({
     workspace.subjects.forEach((s) => preSubjIdByLower.set(s.name.trim().toLowerCase(), s.id));
     const preTopicKeysBySubj = new Map<string, Set<string>>();
     workspace.topics.forEach((t) => {
+      if (t.noteOnly) return;
       let set = preTopicKeysBySubj.get(t.subjectId);
       if (!set) {
         set = new Set<string>();
@@ -992,6 +1050,7 @@ export function SubjectsView({
       const existingTopicIdBySubj = new Map<string, Map<string, string>>();
       const preExistingTopicIdsBySubj = new Map<string, Set<string>>();
       prev.topics.forEach((t) => {
+        if (t.noteOnly) return;
         let map = existingTopicIdBySubj.get(t.subjectId);
         if (!map) {
           map = new Map<string, string>();
@@ -1132,19 +1191,31 @@ export function SubjectsView({
     setEditingTopicId(null);
   };
 
+  const moveSpecTopic = (
+    allTopics: StudyTopic[],
+    subjId: string,
+    dragId: string,
+    targetId: string | null,
+    position: TopicDropPosition
+  ): StudyTopic[] => {
+    const specTopics = allTopics.filter((t) => !t.noteOnly);
+    const noteOnlyTopics = allTopics.filter((t) => t.noteOnly);
+    return [...moveTopicInList(specTopics, subjId, dragId, targetId, position), ...noteOnlyTopics];
+  };
+
   const handleChangeTopicParent = (subjId: string, topicId: string, newParentId: string) => {
     onUpdateWorkspace((prev) => {
-      const oldParentId = prev.topics.find((t) => t.id === topicId)?.parentTopicId;
+      const oldParentId = prev.topics.find((t) => t.id === topicId && !t.noteOnly)?.parentTopicId;
       let nextTopics = !newParentId
-        ? moveTopicInList(prev.topics, subjId, topicId, null, 'root-end')
+        ? moveSpecTopic(prev.topics, subjId, topicId, null, 'root-end')
         : newParentId !== topicId
-        ? moveTopicInList(prev.topics, subjId, topicId, newParentId, 'inside')
+        ? moveSpecTopic(prev.topics, subjId, topicId, newParentId, 'inside')
         : prev.topics;
       if (newParentId && newParentId !== topicId) {
         nextTopics = recomputeAncestorConfidence(nextTopics, subjId, topicId);
       }
       if (oldParentId && oldParentId !== newParentId) {
-        const oldSub = nextTopics.find((t) => t.parentTopicId === oldParentId);
+        const oldSub = nextTopics.find((t) => t.parentTopicId === oldParentId && !t.noteOnly);
         if (oldSub) {
           nextTopics = recomputeAncestorConfidence(nextTopics, subjId, oldSub.id);
         }
@@ -1167,27 +1238,156 @@ export function SubjectsView({
     setOpenMenuTopicId(null);
   };
 
+  const removeSpecTopicsFromWorkspace = (
+    prev: WorkspaceData,
+    subjId: string,
+    rawIdsToDelete: Set<string>
+  ): WorkspaceData => {
+    const specTopics = prev.topics.filter((t) => !t.noteOnly);
+    const noteOnlyTopics = prev.topics.filter((t) => t.noteOnly);
+    const specById = new Map(specTopics.map((t) => [t.id, t]));
+    const validDeleteIds = new Set<string>();
+    const detachedNotes: StudyTopic[] = [];
+    const permanentlyDeletedIds = new Set<string>();
+
+    for (const id of rawIdsToDelete) {
+      const target = specById.get(id);
+      if (!target || target.subjectId !== subjId) continue;
+      validDeleteIds.add(id);
+      // Keep legacy shared topics' existing study notes safe by detaching them as standalone notes
+      if (!target.taskOnly && topicHasRealNotes(target)) {
+        const { parentTopicId: _drop, ...rest } = target;
+        detachedNotes.push({ ...rest, noteOnly: true });
+      } else {
+        permanentlyDeletedIds.add(id);
+      }
+    }
+
+    if (validDeleteIds.size === 0) return prev;
+
+    // Collect nearest surviving ancestor of each deleted topic so parent rollups recompute cleanly
+    const affectedSurvivingParents = new Set<string>();
+    for (const id of validDeleteIds) {
+      let cur = specById.get(id)?.parentTopicId;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (!validDeleteIds.has(cur)) {
+          if (specById.get(cur)?.subjectId === subjId) affectedSurvivingParents.add(cur);
+          break;
+        }
+        cur = specById.get(cur)?.parentTopicId;
+      }
+    }
+
+    let nextSpec = deleteTopicsPromotingChildren(specTopics, validDeleteIds);
+    for (const pid of affectedSurvivingParents) {
+      const sibling = nextSpec.find((t) => t.subjectId === subjId && t.parentTopicId === pid);
+      if (sibling) {
+        nextSpec = recomputeAncestorConfidence(nextSpec, subjId, sibling.id);
+      }
+    }
+
+    return {
+      ...prev,
+      topics: [...nextSpec, ...noteOnlyTopics, ...detachedNotes],
+      flashcards: prev.flashcards.map((c) =>
+        c.topicId && permanentlyDeletedIds.has(c.topicId) ? { ...c, topicId: undefined } : c
+      ),
+      todos: prev.todos.map((td) =>
+        td.topicId && validDeleteIds.has(td.topicId) ? { ...td, topicId: undefined } : td
+      ),
+      calendarBlocks: prev.calendarBlocks.map((b) =>
+        b.topicId && validDeleteIds.has(b.topicId) ? { ...b, topicId: undefined } : b
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
   const handleDeleteSubtopic = (topicId: string) => {
-    onUpdateWorkspace((prev) => {
-      const target = prev.topics.find((t) => t.id === topicId);
-      let nextTopics = deleteTopicPromotingChildren(prev.topics, topicId);
-      if (target?.parentTopicId) {
-        const sibling = nextTopics.find((t) => t.parentTopicId === target.parentTopicId);
-        if (sibling) {
-          nextTopics = recomputeAncestorConfidence(nextTopics, target.subjectId, sibling.id);
+    const target = workspace.topics.find((t) => t.id === topicId && !t.noteOnly);
+    if (!target) return;
+    const keptNote = !target.taskOnly && topicHasRealNotes(target);
+    onUpdateWorkspace((prev) => removeSpecTopicsFromWorkspace(prev, target.subjectId, new Set([topicId])));
+    if (keptNote) {
+      showToast(`Removed "${target.name}" (note kept in Study Notes)`);
+    }
+  };
+
+  const handleBulkDeleteTopics = (subjId: string, idsToDelete: Set<string>) => {
+    if (idsToDelete.size === 0) return;
+    const targets = workspace.topics.filter(
+      (t) => t.subjectId === subjId && !t.noteOnly && idsToDelete.has(t.id)
+    );
+    if (targets.length === 0) {
+      exitSelectTopicsMode();
+      return;
+    }
+    const keptNotesCount = targets.filter((t) => !t.taskOnly && topicHasRealNotes(t)).length;
+    onUpdateWorkspace((prev) => removeSpecTopicsFromWorkspace(prev, subjId, idsToDelete));
+    exitSelectTopicsMode();
+    const base = `Deleted ${targets.length} topic${targets.length === 1 ? '' : 's'}`;
+    showToast(
+      keptNotesCount > 0
+        ? `${base} (${keptNotesCount} note${keptNotesCount === 1 ? '' : 's'} kept in Study Notes)`
+        : base
+    );
+  };
+
+  const toggleSelectTopic = (
+    topicId: string,
+    shiftKey: boolean,
+    allSubjectTopics: StudyTopic[],
+    visibleOrderIds: string[]
+  ) => {
+    setConfirmBulkDeleteTopics(false);
+    setSelectedTopicIds((prev) => {
+      const next = new Set(prev);
+      const parentById = new Map(allSubjectTopics.map((t) => [t.id, t.parentTopicId]));
+
+      if (shiftKey && lastSelectedTopicIdRef.current) {
+        const a = visibleOrderIds.indexOf(lastSelectedTopicIdRef.current);
+        const b = visibleOrderIds.indexOf(topicId);
+        if (a !== -1 && b !== -1) {
+          const shouldSelect = !prev.has(topicId);
+          const [start, end] = a < b ? [a, b] : [b, a];
+          for (let i = start; i <= end; i += 1) {
+            const id = visibleOrderIds[i];
+            if (shouldSelect) {
+              next.add(id);
+            } else {
+              next.delete(id);
+              let anc = parentById.get(id);
+              const seen = new Set<string>();
+              while (anc && !seen.has(anc)) {
+                seen.add(anc);
+                next.delete(anc);
+                anc = parentById.get(anc);
+              }
+            }
+          }
+          lastSelectedTopicIdRef.current = topicId;
+          return next;
         }
       }
-      return {
-        ...prev,
-        topics: nextTopics,
-        flashcards: prev.flashcards.map((c) =>
-          c.topicId === topicId ? { ...c, topicId: undefined } : c
-        ),
-        todos: prev.todos.map((td) =>
-          td.topicId === topicId ? { ...td, topicId: undefined } : td
-        ),
-        updatedAt: new Date().toISOString(),
-      };
+
+      const descendants = getTopicDescendantIds(allSubjectTopics, topicId);
+      const group = [topicId, ...descendants];
+      const allChecked = group.every((id) => prev.has(id));
+      if (allChecked) {
+        for (const id of group) next.delete(id);
+        let anc = parentById.get(topicId);
+        const seen = new Set<string>();
+        while (anc && !seen.has(anc)) {
+          seen.add(anc);
+          next.delete(anc);
+          anc = parentById.get(anc);
+        }
+      } else {
+        for (const id of group) next.add(id);
+      }
+      lastSelectedTopicIdRef.current = topicId;
+      return next;
     });
   };
 
@@ -1231,13 +1431,21 @@ export function SubjectsView({
     rollups: Map<string, TopicRollupStats>,
     subjectCardsCountByTopic: Map<string, number>,
     allowDrag: boolean,
-    showIndent: boolean
+    showIndent: boolean,
+    visibleOrderIds: string[]
   ) => {
     const tp = node.topic;
     const conf = getTopicConfidence(tp);
-    const hasNotes = topicHasRealNotes(tp);
     const cardsCount = subjectCardsCountByTopic.get(tp.id) || 0;
     const isParent = showIndent && node.childCount > 0;
+    const isSelected = selectTopicsMode && selectedTopicIds.has(tp.id);
+    const isIndeterminate =
+      selectTopicsMode &&
+      !isSelected &&
+      isParent &&
+      Array.from(getTopicDescendantIds(allSubjectTopics, tp.id)).some((id) =>
+        selectedTopicIds.has(id)
+      );
     const rollup = rollups.get(tp.id) || {
       leafTotal: 1,
       done: conf === 3 ? 1 : 0,
@@ -1274,7 +1482,9 @@ export function SubjectsView({
         })()
       : [];
 
-    const rowBgClass = isHighlighted
+    const rowBgClass = isSelected
+      ? 'bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] hover:bg-[color-mix(in_srgb,var(--e3)_11%,var(--card))]'
+      : isHighlighted
       ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
       : dropPos === 'inside'
       ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] ring-1 ring-inset ring-[var(--e3)]'
@@ -1282,14 +1492,13 @@ export function SubjectsView({
       ? 'bg-[var(--bg)]/40 hover:bg-[var(--bg)]/65'
       : 'hover:bg-[var(--bg)]/45';
 
-    const showMetaLine =
-      (!showIndent && node.ancestors.length > 0) || hasNotes || cardsCount > 0;
+    const showMetaLine = (!showIndent && node.ancestors.length > 0) || cardsCount > 0;
 
     return (
       <div
         key={tp.id}
         data-spec-topic-id={tp.id}
-        draggable={allowDrag && !isEditing && !isMoving && !isInlineAdding}
+        draggable={allowDrag && !selectTopicsMode && !isEditing && !isMoving && !isInlineAdding}
         onDragStart={(e: DragEvent<HTMLDivElement>) => {
           if (!allowDrag) return;
           e.stopPropagation();
@@ -1329,11 +1538,11 @@ export function SubjectsView({
           setDraggedTopicId(null);
           setDropTarget(null);
           onUpdateWorkspace((prev) => {
-            const oldParentId = prev.topics.find((t) => t.id === dragId)?.parentTopicId;
-            let nextTopics = moveTopicInList(prev.topics, subj.id, dragId, tp.id, pos);
+            const oldParentId = prev.topics.find((t) => t.id === dragId && !t.noteOnly)?.parentTopicId;
+            let nextTopics = moveSpecTopic(prev.topics, subj.id, dragId, tp.id, pos);
             nextTopics = recomputeAncestorConfidence(nextTopics, subj.id, dragId);
             if (oldParentId) {
-              const sib = nextTopics.find((t) => t.parentTopicId === oldParentId);
+              const sib = nextTopics.find((t) => t.parentTopicId === oldParentId && !t.noteOnly);
               if (sib) nextTopics = recomputeAncestorConfidence(nextTopics, subj.id, sib.id);
             }
             return {
@@ -1411,55 +1620,76 @@ export function SubjectsView({
               </button>
             ) : null}
 
-            {/* Quick Done/Reset Circle */}
-            <button
-              type="button"
-              onClick={() =>
-                handleSetTopicConfidence(
-                  tp.id,
-                  isParent ? (rollup.done === rollup.leafTotal ? 0 : 3) : conf === 3 ? 0 : 3
-                )
-              }
-              title={
-                isParent
-                  ? rollup.done === rollup.leafTotal
-                    ? 'All done — click to reset section'
-                    : 'Mark all points in section done'
-                  : conf === 3
-                  ? 'Done — click to reset'
-                  : 'Mark done'
-              }
-              aria-label={`Toggle done for ${tp.name}`}
-              className="mt-0.5 flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
-              style={
-                isParent
-                  ? {
-                      borderColor:
-                        rollup.done === rollup.leafTotal
-                          ? 'var(--ok)'
-                          : rollup.done + rollup.ok + rollup.weak > 0
-                          ? 'var(--e2)'
-                          : 'var(--line)',
-                      backgroundColor:
-                        rollup.done === rollup.leafTotal ? 'var(--ok)' : 'transparent',
-                    }
-                  : {
-                      borderColor: conf === 0 ? 'var(--line)' : CONFIDENCE_META[conf].color,
-                      backgroundColor: conf === 3 ? 'var(--ok)' : 'transparent',
-                    }
-              }
-            >
-              {(isParent ? rollup.done === rollup.leafTotal : conf === 3) ? (
-                <Check className="h-2.5 w-2.5 text-white" strokeWidth={3} aria-hidden="true" />
-              ) : isParent && rollup.done + rollup.ok + rollup.weak > 0 ? (
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--e2)]" />
-              ) : !isParent && conf > 0 ? (
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: CONFIDENCE_META[conf].color }}
-                />
-              ) : null}
-            </button>
+            {/* Selection checkbox (mass-delete mode) OR Quick Done/Reset Circle */}
+            {selectTopicsMode ? (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={isIndeterminate ? 'mixed' : isSelected}
+                aria-label={isSelected ? `Deselect ${tp.name}` : `Select ${tp.name}`}
+                onClick={(e) => toggleSelectTopic(tp.id, e.shiftKey, allSubjectTopics, visibleOrderIds)}
+                className={`mt-0.5 flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded border transition-colors ${
+                  isSelected || isIndeterminate
+                    ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
+                    : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--e3)]'
+                }`}
+              >
+                {isSelected ? (
+                  <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+                ) : isIndeterminate ? (
+                  <Minus className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+                ) : null}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  handleSetTopicConfidence(
+                    tp.id,
+                    isParent ? (rollup.done === rollup.leafTotal ? 0 : 3) : conf === 3 ? 0 : 3
+                  )
+                }
+                title={
+                  isParent
+                    ? rollup.done === rollup.leafTotal
+                      ? 'All done — click to reset section'
+                      : 'Mark all points in section done'
+                    : conf === 3
+                    ? 'Done — click to reset'
+                    : 'Mark done'
+                }
+                aria-label={`Toggle done for ${tp.name}`}
+                className="mt-0.5 flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
+                style={
+                  isParent
+                    ? {
+                        borderColor:
+                          rollup.done === rollup.leafTotal
+                            ? 'var(--ok)'
+                            : rollup.done + rollup.ok + rollup.weak > 0
+                            ? 'var(--e2)'
+                            : 'var(--line)',
+                        backgroundColor:
+                          rollup.done === rollup.leafTotal ? 'var(--ok)' : 'transparent',
+                      }
+                    : {
+                        borderColor: conf === 0 ? 'var(--line)' : CONFIDENCE_META[conf].color,
+                        backgroundColor: conf === 3 ? 'var(--ok)' : 'transparent',
+                      }
+                }
+              >
+                {(isParent ? rollup.done === rollup.leafTotal : conf === 3) ? (
+                  <Check className="h-2.5 w-2.5 text-white" strokeWidth={3} aria-hidden="true" />
+                ) : isParent && rollup.done + rollup.ok + rollup.weak > 0 ? (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--e2)]" />
+                ) : !isParent && conf > 0 ? (
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: CONFIDENCE_META[conf].color }}
+                  />
+                ) : null}
+              </button>
+            )}
 
             {isEditing ? (
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
@@ -1510,8 +1740,10 @@ export function SubjectsView({
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      if (isParent) {
+                    onClick={(e) => {
+                      if (selectTopicsMode) {
+                        toggleSelectTopic(tp.id, e.shiftKey, allSubjectTopics, visibleOrderIds);
+                      } else if (isParent) {
                         setCollapsedParentIds((prev) => {
                           const next = new Set(prev);
                           if (next.has(tp.id)) next.delete(tp.id);
@@ -1549,25 +1781,9 @@ export function SubjectsView({
                         {node.ancestors.map((a) => a.name).join(' › ')}
                       </span>
                     )}
-                    {hasNotes && (
-                      <>
-                        {!showIndent && node.ancestors.length > 0 && (
-                          <span aria-hidden="true">·</span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenSubjectNotes(subj.id, tp.id)}
-                          title={`Open linked note for ${tp.name}`}
-                          className="inline-flex cursor-pointer items-center gap-1 text-[var(--mute)] transition-colors hover:text-[var(--e3)] hover:underline"
-                        >
-                          <FileText className="h-3 w-3" aria-hidden="true" />
-                          <span>Note</span>
-                        </button>
-                      </>
-                    )}
                     {cardsCount > 0 && (
                       <>
-                        {((!showIndent && node.ancestors.length > 0) || hasNotes) && (
+                        {!showIndent && node.ancestors.length > 0 && (
                           <span aria-hidden="true">·</span>
                         )}
                         {onOpenTopicCards ? (
@@ -1649,17 +1865,19 @@ export function SubjectsView({
                       }}
                     />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenInlineAddChild(tp.id)}
-                    title={`Add spec point under ${tp.name}`}
-                    aria-label={`Add spec point under ${tp.name}`}
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] opacity-75 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] hover:opacity-100 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                  {!selectTopicsMode && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInlineAddChild(tp.id)}
+                      title={`Add spec point under ${tp.name}`}
+                      aria-label={`Add spec point under ${tp.name}`}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] opacity-75 transition-opacity hover:bg-[var(--card)] hover:text-[var(--ink)] hover:opacity-100 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
-              ) : (
+              ) : !selectTopicsMode ? (
                 <div
                   className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5"
                   role="group"
@@ -1683,9 +1901,10 @@ export function SubjectsView({
                     );
                   })}
                 </div>
-              )}
+              ) : null}
 
-              {/* Overflow menu (includes hidden Add note / Open note action) */}
+              {/* Overflow menu (includes hidden Add note action) */}
+              {!selectTopicsMode && (
               <div className="relative" ref={isMenuOpen ? menuContainerRef : undefined}>
                 <button
                   type="button"
@@ -1770,21 +1989,12 @@ export function SubjectsView({
                       role="menuitem"
                       onClick={() => {
                         setOpenMenuTopicId(null);
-                        handleStartNotesForTopic(subj.id, tp);
+                        handleAddNoteForTopic(subj.id, tp);
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
-                      {hasNotes ? (
-                        <>
-                          <FileText className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Open note</span>
-                        </>
-                      ) : (
-                        <>
-                          <FilePlus2 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Add note</span>
-                        </>
-                      )}
+                      <FilePlus2 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                      <span>Add note</span>
                     </button>
 
                     {onStartStopwatch && (
@@ -1858,6 +2068,7 @@ export function SubjectsView({
                   </div>
                 )}
               </div>
+              )}
             </div>
           )}
         </div>
@@ -2120,7 +2331,7 @@ export function SubjectsView({
         {activeSubject ? (
           (() => {
             const subj = activeSubject;
-            const topics = workspace.topics.filter((t) => t.subjectId === subj.id);
+            const topics = workspace.topics.filter((t) => t.subjectId === subj.id && !t.noteOnly);
             const subjectTodos = workspace.todos.filter((td) => td.subjectId === subj.id);
             const cards = workspace.flashcards.filter((c) => c.subjectId === subj.id);
             const cardsByTopic = new Map<string, number>();
@@ -2203,7 +2414,17 @@ export function SubjectsView({
               })
               .slice(0, 3);
 
-            const canDragReorder = groupMode === 'tree' && !isSearchingOrFiltering;
+            const visibleTopicIds = filteredNodes.map((n) => n.topic.id);
+            const topicIdSet = new Set(topics.map((t) => t.id));
+            const validSelectedIds = new Set(
+              Array.from(selectedTopicIds).filter((id) => topicIdSet.has(id))
+            );
+            const selectableIds = (isSearchingOrFiltering ? filteredNodes : topicTree).map(
+              (n) => n.topic.id
+            );
+            const allSelectableSelected =
+              selectableIds.length > 0 && selectableIds.every((id) => validSelectedIds.has(id));
+            const canDragReorder = groupMode === 'tree' && !isSearchingOrFiltering && !selectTopicsMode;
             const isEditingSubj = editingSubjId === subj.id;
             const countdown = formatExamCountdown(subj.examDate);
 
@@ -2355,14 +2576,6 @@ export function SubjectsView({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onOpenSubjectNotes(subj.id)}
-                            className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                          >
-                            <BookOpen className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                            <span>Notes</span>
-                          </button>
                           <button
                             type="button"
                             onClick={() => onOpenSubjectCards(subj.id)}
@@ -2629,7 +2842,10 @@ export function SubjectsView({
                           type="button"
                           role="tab"
                           aria-selected={activeSection === key}
-                          onClick={() => setActiveSection(key)}
+                          onClick={() => {
+                            setActiveSection(key);
+                            if (key !== 'specification') exitSelectTopicsMode();
+                          }}
                           className={`cursor-pointer rounded-md px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
                             activeSection === key
                               ? 'bg-[var(--card)] text-[var(--ink)] shadow-xs'
@@ -2693,6 +2909,31 @@ export function SubjectsView({
                           </button>
                         )}
 
+                        {topics.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectTopicsMode) {
+                                exitSelectTopicsMode();
+                              } else {
+                                setSelectTopicsMode(true);
+                                setBulkTopicsOpen(false);
+                                setInlineAddParentId(null);
+                                setOpenMenuTopicId(null);
+                                setEditingTopicId(null);
+                                setMovingTopicId(null);
+                              }
+                            }}
+                            className={`sd-btn h-[30px] px-2.5 text-xs whitespace-nowrap shrink-0 ${
+                              selectTopicsMode
+                                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] font-semibold text-[var(--e3)]'
+                                : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                            }`}
+                          >
+                            {selectTopicsMode ? 'Done' : 'Select'}
+                          </button>
+                        )}
+
                         <div className="relative flex-1 sm:w-44 sm:flex-none">
                           <Search
                             className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
@@ -2732,7 +2973,114 @@ export function SubjectsView({
                     />
                   ) : (
                     <>
-                      {/* Specification Quick-Add Row */}
+                      {/* Mass-Delete Selection Bar OR Specification Quick-Add Row */}
+                      {selectTopicsMode && topics.length > 0 ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--bg))] px-3.5 py-2.5 sm:px-4">
+                          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmBulkDeleteTopics(false);
+                                if (allSelectableSelected) {
+                                  setSelectedTopicIds((prev) => {
+                                    const next = new Set(prev);
+                                    for (const id of selectableIds) next.delete(id);
+                                    return next;
+                                  });
+                                } else {
+                                  setSelectedTopicIds((prev) => {
+                                    const next = new Set(prev);
+                                    for (const id of selectableIds) next.add(id);
+                                    return next;
+                                  });
+                                }
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-2 font-semibold text-[var(--ink)] hover:text-[var(--e3)] whitespace-nowrap"
+                            >
+                              <span
+                                className={`flex h-4.5 w-4.5 items-center justify-center rounded border transition-colors ${
+                                  allSelectableSelected
+                                    ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
+                                    : validSelectedIds.size > 0
+                                    ? 'border-[var(--e3)] bg-[var(--e3)] text-white'
+                                    : 'border-[var(--line)] bg-[var(--card)]'
+                                }`}
+                                aria-hidden="true"
+                              >
+                                {allSelectableSelected ? (
+                                  <Check className="h-3 w-3" strokeWidth={3} />
+                                ) : validSelectedIds.size > 0 ? (
+                                  <Minus className="h-3 w-3" strokeWidth={3} />
+                                ) : null}
+                              </span>
+                              <span>
+                                {allSelectableSelected
+                                  ? 'Deselect all'
+                                  : isSearchingOrFiltering
+                                  ? `Select matching (${selectableIds.length})`
+                                  : `Select all (${selectableIds.length})`}
+                              </span>
+                            </button>
+                            <span aria-hidden="true" className="text-[var(--line)]">
+                              ·
+                            </span>
+                            <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                              {validSelectedIds.size > 0
+                                ? `${validSelectedIds.size} selected`
+                                : 'Shift-click for range'}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {validSelectedIds.size > 0 && !confirmBulkDeleteTopics && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedTopicIds(new Set());
+                                  lastSelectedTopicIdRef.current = null;
+                                }}
+                                className="sd-btn px-2.5 py-1 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap shrink-0"
+                              >
+                                Clear
+                              </button>
+                            )}
+                            {confirmBulkDeleteTopics && validSelectedIds.size > 0 ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmBulkDeleteTopics(false)}
+                                  className="sd-btn px-2.5 py-1 text-xs whitespace-nowrap shrink-0"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleBulkDeleteTopics(subj.id, validSelectedIds)}
+                                  className="sd-btn border-[var(--bad)] bg-[var(--bad)] px-3 py-1 text-xs font-bold text-white hover:opacity-90 whitespace-nowrap shrink-0"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span className="font-mono-num tabular-nums">
+                                    Confirm delete ({validSelectedIds.size})
+                                  </span>
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={validSelectedIds.size === 0}
+                                onClick={() => setConfirmBulkDeleteTopics(true)}
+                                className="sd-btn border-[var(--bad)]/45 px-3 py-1 text-xs font-semibold text-[var(--bad)] hover:border-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] whitespace-nowrap shrink-0 disabled:border-[var(--line)] disabled:text-[var(--mute)] disabled:opacity-45"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span className="font-mono-num tabular-nums">
+                                  {validSelectedIds.size > 0
+                                    ? `Delete (${validSelectedIds.size})`
+                                    : 'Delete'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
                       <div className="border-b border-[var(--line)] bg-[var(--bg)]/45 p-3.5 sm:p-4">
                         <form
                           onSubmit={(e) => handleAddTopic(e, subj.id)}
@@ -2831,6 +3179,7 @@ export function SubjectsView({
                           </form>
                         )}
                       </div>
+                      )}
 
                       {/* Specification List Body */}
                       {filteredNodes.length === 0 ? (
@@ -2888,7 +3237,8 @@ export function SubjectsView({
                                       rollups,
                                       cardsByTopic,
                                       false,
-                                      false
+                                      false,
+                                      visibleTopicIds
                                     )
                                   )}
                                 </div>
@@ -2906,7 +3256,8 @@ export function SubjectsView({
                               rollups,
                               cardsByTopic,
                               canDragReorder,
-                              !isSearchingOrFiltering
+                              !isSearchingOrFiltering,
+                              visibleTopicIds
                             )
                           )}
                           {draggedTopicId && canDragReorder && (
@@ -2925,9 +3276,9 @@ export function SubjectsView({
                                 setDropTarget(null);
                                 onUpdateWorkspace((prev) => {
                                   const oldParentId = prev.topics.find(
-                                    (t) => t.id === dragId
+                                    (t) => t.id === dragId && !t.noteOnly
                                   )?.parentTopicId;
-                                  let nextTopics = moveTopicInList(
+                                  let nextTopics = moveSpecTopic(
                                     prev.topics,
                                     subj.id,
                                     dragId,
@@ -2936,7 +3287,7 @@ export function SubjectsView({
                                   );
                                   if (oldParentId) {
                                     const sib = nextTopics.find(
-                                      (t) => t.parentTopicId === oldParentId
+                                      (t) => t.parentTopicId === oldParentId && !t.noteOnly
                                     );
                                     if (sib) {
                                       nextTopics = recomputeAncestorConfidence(
@@ -3426,14 +3777,6 @@ export function SubjectsView({
                         >
                           <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>Specification</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenSubjectNotes(subj.id)}
-                          className="sd-btn px-3 py-1.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
-                        >
-                          <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Notes</span>
                         </button>
                         <button
                           type="button"

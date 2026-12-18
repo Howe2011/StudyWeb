@@ -396,7 +396,7 @@ export function copySharedItemIntoWorkspace(
     const subj = ensureSubj(item.subjectName, item.examBoard);
     const topicName = item.notesPayload.topicName || item.title;
     const uniqueName = next.topics.some(
-      (t) => t.subjectId === subj.id && t.name.toLowerCase() === topicName.toLowerCase()
+      (t) => t.subjectId === subj.id && !t.taskOnly && t.name.toLowerCase() === topicName.toLowerCase()
     )
       ? `${topicName} (Shared)`
       : topicName;
@@ -406,7 +406,7 @@ export function copySharedItemIntoWorkspace(
       id: makeId('top'),
       subjectId: subj.id,
       name: uniqueName,
-      specCode: item.notesPayload.specCode,
+      noteOnly: true,
       notes: {
         ...createEmptyStructuredNote(),
         ...item.notesPayload.notes,
@@ -448,7 +448,7 @@ export function copySharedItemIntoWorkspace(
           subjectId: subj.id,
           parentTopicId: resolvedParentId,
           name: st.topicName || 'Sub-topic',
-          specCode: st.specCode,
+          noteOnly: true,
           tags: st.tags ? [...st.tags] : undefined,
           notes: {
             ...createEmptyStructuredNote(),
