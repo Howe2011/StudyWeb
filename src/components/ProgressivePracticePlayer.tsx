@@ -236,6 +236,8 @@ export function ProgressivePracticePlayer({
     const masteryPct = Math.round((weightedScore / total) * 100);
     return { s1, s2, s3, s4, masteryPct };
   }, [items, memoryMap]);
+  const unmasteredCount = deckStats.s1 + deckStats.s2 + deckStats.s3;
+  const allMastered = items.length > 0 && unmasteredCount === 0;
 
   const recordOutcomeAndShowFeedback = useCallback(
     (params: {
@@ -267,6 +269,10 @@ export function ProgressivePracticePlayer({
         stageTested: currentEntry.sessionStage,
         latencyMs: elapsed,
         flashcardBox: currentEntry.item.flashcardBox,
+        source: 'practice',
+        subjectName: currentEntry.item.subjectName,
+        section: currentEntry.item.section,
+        questionPreview: currentEntry.item.question,
       });
 
       const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
@@ -406,6 +412,10 @@ export function ProgressivePracticePlayer({
       stageTested: currentEntry.sessionStage,
       latencyMs: elapsed,
       flashcardBox: currentEntry.item.flashcardBox,
+      source: 'practice',
+      subjectName: currentEntry.item.subjectName,
+      section: currentEntry.item.section,
+      questionPreview: currentEntry.item.question,
     });
     const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
     setMemoryMap(nextMap);
@@ -727,12 +737,18 @@ export function ProgressivePracticePlayer({
             <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
             <div>
               <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
-                {waveTotalItems === 0 ? 'Everything Caught Up' : 'Session Complete'}
+                {allMastered
+                  ? 'All Cards Mastered'
+                  : waveTotalItems === 0
+                  ? 'Everything Caught Up'
+                  : 'Session Complete'}
               </h3>
               <p className="mt-1 text-xs text-[var(--mute)]">
-                {waveTotalItems === 0
-                  ? 'No concepts are due right now. Start a Cram All session anytime to advance stages.'
-                  : 'Your stage progress is saved — your next session will challenge these concepts at their new harder level.'}
+                {allMastered
+                  ? `You've mastered ${items.length === 1 ? 'this card' : `all ${items.length} cards`} in this deck.`
+                  : waveTotalItems === 0
+                  ? 'No concepts are due right now. Start a Cram All session anytime to review.'
+                  : `Your progress is saved — ${unmasteredCount} ${unmasteredCount === 1 ? 'card remains' : 'cards remain'} to master.`}
               </p>
             </div>
 
@@ -778,31 +794,66 @@ export function ProgressivePracticePlayer({
             )}
 
             <div className="flex flex-wrap justify-center gap-2.5 pt-1">
-              {remainingAfterWave > 0 && (
-                <button
-                  type="button"
-                  onClick={() => startNewWave(filterMode)}
-                  className="sd-btn-pri px-5 py-2.5 text-xs"
-                >
-                  <span>Continue Unseen ({Math.min(12, remainingAfterWave)} cards)</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+              {allMastered ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="sd-btn-pri px-5 py-2.5 text-xs"
+                  >
+                    Back to Decks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterMode('cram');
+                      startNewWave('cram');
+                    }}
+                    className="sd-btn px-4 py-2.5 text-xs"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Review Again</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {remainingAfterWave > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => startNewWave(filterMode)}
+                      className="sd-btn-pri px-5 py-2.5 text-xs"
+                    >
+                      <span>
+                        Continue ({Math.min(12, remainingAfterWave)}{' '}
+                        {Math.min(12, remainingAfterWave) === 1 ? 'card' : 'cards'})
+                      </span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  ) : unmasteredCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => startNewWave(filterMode === 'cram' ? 'cram' : 'adaptive')}
+                      className="sd-btn-pri px-5 py-2.5 text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {waveTotalItems === 0
+                          ? `Practice Remaining (${Math.min(12, unmasteredCount)})`
+                          : `Start Next Stage (${Math.min(12, unmasteredCount)} ${
+                              Math.min(12, unmasteredCount) === 1 ? 'card' : 'cards'
+                            })`}
+                      </span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="sd-btn px-4 py-2.5 text-xs"
+                  >
+                    Back to Decks
+                  </button>
+                </>
               )}
-              <button
-                type="button"
-                onClick={() => startNewWave('cram')}
-                className={remainingAfterWave > 0 ? 'sd-btn px-4 py-2.5 text-xs' : 'sd-btn-pri px-5 py-2.5 text-xs'}
-              >
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{waveTotalItems === 0 ? 'Practice All Cards' : 'Start Next Stage Session'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="sd-btn px-4 py-2.5 text-xs"
-              >
-                Back to Decks
-              </button>
               {onOpenFlashcards && (
                 <button
                   type="button"
@@ -843,7 +894,7 @@ export function ProgressivePracticePlayer({
                 <span>{STAGE_LABEL[currentEntry.sessionStage]}</span>
               </div>
               <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
-                <span>{currentEntry.item.section}</span>
+                <span>{renderRichInline(currentEntry.item.section, { hideHighlights: true })}</span>
                 {currentEntry.attemptsInSession > 0 && (
                   <>
                     <span aria-hidden="true">·</span>

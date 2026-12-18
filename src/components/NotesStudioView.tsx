@@ -124,6 +124,7 @@ interface NotesStudioViewProps {
   selectedSubjectId: string;
   initialTopicId?: string | null;
   onSelectSubjectId: (id: string) => void;
+  onSelectTopicId?: (topicId: string | null) => void;
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   onOpenImport: () => void;
   onShareTopic: (subjectId: string, topicId: string) => void;
@@ -251,6 +252,7 @@ export function NotesStudioView({
   selectedSubjectId,
   initialTopicId,
   onSelectSubjectId,
+  onSelectTopicId,
   onUpdateWorkspace,
   onOpenImport,
   onShareTopic,
@@ -887,6 +889,11 @@ export function NotesStudioView({
     }
 
     const activeId = activeTopic?.id || null;
+    if (activeId) {
+      onSelectTopicId?.(activeId);
+    } else if (subjectTopics.length === 0 && !initialTopicId) {
+      onSelectTopicId?.(null);
+    }
     if (activeId !== prevTopicIdRef.current) {
       prevTopicIdRef.current = activeId;
       setCardsFeedback(null);
@@ -907,7 +914,7 @@ export function NotesStudioView({
     if (viewMode === 'timeline' && !isHistorySubject) {
       setViewMode('read');
     }
-  }, [activeTopic, activeTreeNode, isHistorySubject, selectedTopicId, viewMode]);
+  }, [activeTopic, activeTreeNode, initialTopicId, isHistorySubject, onSelectTopicId, selectedTopicId, subjectTopics.length, viewMode]);
 
   useEffect(() => {
     if (editingDocHtml && docEditorRef.current) {

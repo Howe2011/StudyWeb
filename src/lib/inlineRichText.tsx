@@ -138,7 +138,26 @@ function isOpaqueLightColor(color: string): boolean {
 }
 
 const INLINE_TOKEN_RE =
-  /(<span\s+style="color:\s*([^";]+)\s*">([\s\S]*?)<\/span>|<mark(?:\s+style="background-color:\s*([^";]+)\s*")?>([\s\S]*?)<\/mark>|==([^=\n]+)==|<u>([\s\S]*?)<\/u>|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|`([^`\n]+)`|~~([^~\n]+)~~|<(?:del|s)>([\s\S]*?)<\/(?:del|s)>|<sup>([\s\S]*?)<\/sup>|\^([^^ \t\n]+)\^|<sub>([\s\S]*?)<\/sub>|~([^~ \t\n]+)~|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)|<kbd>([\s\S]*?)<\/kbd>)/i;
+  /(<span\s+style="([^"]*)">([\s\S]*?)<\/span>|<mark(?:\s+([^>]*))?>([\s\S]*?)<\/mark>|==((?:(?!==)[\s\S])+?)==|<u>([\s\S]*?)<\/u>|<(?:strong|b)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:strong|b)>|\*\*((?:(?!\*\*)[\s\S])+?)\*\*|\*([^*\n]+)\*|`([^`\n]+)`|~~([^~\n]+)~~|<(?:del|s)>([\s\S]*?)<\/(?:del|s)>|<sup>([\s\S]*?)<\/sup>|\^([^^ \t\n]+)\^|<sub>([\s\S]*?)<\/sub>|~([^~ \t\n]+)~|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)|<kbd>([\s\S]*?)<\/kbd>)/i;
+
+function extractStyleProp(attrOrStyle: string | undefined, propName: string): string | null {
+  if (!attrOrStyle) return null;
+  let styleStr = attrOrStyle;
+  const styleAttrMatch = attrOrStyle.match(/style\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (styleAttrMatch) {
+    styleStr = styleAttrMatch[1] ?? styleAttrMatch[2] ?? '';
+  }
+  const re = new RegExp(`(?:^|;|\\s)${propName}\\s*:\\s*([^;]+)`, 'i');
+  const m = styleStr.match(re);
+  return m ? sanitizeCssColor(m[1]) : null;
+}
+
+function stripOrphanRichMarkers(text: string): string {
+  return text
+    .replace(/<\/?(?:mark|strong|b|span|u|del|s|kbd)(?:\s+[^>]*)?>/gi, '')
+    .replace(/(?<!\d)\*\*|\*\*(?!\d)/g, '')
+    .replace(/(?<![\s=])==|==(?![\s=])/g, '');
+}
 
 function parseInlineNodes(
   input: string,
@@ -147,7 +166,10 @@ function parseInlineNodes(
   hideHighlights = false
 ): ReactNode[] {
   if (!input) return [];
-  if (depth > 6) return [<Fragment key={`${keyPrefix}_end`}>{input}</Fragment>];
+  if (depth > 6) {
+    const tail = hideHighlights ? stripOrphanRichMarkers(input) : input;
+    return tail ? [<Fragment key={`${keyPrefix}_end`}>{tail}</Fragment>] : [];
+  }
 
   const out: ReactNode[] = [];
   let remaining = input;
@@ -156,33 +178,50 @@ function parseInlineNodes(
   while (remaining.length > 0) {
     const match = INLINE_TOKEN_RE.exec(remaining);
     if (!match) {
-      out.push(<Fragment key={`${keyPrefix}_t_${idx++}`}>{remaining}</Fragment>);
+      const plain = hideHighlights ? stripOrphanRichMarkers(remaining) : remaining;
+      if (plain) out.push(<Fragment key={`${keyPrefix}_t_${idx++}`}>{plain}</Fragment>);
       break;
     }
 
     if (match.index > 0) {
-      out.push(
-        <Fragment key={`${keyPrefix}_t_${idx++}`}>
-          {remaining.slice(0, match.index)}
-        </Fragment>
-      );
+      const prefix = remaining.slice(0, match.index);
+      const plain = hideHighlights ? stripOrphanRichMarkers(prefix) : prefix;
+      if (plain) {
+        out.push(<Fragment key={`${keyPrefix}_t_${idx++}`}>{plain}</Fragment>);
+      }
     }
 
     const tokenKey = `${keyPrefix}_m_${idx++}`;
     if (match[2] !== undefined && match[3] !== undefined) {
-      const safeColor = sanitizeCssColor(match[2]);
+      const safeBg = extractStyleProp(match[2], 'background-color');
+      const safeColor = extractStyleProp(match[2], 'color');
       const inner = parseInlineNodes(match[3], tokenKey, depth + 1, hideHighlights);
-      out.push(
-        !hideHighlights && safeColor ? (
+      if (hideHighlights) {
+        out.push(<Fragment key={tokenKey}>{inner}</Fragment>);
+      } else if (safeBg) {
+        out.push(
+          <mark
+            key={tokenKey}
+            className="sd-mark-term rounded-[5px] px-1.5 py-0.5 font-bold"
+            style={{
+              backgroundColor: safeBg,
+              color: safeColor || (isOpaqueLightColor(safeBg) ? '#111827' : 'inherit'),
+            }}
+          >
+            {inner}
+          </mark>
+        );
+      } else if (safeColor) {
+        out.push(
           <span key={tokenKey} style={{ color: safeColor }}>
             {inner}
           </span>
-        ) : (
-          <Fragment key={tokenKey}>{inner}</Fragment>
-        )
-      );
-    } else if ((match[4] !== undefined && match[5] !== undefined) || match[6] !== undefined) {
-      const bgVal = match[4] ? sanitizeCssColor(match[4]) : '#FDE047';
+        );
+      } else {
+        out.push(<Fragment key={tokenKey}>{inner}</Fragment>);
+      }
+    } else if (match[5] !== undefined || match[6] !== undefined) {
+      const bgVal = extractStyleProp(match[4], 'background-color') || '#FDE047';
       const rawInner = match[5] ?? match[6] ?? '';
       const inner = parseInlineNodes(rawInner, tokenKey, depth + 1, hideHighlights);
       out.push(
@@ -193,8 +232,8 @@ function parseInlineNodes(
             key={tokenKey}
             className="sd-mark-term rounded-[5px] px-1.5 py-0.5 font-bold"
             style={{
-              backgroundColor: bgVal || '#FDE047',
-              color: bgVal && isOpaqueLightColor(bgVal) ? '#111827' : 'inherit',
+              backgroundColor: bgVal,
+              color: isOpaqueLightColor(bgVal) ? '#111827' : 'inherit',
             }}
           >
             {inner}
@@ -207,8 +246,9 @@ function parseInlineNodes(
           {parseInlineNodes(match[7], tokenKey, depth + 1, hideHighlights)}
         </u>
       );
-    } else if (match[8] !== undefined) {
-      const inner = parseInlineNodes(match[8], tokenKey, depth + 1, hideHighlights);
+    } else if (match[8] !== undefined || match[9] !== undefined) {
+      const rawInner = match[8] ?? match[9] ?? '';
+      const inner = parseInlineNodes(rawInner, tokenKey, depth + 1, hideHighlights);
       out.push(
         hideHighlights ? (
           <Fragment key={tokenKey}>{inner}</Fragment>
@@ -218,45 +258,45 @@ function parseInlineNodes(
           </strong>
         )
       );
-    } else if (match[9] !== undefined) {
+    } else if (match[10] !== undefined) {
       out.push(
         <em key={tokenKey} className="italic">
-          {parseInlineNodes(match[9], tokenKey, depth + 1, hideHighlights)}
+          {parseInlineNodes(match[10], tokenKey, depth + 1, hideHighlights)}
         </em>
       );
-    } else if (match[10] !== undefined) {
+    } else if (match[11] !== undefined) {
       out.push(
         <code
           key={tokenKey}
           className="font-mono-num rounded bg-[var(--bg)] px-1.5 py-0.5 text-[0.9em] text-[var(--note-accent,var(--e3))]"
         >
-          {match[10]}
+          {match[11]}
         </code>
       );
-    } else if (match[11] !== undefined || match[12] !== undefined) {
-      const content = match[11] ?? match[12] ?? '';
+    } else if (match[12] !== undefined || match[13] !== undefined) {
+      const content = match[12] ?? match[13] ?? '';
       out.push(
         <del key={tokenKey} className="line-through opacity-75 decoration-current">
           {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </del>
       );
-    } else if (match[13] !== undefined || match[14] !== undefined) {
-      const content = match[13] ?? match[14] ?? '';
+    } else if (match[14] !== undefined || match[15] !== undefined) {
+      const content = match[14] ?? match[15] ?? '';
       out.push(
         <sup key={tokenKey} className="text-[0.78em] font-semibold">
           {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </sup>
       );
-    } else if (match[15] !== undefined || match[16] !== undefined) {
-      const content = match[15] ?? match[16] ?? '';
+    } else if (match[16] !== undefined || match[17] !== undefined) {
+      const content = match[16] ?? match[17] ?? '';
       out.push(
         <sub key={tokenKey} className="text-[0.78em]">
           {parseInlineNodes(content, tokenKey, depth + 1, hideHighlights)}
         </sub>
       );
-    } else if (match[17] !== undefined && match[18] !== undefined) {
-      const label = match[17];
-      const url = match[18];
+    } else if (match[18] !== undefined && match[19] !== undefined) {
+      const label = match[18];
+      const url = match[19];
       out.push(
         <a
           key={tokenKey}
@@ -268,13 +308,13 @@ function parseInlineNodes(
           {parseInlineNodes(label, tokenKey, depth + 1, hideHighlights)}
         </a>
       );
-    } else if (match[19] !== undefined) {
+    } else if (match[20] !== undefined) {
       out.push(
         <kbd
           key={tokenKey}
           className="font-mono-num rounded border border-[var(--line)] bg-[var(--bg)] px-1.5 py-0.5 text-[0.82em] font-bold shadow-2xs"
         >
-          {match[19]}
+          {match[20]}
         </kbd>
       );
     } else {
@@ -346,17 +386,122 @@ export function renderRichInline(
  * Strips inline formatting tags/markdown for clean plain-text operations (word counts, HTML export, etc.)
  */
 export function stripInlineRichTags(text: string): string {
-  return String(text || '')
-    .replace(/<span\s+style="color:[^"]*">([\s\S]*?)<\/span>/gi, '$1')
-    .replace(/<mark(?:\s+style="[^"]*")?>([\s\S]*?)<\/mark>/gi, '$1')
-    .replace(/==([^=\n]+)==/g, '$1')
-    .replace(/~~([^~\n]+)~~/g, '$1')
-    .replace(/<\/?(?:u|del|s|sub|sup|kbd)>/gi, '')
-    .replace(/\[([^\]\n]+)\]\([^)]+\)/g, '$1')
-    .replace(/`([^`\n]+)`/g, '$1')
-    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/\*([^*\n]+)\*/g, '$1')
-    .trim();
+  let out = String(text || '');
+  for (let pass = 0; pass < 3; pass++) {
+    const next = out
+      .replace(/<span(?:\s+[^>]*)?>([\s\S]*?)<\/span>/gi, '$1')
+      .replace(/<mark(?:\s+[^>]*)?>([\s\S]*?)<\/mark>/gi, '$1')
+      .replace(/<(?:strong|b)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:strong|b)>/gi, '$1')
+      .replace(/==((?:(?!==)[\s\S])+?)==/g, '$1')
+      .replace(/~~([^~\n]+)~~/g, '$1')
+      .replace(/<\/?(?:u|del|s|sub|sup|kbd)>/gi, '')
+      .replace(/\[([^\]\n]+)\]\([^)]+\)/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/\*\*((?:(?!\*\*)[\s\S])+?)\*\*/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return stripOrphanRichMarkers(out).trim();
+}
+
+/**
+ * Strips inline formatting tags (including orphan ** or == left after slicing around a blank)
+ * while preserving leading/trailing word-separating spaces.
+ */
+export function cleanPlainPreservingSpaces(text: string): string {
+  const raw = String(text || '');
+  if (!raw) return '';
+  let out = raw;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = out
+      .replace(/<span(?:\s+[^>]*)?>([\s\S]*?)<\/span>/gi, '$1')
+      .replace(/<mark(?:\s+[^>]*)?>([\s\S]*?)<\/mark>/gi, '$1')
+      .replace(/<(?:strong|b)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:strong|b)>/gi, '$1')
+      .replace(/==((?:(?!==)[\s\S])+?)==/g, '$1')
+      .replace(/~~([^~\n]+)~~/g, '$1')
+      .replace(/<\/?(?:u|del|s|sub|sup|kbd)>/gi, '')
+      .replace(/\[([^\]\n]+)\]\([^)]+\)/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/\*\*((?:(?!\*\*)[\s\S])+?)\*\*/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return stripOrphanRichMarkers(out).replace(/[ \t]{2,}/g, ' ');
+}
+
+export interface ExplicitHighlightSpan {
+  start: number;
+  end: number;
+  leadingPrefix: string;
+  core: string;
+  trailingSuffix: string;
+}
+
+function collectSpansByRegex(raw: string, re: RegExp): ExplicitHighlightSpan[] {
+  const found: ExplicitHighlightSpan[] = [];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const rawInner = m.slice(1).find((g) => g !== undefined) ?? '';
+    const innerPlain = cleanPlainPreservingSpaces(rawInner);
+    const leadMatch = innerPlain.match(/^(\s*["'‘“(]*)/);
+    const trailMatch = innerPlain.match(/([.,;:!?"'’”)]*\s*)$/);
+    const leadingPrefix = leadMatch ? leadMatch[1] : '';
+    const trailingSuffix = trailMatch ? trailMatch[1] : '';
+    const core = innerPlain
+      .slice(leadingPrefix.length, innerPlain.length - trailingSuffix.length)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (core.length >= 1) {
+      found.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        leadingPrefix,
+        core,
+        trailingSuffix,
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * Extracts explicit author-highlighted spans in strict priority order:
+ * 1. Background highlights (<mark>, <span style="...background-color:...">, ==...==)
+ * 2. Bold emphasis (**...**, <strong>, <b>) — styled as amber highlight pills in StudyWeb
+ * 3. Colored text spans (<span style="...color:...">) — only when not wrapping the entire text
+ */
+export function extractExplicitHighlightSpans(rawInput: string): {
+  spans: ExplicitHighlightSpan[];
+  tier: 'mark' | 'bold' | 'color' | 'none';
+} {
+  const raw = String(rawInput || '');
+  if (!raw.trim()) return { spans: [], tier: 'none' };
+
+  const markRe =
+    /<mark(?:\s+[^>]*)?>([\s\S]*?)<\/mark>|<span\s+[^>]*style=(?:"[^"]*background-color\s*:[^"]*"|'[^']*background-color\s*:[^']*')[^>]*>([\s\S]*?)<\/span>|==((?:(?!==)[\s\S])+?)==/gi;
+  const markSpans = collectSpansByRegex(raw, markRe);
+  if (markSpans.length > 0) return { spans: markSpans, tier: 'mark' };
+
+  const boldRe =
+    /\*\*((?:(?!\*\*)[\s\S])+?)\*\*|<(?:strong|b)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:strong|b)>/gi;
+  const boldSpans = collectSpansByRegex(raw, boldRe);
+  if (boldSpans.length > 0) return { spans: boldSpans, tier: 'bold' };
+
+  const colorRe =
+    /<span\s+[^>]*style=(?:"(?:[^"]*[;\s])?color\s*:[^"]*"|'(?:[^']*[;\s])?color\s*:[^']*')[^>]*>([\s\S]*?)<\/span>/gi;
+  const colorSpans = collectSpansByRegex(raw, colorRe);
+  if (colorSpans.length > 0) {
+    const wholePlain = stripInlineRichTags(raw).replace(/\s+/g, ' ').trim();
+    const joinedColor = colorSpans.map((s) => s.core).join(' ').replace(/\s+/g, ' ').trim();
+    if (joinedColor.toLowerCase() !== wholePlain.toLowerCase()) {
+      return { spans: colorSpans, tier: 'color' };
+    }
+  }
+
+  return { spans: [], tier: 'none' };
 }
 
 function escapeHtmlText(str: string): string {
@@ -388,35 +533,40 @@ export function inlineMarkupToHtml(markup: string): string {
     }
 
     if (match[2] !== undefined && match[3] !== undefined) {
-      const safe = sanitizeCssColor(match[2]);
+      const safeBg = extractStyleProp(match[2], 'background-color');
+      const safeColor = extractStyleProp(match[2], 'color');
       const inner = inlineMarkupToHtml(match[3]);
-      out += safe ? `<span style="color:${safe}">${inner}</span>` : inner;
-    } else if ((match[4] !== undefined && match[5] !== undefined) || match[6] !== undefined) {
-      const safe = match[4] ? sanitizeCssColor(match[4]) : '#FDE047';
+      if (safeBg) {
+        out += `<mark style="background-color:${safeBg}">${safeColor ? `<span style="color:${safeColor}">${inner}</span>` : inner}</mark>`;
+      } else {
+        out += safeColor ? `<span style="color:${safeColor}">${inner}</span>` : inner;
+      }
+    } else if (match[5] !== undefined || match[6] !== undefined) {
+      const safe = extractStyleProp(match[4], 'background-color') || '#FDE047';
       const rawInner = match[5] ?? match[6] ?? '';
       const inner = inlineMarkupToHtml(rawInner);
-      out += safe ? `<mark style="background-color:${safe}">${inner}</mark>` : inner;
+      out += `<mark style="background-color:${safe}">${inner}</mark>`;
     } else if (match[7] !== undefined) {
       out += `<u>${inlineMarkupToHtml(match[7])}</u>`;
-    } else if (match[8] !== undefined) {
-      out += `<strong>${inlineMarkupToHtml(match[8])}</strong>`;
-    } else if (match[9] !== undefined) {
-      out += `<em>${inlineMarkupToHtml(match[9])}</em>`;
+    } else if (match[8] !== undefined || match[9] !== undefined) {
+      out += `<strong>${inlineMarkupToHtml(match[8] ?? match[9] ?? '')}</strong>`;
     } else if (match[10] !== undefined) {
-      out += `<code>${escapeHtmlText(match[10])}</code>`;
-    } else if (match[11] !== undefined || match[12] !== undefined) {
-      const raw = match[11] ?? match[12] ?? '';
+      out += `<em>${inlineMarkupToHtml(match[10])}</em>`;
+    } else if (match[11] !== undefined) {
+      out += `<code>${escapeHtmlText(match[11])}</code>`;
+    } else if (match[12] !== undefined || match[13] !== undefined) {
+      const raw = match[12] ?? match[13] ?? '';
       out += `<del>${inlineMarkupToHtml(raw)}</del>`;
-    } else if (match[13] !== undefined || match[14] !== undefined) {
-      const raw = match[13] ?? match[14] ?? '';
+    } else if (match[14] !== undefined || match[15] !== undefined) {
+      const raw = match[14] ?? match[15] ?? '';
       out += `<sup>${inlineMarkupToHtml(raw)}</sup>`;
-    } else if (match[15] !== undefined || match[16] !== undefined) {
-      const raw = match[15] ?? match[16] ?? '';
+    } else if (match[16] !== undefined || match[17] !== undefined) {
+      const raw = match[16] ?? match[17] ?? '';
       out += `<sub>${inlineMarkupToHtml(raw)}</sub>`;
-    } else if (match[17] !== undefined && match[18] !== undefined) {
-      out += `<a href="${escapeHtmlText(match[18])}" target="_blank" rel="noopener noreferrer">${inlineMarkupToHtml(match[17])}</a>`;
-    } else if (match[19] !== undefined) {
-      out += `<kbd>${escapeHtmlText(match[19])}</kbd>`;
+    } else if (match[18] !== undefined && match[19] !== undefined) {
+      out += `<a href="${escapeHtmlText(match[19])}" target="_blank" rel="noopener noreferrer">${inlineMarkupToHtml(match[18])}</a>`;
+    } else if (match[20] !== undefined) {
+      out += `<kbd>${escapeHtmlText(match[20])}</kbd>`;
     } else {
       out += escapeHtmlText(match[0]);
     }

@@ -51,7 +51,7 @@ import {
   makeUniqueCopyName,
   resolveNonMergingMcqImportGroups,
 } from '../lib/importConflictOps';
-import { syncMcqToFlashcards } from '../lib/practiceSync';
+import { dedupeExactCards, syncMcqToFlashcards } from '../lib/practiceSync';
 import { makeId } from '../lib/workspaceStore';
 import {
   McqFolderGroup,
@@ -769,24 +769,49 @@ export function QuizView({
   // Action: Bulk Merge
   const handleBulkMerge = async (e: FormEvent) => {
     e.preventDefault();
-    if (selectedDeckIds.length < 2) return;
+    if (merging || selectedDeckIds.length < 2) return;
     const title = mergeTitle.trim();
     if (!title) {
       setErrorMsg('Enter a name for the merged set.');
       return;
     }
+    const idsToMerge = [...selectedDeckIds];
     setMerging(true);
     setErrorMsg(null);
     try {
-      const allCards: Array<{ question: string; answer: string; section: string; options?: string[] }> = [];
-      for (const id of selectedDeckIds) {
-        const cards = await loadMcqDeckCardsApi(backendMode, id);
-        cards.forEach((c) => {
+      const loadedGroups = await Promise.all(
+        idsToMerge.map(async (id) => ({
+          id,
+          meta: decks.find((d) => d.id === id),
+          cards: await loadMcqDeckCardsApi(backendMode, id),
+        }))
+      );
+      const missingSource = loadedGroups.find(
+        (g) => g.meta && g.meta.cardCount > 0 && g.cards.length === 0
+      );
+      if (missingSource) {
+        setErrorMsg(`Could not load cards from "${missingSource.meta?.title}". Nothing was deleted.`);
+        return;
+      }
+      const allCards: Array<{
+        question: string;
+        answer: string;
+        section: string;
+        options?: string[];
+        correctIndex?: number;
+      }> = [];
+      for (const group of loadedGroups) {
+        group.cards.forEach((c) => {
           allCards.push({
             question: c.question,
             answer: c.answer,
             section: c.section || 'General',
-            ...(c.options?.length ? { options: c.options } : {}),
+            ...(c.options?.length
+              ? {
+                  options: c.options,
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+                }
+              : {}),
           });
         });
       }
@@ -794,26 +819,38 @@ export function QuizView({
         setErrorMsg('Selected sets have no questions to merge.');
         return;
       }
+      const { kept: uniqueCards, skippedCount } = dedupeExactCards(allCards);
       const targetSub = mergeSubject.trim() || 'General';
       let latestMode = backendMode;
-      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(latestMode, title, {
-        subject: targetSub,
-        cards: allCards,
-      });
+      const { deck: newDeck, mode: savedMode } = await persistMcqDeckApi(
+        latestMode,
+        title,
+        {
+          subject: targetSub,
+          cards: uniqueCards,
+        },
+        { suppressEvent: true }
+      );
       latestMode = savedMode;
 
       if (mergeDeleteOriginals) {
-        for (const id of selectedDeckIds) {
-          latestMode = await deleteMcqDeckApi(latestMode, id);
+        for (const id of idsToMerge) {
+          if (id === newDeck.id) continue;
+          latestMode = await deleteMcqDeckApi(latestMode, id, { suppressEvent: true });
         }
       }
+      notifyMcqDecksUpdated();
       if (latestMode !== backendMode) setBackendMode(latestMode);
 
       await refreshDecks(latestMode);
       setSelectedDeckIds([newDeck.id]);
       setShowMergeModal(false);
       setMergeTitle('');
-      setInfoMsg(`Merged ${allCards.length} questions into "${newDeck.title}".`);
+      setInfoMsg(
+        `Merged ${uniqueCards.length} question${uniqueCards.length === 1 ? '' : 's'} into "${newDeck.title}"${
+          skippedCount > 0 ? ` · ${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} removed` : ''
+        }.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Merge failed.');
     } finally {

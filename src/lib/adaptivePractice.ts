@@ -1,4 +1,8 @@
-import { stripInlineRichTags } from './inlineRichText';
+import {
+  cleanPlainPreservingSpaces,
+  extractExplicitHighlightSpans,
+  stripInlineRichTags,
+} from './inlineRichText';
 import { buildMcqChoices, cryptoRandomInt, cryptoShuffle } from './quizMcq';
 import { smartSemanticFallbackCheck, stemToken } from './quizGrader';
 import type { StudyFlashcard } from '../types';
@@ -26,6 +30,9 @@ export interface PracticeItemInput {
   flashcardIntervalDays?: number;
 }
 
+export type AdaptiveSource = 'practice' | 'live-quiz' | 'monster-brawl' | 'flashcards';
+export type QuizAnswerMode = 'mcq' | 'blank' | 'typed';
+
 export interface AdaptiveMemoryRecord {
   key: string;
   stage: AdaptiveStage;
@@ -37,6 +44,31 @@ export interface AdaptiveMemoryRecord {
   lastSeenAt: number;
   nextDueAt: number;
   avgLatencyMs: number;
+  score?: number; // 0 .. 100 global mastery score
+  correctCount?: number;
+  lastSource?: AdaptiveSource;
+  lastResult?: 'correct' | 'wrong' | 'hint';
+  questionPreview?: string;
+  subjectName?: string;
+  section?: string;
+}
+
+export interface AdaptiveOutcomeDelta {
+  key: string;
+  prevScore: number;
+  nextScore: number;
+  delta: number;
+  prevStage: AdaptiveStage;
+  nextStage: AdaptiveStage;
+  record: AdaptiveMemoryRecord;
+}
+
+export interface SafeBlankPrompt {
+  mode: 'phrase-cloze' | 'word-scaffold';
+  segments: Array<{ text: string; isBlank: boolean; blankIndex?: number }>;
+  blankCount: number;
+  wordCount?: number;
+  isNumeric?: boolean;
 }
 
 export interface ClozeSegment {
@@ -66,6 +98,17 @@ export interface AdaptiveQueueItem {
 }
 
 const STORAGE_KEY = 'studydeck_adaptive_v1';
+export const ADAPTIVE_UPDATED_EVENT = 'studydeck-adaptive-updated';
+
+export const ADAPTIVE_STAGE_META: Record<
+  AdaptiveStage,
+  { box: AdaptiveStage; short: string; label: string; minScore: number }
+> = {
+  1: { box: 1, short: 'MCQ', label: 'Box 1 · Multiple Choice', minScore: 0 },
+  2: { box: 2, short: 'Blank', label: 'Box 2 · Fill in the Blank', minScore: 35 },
+  3: { box: 3, short: 'Type', label: 'Box 3 · Type Answer', minScore: 65 },
+  4: { box: 4, short: 'Mastered', label: 'Box 4 · Mastered', minScore: 90 },
+};
 
 const COMMON_FILLER = new Set([
   'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'is', 'are',
@@ -92,14 +135,71 @@ export function formatWordCountUnderscores(text: string): string {
   return (words.length > 0 ? words : [plain]).map(() => '____').join(' ');
 }
 
-export function makeAdaptiveItemKey(subjectName: string, section: string, question: string): string {
+export function normalizeAdaptiveQuestion(question: string): string {
+  return stripInlineRichTags(String(question || ''))
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function makeLegacyAdaptiveItemKey(subjectName: string, section: string, question: string): string {
   const s = (subjectName || 'general').trim().toLowerCase();
   const sec = (section || 'deck').trim().toLowerCase();
   const q = (question || '').trim().toLowerCase().replace(/\s+/g, ' ');
   return `${s}::${sec}::${q}`;
 }
 
+export function makeAdaptiveItemKey(subjectName: string, section: string, question: string): string {
+  const s = (subjectName || 'general').trim().toLowerCase();
+  const sec = (section || 'deck').trim().toLowerCase();
+  const q = normalizeAdaptiveQuestion(question);
+  return `${s}::${sec}::${q}`;
+}
+
+export function stageFromScore(score: number): AdaptiveStage {
+  const clamped = Math.max(0, Math.min(100, Math.round(score || 0)));
+  if (clamped >= 90) return 4;
+  if (clamped >= 65) return 3;
+  if (clamped >= 35) return 2;
+  return 1;
+}
+
+export function computeMasteryScore(
+  rec: AdaptiveMemoryRecord | undefined,
+  flashcardBox?: 1 | 2 | 3 | 4 | 5
+): number {
+  if (rec && typeof rec.score === 'number' && Number.isFinite(rec.score)) {
+    return Math.max(0, Math.min(100, Math.round(rec.score)));
+  }
+  if (rec) {
+    const baseByStage = rec.stage === 4 ? 94 : rec.stage === 3 ? 76 : rec.stage === 2 ? 48 : 20;
+    const lapsePenalty = Math.min(18, (rec.lapses || 0) * 6);
+    const streakBonus = Math.min(6, (rec.streak || 0) * 2);
+    return Math.max(5, Math.min(100, baseByStage - lapsePenalty + streakBonus));
+  }
+  if (flashcardBox && flashcardBox >= 1) {
+    const byBox = [0, 28, 52, 78, 95][flashcardBox - 1] ?? 0;
+    return byBox;
+  }
+  return 0;
+}
+
+export function formatDueLabel(nextDueAt: number | undefined, reps: number, nowMs = Date.now()): string {
+  if (!reps || !nextDueAt) return 'New';
+  const diffMs = nextDueAt - nowMs;
+  if (diffMs <= 60_000) return 'Due now';
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) return `In ${mins}m`;
+  const hours = Math.round(diffMs / 3_600_000);
+  if (hours < 24) return `In ${hours}h`;
+  const days = Math.round(diffMs / 86_400_000);
+  if (days < 30) return `In ${days}d`;
+  const months = Math.round(days / 30);
+  return `In ${months}mo`;
+}
+
 export function loadAdaptiveMemoryMap(): Record<string, AdaptiveMemoryRecord> {
+  if (typeof localStorage === 'undefined') return {};
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
@@ -111,8 +211,12 @@ export function loadAdaptiveMemoryMap(): Record<string, AdaptiveMemoryRecord> {
 }
 
 export function saveAdaptiveMemoryMap(map: Record<string, AdaptiveMemoryRecord>): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATED_EVENT));
+    }
   } catch {
     // ignore storage quota errors
   }
@@ -121,8 +225,10 @@ export function saveAdaptiveMemoryMap(map: Record<string, AdaptiveMemoryRecord>)
 export function resetAdaptiveDeckProgress(items: PracticeItemInput[]): void {
   const map = loadAdaptiveMemoryMap();
   for (const item of items) {
-    const key = makeAdaptiveItemKey(item.subjectName, item.section, item.question);
+    const { key } = findAdaptiveRecord(item, map);
     delete map[key];
+    delete map[makeAdaptiveItemKey(item.subjectName, item.section, item.question)];
+    delete map[makeLegacyAdaptiveItemKey(item.subjectName, item.section, item.question)];
   }
   saveAdaptiveMemoryMap(map);
 }
@@ -154,6 +260,10 @@ export function updateAdaptiveRecord(
     stageTested: AdaptiveStage;
     latencyMs: number;
     flashcardBox?: 1 | 2 | 3 | 4 | 5;
+    source?: AdaptiveSource;
+    subjectName?: string;
+    section?: string;
+    questionPreview?: string;
   }
 ): AdaptiveMemoryRecord {
   const now = Date.now();
@@ -167,9 +277,25 @@ export function updateAdaptiveRecord(
   const prevR = prev ? computeRetrievability(prev, now) : 0.4;
   // Desirable difficulty: recalling an item near its threshold boosts memory trace up to +45%
   const desirableDifficultyBoost = 1 + Math.max(0, 1 - prevR) * 0.45;
+  const prevScore = computeMasteryScore(prev, outcome.flashcardBox);
+  const prevStage: AdaptiveStage = prev?.stage ?? stageFromScore(prevScore);
+  const prevCorrect = prev?.correctCount ?? Math.max(0, (prev?.reps || 0) - (prev?.lapses || 0));
+  const meta = {
+    ...(outcome.source ? { lastSource: outcome.source } : prev?.lastSource ? { lastSource: prev.lastSource } : {}),
+    ...(outcome.subjectName ? { subjectName: outcome.subjectName } : prev?.subjectName ? { subjectName: prev.subjectName } : {}),
+    ...(outcome.section ? { section: outcome.section } : prev?.section ? { section: prev.section } : {}),
+    ...(outcome.questionPreview
+      ? { questionPreview: outcome.questionPreview.slice(0, 180) }
+      : prev?.questionPreview
+      ? { questionPreview: prev.questionPreview }
+      : {}),
+  };
 
   if (!outcome.correct) {
-    const nextStage = Math.max(1, outcome.stageTested - 1) as AdaptiveStage;
+    // Drastic score drop on mistakes so weak items immediately drop boxes and repeat soon
+    const nextScore = Math.max(0, Math.round(prevScore * 0.45) - 6);
+    const demotedCap = Math.max(1, outcome.stageTested - 1) as AdaptiveStage;
+    const nextStage = Math.max(1, Math.min(demotedCap, stageFromScore(nextScore))) as AdaptiveStage;
     const nextDifficulty = Math.min(0.95, baseDifficulty + 0.14);
     const nextStability = Math.max(1, Math.pow(baseStability, 0.45) * 0.75);
     return {
@@ -180,16 +306,21 @@ export function updateAdaptiveRecord(
       streak: 0,
       lapses: (prev?.lapses || 0) + 1,
       reps: (prev?.reps || 0) + 1,
+      correctCount: prevCorrect,
+      score: nextScore,
+      lastResult: 'wrong',
       lastSeenAt: now,
       nextDueAt: now + 4 * 60 * 1000,
       avgLatencyMs: prev?.avgLatencyMs
         ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
         : outcome.latencyMs,
+      ...meta,
     };
   }
 
   if (outcome.usedHint) {
     const nextStability = Math.min(24 * 60, Math.max(2, baseStability * 1.25));
+    const nextScore = Math.min(84, prevScore + 6);
     return {
       key,
       stage: outcome.stageTested,
@@ -198,11 +329,15 @@ export function updateAdaptiveRecord(
       streak: prev?.streak || 0,
       lapses: prev?.lapses || 0,
       reps: (prev?.reps || 0) + 1,
+      correctCount: prevCorrect + 1,
+      score: nextScore,
+      lastResult: 'hint',
       lastSeenAt: now,
       nextDueAt: now + nextStability * 3600000,
       avgLatencyMs: prev?.avgLatencyMs
         ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
         : outcome.latencyMs,
+      ...meta,
     };
   }
 
@@ -216,16 +351,49 @@ export function updateAdaptiveRecord(
       baseStability * stageMultiplier * difficultyDamping * speedBonus * desirableDifficultyBoost
     )
   );
+
   // Fast confident mastery jump: instant recall on Stage 1 with existing streak >= 1 & 0 lapses jumps to Stage 3
   const fastTrackStage3 =
     outcome.stageTested === 1 &&
+    prevStage === 1 &&
     latencySec <= 3.2 &&
     (prev?.lapses || 0) === 0 &&
     (prev?.streak || 0) >= 1;
-  const nextStage = Math.min(
-    4,
-    fastTrackStage3 ? 3 : outcome.stageTested + 1
-  ) as AdaptiveStage;
+
+  const speedPts = latencySec <= 4 ? 4 : latencySec <= 9 ? 2 : 0;
+  const streakPts = Math.min(4, prev?.streak || 0);
+  let nextScore = prevScore;
+  let nextStage: AdaptiveStage = prevStage;
+
+  if (outcome.stageTested === 1) {
+    if (fastTrackStage3) {
+      nextStage = 3;
+      nextScore = Math.min(82, Math.max(66, prevScore + 28 + speedPts));
+    } else if (prevStage <= 1) {
+      // Promote from Box 1 (MCQ) -> Box 2 (Fill in the Blank)
+      nextStage = 2;
+      nextScore = Math.min(58, Math.max(36, prevScore + 20 + speedPts + streakPts));
+    } else {
+      // Pure-MCQ review on an already-known card contributes smoothly without skipping directly to Mastered
+      nextScore = Math.min(86, prevScore + 8 + Math.round(speedPts / 2));
+      nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+    }
+  } else if (outcome.stageTested === 2) {
+    if (prevStage <= 2) {
+      nextStage = 3;
+      nextScore = Math.min(86, Math.max(66, prevScore + 22 + speedPts + streakPts));
+    } else {
+      nextScore = Math.min(94, prevScore + 10 + Math.round(speedPts / 2));
+      nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+    }
+  } else if (outcome.stageTested === 3) {
+    nextStage = 4;
+    nextScore = Math.min(100, Math.max(92, prevScore + 24 + speedPts + streakPts));
+  } else {
+    nextStage = 4;
+    nextScore = Math.min(100, Math.max(92, prevScore + 6 + speedPts));
+  }
+
   const nextDifficulty = Math.max(0.15, baseDifficulty - (latencySec <= 6 ? 0.08 : 0.03));
 
   return {
@@ -236,30 +404,75 @@ export function updateAdaptiveRecord(
     streak: (prev?.streak || 0) + 1,
     lapses: prev?.lapses || 0,
     reps: (prev?.reps || 0) + 1,
+    correctCount: prevCorrect + 1,
+    score: nextScore,
+    lastResult: 'correct',
     lastSeenAt: now,
     nextDueAt: now + nextStability * 3600000,
     avgLatencyMs: prev?.avgLatencyMs
       ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
       : outcome.latencyMs,
+    ...meta,
   };
+}
+
+function extractNormalizedTail(storageKey: string): string {
+  const firstSep = storageKey.indexOf('::');
+  if (firstSep < 0) return normalizeAdaptiveQuestion(storageKey);
+  const secondSep = storageKey.indexOf('::', firstSep + 2);
+  if (secondSep < 0) return normalizeAdaptiveQuestion(storageKey.slice(firstSep + 2));
+  return normalizeAdaptiveQuestion(storageKey.slice(secondSep + 2));
+}
+
+export function findAdaptiveRecordByText(
+  memoryMap: Record<string, AdaptiveMemoryRecord>,
+  query: { subjectName?: string; section?: string; question: string }
+): { key: string; rec: AdaptiveMemoryRecord | undefined } {
+  const subject = query.subjectName || 'general';
+  const section = query.section || 'deck';
+  const primaryKey = makeAdaptiveItemKey(subject, section, query.question);
+  if (memoryMap[primaryKey]) return { key: primaryKey, rec: memoryMap[primaryKey] };
+
+  const legacyKey = makeLegacyAdaptiveItemKey(subject, section, query.question);
+  if (memoryMap[legacyKey]) return { key: legacyKey, rec: memoryMap[legacyKey] };
+
+  const normQ = normalizeAdaptiveQuestion(query.question);
+  if (!normQ) return { key: primaryKey, rec: undefined };
+
+  const s = subject.trim().toLowerCase();
+  const hasSpecificSubject = s !== '' && s !== 'general';
+  const prefix = `${s}::`;
+  let fallbackMatch: { key: string; rec: AdaptiveMemoryRecord } | null = null;
+
+  for (const [k, rec] of Object.entries(memoryMap)) {
+    const tail = extractNormalizedTail(k);
+    if (tail !== normQ) continue;
+    if (hasSpecificSubject && k.startsWith(prefix)) {
+      return { key: k, rec };
+    }
+    if (
+      !fallbackMatch ||
+      (rec.lastSeenAt || 0) > (fallbackMatch.rec.lastSeenAt || 0)
+    ) {
+      fallbackMatch = { key: k, rec };
+    }
+  }
+
+  if (fallbackMatch && (normQ.length >= 6 || !hasSpecificSubject)) {
+    return fallbackMatch;
+  }
+  return { key: primaryKey, rec: undefined };
 }
 
 export function findAdaptiveRecord(
   item: PracticeItemInput,
   memoryMap: Record<string, AdaptiveMemoryRecord>
 ): { key: string; rec: AdaptiveMemoryRecord | undefined } {
-  const primaryKey = makeAdaptiveItemKey(item.subjectName, item.section, item.question);
-  if (memoryMap[primaryKey]) return { key: primaryKey, rec: memoryMap[primaryKey] };
-  const s = (item.subjectName || 'general').trim().toLowerCase();
-  const q = (item.question || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  const prefix = `${s}::`;
-  const suffix = `::${q}`;
-  for (const [k, rec] of Object.entries(memoryMap)) {
-    if (k.startsWith(prefix) && k.endsWith(suffix)) {
-      return { key: k, rec };
-    }
-  }
-  return { key: primaryKey, rec: undefined };
+  return findAdaptiveRecordByText(memoryMap, {
+    subjectName: item.subjectName,
+    section: item.section,
+    question: item.question,
+  });
 }
 
 /**
@@ -305,34 +518,35 @@ export function syncFlashcardReviewToAdaptive(
   rating: 1 | 2 | 3 | 4
 ): void {
   const section = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
-  const primaryKey = makeAdaptiveItemKey(subjectName, section, card.q);
   const map = loadAdaptiveMemoryMap();
+  const { key: targetKey, rec: prev } = findAdaptiveRecordByText(map, {
+    subjectName,
+    section,
+    question: card.q,
+  });
 
-  // Reuse an existing key if this question also lives under another deck title within the same subject
-  let targetKey = primaryKey;
-  if (!map[targetKey]) {
-    const s = (subjectName || 'general').trim().toLowerCase();
-    const q = (card.q || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const matchedKey = Object.keys(map).find((k) => k.startsWith(`${s}::`) && k.endsWith(`::${q}`));
-    if (matchedKey) targetKey = matchedKey;
-  }
-
-  const prev = map[targetKey];
   const now = Date.now();
-  const prevStage: AdaptiveStage = prev?.stage ?? 1;
   const box = card.box ?? 1;
+  const prevScore = computeMasteryScore(prev, box);
+  const prevStage: AdaptiveStage = prev?.stage ?? stageFromScore(prevScore);
+  const prevCorrect = prev?.correctCount ?? Math.max(0, (prev?.reps || 0) - (prev?.lapses || 0));
 
+  let nextScore = prevScore;
   let nextStage: AdaptiveStage = prevStage;
   if (rating === 1) {
+    nextScore = Math.min(28, Math.max(0, Math.round(prevScore * 0.45) - 6));
     nextStage = 1;
   } else if (rating === 2) {
-    nextStage = box >= 3 ? Math.max(2, Math.min(prevStage, 2)) as AdaptiveStage : 1;
+    nextScore = Math.min(62, Math.max(prevScore + 6, box >= 3 ? 40 : 20));
+    nextStage = Math.min(2, Math.max(1, stageFromScore(nextScore))) as AdaptiveStage;
   } else if (rating === 3) {
-    const target = box >= 5 ? 4 : box >= 4 ? 3 : box >= 2 ? 2 : 1;
-    nextStage = Math.max(prevStage, target) as AdaptiveStage;
+    const boxFloor = box >= 5 ? 94 : box >= 4 ? 76 : box >= 3 ? 58 : box >= 2 ? 38 : 36;
+    nextScore = Math.min(100, Math.max(boxFloor, prevScore + 18));
+    nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
   } else {
-    const target = box >= 4 ? 4 : box >= 3 ? 3 : 2;
-    nextStage = Math.max(prevStage, target) as AdaptiveStage;
+    const boxFloor = box >= 5 ? 98 : box >= 4 ? 92 : box >= 3 ? 70 : 46;
+    nextScore = Math.min(100, Math.max(boxFloor, prevScore + 26));
+    nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
   }
 
   const stabilityHours = Math.max(
@@ -353,12 +567,230 @@ export function syncFlashcardReviewToAdaptive(
     streak: rating === 1 ? 0 : (prev?.streak || 0) + 1,
     lapses: rating === 1 ? (prev?.lapses || 0) + 1 : prev?.lapses || 0,
     reps: Math.max((prev?.reps || 0) + 1, card.reps || 1),
+    correctCount: rating === 1 ? prevCorrect : prevCorrect + 1,
+    score: nextScore,
+    lastSource: 'flashcards',
+    lastResult: rating === 1 ? 'wrong' : rating === 2 ? 'hint' : 'correct',
+    questionPreview: stripInlineRichTags(card.q || '').slice(0, 180),
+    subjectName,
+    section,
     lastSeenAt: now,
-    nextDueAt: card.dueAt || now + stabilityHours * 3600000,
+    nextDueAt: rating === 1 ? now + 4 * 60 * 1000 : card.dueAt || now + stabilityHours * 3600000,
     avgLatencyMs: prev?.avgLatencyMs || 3500,
   };
 
   saveAdaptiveMemoryMap(map);
+}
+
+/**
+ * Records a Live Quiz, Monster Brawl, or Practice outcome into the single global adaptive memory map
+ * and returns the before/after mastery score & box delta for immediate UI feedback.
+ */
+export function recordGlobalQuizOutcome(params: {
+  question: string;
+  subjectName?: string;
+  section?: string;
+  correct: boolean;
+  usedHint?: boolean;
+  stageTested: AdaptiveStage;
+  latencyMs: number;
+  source: AdaptiveSource;
+  flashcardBox?: 1 | 2 | 3 | 4 | 5;
+}): AdaptiveOutcomeDelta {
+  const map = loadAdaptiveMemoryMap();
+  const { key, rec: prev } = findAdaptiveRecordByText(map, {
+    subjectName: params.subjectName,
+    section: params.section,
+    question: params.question,
+  });
+  const prevScore = computeMasteryScore(prev, params.flashcardBox);
+  const prevStage: AdaptiveStage = prev?.stage ?? stageFromScore(prevScore);
+  const nextRec = updateAdaptiveRecord(prev, key, {
+    correct: params.correct,
+    usedHint: params.usedHint,
+    stageTested: params.stageTested,
+    latencyMs: params.latencyMs,
+    flashcardBox: params.flashcardBox,
+    source: params.source,
+    subjectName: params.subjectName,
+    section: params.section,
+    questionPreview: stripInlineRichTags(params.question || ''),
+  });
+  map[key] = nextRec;
+  saveAdaptiveMemoryMap(map);
+  const nextScore = computeMasteryScore(nextRec, params.flashcardBox);
+  return {
+    key,
+    prevScore,
+    nextScore,
+    delta: nextScore - prevScore,
+    prevStage,
+    nextStage: nextRec.stage,
+    record: nextRec,
+  };
+}
+
+/**
+ * Builds a client-safe Fill-in-the-Blank prompt containing ONLY underscore placeholders
+ * and surrounding context — never leaks expected answer strings.
+ */
+export function buildSafeBlankPrompt(answerRaw: string): SafeBlankPrompt {
+  const ch = extractKeyPhraseChallenge(answerRaw);
+  return {
+    mode: ch.mode,
+    segments: ch.segments.map((s) => ({
+      text: s.text,
+      isBlank: s.isBlank,
+      ...(typeof s.blankIndex === 'number' ? { blankIndex: s.blankIndex } : {}),
+    })),
+    blankCount: ch.blanks.length,
+    ...(typeof ch.wordCount === 'number' ? { wordCount: ch.wordCount } : {}),
+    ...(typeof ch.isNumeric === 'boolean' ? { isNumeric: ch.isNumeric } : {}),
+  };
+}
+
+const ANSWER_MODE_PREFIX = '__SDMODE__:';
+const BLANK_PARTS_SEP = ' ||| ';
+
+export function encodeQuizSubmission(mode: QuizAnswerMode, value: string | string[]): string {
+  const joined = Array.isArray(value)
+    ? value.map((v) => String(v || '').trim()).join(BLANK_PARTS_SEP)
+    : String(value || '').trim();
+  return `${ANSWER_MODE_PREFIX}${mode}:${joined}`;
+}
+
+export function decodeQuizSubmission(raw: string): {
+  mode: QuizAnswerMode | null;
+  answer: string;
+  parts: string[];
+} {
+  const str = String(raw || '');
+  if (str.startsWith(ANSWER_MODE_PREFIX)) {
+    const rest = str.slice(ANSWER_MODE_PREFIX.length);
+    const colonIdx = rest.indexOf(':');
+    if (colonIdx > 0) {
+      const tag = rest.slice(0, colonIdx);
+      const body = rest.slice(colonIdx + 1);
+      if (tag === 'mcq' || tag === 'blank' || tag === 'typed') {
+        const parts = tag === 'blank' ? body.split(BLANK_PARTS_SEP).map((p) => p.trim()) : [body.trim()];
+        const display = tag === 'blank' ? parts.filter(Boolean).join(' / ') : body.trim();
+        return { mode: tag, answer: display, parts };
+      }
+    }
+  }
+  const clean = str.trim();
+  return { mode: null, answer: clean, parts: [clean] };
+}
+
+/**
+ * Resolves the effective mastery stage for a single card in Live Quiz / Monster Brawl,
+ * factoring in both adaptive memory and any matching StudyFlashcard Leitner box.
+ */
+export function resolveCardGlobalStage(params: {
+  question: string;
+  subjectName?: string;
+  section?: string;
+  flashcardBox?: 1 | 2 | 3 | 4 | 5;
+  memoryMap?: Record<string, AdaptiveMemoryRecord>;
+}): { stage: AdaptiveStage; score: number; rec: AdaptiveMemoryRecord | undefined } {
+  const map = params.memoryMap || loadAdaptiveMemoryMap();
+  const { rec } = findAdaptiveRecordByText(map, {
+    subjectName: params.subjectName,
+    section: params.section,
+    question: params.question,
+  });
+  const score = computeMasteryScore(rec, params.flashcardBox);
+  if (rec) {
+    if (rec.stage === 1 && rec.lapses === 0 && (params.flashcardBox ?? 0) >= 3) {
+      return { stage: 2, score: Math.max(score, 40), rec };
+    }
+    return { stage: rec.stage, score, rec };
+  }
+  return { stage: stageFromScore(score), score, rec: undefined };
+}
+
+/**
+ * Orders quiz cards so weak/lapsed and due items appear first, unseen items next,
+ * learning items in the middle, and fresh mastered items last — with light shuffling
+ * and section interleaving inside each tier so sessions stay varied.
+ */
+export function rankCardsByAdaptivePriority<T extends { question: string; section?: string; cardId?: string }>(
+  cards: T[],
+  options?: {
+    subjectName?: string;
+    memoryMap?: Record<string, AdaptiveMemoryRecord>;
+    flashcards?: StudyFlashcard[];
+    nowMs?: number;
+  }
+): T[] {
+  if (cards.length <= 1) return [...cards];
+  const now = options?.nowMs ?? Date.now();
+  const memoryMap = options?.memoryMap || loadAdaptiveMemoryMap();
+  const fcById = new Map<string, StudyFlashcard>();
+  const fcByNormQ = new Map<string, StudyFlashcard>();
+  if (options?.flashcards) {
+    for (const fc of options.flashcards) {
+      fcById.set(fc.id, fc);
+      const nq = normalizeAdaptiveQuestion(fc.q);
+      if (nq && !fcByNormQ.has(nq)) fcByNormQ.set(nq, fc);
+    }
+  }
+
+  const tiers: Array<Array<{ card: T; score: number; r: number }>> = [[], [], [], [], [], []];
+  for (const card of cards) {
+    const fc =
+      (card.cardId ? fcById.get(card.cardId) : undefined) ||
+      fcByNormQ.get(normalizeAdaptiveQuestion(card.question));
+    const { rec } = findAdaptiveRecordByText(memoryMap, {
+      subjectName: options?.subjectName,
+      section: card.section,
+      question: card.question,
+    });
+    const score = computeMasteryScore(rec, fc?.box);
+    const stage = rec ? rec.stage : stageFromScore(score);
+    const r = computeRetrievability(rec, now);
+    const isDue = rec
+      ? rec.nextDueAt <= now
+      : fc
+      ? fc.dueAt <= now && (fc.reps || 0) > 0
+      : false;
+    const isWeak = Boolean(rec && (score < 35 || (rec.lapses > 0 && rec.lastResult === 'wrong')));
+    const isUnseen = !rec && (!fc || (fc.reps || 0) === 0);
+
+    let tier = 3;
+    if (isWeak) tier = 0;
+    else if (isDue && stage < 4) tier = 1;
+    else if (isUnseen) tier = 2;
+    else if (stage < 4) tier = 3;
+    else if (isDue) tier = 4;
+    else tier = 5;
+
+    tiers[tier].push({ card, score, r });
+  }
+
+  const result: T[] = [];
+  for (const tierItems of tiers) {
+    if (!tierItems.length) continue;
+    // Shuffle lightly then sort by lowest score/retrievability so weakest surface first without robotic order
+    const shuffled = cryptoShuffle(tierItems).sort(
+      (a, b) => a.score + a.r * 20 - (b.score + b.r * 20)
+    );
+    // Interleave across sections within the tier
+    const bySec = new Map<string, T[]>();
+    for (const entry of shuffled) {
+      const sk = (entry.card.section || 'general').trim().toLowerCase();
+      if (!bySec.has(sk)) bySec.set(sk, []);
+      bySec.get(sk)!.push(entry.card);
+    }
+    const queues = Array.from(bySec.values());
+    while (queues.some((q) => q.length > 0)) {
+      for (const q of queues) {
+        const next = q.shift();
+        if (next) result.push(next);
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -392,6 +824,67 @@ export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge
   const plainAnswer = stripInlineRichTags(raw).replace(/\s+/g, ' ').trim() || raw;
   const cleanForWords = plainAnswer.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim() || plainAnswer;
 
+  // Prioritize explicit author-highlighted spans (<mark>/==...== first, then **bold**, then colored text)
+  // before falling back to single-word or heuristic selection.
+  const { spans: explicitMatches, tier: highlightTier } = extractExplicitHighlightSpans(raw);
+  if (explicitMatches.length > 0) {
+    const pickedExplicit = explicitMatches.slice(0, 8);
+    const segments: ClozeSegment[] = [];
+    const blanks: string[] = [];
+    let cursor = 0;
+    let hasVisibleContext = false;
+
+    const pushPlain = (chunk: string) => {
+      if (!chunk) return;
+      if (chunk.replace(/["'‘“.,;:!?’”)\s]+/g, '').length > 0) {
+        hasVisibleContext = true;
+      }
+      segments.push({ text: chunk, isBlank: false });
+    };
+
+    pickedExplicit.forEach((sp, blankIndex) => {
+      if (sp.start > cursor) {
+        pushPlain(cleanPlainPreservingSpaces(raw.slice(cursor, sp.start)));
+      }
+      if (sp.leadingPrefix) pushPlain(sp.leadingPrefix);
+      segments.push({
+        text: formatWordCountUnderscores(sp.core),
+        isBlank: true,
+        blankIndex,
+        expected: sp.core,
+      });
+      blanks.push(sp.core);
+      if (sp.trailingSuffix) pushPlain(sp.trailingSuffix);
+      cursor = sp.end;
+    });
+    if (cursor < raw.length) {
+      pushPlain(cleanPlainPreservingSpaces(raw.slice(cursor)));
+    }
+
+    if (hasVisibleContext || pickedExplicit.length > 1) {
+      return {
+        mode: 'phrase-cloze',
+        segments,
+        blanks,
+      };
+    }
+
+    const onlyCore = pickedExplicit[0].core;
+    const onlyWords = onlyCore.split(/\s+/).filter(Boolean).length;
+    // If an entire long sentence was wrapped in **bold**, fall through so Stage 2 stays a cue instead of full recall.
+    if (!(highlightTier === 'bold' && onlyWords >= 6)) {
+      const scaffold = formatWordCountUnderscores(onlyCore);
+      return {
+        mode: 'word-scaffold',
+        segments: [{ text: scaffold, isBlank: true, blankIndex: 0, expected: onlyCore }],
+        blanks: [onlyCore],
+        scaffoldDisplay: scaffold,
+        wordCount: Math.max(1, onlyWords),
+        isNumeric: containsNumericToken(onlyCore),
+      };
+    }
+  }
+
   // Single-word / single-number answer: require full recall without digit or letter leaks
   const plainWordList = cleanForWords.split(/\s+/).filter(Boolean);
   if (plainWordList.length <= 1) {
@@ -405,58 +898,6 @@ export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge
       wordCount: Math.max(1, core.split(/\s+/).filter(Boolean).length),
       isNumeric: containsNumericToken(core),
     };
-  }
-
-  // Prefer author-highlighted **bold** or ==marked== spans when they leave context words visible
-  const explicitMatches: Array<{ start: number; end: number; inner: string }> = [];
-  const markerRe = /(\*\*([^*\n]+)\*\*|==([^=\n]+)==|<mark(?:\s+style="[^"]*")?>([\s\S]*?)<\/mark>)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = markerRe.exec(raw)) !== null) {
-    const rawInner = (m[2] ?? m[3] ?? m[4] ?? '').trim();
-    const cleanInner = stripInlineRichTags(rawInner).replace(/^["'‘“(]+|[.,;:!?"'’”)]+$/g, '').trim();
-    if (cleanInner.length >= 2) {
-      explicitMatches.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        inner: cleanInner,
-      });
-    }
-  }
-
-  if (explicitMatches.length > 0) {
-    const explicitWordSum = explicitMatches.reduce(
-      (sum, sp) => sum + sp.inner.split(/\s+/).filter(Boolean).length,
-      0
-    );
-    if (explicitWordSum < plainWordList.length) {
-      const pickedExplicit = explicitMatches.slice(0, 2);
-      const segments: ClozeSegment[] = [];
-      const blanks: string[] = [];
-      let cursor = 0;
-      pickedExplicit.forEach((sp, blankIndex) => {
-        if (sp.start > cursor) {
-          const prefixPlain = stripInlineRichTags(raw.slice(cursor, sp.start));
-          if (prefixPlain) segments.push({ text: prefixPlain, isBlank: false });
-        }
-        segments.push({
-          text: formatWordCountUnderscores(sp.inner),
-          isBlank: true,
-          blankIndex,
-          expected: sp.inner,
-        });
-        blanks.push(sp.inner);
-        cursor = sp.end;
-      });
-      if (cursor < raw.length) {
-        const suffixPlain = stripInlineRichTags(raw.slice(cursor));
-        if (suffixPlain) segments.push({ text: suffixPlain, isBlank: false });
-      }
-      return {
-        mode: 'phrase-cloze',
-        segments,
-        blanks,
-      };
-    }
   }
 
   // Tokenize normalized plainAnswer (zero stray markdown markers!) strictly on whitespace so whole numbers stay intact
@@ -681,10 +1122,11 @@ export function buildAdaptiveWaveQueue(
   const scored = allItems.map((item) => {
     const { key, rec } = findAdaptiveRecord(item, memoryMap);
     const stage = resolveCurrentStage(item, memoryMap);
-    const isDue =
-      !rec ||
-      rec.nextDueAt <= now ||
-      (typeof item.flashcardDueAt === 'number' && item.flashcardDueAt <= now);
+    const isDue = rec
+      ? rec.nextDueAt <= now
+      : typeof item.flashcardDueAt === 'number'
+      ? item.flashcardDueAt <= now
+      : stage < 4;
     if (stage === 1) stage1 += 1;
     else if (stage === 2) stage2 += 1;
     else if (stage === 3) stage3 += 1;
@@ -703,13 +1145,18 @@ export function buildAdaptiveWaveQueue(
   });
 
   let candidates = scored;
-  if (options.mode === 'due-only') {
-    candidates = scored.filter((s) => s.isDue || s.stage < 4);
+  if (options.mode === 'adaptive') {
+    candidates = scored.filter((s) => s.stage < 4);
+  } else if (options.mode === 'due-only') {
+    candidates = scored.filter((s) => s.stage < 4 || s.isDue);
   }
 
-  // Sort by urgency descending, with slight random tie-breaking, then take a focused wave
+  // Sort by urgency descending, with slight random tie-breaking, then take up to waveSize (never padding)
   const ordered = cryptoShuffle(candidates).sort((a, b) => b.urgency - a.urgency);
-  const picked = options.mode === 'cram' && ordered.length <= 15 ? ordered : ordered.slice(0, waveSize);
+  const picked =
+    options.mode === 'cram' && ordered.length <= 15
+      ? ordered
+      : ordered.slice(0, Math.min(waveSize, ordered.length));
   const remainingItemCount = Math.max(0, ordered.length - picked.length);
 
   // Interleave selected cards across sections (round-robin) to eliminate topic clustering

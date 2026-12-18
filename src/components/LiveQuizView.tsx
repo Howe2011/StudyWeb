@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -41,6 +42,19 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import {
+  ADAPTIVE_STAGE_META,
+  type AdaptiveOutcomeDelta,
+  type AdaptiveStage,
+  extractKeyPhraseChallenge,
+  gradeFreeRecallLocal,
+  gradeKeyPhraseAttempt,
+  normalizeAdaptiveQuestion,
+  type QuizAnswerMode,
+  rankCardsByAdaptivePriority,
+  recordGlobalQuizOutcome,
+  resolveCardGlobalStage,
+} from '../lib/adaptivePractice';
 import { getByokConfig, useByokConfig } from '../lib/byokStore';
 import { renderRichInline } from '../lib/inlineRichText';
 import {
@@ -75,7 +89,7 @@ import {
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
-import { dedupeSimilarCards, dedupeSimilarFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
+import { dedupeExactCards, dedupeExactFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
 import { ARENA_MAP_URL, MONSTER_ARCHETYPES, preloadMonsterAssets } from '../lib/monsterAssets';
@@ -133,6 +147,7 @@ interface LiveQuizViewProps {
   launchRequest?: QuizLaunchRequest | null;
   onConsumeLaunchRequest?: () => void;
   resetSubTabNonce?: number;
+  onReturnToLastNotes?: () => void;
 }
 
 type QuizSubTab = 'flashcards' | 'multiple-choice' | 'join';
@@ -228,6 +243,7 @@ function LiveQuizViewInner({
   launchRequest,
   onConsumeLaunchRequest,
   resetSubTabNonce = 0,
+  onReturnToLastNotes,
 }: LiveQuizViewProps) {
   const byokConfig = useByokConfig();
   const [byokModalOpen, setByokModalOpen] = useState(false);
@@ -253,7 +269,7 @@ function LiveQuizViewInner({
   // Flashcards & Multiple Choice host setup state
   const [mcqSource, setMcqSource] = useState<'flashcards' | 'custom'>('custom');
   const [gameMode, setGameMode] = useState<QuizGameMode>('classic');
-  const [questionFormat, setQuestionFormat] = useState<QuizQuestionFormat>('mcq');
+  const [questionFormat, setQuestionFormat] = useState<QuizQuestionFormat>('adaptive');
   const [brawlDifficulty, setBrawlDifficulty] = useState<BrawlDifficulty>('easy');
   const [brawlMode, setBrawlMode] = useState<BrawlPlayMode>('collab');
   const [selectedDeckId, setSelectedDeckId] = useState<string>('');
@@ -344,6 +360,8 @@ function LiveQuizViewInner({
   const [room, setRoom] = useState<QuizRoomState | null>(null);
   const [playerId, setPlayerId] = useState<string | null>(null);
   const [answerInput, setAnswerInput] = useState('');
+  const [blankInputs, setBlankInputs] = useState<string[]>([]);
+  const [lastMasteryDelta, setLastMasteryDelta] = useState<AdaptiveOutcomeDelta | null>(null);
   const [timeLeftMs, setTimeLeftMs] = useState(0);
   const [copiedCode, setCopiedCode] = useState(false);
   const [muted, setMuted] = useState(true);
@@ -377,6 +395,18 @@ function LiveQuizViewInner({
   const brawlPendingResolversRef = useRef<Map<string, (res: BrawlAnswerFeedback) => void>>(
     new Map()
   );
+  const lastSubmittedStageRef = useRef<{ roundKey: string; stage: AdaptiveStage } | null>(null);
+  const lockedClassicRoundRef = useRef<{
+    roundKey: string;
+    format: QuizQuestionFormat;
+    stage: AdaptiveStage;
+    score: number;
+    mode: QuizAnswerMode;
+  } | null>(null);
+  const onReturnToLastNotesRef = useRef(onReturnToLastNotes);
+  onReturnToLastNotesRef.current = onReturnToLastNotes;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
   const brawlStatsTrackRef = useRef({
     correctCount: 0,
     streak: 0,
@@ -453,6 +483,15 @@ function LiveQuizViewInner({
   useEffect(() => {
     void fetchDecks(undefined, externalRefreshNonce ? { force: true } : undefined);
   }, [fetchDecks, externalRefreshNonce]);
+
+  useEffect(() => {
+    const onMcqUpdated = () => {
+      applyFetchedDecks(readCachedCloudDecks());
+      void fetchDecks(undefined, { force: true });
+    };
+    window.addEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
+    return () => window.removeEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
+  }, [applyFetchedDecks, fetchDecks]);
 
   useEffect(() => {
     const wasActive = wasActiveTabRef.current;
@@ -535,8 +574,8 @@ function LiveQuizViewInner({
                         studentAnswer: p.pendingAnswer || '',
                         isMcq:
                           nextRoom.questionFormat === 'mcq' ||
-                          (card.choices?.length ?? 0) >= 2 ||
-                          (card.options?.length ?? 0) >= 2,
+                          (nextRoom.questionFormat !== 'adaptive' &&
+                            ((card.choices?.length ?? 0) >= 2 || (card.options?.length ?? 0) >= 2)),
                       });
                       if (cloudRoundIdRef.current !== roundId) {
                         return;
@@ -897,27 +936,97 @@ function LiveQuizViewInner({
     };
   }, []);
 
-  const handleRecordCorrectAnswerCard = useCallback(
-    (cardId?: string, questionText?: string) => {
-      if (!onUpdateWorkspace || (!cardId && !questionText)) return;
-      onUpdateWorkspace((prev: WorkspaceData) => ({
-        ...prev,
-        flashcards: prev.flashcards.map((fc: StudyFlashcard) => {
-          const matches =
-            (cardId && fc.id === cardId) ||
-            (!cardId && fc.q.trim().toLowerCase() === questionText?.trim().toLowerCase());
-          return matches ? applyFlashcardReview(fc, 3) : fc;
-        }),
-      }));
+  const findMatchingFlashcard = useCallback(
+    (cardId?: string, questionText?: string): StudyFlashcard | undefined => {
+      const list = workspaceRef.current?.flashcards;
+      if (!list?.length) return undefined;
+      if (cardId) {
+        const byId = list.find((fc) => fc.id === cardId);
+        if (byId) return byId;
+      }
+      const normQ = questionText ? normalizeAdaptiveQuestion(questionText) : '';
+      if (!normQ) return undefined;
+      return list.find((fc) => normalizeAdaptiveQuestion(fc.q) === normQ);
     },
-    [onUpdateWorkspace]
+    []
   );
 
-  // Clear answer input when advancing to a new round + trigger audio cue on reveal/finish
+  const resolveSubjectNameForCard = useCallback(
+    (matchedFc?: StudyFlashcard): string => {
+      if (matchedFc) {
+        const subj = workspaceRef.current?.subjects.find((s) => s.id === matchedFc.subjectId);
+        if (subj?.name) return subj.name;
+      }
+      if (room?.deckId) {
+        const d = decksRef.current.find((dk) => dk.id === room.deckId);
+        if (d?.subject) return d.subject;
+      }
+      return activeSubjectName || 'General';
+    },
+    [activeSubjectName, room?.deckId]
+  );
+
+  const handleRecordLiveQuizOutcome = useCallback(
+    (params: {
+      cardId?: string;
+      question: string;
+      section?: string;
+      correct: boolean;
+      stageTested: AdaptiveStage;
+      elapsedMs?: number;
+      source: 'live-quiz' | 'monster-brawl';
+    }): AdaptiveOutcomeDelta | null => {
+      const q = String(params.question || '').trim();
+      if (!q) return null;
+      const matchedFc = findMatchingFlashcard(params.cardId, q);
+      const subjectName = resolveSubjectNameForCard(matchedFc);
+      const delta = recordGlobalQuizOutcome({
+        question: q,
+        subjectName,
+        section: params.section || matchedFc?.sectionName || room?.deckTitle || 'Deck',
+        correct: params.correct,
+        stageTested: params.stageTested,
+        latencyMs: Math.max(500, params.elapsedMs || 4500),
+        source: params.source,
+        flashcardBox: matchedFc?.box,
+      });
+
+      if (onUpdateWorkspace) {
+        const normQ = normalizeAdaptiveQuestion(q);
+        onUpdateWorkspace((prev: WorkspaceData) => {
+          let changed = false;
+          const nextFlashcards = prev.flashcards.map((fc: StudyFlashcard) => {
+            const matches =
+              (params.cardId && fc.id === params.cardId) ||
+              normalizeAdaptiveQuestion(fc.q) === normQ;
+            if (!matches) return fc;
+            changed = true;
+            const rating: 1 | 3 | 4 = !params.correct
+              ? 1
+              : delta.nextStage >= 4 && params.stageTested >= 3
+              ? 4
+              : 3;
+            return applyFlashcardReview(fc, rating);
+          });
+          return changed
+            ? { ...prev, flashcards: nextFlashcards, updatedAt: new Date().toISOString() }
+            : prev;
+        });
+      }
+
+      return delta;
+    },
+    [findMatchingFlashcard, onUpdateWorkspace, resolveSubjectNameForCard, room?.deckTitle]
+  );
+
+  // Clear answer input when advancing to a new round + record global mastery & audio cue on reveal/finish
   useEffect(() => {
     if (!room) {
       lastRoundKeyRef.current = '';
       lastSoundStatusRef.current = '';
+      lastSubmittedStageRef.current = null;
+      lockedClassicRoundRef.current = null;
+      setLastMasteryDelta(null);
       return;
     }
 
@@ -925,24 +1034,92 @@ function LiveQuizViewInner({
     if (roundKey !== lastRoundKeyRef.current) {
       lastRoundKeyRef.current = roundKey;
       setAnswerInput('');
+      setBlankInputs([]);
+      setLastMasteryDelta(null);
+      lastSubmittedStageRef.current = null;
     }
 
     const stateKey = `${room.status}:${room.roundId || room.currentIndex}`;
     if (stateKey !== lastSoundStatusRef.current) {
       lastSoundStatusRef.current = stateKey;
-      if (room.status === 'reveal' && playerId) {
-        const me = room.players.find((p) => p.id === playerId);
-        if (me?.lastSubmission) {
-          playQuizTone(me.lastSubmission.correct ? 'correct' : 'wrong', muted);
-          if (me.lastSubmission.correct && room.currentQuestion) {
-            handleRecordCorrectAnswerCard(room.currentQuestion.cardId, room.currentQuestion.question);
-          }
+      if (room.status === 'reveal' && playerId && room.gameMode !== 'monster-brawl') {
+        const mePlayer = room.players.find((p) => p.id === playerId);
+        const wasCorrect = Boolean(mePlayer?.lastSubmission?.correct);
+        playQuizTone(wasCorrect ? 'correct' : 'wrong', muted);
+        if (room.currentQuestion) {
+          const lockedStage =
+            lastSubmittedStageRef.current?.roundKey === roundKey
+              ? lastSubmittedStageRef.current.stage
+              : lockedClassicRoundRef.current?.roundKey === roundKey
+              ? lockedClassicRoundRef.current.stage
+              : room.questionFormat === 'mcq'
+              ? 1
+              : room.questionFormat === 'typed'
+              ? 3
+              : 1;
+          const delta = handleRecordLiveQuizOutcome({
+            cardId: room.currentQuestion.cardId,
+            question: room.currentQuestion.question,
+            section: room.currentQuestion.section,
+            correct: wasCorrect,
+            stageTested: lockedStage,
+            elapsedMs: mePlayer?.lastSubmission?.elapsedMs || room.timerSeconds * 1000,
+            source: 'live-quiz',
+          });
+          setLastMasteryDelta(delta);
         }
       } else if (room.status === 'finished') {
         playQuizTone('finish', muted);
       }
     }
-  }, [room, playerId, muted, handleRecordCorrectAnswerCard]);
+  }, [room, playerId, muted, handleRecordLiveQuizOutcome]);
+
+  // Escape hotkey returns to the exact last-visited Study Notes page when no modal/editor is open
+  useEffect(() => {
+    if (!isActiveTab) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.repeat) return;
+      if (
+        byokModalOpen ||
+        showCreateMcqSubject ||
+        showMcqCreator ||
+        showFormatGuide ||
+        Boolean(confirmDeleteDeckId) ||
+        Boolean(renamingMcqDeckId) ||
+        Boolean(renamingSecId) ||
+        Boolean(editingCardId) ||
+        Boolean(editingSecId) ||
+        Boolean(editingMcqDeckId) ||
+        Boolean(document.querySelector('[role="dialog"]'))
+      ) {
+        return;
+      }
+      const handler = onReturnToLastNotesRef.current;
+      if (!handler) return;
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
+      e.preventDefault();
+      handler();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isActiveTab,
+    byokModalOpen,
+    showCreateMcqSubject,
+    showMcqCreator,
+    showFormatGuide,
+    confirmDeleteDeckId,
+    renamingMcqDeckId,
+    renamingSecId,
+    editingCardId,
+    editingSecId,
+    editingMcqDeckId,
+  ]);
 
   // Clock-skew resilient countdown timer anchored per round
   useEffect(() => {
@@ -1115,10 +1292,13 @@ function LiveQuizViewInner({
         }
         if (action === 'start') {
           cloudRevealingRoundRef.current = null;
-          const freshlyShuffled = prepareFreshCloudQuestions(cloudQuestionsRef.current);
+          const preserveOrder = room.questionFormat === 'adaptive';
+          const freshlyShuffled = prepareFreshCloudQuestions(cloudQuestionsRef.current, {
+            preserveOrder,
+          });
           cloudQuestionsRef.current = freshlyShuffled;
           if (room.gameMode === 'monster-brawl') {
-            await hostStartCloudBrawl(room.code, freshlyShuffled);
+            await hostStartCloudBrawl(room.code, freshlyShuffled, { preserveOrder });
           } else {
             await hostStartCloudQuestion({
               code: room.code,
@@ -1127,6 +1307,7 @@ function LiveQuizViewInner({
               expectedRoundId: currentRoundId,
               timerSeconds: room.timerSeconds,
               players: cloudPlayersRef.current,
+              questionFormat: room.questionFormat,
             });
           }
         } else if (action === 'finish-brawl') {
@@ -1159,6 +1340,7 @@ function LiveQuizViewInner({
               expectedRoundId: currentRoundId,
               timerSeconds: room.timerSeconds,
               players: cloudPlayersRef.current,
+              questionFormat: room.questionFormat,
             });
           }
         } else if (action === 'restart') {
@@ -1501,65 +1683,74 @@ function LiveQuizViewInner({
         .filter((s): s is SnapshotSectionGroup => Boolean(s));
       if (sections.length < 2) return;
       const targetAnchor = sections[0];
-      const targetName = targetNameRaw.trim() || `${targetAnchor.secName} (Merged)`;
+      const defaultName =
+        sections.length === 2
+          ? `${sections[0].secName} + ${sections[1].secName}`
+          : `${targetAnchor.secName} + ${sections.length - 1} more`;
+      const targetName = targetNameRaw.trim() || defaultName;
       const sourceCards = sections.flatMap((s) => s.cards);
       const cardIdsToMerge = new Set(sourceCards.map((c) => c.id));
-      const { kept: dedupedCards, skippedCount } = dedupeSimilarFlashcards(sourceCards);
+      const { kept: dedupedCards, skippedCount } = dedupeExactFlashcards(sourceCards);
       const keepIds = new Set(dedupedCards.map((c) => c.id));
+      const distinctTopicIds = new Set(
+        dedupedCards.map((c) => c.topicId).filter((id): id is string => Boolean(id))
+      );
+      const sharedTopicId =
+        distinctTopicIds.size === 1 && dedupedCards.every((c) => Boolean(c.topicId))
+          ? Array.from(distinctTopicIds)[0]
+          : undefined;
       const oldNamesBySubj = new Map<string, Set<string>>();
       sections.forEach((s) => {
         const set = oldNamesBySubj.get(s.subjId) || new Set<string>();
-        set.add(s.secName);
+        set.add(s.secName.trim().toLowerCase());
         oldNamesBySubj.set(s.subjId, set);
       });
 
-      onUpdateWorkspace((prev) => ({
-        ...prev,
-        flashcards: prev.flashcards
-          .filter((fc) => !cardIdsToMerge.has(fc.id) || keepIds.has(fc.id))
-          .map((fc) =>
-            keepIds.has(fc.id)
-              ? {
-                  ...fc,
-                  subjectId: targetAnchor.subjId,
-                  ...(targetAnchor.topicId ? { topicId: targetAnchor.topicId } : { topicId: undefined }),
-                  sectionName: targetName,
-                }
-              : fc
-          ),
-        deckGroups: (() => {
-          const nextGroups = (prev.deckGroups || []).map((g) => {
-            const oldSet = oldNamesBySubj.get(g.subjectId);
-            if (!oldSet) return g;
-            const filtered = g.sectionNames.filter((n) => !oldSet.has(n));
-            return { ...g, sectionNames: filtered };
-          });
-          const targetGroup = nextGroups.find((g) => g.subjectId === targetAnchor.subjId);
-          if (targetGroup) {
-            if (!targetGroup.sectionNames.includes(targetName)) {
-              targetGroup.sectionNames.push(targetName);
+      onUpdateWorkspace((prev) => {
+        let insertedIntoFolder = false;
+        const nextGroups = (prev.deckGroups || []).map((g) => {
+          const oldSet = oldNamesBySubj.get(g.subjectId);
+          if (!oldSet) return g;
+          const hadMatch = g.sectionNames.some((n) => oldSet.has(n.trim().toLowerCase()));
+          const filtered = g.sectionNames.filter((n) => !oldSet.has(n.trim().toLowerCase()));
+          if (hadMatch && !insertedIntoFolder && g.subjectId === targetAnchor.subjId) {
+            insertedIntoFolder = true;
+            if (!filtered.some((n) => n.trim().toLowerCase() === targetName.toLowerCase())) {
+              filtered.push(targetName);
             }
-          } else {
-            nextGroups.push({
-              id: 'grp_' + Math.random().toString(36).slice(2, 9),
-              name: targetName,
-              subjectId: targetAnchor.subjId,
-              sectionNames: [targetName],
-              createdAt: new Date().toISOString(),
-            });
           }
-          return nextGroups;
-        })(),
-      }));
+          return { ...g, sectionNames: filtered };
+        });
 
-      const mergedSecId = `${targetAnchor.subjId}__${targetAnchor.topicId || 'deck'}__${targetName}`;
+        return {
+          ...prev,
+          flashcards: prev.flashcards
+            .filter((fc) => !cardIdsToMerge.has(fc.id) || keepIds.has(fc.id))
+            .map((fc) =>
+              keepIds.has(fc.id)
+                ? {
+                    ...fc,
+                    subjectId: targetAnchor.subjId,
+                    topicId: sharedTopicId,
+                    sectionName: targetName,
+                  }
+                : fc
+            ),
+          deckGroups: nextGroups,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+
+      const mergedSecId = `${targetAnchor.subjId}__${sharedTopicId || 'deck'}__${targetName}`;
       setSelectedCurrentSecIds([mergedSecId]);
       setShowFlashcardMergeBar(false);
       setMergeFlashcardTargetName('');
       setEditingSecId(null);
       setInfoMsg(
-        `Merged ${sections.length} flashcard decks (${keepIds.size} unique cards${
-          skippedCount > 0 ? `, ${skippedCount} similar/duplicate skipped` : ''
+        `Merged ${sections.length} flashcard decks (${keepIds.size} card${
+          keepIds.size === 1 ? '' : 's'
+        }${
+          skippedCount > 0 ? `, ${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} removed` : ''
         }) into "${targetName}".`
       );
     },
@@ -2776,14 +2967,15 @@ function LiveQuizViewInner({
   };
 
   const handleMergeMcqDecks = async () => {
-    if (selectedMcqDeckIds.length < 2) return;
-    const chosenDecks = decks.filter((d) => selectedMcqDeckIds.includes(d.id));
+    if (mergingMcq || selectedMcqDeckIds.length < 2) return;
+    const idsToMerge = [...selectedMcqDeckIds];
+    const chosenDecks = decks.filter((d) => idsToMerge.includes(d.id));
+    if (chosenDecks.length < 2) return;
     const targetTitle =
       mergeMcqTitle.trim() ||
-      chosenDecks
-        .slice(0, 2)
-        .map((d) => d.title)
-        .join(' + ') + (selectedMcqDeckIds.length > 2 ? ` +${selectedMcqDeckIds.length - 2}` : '');
+      (chosenDecks.length === 2
+        ? `${chosenDecks[0].title} + ${chosenDecks[1].title}`
+        : `${chosenDecks[0].title} + ${chosenDecks.length - 1} more`);
     const targetSubject =
       mergeMcqSubject.trim() ||
       chosenDecks[0]?.subject?.trim() ||
@@ -2792,15 +2984,42 @@ function LiveQuizViewInner({
     setMergingMcq(true);
     setErrorMsg(null);
     try {
-      const combined: Array<{ question: string; answer: string; section: string; options?: string[] }> = [];
-      for (const id of selectedMcqDeckIds) {
-        const cards = await loadDeckCards(id);
-        cards.forEach((c) => {
+      const loadedGroups = await Promise.all(
+        idsToMerge.map(async (id) => ({
+          id,
+          meta: chosenDecks.find((d) => d.id === id),
+          cards: await loadDeckCards(id),
+        }))
+      );
+      const missingSource = loadedGroups.find(
+        (g) => g.meta && g.meta.cardCount > 0 && g.cards.length === 0
+      );
+      if (missingSource) {
+        setErrorMsg(
+          `Could not load questions from "${missingSource.meta?.title}". Nothing was deleted.`
+        );
+        return;
+      }
+
+      const combined: Array<{
+        question: string;
+        answer: string;
+        section: string;
+        options?: string[];
+        correctIndex?: number;
+      }> = [];
+      for (const group of loadedGroups) {
+        group.cards.forEach((c) => {
           combined.push({
             question: c.question,
             answer: c.answer,
             section: c.section || 'General',
-            ...(c.options?.length ? { options: c.options } : {}),
+            ...(c.options?.length
+              ? {
+                  options: c.options,
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+                }
+              : {}),
           });
         });
       }
@@ -2808,24 +3027,40 @@ function LiveQuizViewInner({
         setErrorMsg('Selected sets have no questions to merge.');
         return;
       }
-      const { kept: uniqueCards, skippedCount } = dedupeSimilarCards(combined);
-      const { deck: created, mode: savedMode } = await persistQuizDeck(targetTitle, {
-        subject: targetSubject,
-        cards: uniqueCards,
-      });
+
+      const { kept: uniqueCards, skippedCount } = dedupeExactCards(combined);
+      const { deck: created, mode: savedMode } = await persistMcqDeckApi(
+        backendModeRef.current,
+        targetTitle,
+        {
+          subject: targetSubject,
+          cards: uniqueCards,
+        },
+        { suppressEvent: true }
+      );
+
       let latestMode = savedMode;
-      for (const id of selectedMcqDeckIds) {
-        latestMode = await deleteDeckSilently(id, latestMode);
+      const deleteIds = idsToMerge.filter((id) => id !== created.id);
+      if (deleteIds.length > 0) {
+        const delModes = await Promise.all(
+          deleteIds.map((id) => deleteMcqDeckApi(latestMode, id, { suppressEvent: true }))
+        );
+        latestMode = delModes[delModes.length - 1];
       }
-      await fetchDecks(latestMode);
+      if (latestMode !== backendModeRef.current) setBackendMode(latestMode);
+      notifyMcqDecksUpdated();
+      await fetchDecks(latestMode, { force: true });
+
       setSelectedDeckId(created.id);
       setSelectedSections(created.sections.map((s) => s.name));
       setSelectedMcqDeckIds([]);
       setShowMcqMergeBar(false);
       setMergeMcqTitle('');
       setInfoMsg(
-        `Merged into "${created.title}" under ${created.subject || targetSubject} (${created.cardCount} unique questions${
-          skippedCount > 0 ? `, ${skippedCount} similar/duplicate skipped` : ''
+        `Merged into "${created.title}" (${created.cardCount} question${
+          created.cardCount === 1 ? '' : 's'
+        }${
+          skippedCount > 0 ? `, ${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} removed` : ''
         }).`
       );
     } catch (err) {
@@ -2871,7 +3106,9 @@ function LiveQuizViewInner({
     try {
       const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
       const effectiveFormat: QuizQuestionFormat =
-        !embedded && subTab === 'multiple-choice' ? 'mcq' : questionFormat;
+        !embedded && subTab === 'multiple-choice' && questionFormat === 'typed'
+          ? 'adaptive'
+          : questionFormat;
 
       let deckIdToUse = selectedDeck?.id || '';
       let deckTitleToUse = selectedDeck?.title || '';
@@ -3031,21 +3268,29 @@ function LiveQuizViewInner({
         section: string;
         options?: string[];
         cardId?: string;
-      }> = inlineCards ? shuffleCards(inlineCards) : [];
+      }> = inlineCards ? [...inlineCards] : [];
 
       if (!resolvedCards.length && deckIdToUse) {
         const loaded = await loadDeckCards(deckIdToUse);
         const secSet = new Set(sectionsToUse);
-        resolvedCards = shuffleCards(
-          loaded
-            .filter((c) => secSet.size === 0 || secSet.has(c.section))
-            .map((c) => ({
-              question: c.question,
-              answer: c.answer,
-              section: c.section,
-              ...(c.options?.length ? { options: c.options } : {}),
-            }))
-        );
+        resolvedCards = loaded
+          .filter((c) => secSet.size === 0 || secSet.has(c.section))
+          .map((c) => ({
+            question: c.question,
+            answer: c.answer,
+            section: c.section,
+            ...(c.options?.length ? { options: c.options } : {}),
+          }));
+      }
+
+      const useSmartOrder = effectiveFormat === 'adaptive';
+      if (resolvedCards.length > 0) {
+        resolvedCards = useSmartOrder
+          ? rankCardsByAdaptivePriority(resolvedCards, {
+              subjectName: activeSubjectName || selectedDeck?.subject,
+              flashcards: workspace?.flashcards,
+            })
+          : shuffleCards(resolvedCards);
       }
 
       if (backendMode === 'server' && isServerReachable()) {
@@ -3061,6 +3306,7 @@ function LiveQuizViewInner({
                   timerSeconds,
                   gameMode,
                   questionFormat: effectiveFormat,
+                  preserveOrder: useSmartOrder,
                   brawlDifficulty,
                   brawlMode,
                   nickname: hostNickname.trim(),
@@ -3073,6 +3319,7 @@ function LiveQuizViewInner({
                   timerSeconds,
                   gameMode,
                   questionFormat: effectiveFormat,
+                  preserveOrder: useSmartOrder,
                   brawlDifficulty,
                   brawlMode,
                   nickname: hostNickname.trim(),
@@ -3097,6 +3344,7 @@ function LiveQuizViewInner({
         timerSeconds,
         gameMode,
         questionFormat: effectiveFormat,
+        preserveOrder: useSmartOrder,
         brawlDifficulty,
         brawlMode,
         nickname: hostNickname.trim(),
@@ -3166,16 +3414,25 @@ function LiveQuizViewInner({
   };
 
   const submitAnswerValue = useCallback(
-    async (answerText: string) => {
+    async (
+      answerText: string,
+      opts?: { answerMode?: QuizAnswerMode; blankParts?: string[]; stageTested?: AdaptiveStage }
+    ) => {
       if (!room || room.status !== 'question') return;
       const currentMe = playerId ? room.players.find((p) => p.id === playerId) : null;
       if (currentMe?.hasSubmitted) return;
+      const roundKey = `${room.code}:${room.roundId || room.currentIndex}`;
+      if (opts?.stageTested) {
+        lastSubmittedStageRef.current = { roundKey, stage: opts.stageTested };
+      }
       playQuizTone('submit', muted);
       if (backendMode === 'server') {
         const byok = getByokConfig();
         await sendWs({
           type: 'quiz:submit',
           answer: answerText,
+          ...(opts?.answerMode ? { answerMode: opts.answerMode } : {}),
+          ...(opts?.blankParts ? { blankParts: opts.blankParts } : {}),
           ...(byok ? { byok } : {}),
         });
         return;
@@ -3189,9 +3446,14 @@ function LiveQuizViewInner({
           roundId: room.roundId || `r_${room.currentIndex}`,
           questionStartedAt: room.questionStartedAt,
           answer: answerText,
+          answerMode: opts?.answerMode,
+          blankParts: opts?.blankParts,
           isMcq:
-            room.questionFormat === 'mcq' ||
-            (room.currentQuestion?.choices?.length ?? 0) >= 2,
+            opts?.answerMode === 'mcq' ||
+            (!opts?.answerMode &&
+              (room.questionFormat === 'mcq' ||
+                (room.questionFormat !== 'adaptive' &&
+                  (room.currentQuestion?.choices?.length ?? 0) >= 2))),
         });
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to submit answer.');
@@ -3202,7 +3464,11 @@ function LiveQuizViewInner({
 
   const handleSubmitAnswer = async (e: FormEvent) => {
     e.preventDefault();
-    await submitAnswerValue(answerInput);
+    const stage: AdaptiveStage =
+      lockedClassicRoundRef.current?.stage && lockedClassicRoundRef.current.stage >= 3
+        ? lockedClassicRoundRef.current.stage
+        : 3;
+    await submitAnswerValue(answerInput, { answerMode: 'typed', stageTested: stage });
   };
 
   const handleReportBrawlProgress = useCallback(
@@ -3232,17 +3498,23 @@ function LiveQuizViewInner({
   );
 
   const handleSubmitBrawlAnswer = useCallback(
-    async (question: QuizBrawlQuestion, answerText: string): Promise<BrawlAnswerFeedback> => {
+    async (
+      question: QuizBrawlQuestion,
+      answerText: string,
+      opts?: { answerMode?: QuizAnswerMode; blankParts?: string[]; stageTested?: AdaptiveStage; elapsedMs?: number }
+    ): Promise<BrawlAnswerFeedback> => {
       const official =
         question.answer ||
         cloudQuestionsRef.current.find((c) => c.id === question.id)?.answer ||
         '';
-      const isMcq =
-        room?.questionFormat === 'mcq' || (question.choices?.length ?? 0) >= 2;
+      const resolvedMode: QuizAnswerMode =
+        opts?.answerMode ||
+        (room?.questionFormat === 'mcq' || (question.choices?.length ?? 0) >= 2 ? 'mcq' : 'typed');
+      const stageTested: AdaptiveStage =
+        opts?.stageTested || (resolvedMode === 'mcq' ? 1 : resolvedMode === 'blank' ? 2 : 3);
+      const isMcq = resolvedMode === 'mcq';
 
-      // Instant 0ms local grading for Multiple Choice (4 options — never wait on AI or WS RTT)
-      if (isMcq && official) {
-        const correct = isMcqSelectionCorrect(answerText, official);
+      const applyLocalScoreAndMastery = (correct: boolean) => {
         const track = brawlStatsTrackRef.current;
         let pointsAwarded = 0;
         if (correct) {
@@ -3251,10 +3523,39 @@ function LiveQuizViewInner({
           track.bestStreak = Math.max(track.bestStreak, track.streak);
           pointsAwarded = 150 + Math.min(200, (track.streak - 1) * 50);
           track.bonusPoints += pointsAwarded;
-          handleRecordCorrectAnswerCard(question.cardId, question.question);
         } else {
           track.streak = 0;
         }
+        const masteryDelta = handleRecordLiveQuizOutcome({
+          cardId: question.cardId,
+          question: question.question,
+          section: question.section,
+          correct,
+          stageTested,
+          elapsedMs: opts?.elapsedMs,
+          source: 'monster-brawl',
+        });
+        return { pointsAwarded, streak: track.streak, masteryDelta };
+      };
+
+      const canGradeLocally =
+        Boolean(official) &&
+        (resolvedMode === 'mcq' ||
+          resolvedMode === 'blank' ||
+          (resolvedMode === 'typed' && (!getByokConfig() || gradeFreeRecallLocal(answerText, official))));
+
+      if (canGradeLocally) {
+        let correct = false;
+        if (resolvedMode === 'mcq') {
+          correct = isMcqSelectionCorrect(answerText, official);
+        } else if (resolvedMode === 'blank') {
+          const ch = extractKeyPhraseChallenge(official);
+          const parts = opts?.blankParts?.length ? opts.blankParts : [answerText];
+          correct = gradeKeyPhraseAttempt(parts, ch) || gradeFreeRecallLocal(answerText, official);
+        } else {
+          correct = gradeFreeRecallLocal(answerText, official);
+        }
+        const { pointsAwarded, streak, masteryDelta } = applyLocalScoreAndMastery(correct);
 
         if (backendMode === 'server' && room) {
           const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -3264,6 +3565,8 @@ function LiveQuizViewInner({
             requestId,
             questionId: question.id,
             answer: answerText,
+            answerMode: resolvedMode,
+            ...(opts?.blankParts ? { blankParts: opts.blankParts } : {}),
             ...(byok ? { byok } : {}),
           });
         }
@@ -3272,14 +3575,15 @@ function LiveQuizViewInner({
           correct,
           officialAnswer: official,
           pointsAwarded,
-          streak: track.streak,
+          streak,
+          ...(masteryDelta ? { masteryDelta } : {}),
         };
       }
 
       if (backendMode === 'server' && room) {
         const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const byok = getByokConfig();
-        return await new Promise<BrawlAnswerFeedback>((resolve) => {
+        const serverRes = await new Promise<BrawlAnswerFeedback>((resolve) => {
           const timeoutId = window.setTimeout(() => {
             brawlPendingResolversRef.current.delete(requestId);
             resolve({
@@ -3300,9 +3604,21 @@ function LiveQuizViewInner({
             requestId,
             questionId: question.id,
             answer: answerText,
+            answerMode: resolvedMode,
+            ...(opts?.blankParts ? { blankParts: opts.blankParts } : {}),
             ...(byok ? { byok } : {}),
           });
         });
+        const masteryDelta = handleRecordLiveQuizOutcome({
+          cardId: question.cardId,
+          question: question.question,
+          section: question.section,
+          correct: serverRes.correct,
+          stageTested,
+          elapsedMs: opts?.elapsedMs,
+          source: 'monster-brawl',
+        });
+        return { ...serverRes, ...(masteryDelta ? { masteryDelta } : {}) };
       }
 
       const outcome = await gradeBrawlAnswerLocalOrCloud({
@@ -3310,38 +3626,79 @@ function LiveQuizViewInner({
         officialAnswer: official,
         studentAnswer: answerText,
         isMcq,
+        answerMode: resolvedMode,
+        blankParts: opts?.blankParts,
       });
 
-      const track = brawlStatsTrackRef.current;
-      let pointsAwarded = 0;
-      if (outcome.correct) {
-        track.correctCount += 1;
-        track.streak += 1;
-        track.bestStreak = Math.max(track.bestStreak, track.streak);
-        pointsAwarded = 150 + Math.min(200, (track.streak - 1) * 50);
-        track.bonusPoints += pointsAwarded;
-        handleRecordCorrectAnswerCard(question.cardId, question.question);
-      } else {
-        track.streak = 0;
-      }
+      const { pointsAwarded, streak, masteryDelta } = applyLocalScoreAndMastery(outcome.correct);
 
       return {
         correct: outcome.correct,
         officialAnswer: official,
         pointsAwarded,
-        streak: track.streak,
+        streak,
+        ...(masteryDelta ? { masteryDelta } : {}),
       };
     },
-    [backendMode, room, sendWs, handleRecordCorrectAnswerCard]
+    [backendMode, room, sendWs, handleRecordLiveQuizOutcome]
   );
 
-  // Keyboard shortcuts 1-4 / A-D for Classic MCQ questions
+  // Resolve and lock Classic Quiz adaptive format once per round so the UI never flickers mid-question
+  const classicPresentation = useMemo<{
+    stage: AdaptiveStage;
+    score: number;
+    mode: QuizAnswerMode;
+  }>(() => {
+    const q = room?.currentQuestion;
+    const fmt: QuizQuestionFormat = room?.questionFormat || 'mcq';
+    const hasChoices = Boolean(q?.choices && q.choices.length >= 2);
+    if (!room || !q) {
+      return { stage: 1, score: 0, mode: 'mcq' };
+    }
+    const roundKey = `${room.code}:${room.roundId || room.currentIndex}`;
+    const cached = lockedClassicRoundRef.current;
+    if (cached && cached.roundKey === roundKey && cached.format === fmt) {
+      return { stage: cached.stage, score: cached.score, mode: cached.mode };
+    }
+    const matchedFc = findMatchingFlashcard(q.cardId, q.question);
+    const resolved = resolveCardGlobalStage({
+      question: q.question,
+      subjectName: resolveSubjectNameForCard(matchedFc),
+      section: q.section,
+      flashcardBox: matchedFc?.box,
+    });
+    let stage: AdaptiveStage = resolved.stage;
+    let mode: QuizAnswerMode = 'mcq';
+    if (fmt === 'mcq') {
+      stage = 1;
+      mode = hasChoices ? 'mcq' : 'typed';
+    } else if (fmt === 'typed') {
+      stage = 3;
+      mode = 'typed';
+    } else {
+      // Smart Adaptive: Box 1 -> MCQ, Box 2 -> Fill in the Blank, Box 3/4 -> Type Answer
+      if (stage <= 1 && hasChoices) {
+        mode = 'mcq';
+      } else if (stage === 2 && q.blankPrompt && q.blankPrompt.blankCount > 0) {
+        mode = 'blank';
+      } else if (stage >= 2) {
+        mode = 'typed';
+      } else {
+        mode = hasChoices ? 'mcq' : 'typed';
+      }
+    }
+    lockedClassicRoundRef.current = { roundKey, format: fmt, stage, score: resolved.score, mode };
+    return { stage, score: resolved.score, mode };
+  }, [room, findMatchingFlashcard, resolveSubjectNameForCard]);
+
+  // Keyboard shortcuts 1-4 for Classic MCQ questions (disabled during Fill-in-the-Blank / Typed)
   useEffect(() => {
     if (
       !isActiveTab ||
       !room ||
       room.gameMode === 'monster-brawl' ||
       room.status !== 'question' ||
+      classicPresentation.mode !== 'mcq' ||
       !room.currentQuestion?.choices?.length
     ) {
       return;
@@ -3365,12 +3722,12 @@ function LiveQuizViewInner({
           : -1;
       if (idx >= 0 && choices[idx]) {
         e.preventDefault();
-        void submitAnswerValue(choices[idx]);
+        void submitAnswerValue(choices[idx], { answerMode: 'mcq', stageTested: 1 });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isActiveTab, room, playerId, submitAnswerValue]);
+  }, [isActiveTab, room, playerId, submitAnswerValue, classicPresentation.mode]);
 
   const handleLeaveRoom = async () => {
     try {
@@ -3463,6 +3820,8 @@ function LiveQuizViewInner({
             isHost={isHost}
             muted={muted}
             coopChannel={brawlCoopChannel}
+            subjectName={resolveSubjectNameForCard()}
+            flashcards={workspace?.flashcards}
             onToggleMute={() => setMuted((m) => !m)}
             onReportProgress={(stats) => void handleReportBrawlProgress(stats)}
             onSubmitBrawlAnswer={handleSubmitBrawlAnswer}
@@ -3656,7 +4015,12 @@ function LiveQuizViewInner({
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
                     <div className="text-[var(--mute)]">Question Format</div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
-                      {room.questionFormat === 'mcq' ? (
+                      {room.questionFormat === 'adaptive' ? (
+                        <>
+                          <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                          <span>Smart Adaptive</span>
+                        </>
+                      ) : room.questionFormat === 'mcq' ? (
                         <>
                           <ListChecks className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
                           <span>Multiple Choice</span>
@@ -3792,7 +4156,11 @@ function LiveQuizViewInner({
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="text-[var(--e3)]">
-                      Section: {room.currentQuestion.section}
+                      {renderRichInline(room.currentQuestion.section, { hideHighlights: true })}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-num text-[var(--mute)]">
+                      {ADAPTIVE_STAGE_META[classicPresentation.stage].label} ({classicPresentation.score}/100)
                     </span>
                   </div>
 
@@ -3828,9 +4196,11 @@ function LiveQuizViewInner({
                   </h2>
                 </div>
 
-                {/* Player / Host Answer Input (MCQ Buttons or Typed Recall) */}
+                {/* Player / Host Answer Input (MCQ, Fill-in-the-Blank, or Typed Recall) */}
                 {!me?.hasSubmitted ? (
-                  room.currentQuestion.choices && room.currentQuestion.choices.length >= 2 ? (
+                  classicPresentation.mode === 'mcq' &&
+                  room.currentQuestion.choices &&
+                  room.currentQuestion.choices.length >= 2 ? (
                     <div className="mt-6 space-y-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)] sm:text-sm">
                         <span className="font-semibold">
@@ -3857,7 +4227,12 @@ function LiveQuizViewInner({
                             <button
                               key={`${idx}_${choice}`}
                               type="button"
-                              onClick={() => void submitAnswerValue(choice)}
+                              onClick={() =>
+                                void submitAnswerValue(choice, {
+                                  answerMode: 'mcq',
+                                  stageTested: 1,
+                                })
+                              }
                               className={`group flex cursor-pointer items-center gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-5 text-left transition-[background-color,border-color,color,transform] duration-100 active:scale-[0.99] sm:p-6 ${accentClasses}`}
                             >
                               <span
@@ -3873,6 +4248,71 @@ function LiveQuizViewInner({
                         })}
                       </div>
                     </div>
+                  ) : classicPresentation.mode === 'blank' && room.currentQuestion.blankPrompt ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const count = room.currentQuestion?.blankPrompt?.blankCount || 1;
+                        const parts = Array.from({ length: count }, (_, i) =>
+                          (blankInputs[i] || '').trim()
+                        );
+                        const display = parts.filter(Boolean).join(' / ');
+                        void submitAnswerValue(display, {
+                          answerMode: 'blank',
+                          blankParts: parts,
+                          stageTested: 2,
+                        });
+                      }}
+                      className="mt-6 space-y-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)] sm:text-sm">
+                        <span className="font-semibold">
+                          Fill in the blank{room.currentQuestion.blankPrompt.blankCount > 1 ? 's' : ''} (Box 2)
+                        </span>
+                        <span className="font-mono-num">Small typos are forgiven</span>
+                      </div>
+                      <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-5 text-base leading-loose text-[var(--ink)] sm:p-6 sm:text-lg">
+                        {room.currentQuestion.blankPrompt.segments.map((seg, sIdx) => {
+                          if (!seg.isBlank) {
+                            return <span key={sIdx}>{seg.text}</span>;
+                          }
+                          const bIdx = seg.blankIndex ?? 0;
+                          const wordCount = Math.max(1, seg.text.trim().split(/\s+/).length);
+                          const widthCh = Math.min(28, Math.max(10, wordCount * 7));
+                          return (
+                            <input
+                              key={sIdx}
+                              type="text"
+                              autoFocus={bIdx === 0}
+                              value={blankInputs[bIdx] || ''}
+                              onChange={(ev) => {
+                                const val = ev.target.value;
+                                setBlankInputs((prev) => {
+                                  const next = [...prev];
+                                  next[bIdx] = val;
+                                  return next;
+                                });
+                              }}
+                              placeholder={seg.text}
+                              aria-label={`Blank ${bIdx + 1}`}
+                              style={{ width: `${widthCh}ch` }}
+                              className="mx-1.5 inline-block max-w-full rounded-lg border border-[var(--e3)] bg-[var(--card)] px-2.5 py-1 text-base font-semibold text-[var(--ink)] outline-none focus:ring-2 focus:ring-[var(--e3)]/35 sm:text-lg"
+                            />
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs text-[var(--mute)]">
+                          Press Enter to submit. Get it right to advance to Box 3 (Type Answer).
+                        </span>
+                        <button
+                          type="submit"
+                          className="sd-btn-pri px-6 py-3 text-base whitespace-nowrap"
+                        >
+                          Submit Blank
+                        </button>
+                      </div>
+                    </form>
                   ) : (
                     <form onSubmit={(e) => void handleSubmitAnswer(e)} className="mt-6 space-y-3.5">
                       <label className="block text-sm font-semibold text-[var(--mute)]">
@@ -3888,8 +4328,7 @@ function LiveQuizViewInner({
                       </label>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs text-[var(--mute)] sm:text-sm">
-                          Exact answers pass in 0ms; close phrasings &amp; dates are checked
-                          immediately by Smart + Gemini Flash-Lite Grading.
+                          Close phrasings, small typos, and missing punctuation are accepted automatically by Smart Grading.
                         </span>
                         <button
                           type="submit"
@@ -4018,6 +4457,33 @@ function LiveQuizViewInner({
                       Your Total: <strong className="text-[var(--ink)]">{me.score} pts</strong> ·
                       Streak: <strong className="text-[var(--ink)]">{me.streak}</strong>
                     </div>
+                  </div>
+                )}
+
+                {lastMasteryDelta && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs">
+                    <span className="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                      <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>Global Mastery:</span>
+                      <span className="font-mono-num">
+                        {lastMasteryDelta.prevScore} → {lastMasteryDelta.nextScore}/100
+                      </span>
+                      <span
+                        className={`font-mono-num font-bold ${
+                          lastMasteryDelta.delta >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'
+                        }`}
+                      >
+                        ({lastMasteryDelta.delta >= 0 ? '+' : ''}
+                        {lastMasteryDelta.delta})
+                      </span>
+                    </span>
+                    <span className="font-mono-num text-[var(--mute)]">
+                      {lastMasteryDelta.nextStage > lastMasteryDelta.prevStage
+                        ? `Promoted to ${ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}`
+                        : lastMasteryDelta.nextStage < lastMasteryDelta.prevStage
+                        ? `Moved back to ${ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}`
+                        : ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}
+                    </span>
                   </div>
                 )}
               </div>
@@ -4267,7 +4733,7 @@ function LiveQuizViewInner({
   // ============================================================================
   const renderGameModeSettings = (allowTypedFormat: boolean) => (
     <div className="grid gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4 lg:grid-cols-12">
-      <div className={`space-y-2 ${allowTypedFormat ? 'lg:col-span-7' : 'lg:col-span-12'}`}>
+      <div className="space-y-2 lg:col-span-7">
         <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
           Game Mode
         </div>
@@ -4358,33 +4824,54 @@ function LiveQuizViewInner({
         </div>
       </div>
 
-      {allowTypedFormat && (
-        <div className="space-y-2 lg:col-span-5">
-          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
-            Question Format
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
-            <button
-              type="button"
-              aria-pressed={questionFormat === 'mcq'}
-              onClick={() => setQuestionFormat('mcq')}
-              className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                questionFormat === 'mcq'
-                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                  : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                  <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                  <span>Multiple Choice (4 Options)</span>
-                </div>
-                <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  Auto-converts flashcards into 4-choice A/B/C/D options.
-                </div>
+      <div className="space-y-2 lg:col-span-5">
+        <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
+          Question Format
+        </div>
+        <div className="grid gap-2">
+          <button
+            type="button"
+            aria-pressed={questionFormat === 'adaptive'}
+            onClick={() => setQuestionFormat('adaptive')}
+            className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+              questionFormat === 'adaptive'
+                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
+                : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
+                <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                <span>Smart Adaptive</span>
               </div>
-            </button>
+              <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                Weak cards first. Grows harder as you know them: MCQ → Blank → Type.
+              </div>
+            </div>
+          </button>
 
+          <button
+            type="button"
+            aria-pressed={questionFormat === 'mcq'}
+            onClick={() => setQuestionFormat('mcq')}
+            className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+              questionFormat === 'mcq'
+                ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
+                : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
+                <ListChecks className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                <span>Multiple Choice (4 Options)</span>
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                4-choice options. Still updates your global mastery score.
+              </div>
+            </div>
+          </button>
+
+          {allowTypedFormat && (
             <button
               type="button"
               aria-pressed={questionFormat === 'typed'}
@@ -4398,16 +4885,16 @@ function LiveQuizViewInner({
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                  <span>Typed Recall (AI Graded)</span>
+                  <span>Typed Recall</span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  Players type free-text answers checked by Smart + Gemini grading.
+                  Type free-text answers checked by Smart grading.
                 </div>
               </div>
             </button>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
       {gameMode === 'monster-brawl' && (
         <div className="space-y-4 border-t border-[var(--line)] pt-3 lg:col-span-12">
@@ -6819,7 +7306,7 @@ D) Vacuole`}
                             compact
                           />
                           <span className="text-[11px] text-[var(--mute)]">
-                            Keeps only unique facts (deduplicates identical &amp; similarly-worded questions)
+                            Combines the selected decks into one and removes duplicate cards.
                           </span>
                           <button
                             type="button"

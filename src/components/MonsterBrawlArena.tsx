@@ -23,6 +23,17 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ADAPTIVE_STAGE_META,
+  AdaptiveOutcomeDelta,
+  AdaptiveStage,
+  extractKeyPhraseChallenge,
+  KeyPhraseChallenge,
+  normalizeAdaptiveQuestion,
+  QuizAnswerMode,
+  rankCardsByAdaptivePriority,
+  resolveCardGlobalStage,
+} from '../lib/adaptivePractice';
+import {
   BRAWL_DIFFICULTIES,
   computeBrawlScale,
   normalizeBrawlDifficulty,
@@ -47,6 +58,7 @@ import {
   QuizBrawlStats,
   QuizQuestionFormat,
   QuizRoomState,
+  StudyFlashcard,
 } from '../types';
 
 export interface BrawlAnswerFeedback {
@@ -54,6 +66,7 @@ export interface BrawlAnswerFeedback {
   officialAnswer: string;
   pointsAwarded: number;
   streak: number;
+  masteryDelta?: AdaptiveOutcomeDelta;
 }
 
 export interface BrawlCoopChannel {
@@ -75,11 +88,19 @@ interface MonsterBrawlArenaProps {
   isHost: boolean;
   muted: boolean;
   coopChannel?: BrawlCoopChannel;
+  subjectName?: string;
+  flashcards?: StudyFlashcard[];
   onToggleMute: () => void;
   onReportProgress: (stats: QuizBrawlStats) => void;
   onSubmitBrawlAnswer: (
     question: QuizBrawlQuestion,
-    answer: string
+    answer: string,
+    opts?: {
+      answerMode?: QuizAnswerMode;
+      blankParts?: string[];
+      stageTested?: AdaptiveStage;
+      elapsedMs?: number;
+    }
   ) => Promise<BrawlAnswerFeedback>;
   onFinishMatch: () => void;
   onLeaveRoom: () => void;
@@ -1724,12 +1745,18 @@ export function MonsterBrawlArena({
   isHost,
   muted,
   coopChannel,
+  subjectName,
+  flashcards,
   onToggleMute,
   onReportProgress,
   onSubmitBrawlAnswer,
   onFinishMatch,
   onLeaveRoom,
 }: MonsterBrawlArenaProps) {
+  const subjectNameRef = useRef(subjectName);
+  subjectNameRef.current = subjectName;
+  const flashcardsRef = useRef(flashcards);
+  flashcardsRef.current = flashcards;
   const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -1939,13 +1966,21 @@ export function MonsterBrawlArena({
   // Quiz modal state inside Monster Brawl
   const [activeQuestion, setActiveQuestion] = useState<QuizBrawlQuestion | null>(null);
   const [typedAnswer, setTypedAnswer] = useState('');
+  const [blankInputs, setBlankInputs] = useState<string[]>([]);
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [answerFeedback, setAnswerFeedback] = useState<BrawlAnswerFeedback | null>(null);
+  const [activePresentation, setActivePresentation] = useState<{
+    mode: QuizAnswerMode;
+    stage: AdaptiveStage;
+    score: number;
+    challenge: KeyPhraseChallenge | null;
+  }>({ mode: 'mcq', stage: 1, score: 0, challenge: null });
   const [reviveCorrectCount, setReviveCorrectCount] = useState(0);
   const [reviveTargetCount, setReviveTargetCount] = useState(5);
   const [canReviveRun, setCanReviveRun] = useState(false);
   const questionCursorRef = useRef(0);
   const questionsAnsweredRef = useRef(0);
+  const questionShownAtRef = useRef<number>(Date.now());
   const lastChoiceOrderRef = useRef<Map<string, string[]>>(new Map());
 
   const reducedMotionRef = useRef(false);
@@ -2007,14 +2042,68 @@ export function MonsterBrawlArena({
   brawlDeckRef.current = brawlDeck;
   const shuffledBrawlDeckRef = useRef<QuizBrawlQuestion[]>([]);
   const lastBrawlDeckSigRef = useRef<string>('');
+  const orderBrawlDeck = useCallback(
+    (deck: QuizBrawlQuestion[]): QuizBrawlQuestion[] => {
+      if (deck.length <= 1) return [...deck];
+      if (questionFormat === 'adaptive') {
+        return rankCardsByAdaptivePriority(deck, {
+          subjectName: subjectNameRef.current,
+          flashcards: flashcardsRef.current,
+        });
+      }
+      return cryptoShuffle(deck);
+    },
+    [questionFormat]
+  );
+
+  const prepareBrawlQuestionPresentation = useCallback(
+    (q: QuizBrawlQuestion) => {
+      const fcs = flashcardsRef.current || [];
+      const normQ = normalizeAdaptiveQuestion(q.question);
+      const matchedFc =
+        (q.cardId ? fcs.find((fc) => fc.id === q.cardId) : undefined) ||
+        (normQ ? fcs.find((fc) => normalizeAdaptiveQuestion(fc.q) === normQ) : undefined);
+      const { stage, score } = resolveCardGlobalStage({
+        question: q.question,
+        subjectName: subjectNameRef.current,
+        section: q.section,
+        flashcardBox: matchedFc?.box,
+      });
+      const hasChoices = Boolean(q.choices && q.choices.length >= 2);
+      let mode: QuizAnswerMode;
+      let challenge: KeyPhraseChallenge | null = null;
+      if (questionFormat === 'adaptive') {
+        if (stage >= 3) {
+          mode = 'typed';
+        } else if (stage === 2) {
+          const ch = q.answer ? extractKeyPhraseChallenge(q.answer) : null;
+          if (ch && ch.blanks.length > 0) {
+            mode = 'blank';
+            challenge = ch;
+          } else {
+            mode = hasChoices ? 'mcq' : 'typed';
+          }
+        } else {
+          mode = hasChoices ? 'mcq' : 'typed';
+        }
+      } else {
+        mode = questionFormat === 'mcq' && hasChoices ? 'mcq' : 'typed';
+      }
+      setBlankInputs([]);
+      questionShownAtRef.current = Date.now();
+      setActivePresentation({ mode, stage, score, challenge });
+    },
+    [questionFormat]
+  );
+
   useEffect(() => {
-    const sig = brawlDeck.map((q) => q.id).join('|');
+    const sig = `${questionFormat}::${brawlDeck.map((q) => q.id).join('|')}`;
     if (sig !== lastBrawlDeckSigRef.current) {
       lastBrawlDeckSigRef.current = sig;
-      shuffledBrawlDeckRef.current = brawlDeck.length > 0 ? cryptoShuffle(brawlDeck) : [];
+      shuffledBrawlDeckRef.current = brawlDeck.length > 0 ? orderBrawlDeck(brawlDeck) : [];
       questionCursorRef.current = 0;
     }
-  }, [brawlDeck]);
+  }, [brawlDeck, orderBrawlDeck, questionFormat]);
   const onReportProgressRef = useRef(onReportProgress);
   onReportProgressRef.current = onReportProgress;
 
@@ -2913,12 +3002,12 @@ export function MonsterBrawlArena({
         sim.pendingUpgrades -= 1;
         if (brawlDeck.length > 0) {
           if (shuffledBrawlDeckRef.current.length !== brawlDeck.length) {
-            shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+            shuffledBrawlDeckRef.current = orderBrawlDeck(brawlDeck);
             questionCursorRef.current = 0;
           }
           const deckList = shuffledBrawlDeckRef.current;
           if (questionCursorRef.current > 0 && questionCursorRef.current % deckList.length === 0) {
-            shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+            shuffledBrawlDeckRef.current = orderBrawlDeck(brawlDeck);
           }
           const idx = questionCursorRef.current % shuffledBrawlDeckRef.current.length;
           questionCursorRef.current += 1;
@@ -2928,7 +3017,9 @@ export function MonsterBrawlArena({
             ? shuffleMcqChoices(rawQ.choices, prevOrder)
             : undefined;
           if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
-          setActiveQuestion(shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ);
+          const nextQ = shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
+          setActiveQuestion(nextQ);
+          prepareBrawlQuestionPresentation(nextQ);
           setTypedAnswer('');
           setAnswerFeedback(null);
           setSubmittingAnswer(false);
@@ -2947,7 +3038,14 @@ export function MonsterBrawlArena({
 
       setOverlay('PLAYING');
     },
-    [OFFENSIVE_STARTERS, brawlDeck, pickThreeUpgradeOptions, spawnResumeShockwave]
+    [
+      OFFENSIVE_STARTERS,
+      brawlDeck,
+      orderBrawlDeck,
+      pickThreeUpgradeOptions,
+      prepareBrawlQuestionPresentation,
+      spawnResumeShockwave,
+    ]
   );
 
   const presentNextDeckQuestion = useCallback(
@@ -2960,14 +3058,14 @@ export function MonsterBrawlArena({
         rawQ = brawlDeck[idx];
       } else {
         if (shuffledBrawlDeckRef.current.length !== brawlDeck.length) {
-          shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+          shuffledBrawlDeckRef.current = orderBrawlDeck(brawlDeck);
           questionCursorRef.current = 0;
         }
         if (
           questionCursorRef.current > 0 &&
           questionCursorRef.current % shuffledBrawlDeckRef.current.length === 0
         ) {
-          shuffledBrawlDeckRef.current = cryptoShuffle(brawlDeck);
+          shuffledBrawlDeckRef.current = orderBrawlDeck(brawlDeck);
         }
         const idx = questionCursorRef.current % shuffledBrawlDeckRef.current.length;
         questionCursorRef.current += 1;
@@ -2980,7 +3078,7 @@ export function MonsterBrawlArena({
       if (shuffledChoices) lastChoiceOrderRef.current.set(rawQ.id, shuffledChoices);
       return shuffledChoices ? { ...rawQ, choices: shuffledChoices } : rawQ;
     },
-    [brawlDeck]
+    [brawlDeck, orderBrawlDeck]
   );
 
   const openQuizModal = useCallback(
@@ -2991,13 +3089,14 @@ export function MonsterBrawlArena({
         return;
       }
       setActiveQuestion(nextQ);
+      prepareBrawlQuestionPresentation(nextQ);
       setTypedAnswer('');
       setAnswerFeedback(null);
       setSubmittingAnswer(false);
       audioRef.current?.play('levelup', mutedRef.current);
       setOverlay('LEVEL_UP_QUIZ');
     },
-    [presentNextDeckQuestion, triggerUpgradeChoice]
+    [prepareBrawlQuestionPresentation, presentNextDeckQuestion, triggerUpgradeChoice]
   );
 
   const handleRestartSoloRun = useCallback(() => {
@@ -3318,13 +3417,20 @@ export function MonsterBrawlArena({
   }, [spawnResumeShockwave]);
 
   const submitAnswerChoice = useCallback(
-    async (chosenText: string) => {
+    async (
+      chosenText: string,
+      opts?: { answerMode?: QuizAnswerMode; blankParts?: string[]; stageTested?: AdaptiveStage }
+    ) => {
       if (!activeQuestion || submittingAnswer || answerFeedback) return;
       const clean = chosenText.trim();
       if (!clean) return;
       setSubmittingAnswer(true);
       try {
-        const res = await onSubmitBrawlAnswer(activeQuestion, clean);
+        const elapsedMs = Math.max(300, Date.now() - questionShownAtRef.current);
+        const res = await onSubmitBrawlAnswer(activeQuestion, clean, {
+          ...opts,
+          elapsedMs,
+        });
         setAnswerFeedback(res);
         questionsAnsweredRef.current += 1;
         audioRef.current?.play(res.correct ? 'correct' : 'wrong', mutedRef.current);
@@ -3357,10 +3463,11 @@ export function MonsterBrawlArena({
       return;
     }
     setActiveQuestion(nextQ);
+    prepareBrawlQuestionPresentation(nextQ);
     setTypedAnswer('');
     setAnswerFeedback(null);
     setSubmittingAnswer(false);
-  }, [presentNextDeckQuestion, triggerUpgradeChoice]);
+  }, [prepareBrawlQuestionPresentation, presentNextDeckQuestion, triggerUpgradeChoice]);
 
   const continueAfterQuiz = useCallback(() => {
     const wasCorrect = Boolean(answerFeedback?.correct);
@@ -3429,21 +3536,23 @@ export function MonsterBrawlArena({
     setReviveCorrectCount(0);
     setSpectating(false);
     setActiveQuestion(nextQ);
+    prepareBrawlQuestionPresentation(nextQ);
     setTypedAnswer('');
     setAnswerFeedback(null);
     setSubmittingAnswer(false);
     audioRef.current?.play('levelup', mutedRef.current);
     setOverlay('REVIVE_QUIZ');
-  }, [presentNextDeckQuestion]);
+  }, [prepareBrawlQuestionPresentation, presentNextDeckQuestion]);
 
   const nextReviveQuestion = useCallback(() => {
     const nextQ = presentNextDeckQuestion();
     if (!nextQ) return;
     setActiveQuestion(nextQ);
+    prepareBrawlQuestionPresentation(nextQ);
     setTypedAnswer('');
     setAnswerFeedback(null);
     setSubmittingAnswer(false);
-  }, [presentNextDeckQuestion]);
+  }, [prepareBrawlQuestionPresentation, presentNextDeckQuestion]);
 
   const completeRevive = useCallback(() => {
     const sim = simRef.current;
@@ -3505,7 +3614,7 @@ export function MonsterBrawlArena({
           }
           return;
         }
-        if (!inInput && !answerFeedback && activeQuestion?.choices?.length) {
+        if (!inInput && !answerFeedback && activePresentation.mode === 'mcq' && activeQuestion?.choices?.length) {
           const mapIdx =
             e.key === '1'
               ? 0
@@ -3518,7 +3627,7 @@ export function MonsterBrawlArena({
               : -1;
           if (mapIdx >= 0 && activeQuestion.choices[mapIdx]) {
             e.preventDefault();
-            void submitAnswerChoice(activeQuestion.choices[mapIdx]);
+            void submitAnswerChoice(activeQuestion.choices[mapIdx], { answerMode: 'mcq', stageTested: 1 });
           }
         }
         return;
@@ -3534,7 +3643,7 @@ export function MonsterBrawlArena({
           }
           return;
         }
-        if (!inInput && !answerFeedback && activeQuestion?.choices?.length) {
+        if (!inInput && !answerFeedback && activePresentation.mode === 'mcq' && activeQuestion?.choices?.length) {
           const mapIdx =
             e.key === '1'
               ? 0
@@ -3547,7 +3656,7 @@ export function MonsterBrawlArena({
               : -1;
           if (mapIdx >= 0 && activeQuestion.choices[mapIdx]) {
             e.preventDefault();
-            void submitAnswerChoice(activeQuestion.choices[mapIdx]);
+            void submitAnswerChoice(activeQuestion.choices[mapIdx], { answerMode: 'mcq', stageTested: 1 });
           }
         }
         return;
@@ -3585,6 +3694,7 @@ export function MonsterBrawlArena({
     applyUpgradeOption,
     answerFeedback,
     activeQuestion,
+    activePresentation.mode,
     submitAnswerChoice,
     retryLevelUpQuestion,
     continueAfterQuiz,
@@ -11509,7 +11619,13 @@ export function MonsterBrawlArena({
                       ? `Team Level ${hud.level} Reached! Everybody Answers Together`
                       : `Level ${hud.level} Reached! Answer to Unlock Upgrade`}
                   </span>
-                  <span className="text-slate-400">{activeQuestion.section}</span>
+                  <span className="flex flex-wrap items-center justify-end gap-2 text-slate-400">
+                    <span className="font-mono-num text-emerald-300/90">
+                      {ADAPTIVE_STAGE_META[activePresentation.stage].label} ({activePresentation.score}/100)
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{renderRichInline(activeQuestion.section, { hideHighlights: true })}</span>
+                  </span>
                 </div>
 
                 {coopScale.playerCount > 1 && (
@@ -11532,7 +11648,7 @@ export function MonsterBrawlArena({
                 </div>
 
                 {!answerFeedback ? (
-                  questionFormat === 'mcq' && activeQuestion.choices?.length ? (
+                  activePresentation.mode === 'mcq' && activeQuestion.choices?.length ? (
                     <div className="mt-4 space-y-3">
                       <div className="text-xs font-semibold text-slate-400">
                         Select an answer (Press keys 1–4):
@@ -11551,7 +11667,9 @@ export function MonsterBrawlArena({
                               key={`${idx}:${choice}`}
                               type="button"
                               disabled={submittingAnswer}
-                              onClick={() => void submitAnswerChoice(choice)}
+                              onClick={() =>
+                                void submitAnswerChoice(choice, { answerMode: 'mcq', stageTested: 1 })
+                              }
                               className={`flex cursor-pointer items-center gap-3 rounded-2xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-4 sm:text-base ${optionStyles}`}
                             >
                               <span className="font-mono-num flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
@@ -11563,11 +11681,72 @@ export function MonsterBrawlArena({
                         })}
                       </div>
                     </div>
+                  ) : activePresentation.mode === 'blank' && activePresentation.challenge ? (
+                    <form
+                      onSubmit={(e: FormEvent) => {
+                        e.preventDefault();
+                        const ch = activePresentation.challenge;
+                        if (!ch) return;
+                        const parts = ch.blanks.map((_, i) => (blankInputs[i] || '').trim());
+                        if (parts.some((p) => !p)) return;
+                        void submitAnswerChoice(parts.join(' / '), {
+                          answerMode: 'blank',
+                          blankParts: parts,
+                          stageTested: 2,
+                        });
+                      }}
+                      className="mt-4 space-y-4"
+                    >
+                      <div className="text-xs font-semibold text-slate-400">
+                        Fill in the missing term{activePresentation.challenge.blanks.length > 1 ? 's' : ''} and press Enter:
+                      </div>
+                      <div className="rounded-2xl border border-slate-700 bg-slate-950 px-4 py-4 text-base leading-relaxed text-slate-100 sm:px-5 sm:text-lg">
+                        {activePresentation.challenge.segments.map((seg, sIdx) =>
+                          seg.isBlank && typeof seg.blankIndex === 'number' ? (
+                            <input
+                              key={`b-${sIdx}`}
+                              type="text"
+                              autoFocus={seg.blankIndex === 0}
+                              value={blankInputs[seg.blankIndex] || ''}
+                              onChange={(e) => {
+                                const bIdx = seg.blankIndex as number;
+                                const val = e.target.value;
+                                setBlankInputs((prev) => {
+                                  const next = [...prev];
+                                  next[bIdx] = val;
+                                  return next;
+                                });
+                              }}
+                              placeholder={seg.text}
+                              size={Math.max(8, Math.min(26, seg.text.length + 4))}
+                              className="mx-1 my-1 inline-block rounded-lg border border-amber-400/70 bg-slate-900 px-2.5 py-1 text-base font-semibold text-white outline-none focus:border-emerald-400 sm:text-lg"
+                            />
+                          ) : (
+                            <span key={`t-${sIdx}`}>{seg.text}</span>
+                          )
+                        )}
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="submit"
+                          disabled={
+                            submittingAnswer ||
+                            activePresentation.challenge.blanks.some((_, i) => !(blankInputs[i] || '').trim())
+                          }
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
+                        >
+                          {submittingAnswer ? 'Checking…' : 'Submit Answer'}
+                        </button>
+                      </div>
+                    </form>
                   ) : (
                     <form
                       onSubmit={(e: FormEvent) => {
                         e.preventDefault();
-                        void submitAnswerChoice(typedAnswer);
+                        void submitAnswerChoice(typedAnswer, {
+                          answerMode: 'typed',
+                          stageTested: Math.max(3, activePresentation.stage) as AdaptiveStage,
+                        });
                       }}
                       className="mt-5 space-y-4"
                     >
@@ -11608,10 +11787,18 @@ export function MonsterBrawlArena({
                             })()
                           : `Incorrect`}
                       </div>
+                      {answerFeedback.masteryDelta && (
+                        <div className="font-mono-num mt-1.5 text-xs font-semibold text-slate-200">
+                          Mastery: {answerFeedback.masteryDelta.prevScore} → {answerFeedback.masteryDelta.nextScore}{' '}
+                          ({answerFeedback.masteryDelta.delta >= 0 ? '+' : ''}
+                          {answerFeedback.masteryDelta.delta}) ·{' '}
+                          {ADAPTIVE_STAGE_META[answerFeedback.masteryDelta.nextStage].label}
+                        </div>
+                      )}
                       {answerFeedback.officialAnswer && (
                         <div className="mt-2 rounded-xl border border-white/15 bg-slate-950/60 px-3.5 py-2.5 text-sm font-medium text-slate-100">
                           <span className="font-extrabold text-amber-300">
-                            {questionFormat === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
+                            {activePresentation.mode === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
                           </span>
                           <span>{renderRichInline(answerFeedback.officialAnswer, { hideHighlights: true })}</span>
                         </div>
@@ -11783,21 +11970,27 @@ export function MonsterBrawlArena({
                   />
                 </div>
 
-                <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span>
                     Answer {reviveTargetCount} questions correctly to return to the arena at 70% HP.
                   </span>
-                  <span className="shrink-0 pl-2">{activeQuestion.section}</span>
+                  <span className="flex shrink-0 items-center gap-2 pl-2">
+                    <span className="font-mono-num text-emerald-300/90">
+                      {ADAPTIVE_STAGE_META[activePresentation.stage].label} ({activePresentation.score}/100)
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{renderRichInline(activeQuestion.section, { hideHighlights: true })}</span>
+                  </span>
                 </div>
 
                 <div className="mt-3 rounded-2xl border border-slate-700 bg-slate-950 p-4 sm:p-5">
                   <h3 className="font-display text-lg font-bold leading-snug text-white sm:text-2xl">
-                    {activeQuestion.question}
+                    {renderRichInline(activeQuestion.question, { hideHighlights: true })}
                   </h3>
                 </div>
 
                 {!answerFeedback ? (
-                  questionFormat === 'mcq' && activeQuestion.choices?.length ? (
+                  activePresentation.mode === 'mcq' && activeQuestion.choices?.length ? (
                     <div className="mt-4 space-y-3">
                       <div className="text-xs font-semibold text-slate-400">
                         Select an answer (Press keys 1–4):
@@ -11816,23 +12009,86 @@ export function MonsterBrawlArena({
                               key={`${idx}:${choice}`}
                               type="button"
                               disabled={submittingAnswer}
-                              onClick={() => void submitAnswerChoice(choice)}
+                              onClick={() =>
+                                void submitAnswerChoice(choice, { answerMode: 'mcq', stageTested: 1 })
+                              }
                               className={`flex cursor-pointer items-center gap-3 rounded-2xl border bg-slate-950 px-3.5 py-3 text-left text-sm font-semibold text-white transition-colors disabled:opacity-50 sm:px-5 sm:py-4 sm:text-base ${optionStyles}`}
                             >
                               <span className="font-mono-num flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-sm font-extrabold text-slate-200 sm:h-10 sm:w-10">
                                 {optionNum}
                               </span>
-                              <span className="flex-1 text-sm leading-snug sm:text-base">{choice}</span>
+                              <span className="flex-1 text-sm leading-snug sm:text-base">{renderRichInline(choice, { hideHighlights: true })}</span>
                             </button>
                           );
                         })}
                       </div>
                     </div>
+                  ) : activePresentation.mode === 'blank' && activePresentation.challenge ? (
+                    <form
+                      onSubmit={(e: FormEvent) => {
+                        e.preventDefault();
+                        const ch = activePresentation.challenge;
+                        if (!ch) return;
+                        const parts = ch.blanks.map((_, i) => (blankInputs[i] || '').trim());
+                        if (parts.some((p) => !p)) return;
+                        void submitAnswerChoice(parts.join(' / '), {
+                          answerMode: 'blank',
+                          blankParts: parts,
+                          stageTested: 2,
+                        });
+                      }}
+                      className="mt-4 space-y-4"
+                    >
+                      <div className="text-xs font-semibold text-slate-400">
+                        Fill in the missing term{activePresentation.challenge.blanks.length > 1 ? 's' : ''} and press Enter:
+                      </div>
+                      <div className="rounded-2xl border border-slate-700 bg-slate-950 px-4 py-4 text-base leading-relaxed text-slate-100 sm:px-5 sm:text-lg">
+                        {activePresentation.challenge.segments.map((seg, sIdx) =>
+                          seg.isBlank && typeof seg.blankIndex === 'number' ? (
+                            <input
+                              key={`rb-${sIdx}`}
+                              type="text"
+                              autoFocus={seg.blankIndex === 0}
+                              value={blankInputs[seg.blankIndex] || ''}
+                              onChange={(e) => {
+                                const bIdx = seg.blankIndex as number;
+                                const val = e.target.value;
+                                setBlankInputs((prev) => {
+                                  const next = [...prev];
+                                  next[bIdx] = val;
+                                  return next;
+                                });
+                              }}
+                              placeholder={seg.text}
+                              size={Math.max(8, Math.min(26, seg.text.length + 4))}
+                              className="mx-1 my-1 inline-block rounded-lg border border-amber-400/70 bg-slate-900 px-2.5 py-1 text-base font-semibold text-white outline-none focus:border-emerald-400 sm:text-lg"
+                            />
+                          ) : (
+                            <span key={`rt-${sIdx}`}>{seg.text}</span>
+                          )
+                        )}
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="submit"
+                          disabled={
+                            submittingAnswer ||
+                            activePresentation.challenge.blanks.some((_, i) => !(blankInputs[i] || '').trim())
+                          }
+                          className="cursor-pointer rounded-xl bg-emerald-500 px-6 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
+                        >
+                          {submittingAnswer ? 'Checking…' : 'Submit Answer'}
+                        </button>
+                      </div>
+                    </form>
                   ) : (
                     <form
                       onSubmit={(e: FormEvent) => {
                         e.preventDefault();
-                        void submitAnswerChoice(typedAnswer);
+                        void submitAnswerChoice(typedAnswer, {
+                          answerMode: 'typed',
+                          stageTested: Math.max(3, activePresentation.stage) as AdaptiveStage,
+                        });
                       }}
                       className="mt-5 space-y-4"
                     >
@@ -11871,12 +12127,20 @@ export function MonsterBrawlArena({
                             : `Correct! (${reviveCorrectCount}/${reviveTargetCount} toward Revive)`
                           : 'Incorrect'}
                       </div>
+                      {answerFeedback.masteryDelta && (
+                        <div className="font-mono-num mt-1.5 text-xs font-semibold text-slate-200">
+                          Mastery: {answerFeedback.masteryDelta.prevScore} → {answerFeedback.masteryDelta.nextScore}{' '}
+                          ({answerFeedback.masteryDelta.delta >= 0 ? '+' : ''}
+                          {answerFeedback.masteryDelta.delta}) ·{' '}
+                          {ADAPTIVE_STAGE_META[answerFeedback.masteryDelta.nextStage].label}
+                        </div>
+                      )}
                       {answerFeedback.officialAnswer && (
                         <div className="mt-2 rounded-xl border border-white/15 bg-slate-950/60 px-3.5 py-2.5 text-sm font-medium text-slate-100">
                           <span className="font-extrabold text-amber-300">
-                            {questionFormat === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
+                            {activePresentation.mode === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
                           </span>
-                          <span>{answerFeedback.officialAnswer}</span>
+                          <span>{renderRichInline(answerFeedback.officialAnswer, { hideHighlights: true })}</span>
                         </div>
                       )}
                     </div>

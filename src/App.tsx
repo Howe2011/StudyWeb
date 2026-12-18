@@ -28,6 +28,8 @@ import { TimerEngineMode, TimerView } from './components/TimerView';
 import { TopBar } from './components/TopBar';
 import { OfflineIndicator } from './components/PwaControls';
 import { FloatingTimerPipController } from './lib/floatingTimerPip';
+import { resetCloudDecksCache } from './lib/liveQuizCloud';
+import { notifyMcqDecksUpdated } from './lib/mcqDeckApi';
 import { preloadMonsterAssets } from './lib/monsterAssets';
 import {
   clearTrustedDeviceKey,
@@ -367,6 +369,25 @@ export default function App() {
     () => workspace.subjects[0]?.id || ''
   );
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
+  const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
+  selectedSubjectIdRef.current = selectedSubjectId;
+  const lastNotesLocationRef = useRef<{ subjectId: string; topicId: string | null }>((() => {
+    try {
+      const raw = sessionStorage.getItem('studydeck_last_notes_loc');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            subjectId: typeof parsed.subjectId === 'string' ? parsed.subjectId : '',
+            topicId: typeof parsed.topicId === 'string' ? parsed.topicId : null,
+          };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { subjectId: '', topicId: null };
+  })());
   const [flashcardTopicLaunch, setFlashcardTopicLaunch] = useState<{
     topicId: string;
     autoStart: boolean;
@@ -1462,6 +1483,8 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (rawUser) => {
       const user = rawUser && !rawUser.isAnonymous ? rawUser : null;
       resetSyncMemoryCache();
+      resetCloudDecksCache();
+      notifyMcqDecksUpdated();
       cloudHydratedRef.current = false;
       setFirebaseUser(user);
       setAccountLoadError(null);
@@ -1483,9 +1506,7 @@ export default function App() {
       }
 
       const cachedLocalUserWs = loadWorkspaceFromLocal(user.uid);
-      if (cachedLocalUserWs) {
-        setWorkspace(cachedLocalUserWs);
-      }
+      setWorkspace(cachedLocalUserWs || createEmptyWorkspace());
 
       await loadSignedInAccount(user);
     });
@@ -2329,6 +2350,8 @@ export default function App() {
     setAccountLoadError(null);
     setSyncErrorMessage(null);
     await signOut(auth);
+    resetCloudDecksCache();
+    notifyMcqDecksUpdated();
     setAuthModalOpen(false);
     setVaultSection('account');
     if (activeTab === 'admin') setActiveTab('home');
@@ -2706,6 +2729,67 @@ export default function App() {
     (subjectId: string, topicId?: string) => handleNavigate('notes', { subjectId, topicId }),
     [handleNavigate]
   );
+  const handleNotesTopicChange = useCallback((topicId: string | null) => {
+    const ws = latestWorkspaceRef.current;
+    const matched = topicId ? ws.topics.find((t) => t.id === topicId) : null;
+    const subjId =
+      matched?.subjectId ||
+      selectedSubjectIdRef.current ||
+      lastNotesLocationRef.current.subjectId ||
+      '';
+    const next = { subjectId: subjId, topicId: matched ? matched.id : topicId };
+    if (
+      lastNotesLocationRef.current.subjectId === next.subjectId &&
+      lastNotesLocationRef.current.topicId === next.topicId
+    ) {
+      return;
+    }
+    lastNotesLocationRef.current = next;
+    try {
+      sessionStorage.setItem('studydeck_last_notes_loc', JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  useEffect(() => {
+    if (activeTab !== 'notes') return;
+    const subjId = selectedSubjectId || workspace.subjects[0]?.id || '';
+    if (!subjId) return;
+    const prev = lastNotesLocationRef.current;
+    const prevStillValid =
+      prev.topicId && workspace.topics.some((t) => t.id === prev.topicId && t.subjectId === subjId);
+    const nextTopicId =
+      selectedTopicId &&
+      workspace.topics.some((t) => t.id === selectedTopicId && t.subjectId === subjId)
+        ? selectedTopicId
+        : prevStillValid
+        ? prev.topicId
+        : null;
+    if (prev.subjectId === subjId && prev.topicId === nextTopicId) return;
+    const next = { subjectId: subjId, topicId: nextTopicId };
+    lastNotesLocationRef.current = next;
+    try {
+      sessionStorage.setItem('studydeck_last_notes_loc', JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTab, selectedSubjectId, selectedTopicId, workspace.subjects, workspace.topics]);
+  const handleReturnToLastNotes = useCallback(() => {
+    const saved = lastNotesLocationRef.current;
+    const ws = latestWorkspaceRef.current;
+    const validSubj =
+      saved.subjectId && ws.subjects.some((s) => s.id === saved.subjectId)
+        ? saved.subjectId
+        : ws.subjects[0]?.id || '';
+    const validTopic =
+      saved.topicId &&
+      ws.topics.some((t) => t.id === saved.topicId && (!validSubj || t.subjectId === validSubj))
+        ? saved.topicId
+        : null;
+    if (validSubj) setSelectedSubjectId(validSubj);
+    setSelectedTopicId(validTopic);
+    setActiveTab('notes');
+  }, []);
   const handleOpenSubjectCards = useCallback(
     (subjectId: string) => handleNavigate('flashcards', { subjectId }),
     [handleNavigate]
@@ -2867,6 +2951,7 @@ export default function App() {
               selectedSubjectId={selectedSubjectId}
               initialTopicId={selectedTopicId}
               onSelectSubjectId={setSelectedSubjectId}
+              onSelectTopicId={handleNotesTopicChange}
               sidebarOpen={!pageSidebarsCollapsed.notes}
               onEnsureSidebarOpen={handleEnsureNotesSidebarOpen}
               onUpdateWorkspace={updateWorkspace}
@@ -3060,6 +3145,7 @@ export default function App() {
                   pendingQuizLaunch={pendingQuizLaunch}
                   onConsumeQuizLaunch={handleConsumeQuizLaunch}
                   onNavigate={handleNavigate}
+                  onReturnToLastNotes={handleReturnToLastNotes}
                 />
               </ErrorBoundary>
             </div>

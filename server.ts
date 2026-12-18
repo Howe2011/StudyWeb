@@ -5,17 +5,6 @@ import type { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  createDeck,
-  deleteDeck,
-  getDeckById,
-  getQuizDb,
-  listDecks,
-  parseCsvCards,
-  updateDeckFull,
-  updateDeckMeta,
-  type ParsedCsvCard,
-} from './server/quizDb.ts';
-import {
   attachQuizWebSocketServer,
   gradeBatchAnswers,
   gradeSingleAnswer,
@@ -54,9 +43,6 @@ const PORT = resolvePort();
 const app = express();
 app.use(express.json({ limit: '4mb' }));
 
-// Initialize built-in SQLite database at startup
-getQuizDb();
-
 registerWebImportRoutes(app);
 registerAiRoutes(app);
 
@@ -68,208 +54,18 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // ============================================================================
-// Built-in Database CRUD for Quiz Flashcard Decks
+// Quiz decks are stored privately per account (Firestore + user-scoped local
+// storage) rather than in the shared server SQLite table.
 // ============================================================================
 
-app.get('/api/quiz/decks', (_req: Request, res: Response) => {
-  try {
-    const decks = listDecks();
-    res.json({ decks });
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to list decks.',
-    });
-  }
-});
+const rejectSharedDeckRoute = (_req: Request, res: Response) => {
+  res.status(403).json({
+    error: 'Quiz decks are stored privately per account.',
+  });
+};
 
-app.get('/api/quiz/decks/:id', (req: Request, res: Response) => {
-  try {
-    const deck = getDeckById(String(req.params.id || ''));
-    if (!deck) {
-      res.status(404).json({ error: 'Deck not found.' });
-      return;
-    }
-    res.json({ deck });
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to load deck.',
-    });
-  }
-});
-
-app.post('/api/quiz/decks', (req: Request, res: Response) => {
-  try {
-    const body = req.body as {
-      title?: string;
-      subject?: string;
-      csvText?: string;
-      rawText?: string;
-      cards?: Array<{
-        question?: string;
-        answer?: string;
-        section?: string;
-        options?: unknown;
-        correctIndex?: unknown;
-      }>;
-    };
-
-    const title = String(body.title || '').trim();
-    if (!title) {
-      res.status(400).json({ error: 'Deck title is required.' });
-      return;
-    }
-
-    const rawInput = typeof body.rawText === 'string' ? body.rawText : body.csvText;
-    let cards: ParsedCsvCard[] = [];
-    if (Array.isArray(body.cards) && body.cards.length > 0) {
-      cards = body.cards
-        .slice(0, 1500)
-        .map((c) => {
-          const opts = Array.isArray(c.options)
-            ? c.options.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10)
-            : undefined;
-          const idx =
-            opts &&
-            opts.length >= 2 &&
-            typeof c.correctIndex === 'number' &&
-            Number.isInteger(c.correctIndex) &&
-            c.correctIndex >= 0 &&
-            c.correctIndex < opts.length
-              ? c.correctIndex
-              : undefined;
-          const answerText =
-            opts && typeof idx === 'number' ? opts[idx] : String(c.answer || '').trim();
-          return {
-            question: String(c.question || '').trim(),
-            answer: answerText,
-            section: String(c.section || '').trim() || 'General',
-            ...(opts && opts.length >= 2
-              ? { options: opts, ...(typeof idx === 'number' ? { correctIndex: idx } : {}) }
-              : {}),
-          };
-        })
-        .filter((c) => c.question && c.answer);
-    } else if (typeof rawInput === 'string' && rawInput.trim()) {
-      cards = parseCsvCards(rawInput);
-    }
-
-    if (!cards.length) {
-      res.status(400).json({
-        error:
-          'No valid questions found. Paste CSV (Question, Answer, Section or Question, A, B, C, D, Correct, Section) or MCQ text blocks (Q: / A) * / B) ...).',
-      });
-      return;
-    }
-
-    const deck = createDeck(title, cards, body.subject);
-    res.status(201).json({ deck });
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to create deck.',
-    });
-  }
-});
-
-app.put('/api/quiz/decks/:id', (req: Request, res: Response) => {
-  try {
-    const deckId = String(req.params.id || '').trim();
-    if (!deckId) {
-      res.status(400).json({ error: 'Deck ID is required.' });
-      return;
-    }
-    const body = req.body as {
-      title?: string;
-      subject?: string;
-      cards?: Array<{
-        question?: string;
-        answer?: string;
-        section?: string;
-        options?: unknown;
-        correctIndex?: unknown;
-      }>;
-    };
-
-    let cleanCards: ParsedCsvCard[] | undefined;
-    if (Array.isArray(body.cards)) {
-      cleanCards = body.cards
-        .slice(0, 1500)
-        .map((c) => {
-          const opts = Array.isArray(c.options)
-            ? c.options.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10)
-            : undefined;
-          const idx =
-            opts &&
-            opts.length >= 2 &&
-            typeof c.correctIndex === 'number' &&
-            Number.isInteger(c.correctIndex) &&
-            c.correctIndex >= 0 &&
-            c.correctIndex < opts.length
-              ? c.correctIndex
-              : undefined;
-          const answerText =
-            opts && typeof idx === 'number' ? opts[idx] : String(c.answer || '').trim();
-          return {
-            question: String(c.question || '').trim(),
-            answer: answerText,
-            section: String(c.section || '').trim() || 'General',
-            ...(opts && opts.length >= 2
-              ? { options: opts, ...(typeof idx === 'number' ? { correctIndex: idx } : {}) }
-              : {}),
-          };
-        })
-        .filter((c) => c.question && c.answer);
-    }
-
-    const updated = updateDeckFull(deckId, {
-      ...(typeof body.title === 'string' ? { title: body.title } : {}),
-      ...(typeof body.subject === 'string' ? { subject: body.subject } : {}),
-      ...(cleanCards ? { cards: cleanCards } : {}),
-    });
-    if (!updated) {
-      res.status(404).json({ error: 'Deck not found.' });
-      return;
-    }
-    res.json({ deck: updated });
-  } catch (err) {
-    res.status(400).json({
-      error: err instanceof Error ? err.message : 'Failed to update deck.',
-    });
-  }
-});
-
-app.patch('/api/quiz/decks/:id', (req: Request, res: Response) => {
-  try {
-    const body = req.body as { title?: string; subject?: string };
-    const updated = updateDeckMeta(String(req.params.id || ''), {
-      ...(typeof body.title === 'string' ? { title: body.title } : {}),
-      ...(typeof body.subject === 'string' ? { subject: body.subject } : {}),
-    });
-    if (!updated) {
-      res.status(404).json({ error: 'Deck not found.' });
-      return;
-    }
-    res.json({ deck: updated });
-  } catch (err) {
-    res.status(400).json({
-      error: err instanceof Error ? err.message : 'Failed to update deck.',
-    });
-  }
-});
-
-app.delete('/api/quiz/decks/:id', (req: Request, res: Response) => {
-  try {
-    const deleted = deleteDeck(String(req.params.id || ''));
-    if (!deleted) {
-      res.status(404).json({ error: 'Deck not found.' });
-      return;
-    }
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to delete deck.',
-    });
-  }
-});
+app.all('/api/quiz/decks', rejectSharedDeckRoute);
+app.all('/api/quiz/decks/:id', rejectSharedDeckRoute);
 
 // ============================================================================
 // AI Semantic Grading Endpoints (ONLY used during Quiz Answer Grading)

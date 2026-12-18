@@ -58,8 +58,8 @@ import {
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import {
-  dedupeSimilarCards,
-  dedupeSimilarFlashcards,
+  dedupeExactCards,
+  dedupeExactFlashcards,
   syncMcqToFlashcards,
 } from '../lib/practiceSync';
 import {
@@ -93,6 +93,7 @@ import {
   resolveNonMergingFlashcardImportBatch,
   resolveNonMergingMcqImportGroups,
 } from '../lib/importConflictOps';
+import { extractExplicitHighlightSpans, stripInlineRichTags } from '../lib/inlineRichText';
 import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
@@ -142,6 +143,7 @@ interface PracticeViewProps {
   pendingQuizLaunch?: QuizLaunchRequest | null;
   onConsumeQuizLaunch?: () => void;
   onNavigate: (tab: WorkspaceTab) => void;
+  onReturnToLastNotes?: () => void;
   sidebarOpen?: boolean;
   onLibrarySidebarActiveChange?: (active: boolean) => void;
 }
@@ -186,6 +188,7 @@ function PracticeViewInner({
   pendingQuizLaunch,
   onConsumeQuizLaunch,
   onNavigate,
+  onReturnToLastNotes,
   sidebarOpen = true,
   onLibrarySidebarActiveChange,
 }: PracticeViewProps) {
@@ -264,21 +267,24 @@ function PracticeViewInner({
   const mcqDecksRef = useRef<QuizDeckSummary[]>(mcqDecks);
   mcqDecksRef.current = mcqDecks;
 
-  const refreshMcqDecks = useCallback(async (modeOverride?: McqBackendMode) => {
-    const target = modeOverride ?? backendModeRef.current;
-    if (mcqDecksRef.current.length === 0) {
-      setLoadingMcqs(true);
-    }
-    try {
-      const { decks: loaded, mode: resolvedMode } = await fetchMcqDecksApi(target);
-      setMcqDecks(loaded);
-      setBackendMode(resolvedMode);
-    } catch {
-      // non-fatal; user still sees flashcards
-    } finally {
-      setLoadingMcqs(false);
-    }
-  }, []);
+  const refreshMcqDecks = useCallback(
+    async (modeOverride?: McqBackendMode, opts?: { force?: boolean }) => {
+      const target = modeOverride ?? backendModeRef.current;
+      if (mcqDecksRef.current.length === 0) {
+        setLoadingMcqs(true);
+      }
+      try {
+        const { decks: loaded, mode: resolvedMode } = await fetchMcqDecksApi(target, opts);
+        setMcqDecks(loaded);
+        setBackendMode(resolvedMode);
+      } catch {
+        // non-fatal; user still sees flashcards
+      } finally {
+        setLoadingMcqs(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void refreshMcqDecks();
@@ -286,7 +292,8 @@ function PracticeViewInner({
 
   useEffect(() => {
     const onMcqUpdated = () => {
-      void refreshMcqDecks();
+      setMcqDecks(readCachedCloudDecks());
+      void refreshMcqDecks(undefined, { force: true });
     };
     window.addEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
     return () => window.removeEventListener('studyweb:mcq-decks-updated', onMcqUpdated);
@@ -330,6 +337,8 @@ function PracticeViewInner({
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [selectedDeckKeys, setSelectedDeckKeys] = useState<Set<string>>(new Set());
   const [showMergeModal, setShowMergeModal] = useState(false);
+  const [mergeSourceEntries, setMergeSourceEntries] = useState<UnifiedDeckEntry[]>([]);
+  const [mergeSubjectSnapshot, setMergeSubjectSnapshot] = useState<SubjectOptionItem | null>(null);
   const [mergeTitleDraft, setMergeTitleDraft] = useState('');
   const [mergingDecks, setMergingDecks] = useState(false);
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
@@ -2999,15 +3008,18 @@ function PracticeViewInner({
         loadedCardsList.map((row) => [row.entry.key, row.mcqCards])
       );
 
+      const normPlain = (s: string) =>
+        stripInlineRichTags(s).replace(/\s+/g, ' ').trim().toLowerCase();
+
       const subjectFcBySubjAndQ = new Map<string, StudyFlashcard>();
       for (const fc of workspace.flashcards) {
-        subjectFcBySubjAndQ.set(`${fc.subjectId}::${fc.q.trim().toLowerCase()}`, fc);
+        subjectFcBySubjAndQ.set(`${fc.subjectId}::${normPlain(fc.q)}`, fc);
       }
 
       for (const entry of entries) {
         const fcByLowerQ = new Map<string, StudyFlashcard>();
         for (const fc of entry.flashcards) {
-          fcByLowerQ.set(fc.q.trim().toLowerCase(), fc);
+          fcByLowerQ.set(normPlain(fc.q), fc);
         }
 
         const mcqCards = loadedByEntryKey.get(entry.key) || [];
@@ -3015,16 +3027,24 @@ function PracticeViewInner({
           const qClean = String(mc.question || '').trim();
           const aClean = String(mc.answer || '').trim();
           if (!qClean || !aClean) continue;
-          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qClean.toLowerCase()}`;
+          const qNorm = normPlain(qClean);
+          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qNorm}`;
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
           const matchedFc =
-            fcByLowerQ.get(qClean.toLowerCase()) ||
-            subjectFcBySubjAndQ.get(`${entry.subjectId}::${qClean.toLowerCase()}`);
+            fcByLowerQ.get(qNorm) ||
+            subjectFcBySubjAndQ.get(`${entry.subjectId}::${qNorm}`);
+          const resolvedAnswer =
+            matchedFc &&
+            normPlain(matchedFc.a) === normPlain(aClean) &&
+            extractExplicitHighlightSpans(aClean).tier === 'none' &&
+            extractExplicitHighlightSpans(matchedFc.a).tier !== 'none'
+              ? matchedFc.a.trim()
+              : aClean;
           collected.push({
             id: mc.id || `pr_${collected.length}`,
             question: qClean,
-            answer: aClean,
+            answer: resolvedAnswer,
             section: entry.title,
             subjectName: entry.subjectName,
             subjectId: entry.subjectId,
@@ -3044,7 +3064,7 @@ function PracticeViewInner({
           const qClean = fc.q.trim();
           const aClean = fc.a.trim();
           if (!qClean || !aClean) continue;
-          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qClean.toLowerCase()}`;
+          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${normPlain(qClean)}`;
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
           collected.push({
@@ -3088,7 +3108,9 @@ function PracticeViewInner({
       result: { passed: boolean; mastered: boolean; stageAfter: AdaptiveStage }
     ) => {
       setAdaptiveMemoryTick((n) => n + 1);
-      const qKey = item.question.trim().toLowerCase();
+      const normPlain = (s: string) =>
+        stripInlineRichTags(s).replace(/\s+/g, ' ').trim().toLowerCase();
+      const qKey = normPlain(item.question);
       const secKey = item.section.trim().toLowerCase();
 
       onUpdateWorkspace((prev) => {
@@ -3100,12 +3122,12 @@ function PracticeViewInner({
             (c) =>
               c.subjectId === item.subjectId &&
               ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() === secKey &&
-              c.q.trim().toLowerCase() === qKey
+              normPlain(c.q) === qKey
           );
         }
         if (idx < 0) {
           idx = prev.flashcards.findIndex(
-            (c) => c.subjectId === item.subjectId && c.q.trim().toLowerCase() === qKey
+            (c) => c.subjectId === item.subjectId && normPlain(c.q) === qKey
           );
         }
         if (idx < 0) return prev;
@@ -3226,9 +3248,19 @@ function PracticeViewInner({
     });
   };
 
+  const closeMergeModal = () => {
+    if (mergingDecks) return;
+    setShowMergeModal(false);
+    setMergeSourceEntries([]);
+    setMergeSubjectSnapshot(null);
+    setMergeTitleDraft('');
+  };
+
   const handleMergeSelectedDecks = async (e: FormEvent) => {
     e.preventDefault();
-    if (selectedDeckEntries.length < 2 || !activeSubject || mergingDecks) return;
+    const entries = mergeSourceEntries.length >= 2 ? mergeSourceEntries : selectedDeckEntries;
+    const subjectSnapshot = mergeSubjectSnapshot || activeSubject;
+    if (entries.length < 2 || !subjectSnapshot || mergingDecks) return;
     const targetTitle = mergeTitleDraft.trim();
     if (!targetTitle) {
       setErrorMsg('Enter a name for the merged deck.');
@@ -3238,103 +3270,236 @@ function PracticeViewInner({
     setMergingDecks(true);
     setErrorMsg(null);
     try {
-      const targetSubjId = activeSubject.isRegisteredSubject
-        ? activeSubject.id
-        : ensureWorkspaceSubjectId(activeSubject.name);
-      const sourceTitleSet = new Set(selectedDeckEntries.map((d) => d.title.toLowerCase()));
-      const sourceMcqs = selectedDeckEntries
+      const cleanSubjName = (subjectSnapshot.name || 'General').trim() || 'General';
+      const cleanSubjLower = cleanSubjName.toLowerCase();
+      const sourceTitleSet = new Set(entries.map((d) => d.title.trim().toLowerCase()));
+      const sourceMcqs = entries
         .map((d) => d.mcqDeck)
-        .filter(Boolean) as QuizDeckSummary[];
+        .filter((d): d is QuizDeckSummary => Boolean(d));
+      const sourceMcqIdSet = new Set(sourceMcqs.map((d) => d.id));
 
-      let totalSkippedSimilar = 0;
+      let createdMcqDeck: QuizDeckSummary | null = null;
+      let mcqKeptCount = 0;
+      let mcqSkippedCount = 0;
+      let nextMode = backendModeRef.current;
 
-      // Combine any MCQ decks into one MCQ set (keep 1 copy of identical or same-fact cards)
+      // 1. Combine MCQ decks (preserving options + correctIndex) and remove exact duplicate cards
       if (sourceMcqs.length > 0) {
+        const loadedSources = await Promise.all(
+          sourceMcqs.map(async (md) => ({
+            meta: md,
+            cards: await loadMcqDeckCardsApi(nextMode, md.id),
+          }))
+        );
+        const missingSource = loadedSources.find(
+          (item) => item.meta.cardCount > 0 && item.cards.length === 0
+        );
+        if (missingSource) {
+          throw new Error(
+            `Could not load questions from "${missingSource.meta.title}". Nothing was deleted.`
+          );
+        }
+
         const rawMcqCards: Array<{
           question: string;
           answer: string;
           section: string;
           options?: string[];
+          correctIndex?: number;
         }> = [];
-        const loadedSources = await Promise.all(
-          sourceMcqs.map((md) => loadMcqDeckCardsApi(backendMode, md.id))
-        );
-        for (const loaded of loadedSources) {
-          for (const c of loaded) {
+        for (const item of loadedSources) {
+          for (const c of item.cards) {
             rawMcqCards.push({
               question: c.question,
               answer: c.answer,
               section: targetTitle,
-              ...(c.options?.length ? { options: c.options } : {}),
+              ...(c.options?.length
+                ? {
+                    options: c.options,
+                    ...(typeof c.correctIndex === 'number'
+                      ? { correctIndex: c.correctIndex }
+                      : {}),
+                  }
+                : {}),
             });
           }
         }
-        const dedupedMcq = dedupeSimilarCards(rawMcqCards);
-        totalSkippedSimilar = Math.max(totalSkippedSimilar, dedupedMcq.skippedCount);
 
-        let nextMode = backendMode;
+        const dedupedMcq = dedupeExactCards(rawMcqCards);
+        mcqKeptCount = dedupedMcq.kept.length;
+        mcqSkippedCount = dedupedMcq.skippedCount;
+
         if (dedupedMcq.kept.length > 0) {
           const res = await persistMcqDeckApi(
             nextMode,
             targetTitle,
             {
-              subject: activeSubject.name,
+              subject: cleanSubjName,
               cards: dedupedMcq.kept,
             },
             { suppressEvent: true }
           );
+          createdMcqDeck = res.deck;
           nextMode = res.mode;
         }
-        const delModes = await Promise.all(
-          sourceMcqs.map((md) => deleteMcqDeckApi(nextMode, md.id))
-        );
-        if (delModes.length) nextMode = delModes[delModes.length - 1];
-        notifyMcqDecksUpdated();
-        if (nextMode !== backendMode) setBackendMode(nextMode);
-        await refreshMcqDecks(nextMode);
-        setMcqRefreshNonce((n) => n + 1);
+
+        const idsToDelete = sourceMcqs
+          .map((md) => md.id)
+          .filter((id) => !createdMcqDeck || id !== createdMcqDeck.id);
+        if (idsToDelete.length > 0) {
+          const delModes = await Promise.all(
+            idsToDelete.map((id) => deleteMcqDeckApi(nextMode, id, { suppressEvent: true }))
+          );
+          nextMode = delModes[delModes.length - 1];
+        }
       }
 
-      // Combine flashcards (keep 1 copy of identical or differently-worded same-fact cards)
-      onUpdateWorkspace((prev) => {
-        const selectedCards: StudyFlashcard[] = [];
-        const untouchedCards: StudyFlashcard[] = [];
-        for (const c of prev.flashcards) {
-          const secLower = ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
-          if (c.subjectId === targetSubjId && sourceTitleSet.has(secLower)) {
-            selectedCards.push(c);
-          } else {
-            untouchedCards.push(c);
-          }
-        }
-        const dedupedFc = dedupeSimilarFlashcards(selectedCards);
-        totalSkippedSimilar = Math.max(totalSkippedSimilar, dedupedFc.skippedCount);
-        const mergedFc = dedupedFc.kept.map((c) => ({ ...c, sectionName: targetTitle }));
+      // 2. Snapshot exact source flashcards and remove exact duplicates synchronously
+      const sourceFlashcards = entries.flatMap((d) => d.flashcards);
+      const sourceCardIds = new Set(sourceFlashcards.map((c) => c.id));
+      const dedupedFc = dedupeExactFlashcards(sourceFlashcards);
+      const keepFcIds = new Set(dedupedFc.kept.map((c) => c.id));
+      const fcKeptCount = dedupedFc.kept.length;
+      const fcSkippedCount = dedupedFc.skippedCount;
 
+      const distinctTopicIds = new Set(
+        dedupedFc.kept.map((c) => c.topicId).filter((id): id is string => Boolean(id))
+      );
+      const sharedTopicId =
+        distinctTopicIds.size === 1 && dedupedFc.kept.every((c) => Boolean(c.topicId))
+          ? Array.from(distinctTopicIds)[0]
+          : undefined;
+
+      // 3. Apply flashcard + folder (both deckGroups & mcqFolders) updates atomically
+      const existingSubjMatch = workspace.subjects.find(
+        (s) =>
+          (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
+          s.name.trim().toLowerCase() === cleanSubjLower
+      );
+      const fallbackNewSubjId = existingSubjMatch ? existingSubjMatch.id : makeId('subj');
+      const needsRegisteredSubject = !existingSubjMatch && fcKeptCount > 0;
+      const resolvedSubjId = existingSubjMatch ? existingSubjMatch.id : fallbackNewSubjId;
+
+      onUpdateWorkspace((prev) => {
+        const nowIso = new Date().toISOString();
+        let nextSubjects = prev.subjects;
+        let targetSubjId = resolvedSubjId;
+        const foundInPrev = prev.subjects.find(
+          (s) =>
+            (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
+            s.name.trim().toLowerCase() === cleanSubjLower
+        );
+        if (foundInPrev) {
+          targetSubjId = foundInPrev.id;
+        } else if (fcKeptCount > 0) {
+          const newSubj: StudySubject = {
+            id: fallbackNewSubjId,
+            name: cleanSubjName,
+            examBoard: 'Revision',
+            color: SUBJECT_PALETTE[prev.subjects.length % SUBJECT_PALETTE.length],
+            examDate: '',
+            weight: 2,
+            createdAt: nowIso,
+          };
+          nextSubjects = [...prev.subjects, newSubj];
+          targetSubjId = fallbackNewSubjId;
+        }
+
+        const nextFlashcards =
+          sourceCardIds.size > 0
+            ? prev.flashcards
+                .filter((c) => !sourceCardIds.has(c.id) || keepFcIds.has(c.id))
+                .map((c) =>
+                  keepFcIds.has(c.id)
+                    ? {
+                        ...c,
+                        subjectId: targetSubjId,
+                        sectionName: targetTitle,
+                        topicId: sharedTopicId,
+                      }
+                    : c
+                )
+            : prev.flashcards;
+
+        let insertedFcFolder = false;
         const nextGroups = (prev.deckGroups || []).map((g) => {
           if (g.subjectId !== targetSubjId) return g;
           const hadMatch = g.sectionNames.some((n) => sourceTitleSet.has(n.trim().toLowerCase()));
           const cleaned = g.sectionNames.filter((n) => !sourceTitleSet.has(n.trim().toLowerCase()));
-          if (hadMatch) cleaned.push(targetTitle);
-          return { ...g, sectionNames: Array.from(new Set(cleaned)) };
+          if (hadMatch && !insertedFcFolder && fcKeptCount > 0) {
+            insertedFcFolder = true;
+            if (!cleaned.some((n) => n.trim().toLowerCase() === targetTitle.toLowerCase())) {
+              cleaned.push(targetTitle);
+            }
+          }
+          return { ...g, sectionNames: cleaned };
         });
+
+        let insertedMcqFolder = false;
+        const nextMcqFolders =
+          sourceMcqIdSet.size > 0
+            ? (prev.mcqFolders || []).map((f) => {
+                const deckIds = f.deckIds || [];
+                const hadMatch = deckIds.some((id) => sourceMcqIdSet.has(id));
+                if (!hadMatch) return f;
+                const cleaned = deckIds.filter((id) => !sourceMcqIdSet.has(id));
+                const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+                if (
+                  !insertedMcqFolder &&
+                  createdMcqDeck &&
+                  fSubjLower === cleanSubjLower &&
+                  !cleaned.includes(createdMcqDeck.id)
+                ) {
+                  insertedMcqFolder = true;
+                  cleaned.push(createdMcqDeck.id);
+                }
+                return { ...f, deckIds: cleaned };
+              })
+            : prev.mcqFolders;
+
         return {
           ...prev,
-          flashcards: [...mergedFc, ...untouchedCards],
+          subjects: nextSubjects,
+          flashcards: nextFlashcards,
           deckGroups: nextGroups,
-          updatedAt: new Date().toISOString(),
+          ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
+          updatedAt: nowIso,
         };
       });
 
+      if (needsRegisteredSubject) {
+        onSelectSubjectId(resolvedSubjId);
+      }
+
+      if (sourceMcqs.length > 0) {
+        notifyMcqDecksUpdated();
+        if (nextMode !== backendModeRef.current) setBackendMode(nextMode);
+        await refreshMcqDecks(nextMode, { force: true });
+        setMcqRefreshNonce((n) => n + 1);
+      }
+
+      const totalKept =
+        mcqKeptCount > 0 && fcKeptCount > 0
+          ? Math.max(mcqKeptCount, fcKeptCount)
+          : mcqKeptCount + fcKeptCount;
+      const duplicatesRemoved =
+        mcqKeptCount > 0 && fcKeptCount > 0
+          ? Math.max(mcqSkippedCount, fcSkippedCount)
+          : mcqSkippedCount + fcSkippedCount;
+
       setSelectedDeckKeys(new Set());
       setShowMergeModal(false);
+      setMergeSourceEntries([]);
+      setMergeSubjectSnapshot(null);
       setMergeTitleDraft('');
       setInfoMsg(
-        `Merged ${selectedDeckEntries.length} decks into "${targetTitle}"${
-          totalSkippedSimilar > 0
-            ? ` · kept unique facts (${totalSkippedSimilar} duplicate/similar skipped)`
+        `Merged ${entries.length} decks into "${targetTitle}" (${totalKept} card${
+          totalKept === 1 ? '' : 's'
+        }${
+          duplicatesRemoved > 0
+            ? ` · ${duplicatesRemoved} duplicate${duplicatesRemoved === 1 ? '' : 's'} removed`
             : ''
-        }.`
+        }).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not merge decks.');
@@ -4426,7 +4591,14 @@ function PracticeViewInner({
                             type="button"
                             disabled={batchBusy}
                             onClick={() => {
-                              setMergeTitleDraft(`${selectedDeckEntries[0].title} (Merged)`);
+                              const snapshot = [...selectedDeckEntries];
+                              setMergeSourceEntries(snapshot);
+                              setMergeSubjectSnapshot(activeSubject || null);
+                              setMergeTitleDraft(
+                                snapshot.length === 2
+                                  ? `${snapshot[0].title} + ${snapshot[1].title}`
+                                  : `${snapshot[0].title} + ${snapshot.length - 1} more`
+                              );
                               setShowMergeModal(true);
                             }}
                             className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
@@ -5185,6 +5357,7 @@ function PracticeViewInner({
             onRequestDecks={handleRequestDecksForLive}
             launchRequest={effectiveLiveLaunch}
             onConsumeLaunchRequest={consumeLiveLaunch}
+            onReturnToLastNotes={onReturnToLastNotes}
           />
         </div>
       )}
@@ -6288,39 +6461,51 @@ function PracticeViewInner({
       )}
 
       {/* Modal: Merge Selected Decks */}
-      {showMergeModal && selectedDeckEntries.length >= 2 && (
+      {showMergeModal && mergeSourceEntries.length >= 2 && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Merge Selected Decks"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowMergeModal(false);
+            if (e.target === e.currentTarget) closeMergeModal();
           }}
         >
           <div className="sd-card w-full max-w-sm space-y-4 p-5">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-sm font-bold text-[var(--ink)]">
-                Merge {selectedDeckEntries.length} Decks
+                Merge {mergeSourceEntries.length} Decks
               </h3>
               <button
                 type="button"
-                onClick={() => setShowMergeModal(false)}
-                className="p-1 text-[var(--mute)] hover:text-[var(--ink)]"
+                disabled={mergingDecks}
+                onClick={closeMergeModal}
+                className="p-1 text-[var(--mute)] hover:text-[var(--ink)] disabled:opacity-40"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
             <form onSubmit={(e) => void handleMergeSelectedDecks(e)} className="space-y-3">
               <p className="text-xs text-[var(--mute)]">
-                Combines only unique facts into one deck. Exact duplicates and reworded cards covering the same fact keep one copy.
+                Combines the selected decks into one and removes duplicate cards.
               </p>
+              <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-2 text-[11px] text-[var(--ink)]">
+                {mergeSourceEntries.map((entry) => (
+                  <div key={entry.key} className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium">{entry.title}</span>
+                    <span className="font-mono-num shrink-0 text-[var(--mute)]">
+                      {Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0)}
+                    </span>
+                  </div>
+                ))}
+              </div>
               <label className="block text-xs font-semibold text-[var(--mute)]">
                 Merged Deck Name *
                 <input
                   type="text"
                   autoFocus
                   required
+                  disabled={mergingDecks}
                   value={mergeTitleDraft}
                   onChange={(e) => setMergeTitleDraft(e.target.value)}
                   className="sd-input mt-1 text-xs"
@@ -6329,7 +6514,8 @@ function PracticeViewInner({
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setShowMergeModal(false)}
+                  disabled={mergingDecks}
+                  onClick={closeMergeModal}
                   className="sd-btn px-3 py-1.5 text-xs"
                 >
                   Cancel
@@ -6339,7 +6525,7 @@ function PracticeViewInner({
                   disabled={mergingDecks || !mergeTitleDraft.trim()}
                   className="sd-btn-pri px-4 py-1.5 text-xs"
                 >
-                  {mergingDecks ? 'Merging…' : 'Merge Decks'}
+                  {mergingDecks ? 'Merging…' : 'Merge'}
                 </button>
               </div>
             </form>

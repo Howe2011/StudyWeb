@@ -1,5 +1,27 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Search } from 'lucide-react';
 import {
+  ADAPTIVE_STAGE_META,
+  ADAPTIVE_UPDATED_EVENT,
+  AdaptiveMemoryRecord,
+  AdaptiveStage,
+  computeRetrievability,
+  findAdaptiveRecordByText,
+  formatDueLabel,
+  loadAdaptiveMemoryMap,
+  normalizeAdaptiveQuestion,
+  resolveCardGlobalStage,
+} from '../lib/adaptivePractice';
+import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
+import {
+  CloudQuizCard,
+  getCachedCloudDeckCards,
+  readCachedCloudDecks,
+} from '../lib/liveQuizCloud';
+import { fetchMcqDecksApi, loadMcqDeckCardsApi } from '../lib/mcqDeckApi';
+import {
+  QuizDeckSummary,
+  StudyFlashcard,
   StudyTopic,
   WorkspaceData,
   WorkspaceTab,
@@ -11,6 +33,56 @@ interface ProgressViewProps {
     tab: WorkspaceTab,
     opts?: { subjectId?: string; plannerTab?: 'calendar' | 'todo' }
   ) => void;
+}
+
+type MasteryStatusFilter = 'all' | 'weak' | 'due' | 'learning' | 'mastered' | 'unseen';
+type MasterySortKey = 'weakest' | 'due' | 'mastered' | 'alpha';
+
+interface MasteryItemRow {
+  id: string;
+  deckKey: string;
+  deckTitle: string;
+  subjectId?: string;
+  subjectName: string;
+  subjectColor: string;
+  section: string;
+  question: string;
+  answer: string;
+  questionPlain: string;
+  answerPlain: string;
+  score: number;
+  stage: AdaptiveStage;
+  reps: number;
+  correctCount: number;
+  lapses: number;
+  accuracy: number | null;
+  retrievabilityPct: number | null;
+  nextDueAt?: number;
+  dueLabel: string;
+  isUnseen: boolean;
+  isDue: boolean;
+  isWeak: boolean;
+  lastSeenAt: number;
+}
+
+interface MasteryDeckEntry {
+  key: string;
+  mcqDeckId?: string;
+  title: string;
+  sourceLabel: 'MCQ' | 'Flashcards' | 'MCQ + Flashcards';
+  subjectId?: string;
+  subjectName: string;
+  subjectColor: string;
+  cardsLoaded: boolean;
+  expectedCount: number;
+  items: MasteryItemRow[];
+  avgScore: number;
+  seenCount: number;
+  masteredCount: number;
+  dueCount: number;
+  weakCount: number;
+  stageCounts: Record<AdaptiveStage, number>;
+  unseenCount: number;
 }
 
 function getConfidence(topic: StudyTopic): 0 | 1 | 2 | 3 {
@@ -51,7 +123,201 @@ function formatExamCountdown(days: number): { text: string; urgent: boolean } {
   return { text: `${days}d left`, urgent: false };
 }
 
+function matchesStatusFilter(item: MasteryItemRow, filter: MasteryStatusFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'weak') return item.isWeak;
+  if (filter === 'due') return item.isDue;
+  if (filter === 'mastered') return item.stage === 4;
+  if (filter === 'unseen') return item.isUnseen;
+  return !item.isUnseen && item.stage < 4 && !item.isWeak;
+}
+
+function scoreToneClass(item: MasteryItemRow): string {
+  if (item.stage === 4) return 'text-[var(--ok)]';
+  if (item.isWeak) return 'text-[var(--bad)]';
+  if (item.stage === 3) return 'text-[var(--e3)]';
+  if (item.stage === 2) return 'text-[var(--e2)]';
+  return 'text-[var(--mute)]';
+}
+
+function readInitialCachedCards(decks: QuizDeckSummary[]): Record<string, CloudQuizCard[]> {
+  const out: Record<string, CloudQuizCard[]> = {};
+  for (const d of decks) {
+    const cached = getCachedCloudDeckCards(d.id);
+    if (cached) out[d.id] = cached;
+  }
+  return out;
+}
+
+function sortItems(items: MasteryItemRow[], sortBy: MasterySortKey): MasteryItemRow[] {
+  const copy = [...items];
+  if (sortBy === 'alpha') {
+    copy.sort((a, b) => a.questionPlain.localeCompare(b.questionPlain));
+  } else if (sortBy === 'mastered') {
+    copy.sort((a, b) => b.score - a.score || b.reps - a.reps || a.lapses - b.lapses);
+  } else if (sortBy === 'due') {
+    copy.sort((a, b) => {
+      if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
+      const da = a.isUnseen ? Number.MAX_SAFE_INTEGER - 1 : a.nextDueAt ?? Number.MAX_SAFE_INTEGER;
+      const db = b.isUnseen ? Number.MAX_SAFE_INTEGER - 1 : b.nextDueAt ?? Number.MAX_SAFE_INTEGER;
+      if (da !== db) return da - db;
+      return a.score - b.score;
+    });
+  } else {
+    copy.sort((a, b) => {
+      if (a.isWeak !== b.isWeak) return a.isWeak ? -1 : 1;
+      if (a.isUnseen !== b.isUnseen) return a.isUnseen ? 1 : -1;
+      if (a.score !== b.score) return a.score - b.score;
+      return b.lapses - a.lapses;
+    });
+  }
+  return copy;
+}
+
 export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
+  const [memoryMap, setMemoryMap] = useState<Record<string, AdaptiveMemoryRecord>>(() =>
+    loadAdaptiveMemoryMap()
+  );
+  const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>(() => readCachedCloudDecks());
+  const [mcqCardsByDeckId, setMcqCardsByDeckId] = useState<Record<string, CloudQuizCard[]>>(() =>
+    readInitialCachedCards(readCachedCloudDecks())
+  );
+  const [loadingDeckIds, setLoadingDeckIds] = useState<Record<string, boolean>>({});
+  const attemptedHydrateIdsRef = useRef<Set<string>>(new Set());
+  const [expandedDeckKeys, setExpandedDeckKeys] = useState<Record<string, boolean>>({});
+  const [deckVisibleLimits, setDeckVisibleLimits] = useState<Record<string, number>>({});
+  const [flatVisibleLimit, setFlatVisibleLimit] = useState(60);
+
+  const [masteryView, setMasteryView] = useState<'decks' | 'items'>('decks');
+  const [subjectFilter, setSubjectFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<MasteryStatusFilter>('all');
+  const [sortBy, setSortBy] = useState<MasterySortKey>('weakest');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    const refreshMemory = () => setMemoryMap(loadAdaptiveMemoryMap());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === 'studydeck_adaptive_v1') refreshMemory();
+    };
+    window.addEventListener(ADAPTIVE_UPDATED_EVENT, refreshMemory);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(ADAPTIVE_UPDATED_EVENT, refreshMemory);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const loadDecks = () => {
+      void fetchMcqDecksApi('server')
+        .then(({ decks }) => {
+          if (!alive) return;
+          setMcqDecks(decks);
+          setMcqCardsByDeckId((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const d of decks) {
+              if (!next[d.id]) {
+                const cached = getCachedCloudDeckCards(d.id);
+                if (cached) {
+                  next[d.id] = cached;
+                  changed = true;
+                }
+              }
+            }
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => undefined);
+    };
+    loadDecks();
+    window.addEventListener('studyweb:mcq-decks-updated', loadDecks);
+    return () => {
+      alive = false;
+      window.removeEventListener('studyweb:mcq-decks-updated', loadDecks);
+    };
+  }, []);
+
+  const ensureDeckCardsLoaded = useCallback(
+    async (deckId: string) => {
+      if (mcqCardsByDeckId[deckId] || loadingDeckIds[deckId]) return;
+      setLoadingDeckIds((prev) => ({ ...prev, [deckId]: true }));
+      try {
+        const cards = await loadMcqDeckCardsApi('server', deckId);
+        setMcqCardsByDeckId((prev) => ({ ...prev, [deckId]: cards }));
+      } catch {
+        setMcqCardsByDeckId((prev) => ({ ...prev, [deckId]: prev[deckId] || [] }));
+      } finally {
+        setLoadingDeckIds((prev) => {
+          const next = { ...prev };
+          delete next[deckId];
+          return next;
+        });
+      }
+    },
+    [loadingDeckIds, mcqCardsByDeckId]
+  );
+
+  // Lazily hydrate any uncached MCQ decks when inspecting all items, filtering, or searching
+  useEffect(() => {
+    const needsAll =
+      masteryView === 'items' || statusFilter !== 'all' || searchQuery.trim().length > 0;
+    if (!needsAll) return;
+    const missing = mcqDecks.filter(
+      (d) =>
+        !mcqCardsByDeckId[d.id] &&
+        !loadingDeckIds[d.id] &&
+        !attemptedHydrateIdsRef.current.has(d.id)
+    );
+    if (!missing.length) return;
+    let alive = true;
+    const first = missing[0];
+    for (const d of missing) attemptedHydrateIdsRef.current.add(d.id);
+    setLoadingDeckIds((prev) => {
+      const next = { ...prev };
+      for (const d of missing) next[d.id] = true;
+      return next;
+    });
+    void loadMcqDeckCardsApi('server', first.id)
+      .then((firstCards) => {
+        if (!alive) return;
+        setMcqCardsByDeckId((prev) => {
+          const next = { ...prev, [first.id]: firstCards };
+          for (const d of missing.slice(1)) {
+            const cached = getCachedCloudDeckCards(d.id);
+            next[d.id] = cached || [];
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        if (!alive) return;
+        for (const d of missing) attemptedHydrateIdsRef.current.delete(d.id);
+      })
+      .finally(() => {
+        if (!alive) return;
+        setLoadingDeckIds((prev) => {
+          const next = { ...prev };
+          for (const d of missing) delete next[d.id];
+          return next;
+        });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [masteryView, statusFilter, searchQuery, mcqDecks, mcqCardsByDeckId, loadingDeckIds]);
+
+  const subjectById = useMemo(
+    () => new Map(workspace.subjects.map((s) => [s.id, s])),
+    [workspace.subjects]
+  );
+
+  const subjectByNameLower = useMemo(
+    () => new Map(workspace.subjects.map((s) => [s.name.trim().toLowerCase(), s])),
+    [workspace.subjects]
+  );
+
   const stats = useMemo(() => {
     const now = new Date();
     const todayIso = toLocalIso(now);
@@ -70,7 +336,11 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
 
     // Earliest upcoming exam
     const upcomingExamDays = workspace.subjects
-      .map((s) => (s.examDate && /^\d{4}-\d{2}-\d{2}$/.test(s.examDate) ? daysBetweenIso(todayIso, s.examDate) : null))
+      .map((s) =>
+        s.examDate && /^\d{4}-\d{2}-\d{2}$/.test(s.examDate)
+          ? daysBetweenIso(todayIso, s.examDate)
+          : null
+      )
       .filter((d): d is number => d !== null && d >= 0)
       .sort((a, b) => a - b);
     const earliestExamDays = upcomingExamDays.length > 0 ? upcomingExamDays[0] : null;
@@ -126,7 +396,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
       prevIso = dt;
     }
 
-    // Subjects (weakest readiness first)
+    // Subjects (weakest first)
     const subjectRows = workspace.subjects
       .map((subj) => {
         const sTopics = workspace.topics.filter((t) => t.subjectId === subj.id);
@@ -234,14 +504,424 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
     };
   }, [workspace]);
 
-  const subjectById = useMemo(
-    () => new Map(workspace.subjects.map((s) => [s.id, s])),
-    [workspace.subjects]
-  );
+  const masteryData = useMemo(() => {
+    const nowTs = Date.now();
+    const fcById = new Map<string, StudyFlashcard>();
+    const fcByNormQ = new Map<string, StudyFlashcard>();
+    const fcGroups = new Map<
+      string,
+      {
+        key: string;
+        subjectId: string;
+        subjectName: string;
+        subjectColor: string;
+        title: string;
+        cards: StudyFlashcard[];
+      }
+    >();
+
+    for (const fc of workspace.flashcards) {
+      fcById.set(fc.id, fc);
+      const nq = normalizeAdaptiveQuestion(fc.q);
+      if (nq && !fcByNormQ.has(nq)) fcByNormQ.set(nq, fc);
+      const subj = subjectById.get(fc.subjectId);
+      const subjectName = subj?.name || 'General';
+      const subjectColor = subj?.color || 'var(--e3)';
+      const title = (fc.sectionName || 'Core Deck').trim() || 'Core Deck';
+      const groupKey = `${subjectName.trim().toLowerCase()}::${title.toLowerCase()}`;
+      let g = fcGroups.get(groupKey);
+      if (!g) {
+        g = { key: groupKey, subjectId: fc.subjectId, subjectName, subjectColor, title, cards: [] };
+        fcGroups.set(groupKey, g);
+      }
+      g.cards.push(fc);
+    }
+
+    const buildItem = (params: {
+      id: string;
+      deckKey: string;
+      deckTitle: string;
+      subjectId?: string;
+      subjectName: string;
+      subjectColor: string;
+      section: string;
+      question: string;
+      answer: string;
+      fc?: StudyFlashcard;
+    }): MasteryItemRow => {
+      const { rec } = findAdaptiveRecordByText(memoryMap, {
+        subjectName: params.subjectName,
+        section: params.section,
+        question: params.question,
+      });
+      const { stage, score } = resolveCardGlobalStage({
+        question: params.question,
+        subjectName: params.subjectName,
+        section: params.section,
+        flashcardBox: params.fc?.box,
+        memoryMap,
+      });
+      const reps = rec ? rec.reps : params.fc?.reps || 0;
+      const lapses = rec ? rec.lapses : params.fc?.lapses || 0;
+      const correctCount = rec
+        ? rec.correctCount ?? Math.max(0, rec.reps - rec.lapses)
+        : Math.max(0, (params.fc?.reps || 0) - (params.fc?.lapses || 0));
+      const accuracy = reps > 0 ? Math.min(100, Math.round((correctCount / reps) * 100)) : null;
+      const retrievabilityPct = rec ? Math.round(computeRetrievability(rec, nowTs) * 100) : null;
+      const nextDueAt = rec ? rec.nextDueAt : params.fc?.dueAt;
+      const isUnseen = reps === 0;
+      const isDue = !isUnseen && typeof nextDueAt === 'number' && nextDueAt <= nowTs;
+      const isWeak = !isUnseen && (score < 40 || (lapses > 0 && score < 65));
+      return {
+        id: params.id,
+        deckKey: params.deckKey,
+        deckTitle: params.deckTitle,
+        subjectId: params.subjectId,
+        subjectName: params.subjectName,
+        subjectColor: params.subjectColor,
+        section: params.section,
+        question: params.question,
+        answer: params.answer,
+        questionPlain: stripInlineRichTags(params.question || '').trim(),
+        answerPlain: stripInlineRichTags(params.answer || '').trim(),
+        score,
+        stage,
+        reps,
+        correctCount,
+        lapses,
+        accuracy,
+        retrievabilityPct,
+        nextDueAt,
+        dueLabel: formatDueLabel(nextDueAt, reps, nowTs),
+        isUnseen,
+        isDue,
+        isWeak,
+        lastSeenAt: rec?.lastSeenAt || 0,
+      };
+    };
+
+    const summarizeDeck = (
+      base: Omit<
+        MasteryDeckEntry,
+        'avgScore' | 'seenCount' | 'masteredCount' | 'dueCount' | 'weakCount' | 'stageCounts' | 'unseenCount'
+      >
+    ): MasteryDeckEntry => {
+      const stageCounts: Record<AdaptiveStage, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+      let scoreSum = 0;
+      let seenCount = 0;
+      let masteredCount = 0;
+      let dueCount = 0;
+      let weakCount = 0;
+      let unseenCount = 0;
+      for (const it of base.items) {
+        scoreSum += it.score;
+        stageCounts[it.stage] += 1;
+        if (it.isUnseen) unseenCount += 1;
+        else seenCount += 1;
+        if (it.stage === 4) masteredCount += 1;
+        if (it.isDue) dueCount += 1;
+        if (it.isWeak) weakCount += 1;
+      }
+      const avgScore = base.items.length > 0 ? Math.round(scoreSum / base.items.length) : 0;
+      return {
+        ...base,
+        avgScore,
+        seenCount,
+        masteredCount,
+        dueCount,
+        weakCount,
+        stageCounts,
+        unseenCount,
+      };
+    };
+
+    const consumedFcKeys = new Set<string>();
+    const decks: MasteryDeckEntry[] = [];
+
+    for (const mcq of mcqDecks) {
+      const subjectName = (mcq.subject || 'General').trim() || 'General';
+      const subj = subjectByNameLower.get(subjectName.toLowerCase());
+      const subjectId = subj?.id;
+      const subjectColor = subj?.color || 'var(--e3)';
+      const matchKey = `${subjectName.toLowerCase()}::${mcq.title.trim().toLowerCase()}`;
+      const matchedFcGroup = fcGroups.get(matchKey);
+      if (matchedFcGroup) consumedFcKeys.add(matchKey);
+
+      const loadedCards = mcqCardsByDeckId[mcq.id];
+      const cardsLoaded = Array.isArray(loadedCards);
+      const deckKey = `mcq::${mcq.id}`;
+      const items: MasteryItemRow[] = [];
+      const seenNormQ = new Set<string>();
+
+      if (cardsLoaded) {
+        for (const c of loadedCards) {
+          const nq = normalizeAdaptiveQuestion(c.question);
+          if (nq) seenNormQ.add(nq);
+          const fc =
+            (c.cardId ? fcById.get(c.cardId) : undefined) || (nq ? fcByNormQ.get(nq) : undefined);
+          items.push(
+            buildItem({
+              id: `${deckKey}::${c.id}`,
+              deckKey,
+              deckTitle: mcq.title,
+              subjectId: subjectId || fc?.subjectId,
+              subjectName,
+              subjectColor,
+              section: c.section || mcq.title,
+              question: c.question,
+              answer: c.answer,
+              fc,
+            })
+          );
+        }
+      }
+
+      if (matchedFcGroup) {
+        for (const fc of matchedFcGroup.cards) {
+          const nq = normalizeAdaptiveQuestion(fc.q);
+          if (nq && seenNormQ.has(nq)) continue;
+          if (nq) seenNormQ.add(nq);
+          items.push(
+            buildItem({
+              id: `${deckKey}::fc::${fc.id}`,
+              deckKey,
+              deckTitle: mcq.title,
+              subjectId: fc.subjectId,
+              subjectName,
+              subjectColor,
+              section: fc.sectionName || mcq.title,
+              question: fc.q,
+              answer: fc.a,
+              fc,
+            })
+          );
+        }
+      }
+
+      decks.push(
+        summarizeDeck({
+          key: deckKey,
+          mcqDeckId: mcq.id,
+          title: mcq.title,
+          sourceLabel: matchedFcGroup ? 'MCQ + Flashcards' : 'MCQ',
+          subjectId: subjectId || matchedFcGroup?.subjectId,
+          subjectName,
+          subjectColor,
+          cardsLoaded,
+          expectedCount: cardsLoaded
+            ? items.length
+            : Math.max(mcq.cardCount || 0, matchedFcGroup?.cards.length || 0),
+          items,
+        })
+      );
+    }
+
+    for (const group of fcGroups.values()) {
+      if (consumedFcKeys.has(group.key)) continue;
+      const deckKey = `fc::${group.key}`;
+      const items = group.cards.map((fc) =>
+        buildItem({
+          id: `${deckKey}::${fc.id}`,
+          deckKey,
+          deckTitle: group.title,
+          subjectId: fc.subjectId,
+          subjectName: group.subjectName,
+          subjectColor: group.subjectColor,
+          section: fc.sectionName || group.title,
+          question: fc.q,
+          answer: fc.a,
+          fc,
+        })
+      );
+      decks.push(
+        summarizeDeck({
+          key: deckKey,
+          title: group.title,
+          sourceLabel: 'Flashcards',
+          subjectId: group.subjectId,
+          subjectName: group.subjectName,
+          subjectColor: group.subjectColor,
+          cardsLoaded: true,
+          expectedCount: items.length,
+          items,
+        })
+      );
+    }
+
+    const allItems = decks.flatMap((d) => d.items);
+    const stageCounts: Record<AdaptiveStage, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    let scoreSum = 0;
+    let seenCount = 0;
+    let dueCount = 0;
+    let weakCount = 0;
+    let totalReps = 0;
+    let totalCorrect = 0;
+    let totalLapses = 0;
+    for (const it of allItems) {
+      stageCounts[it.stage] += 1;
+      scoreSum += it.score;
+      if (!it.isUnseen) seenCount += 1;
+      if (it.isDue) dueCount += 1;
+      if (it.isWeak) weakCount += 1;
+      totalReps += it.reps;
+      totalCorrect += it.correctCount;
+      totalLapses += it.lapses;
+    }
+
+    const subjectOptions = Array.from(
+      new Set(decks.map((d) => d.subjectName))
+    ).sort((a, b) => a.localeCompare(b));
+
+    const unloadedDeckCount = decks.filter((d) => !d.cardsLoaded && d.expectedCount > 0).length;
+
+    return {
+      decks,
+      allItems,
+      subjectOptions,
+      unloadedDeckCount,
+      totalLoadedItems: allItems.length,
+      avgScore: allItems.length > 0 ? Math.round(scoreSum / allItems.length) : 0,
+      seenCount,
+      dueCount,
+      weakCount,
+      stageCounts,
+      overallAccuracy:
+        totalReps > 0 ? Math.min(100, Math.round((totalCorrect / totalReps) * 100)) : null,
+      totalLapses,
+    };
+  }, [workspace.flashcards, mcqDecks, mcqCardsByDeckId, memoryMap, subjectById, subjectByNameLower]);
+
+  const filteredDecks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = masteryData.decks
+      .filter((d) => subjectFilter === 'ALL' || d.subjectName === subjectFilter)
+      .map((d) => {
+        const titleMatches =
+          !q ||
+          d.title.toLowerCase().includes(q) ||
+          d.subjectName.toLowerCase().includes(q);
+        const matchingItems = d.items.filter((it) => {
+          if (!matchesStatusFilter(it, statusFilter)) return false;
+          if (!q || titleMatches) return true;
+          return (
+            it.questionPlain.toLowerCase().includes(q) ||
+            it.answerPlain.toLowerCase().includes(q) ||
+            it.section.toLowerCase().includes(q)
+          );
+        });
+        return {
+          deck: d,
+          matchingItems: sortItems(matchingItems, sortBy),
+          titleMatches,
+        };
+      })
+      .filter(({ deck, matchingItems, titleMatches }) => {
+        if (!deck.cardsLoaded) {
+          return statusFilter === 'all' && (!q || titleMatches);
+        }
+        if (statusFilter === 'all' && !q) return true;
+        return matchingItems.length > 0;
+      });
+
+    if (sortBy === 'alpha') {
+      list.sort((a, b) => a.deck.title.localeCompare(b.deck.title));
+    } else if (sortBy === 'mastered') {
+      list.sort((a, b) => b.deck.avgScore - a.deck.avgScore);
+    } else if (sortBy === 'due') {
+      list.sort((a, b) => b.deck.dueCount - a.deck.dueCount || a.deck.avgScore - b.deck.avgScore);
+    } else {
+      list.sort((a, b) => {
+        if (a.deck.weakCount !== b.deck.weakCount) return b.deck.weakCount - a.deck.weakCount;
+        if ((a.deck.seenCount > 0) !== (b.deck.seenCount > 0)) {
+          return a.deck.seenCount > 0 ? -1 : 1;
+        }
+        return a.deck.avgScore - b.deck.avgScore;
+      });
+    }
+    return list;
+  }, [masteryData.decks, subjectFilter, statusFilter, searchQuery, sortBy]);
+
+  const filteredFlatItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const matched = masteryData.allItems.filter((it) => {
+      if (subjectFilter !== 'ALL' && it.subjectName !== subjectFilter) return false;
+      if (!matchesStatusFilter(it, statusFilter)) return false;
+      if (!q) return true;
+      return (
+        it.questionPlain.toLowerCase().includes(q) ||
+        it.answerPlain.toLowerCase().includes(q) ||
+        it.deckTitle.toLowerCase().includes(q) ||
+        it.subjectName.toLowerCase().includes(q)
+      );
+    });
+    return sortItems(matched, sortBy);
+  }, [masteryData.allItems, subjectFilter, statusFilter, searchQuery, sortBy]);
+
+  const toggleDeckExpanded = (deck: MasteryDeckEntry) => {
+    const willOpen = !expandedDeckKeys[deck.key];
+    setExpandedDeckKeys((prev) => ({ ...prev, [deck.key]: willOpen }));
+    if (willOpen && deck.mcqDeckId && !deck.cardsLoaded) {
+      void ensureDeckCardsLoaded(deck.mcqDeckId);
+    }
+  };
 
   const summaryLine = `${stats.syllabusPct}% syllabus · ${(stats.totalMins / 60).toFixed(
     1
   )}h revised · ${stats.masteredCards}/${stats.totalCards} flashcards`;
+
+  const totalForBar = Math.max(1, masteryData.totalLoadedItems);
+  const renderItemRow = (item: MasteryItemRow, showDeckMeta: boolean) => (
+    <div
+      key={item.id}
+      className="flex flex-col justify-between gap-2 px-5 py-2.5 text-[13px] sm:flex-row sm:items-center sm:gap-4"
+    >
+      <div className="min-w-0 flex-1">
+        <div className="font-medium leading-snug text-[var(--ink)]">
+          {renderRichInline(item.question, { hideHighlights: true })}
+        </div>
+        <div className="mt-0.5 truncate text-xs text-[var(--mute)]">
+          {showDeckMeta ? (
+            <>
+              <span className="font-medium text-[var(--ink)]/75">{item.subjectName}</span>
+              {' · '}
+              <span>{item.deckTitle}</span>
+              {' · '}
+            </>
+          ) : null}
+          <span>{item.answerPlain || '—'}</span>
+        </div>
+      </div>
+      <div className="font-mono-num flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs sm:justify-end">
+        <span className={`font-bold ${scoreToneClass(item)}`}>{item.score}/100</span>
+        <span className="text-[var(--ink)]/80">
+          Box {item.stage} · {ADAPTIVE_STAGE_META[item.stage].short}
+        </span>
+        <span className="text-[var(--mute)]">
+          {item.accuracy !== null
+            ? `${item.accuracy}% (${item.correctCount}/${item.reps}${
+                item.lapses > 0 ? ` · ${item.lapses}L` : ''
+              })`
+            : '0 reps'}
+        </span>
+        <span
+          className={
+            item.isDue
+              ? 'font-semibold text-[var(--bad)]'
+              : item.isUnseen
+              ? 'text-[var(--mute)]'
+              : 'text-[var(--ink)]/75'
+          }
+          title={
+            item.retrievabilityPct !== null
+              ? `Estimated memory recall: ${item.retrievabilityPct}%`
+              : undefined
+          }
+        >
+          {item.dueLabel}
+        </span>
+      </div>
+    </div>
+  );
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--bg)]">
@@ -382,7 +1062,400 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
           </div>
         </section>
 
-        {/* 3. Flashcards */}
+        {/* 3. Detailed MCQ Decks, Questions & Cards Mastery */}
+        <section className="sd-card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
+            <div>
+              <h2 className="font-display text-[15px] font-bold text-[var(--ink)]">
+                MCQ Decks, Questions &amp; Cards
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--mute)]">
+                Shared mastery across Live Quiz, Monster Brawl, Practice, and Flashcards
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('practice')}
+              className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
+            >
+              Open Practice
+            </button>
+          </div>
+
+          {/* Summary Metrics */}
+          <div className="grid grid-cols-2 divide-x divide-y divide-[var(--line)] border-b border-[var(--line)] text-[13px] sm:grid-cols-4 sm:divide-y-0">
+            <div className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Avg Mastery
+              </div>
+              <div className="font-mono-num mt-0.5 text-lg font-extrabold text-[var(--ink)]">
+                {masteryData.totalLoadedItems > 0 ? `${masteryData.avgScore}/100` : '—'}
+              </div>
+              <div className="font-mono-num text-[11px] text-[var(--mute)]">
+                {masteryData.seenCount}/{masteryData.totalLoadedItems} studied
+              </div>
+            </div>
+            <div
+              className="px-4 py-3"
+              title="Box 1: Multiple Choice · Box 2: Fill in the Blank · Box 3: Type Answer · Box 4: Mastered"
+            >
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Memory Boxes
+              </div>
+              <div className="mt-2 flex h-2 w-full overflow-hidden rounded-sm bg-[var(--bg)]">
+                {masteryData.stageCounts[4] > 0 && (
+                  <div
+                    className="h-full bg-[var(--ok)]"
+                    style={{ width: `${(masteryData.stageCounts[4] / totalForBar) * 100}%` }}
+                  />
+                )}
+                {masteryData.stageCounts[3] > 0 && (
+                  <div
+                    className="h-full bg-[var(--e3)]"
+                    style={{ width: `${(masteryData.stageCounts[3] / totalForBar) * 100}%` }}
+                  />
+                )}
+                {masteryData.stageCounts[2] > 0 && (
+                  <div
+                    className="h-full bg-[var(--e2)]"
+                    style={{ width: `${(masteryData.stageCounts[2] / totalForBar) * 100}%` }}
+                  />
+                )}
+                {masteryData.stageCounts[1] > 0 && (
+                  <div
+                    className="h-full bg-[var(--line)]"
+                    style={{ width: `${(masteryData.stageCounts[1] / totalForBar) * 100}%` }}
+                  />
+                )}
+              </div>
+              <div className="font-mono-num mt-1.5 text-[11px] text-[var(--mute)]">
+                B1 {masteryData.stageCounts[1]} · B2 {masteryData.stageCounts[2]} · B3{' '}
+                {masteryData.stageCounts[3]} · B4 {masteryData.stageCounts[4]}
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Due &amp; Weak
+              </div>
+              <div className="font-mono-num mt-0.5 text-lg font-extrabold text-[var(--ink)]">
+                {masteryData.dueCount}{' '}
+                <span className="text-xs font-semibold text-[var(--mute)]">due</span>
+              </div>
+              <div
+                className={`font-mono-num text-[11px] ${
+                  masteryData.weakCount > 0 ? 'font-semibold text-[var(--bad)]' : 'text-[var(--mute)]'
+                }`}
+              >
+                {masteryData.weakCount} weak items
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Accuracy
+              </div>
+              <div className="font-mono-num mt-0.5 text-lg font-extrabold text-[var(--ink)]">
+                {masteryData.overallAccuracy !== null ? `${masteryData.overallAccuracy}%` : '—'}
+              </div>
+              <div className="font-mono-num text-[11px] text-[var(--mute)]">
+                {masteryData.totalLapses} lapses
+              </div>
+            </div>
+          </div>
+
+          {/* Filters & View Toggle */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[var(--bg)] px-4 py-2.5">
+            <div className="relative min-w-[170px] flex-1">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setFlatVisibleLimit(60);
+                }}
+                placeholder="Search decks or questions…"
+                className="w-full rounded-lg border border-[var(--line)] bg-[var(--card)] py-1.5 pl-8 pr-2.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--e3)]"
+              />
+            </div>
+            <select
+              aria-label="Filter by subject"
+              value={subjectFilter}
+              onChange={(e) => setSubjectFilter(e.target.value)}
+              className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--e3)]"
+            >
+              <option value="ALL">All subjects</option>
+              {masteryData.subjectOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as MasteryStatusFilter);
+                setFlatVisibleLimit(60);
+              }}
+              className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--e3)]"
+            >
+              <option value="all">All statuses</option>
+              <option value="weak">Weak</option>
+              <option value="due">Due now</option>
+              <option value="learning">Learning</option>
+              <option value="mastered">Mastered</option>
+              <option value="unseen">Unseen</option>
+            </select>
+            <select
+              aria-label="Sort items"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as MasterySortKey)}
+              className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--e3)]"
+            >
+              <option value="weakest">Weakest first</option>
+              <option value="due">Due soonest</option>
+              <option value="mastered">Highest mastery</option>
+              <option value="alpha">A–Z</option>
+            </select>
+            <div className="inline-flex overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--card)] text-xs">
+              <button
+                type="button"
+                aria-pressed={masteryView === 'decks'}
+                onClick={() => setMasteryView('decks')}
+                className={`cursor-pointer px-2.5 py-1.5 font-semibold transition-colors ${
+                  masteryView === 'decks'
+                    ? 'bg-[var(--e3)] text-white'
+                    : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                }`}
+              >
+                By Deck
+              </button>
+              <button
+                type="button"
+                aria-pressed={masteryView === 'items'}
+                onClick={() => setMasteryView('items')}
+                className={`cursor-pointer border-l border-[var(--line)] px-2.5 py-1.5 font-semibold transition-colors ${
+                  masteryView === 'items'
+                    ? 'bg-[var(--e3)] text-white'
+                    : 'text-[var(--mute)] hover:text-[var(--ink)]'
+                }`}
+              >
+                All Items
+              </button>
+            </div>
+          </div>
+
+          {masteryData.decks.length === 0 ? (
+            <div className="flex items-center justify-between px-5 py-4 text-[13px]">
+              <span className="text-[var(--mute)]">
+                No MCQ decks or flashcards yet. Create or import a deck to track mastery.
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('practice')}
+                className="shrink-0 cursor-pointer font-semibold text-[var(--e3)]"
+              >
+                Go to Practice →
+              </button>
+            </div>
+          ) : masteryView === 'decks' ? (
+            filteredDecks.length === 0 ? (
+              <div className="px-5 py-4 text-[13px] text-[var(--mute)]">
+                No decks match the current filters.
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--line)]">
+                {filteredDecks.map(({ deck, matchingItems }) => {
+                  const isExpanded = Boolean(expandedDeckKeys[deck.key]);
+                  const isLoading = Boolean(deck.mcqDeckId && loadingDeckIds[deck.mcqDeckId]);
+                  const barTotal = Math.max(1, deck.items.length);
+                  const limit = deckVisibleLimits[deck.key] || 40;
+                  const visibleItems = matchingItems.slice(0, limit);
+                  return (
+                    <div key={deck.key}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition-colors hover:bg-[var(--bg)] sm:px-5">
+                        <button
+                          type="button"
+                          onClick={() => toggleDeckExpanded(deck)}
+                          aria-expanded={isExpanded}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                          )}
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: deck.subjectColor }}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate text-[13px] font-bold text-[var(--ink)]">
+                            {deck.title}
+                          </span>
+                          <span className="hidden shrink-0 text-[11px] text-[var(--mute)] sm:inline">
+                            {deck.subjectName} · {deck.sourceLabel}
+                          </span>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-3 pl-6 sm:pl-0">
+                          {deck.cardsLoaded ? (
+                            <>
+                              <div
+                                className="hidden h-1.5 w-20 overflow-hidden rounded-sm bg-[var(--bg)] md:flex"
+                                title={`B1 ${deck.stageCounts[1]} · B2 ${deck.stageCounts[2]} · B3 ${deck.stageCounts[3]} · B4 ${deck.stageCounts[4]}`}
+                              >
+                                {deck.stageCounts[4] > 0 && (
+                                  <div
+                                    className="h-full bg-[var(--ok)]"
+                                    style={{ width: `${(deck.stageCounts[4] / barTotal) * 100}%` }}
+                                  />
+                                )}
+                                {deck.stageCounts[3] > 0 && (
+                                  <div
+                                    className="h-full bg-[var(--e3)]"
+                                    style={{ width: `${(deck.stageCounts[3] / barTotal) * 100}%` }}
+                                  />
+                                )}
+                                {deck.stageCounts[2] > 0 && (
+                                  <div
+                                    className="h-full bg-[var(--e2)]"
+                                    style={{ width: `${(deck.stageCounts[2] / barTotal) * 100}%` }}
+                                  />
+                                )}
+                                {deck.stageCounts[1] - deck.unseenCount > 0 && (
+                                  <div
+                                    className="h-full bg-[var(--bad)]/60"
+                                    style={{
+                                      width: `${
+                                        ((deck.stageCounts[1] - deck.unseenCount) / barTotal) * 100
+                                      }%`,
+                                    }}
+                                  />
+                                )}
+                                {deck.unseenCount > 0 && (
+                                  <div
+                                    className="h-full bg-[var(--line)]"
+                                    style={{ width: `${(deck.unseenCount / barTotal) * 100}%` }}
+                                  />
+                                )}
+                              </div>
+                              <span className="font-mono-num text-xs font-semibold text-[var(--ink)]">
+                                {deck.avgScore}/100 · {deck.masteredCount}/{deck.expectedCount}
+                                {deck.dueCount > 0 ? ` · ${deck.dueCount} due` : ''}
+                                {deck.weakCount > 0 && (
+                                  <>
+                                    {' · '}
+                                    <span className="text-[var(--bad)]">{deck.weakCount} weak</span>
+                                  </>
+                                )}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="font-mono-num text-xs text-[var(--mute)]">
+                              {isLoading ? 'Loading…' : `${deck.expectedCount} cards · expand`}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onNavigate('practice', deck.subjectId ? { subjectId: deck.subjectId } : undefined)
+                            }
+                            className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                          >
+                            Practice
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="divide-y divide-[var(--line)] border-t border-[var(--line)] bg-[var(--bg)]/55">
+                          {isLoading && deck.items.length === 0 ? (
+                            <div className="px-5 py-3 text-xs text-[var(--mute)]">
+                              Loading questions…
+                            </div>
+                          ) : visibleItems.length === 0 ? (
+                            <div className="px-5 py-3 text-xs text-[var(--mute)]">
+                              {deck.items.length === 0
+                                ? 'No cards in this deck.'
+                                : 'No questions in this deck match the current filters.'}
+                            </div>
+                          ) : (
+                            <>
+                              {visibleItems.map((it) => renderItemRow(it, false))}
+                              {matchingItems.length > limit && (
+                                <div className="px-5 py-2 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDeckVisibleLimits((prev) => ({
+                                        ...prev,
+                                        [deck.key]: limit + 40,
+                                      }))
+                                    }
+                                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                                  >
+                                    Show more ({matchingItems.length - limit} remaining)
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <div className="divide-y divide-[var(--line)]">
+              {Object.keys(loadingDeckIds).length > 0 && (
+                <div className="px-5 py-2 text-xs text-[var(--mute)]">
+                  Loading remaining MCQ decks…
+                </div>
+              )}
+              {filteredFlatItems.length === 0 ? (
+                <div className="px-5 py-4 text-[13px] text-[var(--mute)]">
+                  No questions or cards match the current filters.
+                </div>
+              ) : (
+                <>
+                  {filteredFlatItems
+                    .slice(0, flatVisibleLimit)
+                    .map((it) => renderItemRow(it, true))}
+                  {filteredFlatItems.length > flatVisibleLimit && (
+                    <div className="px-5 py-2.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setFlatVisibleLimit((n) => n + 60)}
+                        className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline"
+                      >
+                        Show more ({filteredFlatItems.length - flatVisibleLimit} remaining)
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {masteryView === 'decks' &&
+            masteryData.unloadedDeckCount > 0 &&
+            statusFilter === 'all' &&
+            !searchQuery.trim() && (
+              <div className="border-t border-[var(--line)] bg-[var(--bg)] px-5 py-2 text-[11px] text-[var(--mute)]">
+                Expand a deck or switch to All Items to load scores for{' '}
+                {masteryData.unloadedDeckCount} cloud deck
+                {masteryData.unloadedDeckCount === 1 ? '' : 's'}.
+              </div>
+            )}
+        </section>
+
+        {/* 4. Flashcards */}
         <section className="sd-card overflow-hidden">
           <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
             <h2 className="font-display text-[15px] font-bold text-[var(--ink)]">Flashcards</h2>
@@ -418,7 +1491,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
           </div>
         </section>
 
-        {/* 4. To-do List */}
+        {/* 5. To-do List */}
         <section className="sd-card overflow-hidden">
           <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
             <h2 className="font-display text-[15px] font-bold text-[var(--ink)]">To-do List</h2>
@@ -462,7 +1535,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
           </div>
         </section>
 
-        {/* 5. Recent Activity */}
+        {/* 6. Recent Activity */}
         {(stats.recentScores.length > 0 || stats.recentLogs.length > 0) && (
           <section className="sd-card overflow-hidden">
             <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">

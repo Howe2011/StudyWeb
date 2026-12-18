@@ -216,7 +216,7 @@ service cloud.firestore {
         && (!('questionEndsAt' in data) || data.questionEndsAt == null || data.questionEndsAt is number)
         && data.currentQuestionJson is string && data.currentQuestionJson.size() >= 2 && data.currentQuestionJson.size() <= 50000
         && (!('gameMode' in data) || data.gameMode in ['classic', 'monster-brawl'])
-        && (!('questionFormat' in data) || data.questionFormat in ['typed', 'mcq'])
+        && (!('questionFormat' in data) || data.questionFormat in ['typed', 'mcq', 'adaptive'])
         && (!('brawlDifficulty' in data) || data.brawlDifficulty in ['easy', 'medium', 'hard', 'impossible'])
         && (!('brawlMode' in data) || data.brawlMode in ['collab', 'compete'])
         && (!('brawlDeckJson' in data) || (data.brawlDeckJson is string && data.brawlDeckJson.size() <= 400000))

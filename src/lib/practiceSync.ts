@@ -266,3 +266,105 @@ export function dedupeSimilarFlashcards<T extends { q: string; a: string }>(
   return { kept, skippedCount };
 }
 
+function normalizeExactField(text: string): string {
+  return stripInlineRichTags(String(text || ''))
+    .replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/\u00A0/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function exactCardKey(question: string, answer: string): string {
+  return `${normalizeExactField(question)}\u0000${normalizeExactField(answer)}`;
+}
+
+/**
+ * Fast O(n) duplicate removal for deck merging: puts all cards together and
+ * removes only cards with the exact same question and answer (ignoring case,
+ * extra spaces, curly quotes, and inline formatting tags). Keeps the richer
+ * MCQ copy when duplicates exist (preferring cards with authored options).
+ */
+export function dedupeExactCards<
+  T extends { question: string; answer: string; options?: string[]; correctIndex?: number }
+>(items: T[]): { kept: T[]; skippedCount: number } {
+  const kept: T[] = [];
+  const indexByKey = new Map<string, number>();
+  let skippedCount = 0;
+
+  for (const candidate of items) {
+    const q = String(candidate.question || '').trim();
+    const a = String(candidate.answer || '').trim();
+    if (!q || !a) continue;
+
+    const key = exactCardKey(q, a);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, kept.length);
+      kept.push(candidate);
+    } else {
+      skippedCount += 1;
+      const existing = kept[existingIdx];
+      const existingHasOpts = Array.isArray(existing.options) && existing.options.length >= 2;
+      const candidateHasOpts = Array.isArray(candidate.options) && candidate.options.length >= 2;
+      const candidateBetterIdx =
+        candidateHasOpts &&
+        typeof candidate.correctIndex === 'number' &&
+        !(existingHasOpts && typeof existing.correctIndex === 'number');
+      if (
+        (candidateHasOpts && !existingHasOpts) ||
+        candidateBetterIdx ||
+        (candidateHasOpts === existingHasOpts &&
+          cardRichnessScore(candidate) > cardRichnessScore(existing))
+      ) {
+        kept[existingIdx] = candidate;
+      }
+    }
+  }
+
+  return { kept, skippedCount };
+}
+
+/**
+ * Fast O(n) exact duplicate removal for flashcards ({ q, a }). When two cards
+ * have the same question and answer, keeps the copy with higher Leitner box
+ * mastery (or richer formatting/answer on a tie).
+ */
+export function dedupeExactFlashcards<T extends { q: string; a: string; box?: number }>(
+  cards: T[]
+): { kept: T[]; skippedCount: number } {
+  const kept: T[] = [];
+  const indexByKey = new Map<string, number>();
+  let skippedCount = 0;
+
+  for (const candidate of cards) {
+    const q = String(candidate.q || '').trim();
+    const a = String(candidate.a || '').trim();
+    if (!q || !a) continue;
+
+    const key = exactCardKey(q, a);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, kept.length);
+      kept.push(candidate);
+    } else {
+      skippedCount += 1;
+      const existing = kept[existingIdx];
+      const candBox = typeof candidate.box === 'number' ? candidate.box : 1;
+      const existBox = typeof existing.box === 'number' ? existing.box : 1;
+      if (
+        candBox > existBox ||
+        (candBox === existBox &&
+          cardRichnessScore({ question: q, answer: a }) >
+            cardRichnessScore({ question: existing.q, answer: existing.a }))
+      ) {
+        kept[existingIdx] = candidate;
+      }
+    }
+  }
+
+  return { kept, skippedCount };
+}
+
+

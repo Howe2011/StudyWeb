@@ -45,7 +45,7 @@ import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
 import { cryptoRandomInt, cryptoShuffle } from '../lib/quizMcq';
-import { dedupeSimilarFlashcards } from '../lib/practiceSync';
+import { dedupeExactFlashcards } from '../lib/practiceSync';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
@@ -55,7 +55,12 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
-import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
+import {
+  cleanPlainPreservingSpaces,
+  extractExplicitHighlightSpans,
+  renderRichInline,
+  stripInlineRichTags,
+} from '../lib/inlineRichText';
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
 
@@ -152,34 +157,27 @@ interface ClozePart {
 }
 
 function buildClozeParts(answer: string): ClozePart[] | null {
-  // 1. Prioritize explicit bold (**term**) or highlighted (==term== / <mark>term</mark>) keywords
-  const richKeyRegex = /\*\*([^*\n]+?)\*\*|==([^=\n]+?)==|<mark(?:\s+style="[^"]*")?>([\s\S]*?)<\/mark>/gi;
-  const richMatches = Array.from(answer.matchAll(richKeyRegex));
-  if (richMatches.length > 0) {
-    const picked = richMatches
-      .map((m) => ({
-        start: m.index ?? 0,
-        end: (m.index ?? 0) + m[0].length,
-        clean: stripInlineRichTags((m[1] ?? m[2] ?? m[3] ?? '').trim()),
-      }))
-      .filter((m) => m.clean.length >= 2)
-      .slice(0, 3);
-
-    if (picked.length > 0) {
-      const out: ClozePart[] = [];
-      let cursor = 0;
-      for (const m of picked) {
-        if (m.start > cursor) {
-          out.push({ text: answer.slice(cursor, m.start), isBlank: false });
-        }
-        out.push({ text: m.clean, isBlank: true });
-        cursor = m.end;
+  // 1. Prioritize explicit highlighted (<mark> / ==term==) then bold (**term**) then colored-text keywords
+  const { spans: richSpans } = extractExplicitHighlightSpans(answer);
+  if (richSpans.length > 0) {
+    const picked = richSpans.slice(0, 8);
+    const out: ClozePart[] = [];
+    let cursor = 0;
+    for (const sp of picked) {
+      if (sp.start > cursor) {
+        const prefix = cleanPlainPreservingSpaces(answer.slice(cursor, sp.start));
+        if (prefix) out.push({ text: prefix, isBlank: false });
       }
-      if (cursor < answer.length) {
-        out.push({ text: answer.slice(cursor), isBlank: false });
-      }
-      return out.filter((p) => p.text.length > 0);
+      if (sp.leadingPrefix) out.push({ text: sp.leadingPrefix, isBlank: false });
+      out.push({ text: sp.core, isBlank: true });
+      if (sp.trailingSuffix) out.push({ text: sp.trailingSuffix, isBlank: false });
+      cursor = sp.end;
     }
+    if (cursor < answer.length) {
+      const suffix = cleanPlainPreservingSpaces(answer.slice(cursor));
+      if (suffix) out.push({ text: suffix, isBlank: false });
+    }
+    return out.filter((p) => p.text.length > 0);
   }
 
   // 2. Fallback heuristic on longer answers without bold/highlight tags
@@ -1291,7 +1289,27 @@ export function FlashcardsView({
         if (optTypeFirst && trimmed) {
           const targetAns = optReverse ? currentCard.q : currentCard.a;
           const promptQ = optReverse ? currentCard.a : currentCard.q;
-          const localHit = smartSemanticFallbackCheck(trimmed, targetAns);
+          const activeCloze = !optReverse && optCloze ? buildClozeParts(currentCard.a) : null;
+          const blankWords = activeCloze
+            ? activeCloze.filter((p) => p.isBlank).map((p) => p.text)
+            : [];
+          const clozeTarget = blankWords.join(' ');
+          const clozeSplitHit =
+            blankWords.length > 1 &&
+            (() => {
+              const userParts = trimmed
+                .split(/[\n,;/]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              return (
+                userParts.length === blankWords.length &&
+                blankWords.every((bw, idx) => smartSemanticFallbackCheck(userParts[idx], bw))
+              );
+            })();
+          const localHit =
+            smartSemanticFallbackCheck(trimmed, targetAns) ||
+            (clozeTarget.length > 0 && smartSemanticFallbackCheck(trimmed, clozeTarget)) ||
+            clozeSplitHit;
           if (localHit) {
             setTypedCorrect(true);
             setTypedChecking(false);
@@ -1299,7 +1317,7 @@ export function FlashcardsView({
             const seq = ++gradeSeqRef.current;
             setTypedCorrect(null);
             setTypedChecking(true);
-            void gradeAnswerViaVercelOrLocal(promptQ, targetAns, trimmed)
+            void gradeAnswerViaVercelOrLocal(promptQ, clozeTarget || targetAns, trimmed)
               .then((outcome) => {
                 if (gradeSeqRef.current !== seq) return;
                 setTypedCorrect(outcome.correct);
@@ -1322,7 +1340,7 @@ export function FlashcardsView({
       }
       return next;
     });
-  }, [screen, busy, currentCard, seenAnswer, typedAnswer, optTypeFirst, optReverse, studyTracker]);
+  }, [screen, busy, currentCard, seenAnswer, typedAnswer, optTypeFirst, optReverse, optCloze, studyTracker]);
 
   const stepCard = useCallback(
     (dir: 1 | -1) => {
@@ -2030,14 +2048,19 @@ export function FlashcardsView({
         : selectedSections.length >= 2
         ? selectedSections
         : allWorkspaceDeckBuckets.slice(0, 2).map((b) => b.key);
-    const firstBucket = allWorkspaceDeckBuckets.find((b) => initial.includes(b.key)) || allWorkspaceDeckBuckets[0];
+    const chosen = allWorkspaceDeckBuckets.filter((b) => initial.includes(b.key));
+    const firstBucket = chosen[0] || allWorkspaceDeckBuckets[0];
     setMergeSelectedDeckKeys(new Set(initial));
     setMergeTargetSubjectId(
       firstBucket?.subjectId ||
         (selectedSubjectId !== 'ALL' ? selectedSubjectId : workspace.subjects[0]?.id || '')
     );
     setMergeTargetDeckName(
-      firstBucket ? `${firstBucket.sectionName} (Merged)` : 'Merged Deck'
+      chosen.length === 2
+        ? `${chosen[0].sectionName} + ${chosen[1].sectionName}`
+        : firstBucket
+        ? `${firstBucket.sectionName} (Merged)`
+        : 'Merged Deck'
     );
     setMergeModalOpen(true);
   };
@@ -2045,50 +2068,58 @@ export function FlashcardsView({
   const handleConfirmMergeDecks = (e: FormEvent) => {
     e.preventDefault();
     const targetSec = mergeTargetDeckName.trim();
-    if (!targetSec || mergeSelectedDeckKeys.size < 2 || !mergeTargetSubjectId) return;
-
     const chosenBuckets = allWorkspaceDeckBuckets.filter((b) => mergeSelectedDeckKeys.has(b.key));
+    const resolvedSubjectId =
+      mergeTargetSubjectId || chosenBuckets[0]?.subjectId || workspace.subjects[0]?.id || '';
+    if (!targetSec || chosenBuckets.length < 2 || !resolvedSubjectId) return;
+
     const sourceCards = chosenBuckets.flatMap((b) => b.cards);
     if (sourceCards.length === 0) return;
 
     const sourceCardIdSet = new Set(sourceCards.map((c) => c.id));
-    const { kept: filteredSourceCards, skippedCount } = dedupeSimilarFlashcards(sourceCards);
+    const { kept: filteredSourceCards, skippedCount } = dedupeExactFlashcards(sourceCards);
     const keepIds = new Set(filteredSourceCards.map((c) => c.id));
+
+    const distinctTopicIds = new Set(
+      filteredSourceCards.map((c) => c.topicId).filter((id): id is string => Boolean(id))
+    );
+    const sharedTopicId =
+      distinctTopicIds.size === 1 && filteredSourceCards.every((c) => Boolean(c.topicId))
+        ? Array.from(distinctTopicIds)[0]
+        : undefined;
 
     onUpdateWorkspace((prev) => {
       const nextFlashcards = prev.flashcards
         .filter((c) => !sourceCardIdSet.has(c.id) || keepIds.has(c.id))
         .map((c) =>
           keepIds.has(c.id)
-            ? { ...c, subjectId: mergeTargetSubjectId, sectionName: targetSec }
+            ? {
+                ...c,
+                subjectId: resolvedSubjectId,
+                sectionName: targetSec,
+                topicId: sharedTopicId,
+              }
             : c
         );
 
+      let insertedIntoFolder = false;
       const nextDeckGroups = (prev.deckGroups || []).map((g) => {
         const removedNames = new Set(
           chosenBuckets
             .filter((b) => b.subjectId === g.subjectId)
-            .map((b) => b.sectionName)
+            .map((b) => b.sectionName.trim().toLowerCase())
         );
         if (removedNames.size === 0) return g;
-        const updatedNames = g.sectionNames.filter((s) => !removedNames.has(s));
+        const hadMatch = g.sectionNames.some((s) => removedNames.has(s.trim().toLowerCase()));
+        const updatedNames = g.sectionNames.filter((s) => !removedNames.has(s.trim().toLowerCase()));
+        if (hadMatch && !insertedIntoFolder && g.subjectId === resolvedSubjectId) {
+          insertedIntoFolder = true;
+          if (!updatedNames.some((s) => s.trim().toLowerCase() === targetSec.toLowerCase())) {
+            updatedNames.push(targetSec);
+          }
+        }
         return { ...g, sectionNames: updatedNames };
       });
-
-      const targetGroup = nextDeckGroups.find((g) => g.subjectId === mergeTargetSubjectId);
-      if (targetGroup) {
-        if (!targetGroup.sectionNames.includes(targetSec)) {
-          targetGroup.sectionNames.push(targetSec);
-        }
-      } else {
-        nextDeckGroups.push({
-          id: makeId('grp'),
-          name: targetSec,
-          subjectId: mergeTargetSubjectId,
-          sectionNames: [targetSec],
-          createdAt: new Date().toISOString(),
-        });
-      }
 
       return {
         ...prev,
@@ -2098,21 +2129,21 @@ export function FlashcardsView({
       };
     });
 
-    const newKey = `${mergeTargetSubjectId}::${targetSec}`;
+    const newKey = `${resolvedSubjectId}::${targetSec}`;
     setSelectedSections((prev) => {
       const cleaned = prev.filter((k) => !mergeSelectedDeckKeys.has(k));
       return cleaned.includes(newKey) ? cleaned : [...cleaned, newKey];
     });
     setMergeModalOpen(false);
     const dedupeMsg =
-      skippedCount > 0 ? ` · ${skippedCount} duplicate/similar skipped` : '';
-    setMoveFeedback(
-      `Merged ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} unique cards${dedupeMsg}).`
-    );
-    setDeckPublishNotice({
-      ok: true,
-      text: `Merged ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} unique cards${dedupeMsg}).`,
-    });
+      skippedCount > 0
+        ? ` · ${skippedCount} duplicate${skippedCount === 1 ? '' : 's'} removed`
+        : '';
+    const msg = `Merged ${chosenBuckets.length} decks into "${targetSec}" (${filteredSourceCards.length} card${
+      filteredSourceCards.length === 1 ? '' : 's'
+    }${dedupeMsg}).`;
+    setMoveFeedback(msg);
+    setDeckPublishNotice({ ok: true, text: msg });
     window.setTimeout(() => setDeckPublishNotice(null), 5000);
   };
 
@@ -4276,8 +4307,8 @@ export function FlashcardsView({
                 <div className="mt-3 divide-y divide-[var(--line)]">
                   {againCards.map((c) => (
                     <div key={c.id} className="py-2.5 text-sm">
-                      <div className="font-semibold text-[var(--ink)]">{c.q}</div>
-                      <div className="text-xs text-[var(--mute)]">{c.a}</div>
+                      <div className="font-semibold text-[var(--ink)]">{renderRichInline(c.q, { hideHighlights: true })}</div>
+                      <div className="text-xs text-[var(--mute)]">{renderRichInline(c.a, { hideHighlights: true })}</div>
                     </div>
                   ))}
                 </div>
@@ -5716,7 +5747,7 @@ export function FlashcardsView({
               </div>
 
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs text-[var(--mute)]">
-                Only unique new facts are kept — identical cards or differently-worded versions of the same fact are automatically deduplicated into one copy.
+                Combines the selected decks into one and removes duplicate cards.
               </div>
             </div>
 

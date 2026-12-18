@@ -11,8 +11,15 @@ import {
   type QuizGameMode,
   type QuizQuestionFormat,
 } from '../src/lib/quizMcq.ts';
+import {
+  buildSafeBlankPrompt,
+  decodeQuizSubmission,
+  extractKeyPhraseChallenge,
+  gradeKeyPhraseAttempt,
+  type QuizAnswerMode,
+} from '../src/lib/adaptivePractice.ts';
 import type { BrawlDifficulty } from '../src/types.ts';
-import { getDeckById, type StoredQuizCard } from './quizDb.ts';
+import type { StoredQuizCard } from './quizDb.ts';
 
 import {
   buildGeminiCandidateList,
@@ -541,6 +548,7 @@ interface QuizRoom {
   pendingGrades: Map<string, Promise<void>>;
   lastBrawlBroadcastAt: number;
   hostAiConfig?: UserAiConfig | null;
+  preserveOrder?: boolean;
 }
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -562,7 +570,7 @@ function createDefaultBrawlStats(): RoomBrawlStats {
 
 function rebuildQuestionChoices(room: QuizRoom): void {
   room.questionChoices.clear();
-  if (room.questionFormat !== 'mcq') return;
+  if (room.questionFormat !== 'mcq' && room.questionFormat !== 'adaptive') return;
   room.questions.forEach((card, idx) => {
     const choices = buildMcqChoices(room.questions, idx);
     room.questionChoices.set(card.id, choices);
@@ -678,10 +686,15 @@ function serializeRoomForPlayer(
       return b.score - a.score || b.correctCount - a.correctCount;
     });
 
+  const needsChoices = room.questionFormat === 'mcq' || room.questionFormat === 'adaptive';
   const currentChoices =
-    currentCard && room.questionFormat === 'mcq'
+    currentCard && needsChoices
       ? room.questionChoices.get(currentCard.id) ||
         buildMcqChoices(room.questions, room.currentIndex, `${room.code}:${currentCard.id}`)
+      : undefined;
+  const currentBlankPrompt =
+    currentCard && room.questionFormat === 'adaptive' && room.gameMode !== 'monster-brawl'
+      ? buildSafeBlankPrompt(currentCard.answer)
       : undefined;
 
   return {
@@ -707,6 +720,7 @@ function serializeRoomForPlayer(
           question: currentCard.question,
           section: currentCard.section,
           ...(currentChoices ? { choices: currentChoices } : {}),
+          ...(currentBlankPrompt ? { blankPrompt: currentBlankPrompt } : {}),
           officialAnswer:
             room.status === 'reveal' || room.status === 'finished'
               ? currentCard.answer
@@ -717,7 +731,7 @@ function serializeRoomForPlayer(
       room.gameMode === 'monster-brawl' && !opts?.omitBrawlDeck
         ? room.questions.map((q, idx) => {
             const isMcqCard =
-              room.questionFormat === 'mcq' ||
+              needsChoices ||
               (Array.isArray(q.options) && q.options.length >= 2);
             return {
               id: q.id,
@@ -727,7 +741,7 @@ function serializeRoomForPlayer(
               ...(Array.isArray(q.options) && q.options.length >= 2
                 ? { hasAuthoredOptions: true }
                 : {}),
-              ...(room.questionFormat === 'mcq'
+              ...(needsChoices
                 ? {
                     choices:
                       room.questionChoices.get(q.id) ||
@@ -939,7 +953,12 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         const gameMode: QuizGameMode =
           msg.gameMode === 'monster-brawl' ? 'monster-brawl' : 'classic';
         const questionFormat: QuizQuestionFormat =
-          msg.questionFormat === 'mcq' ? 'mcq' : 'typed';
+          msg.questionFormat === 'mcq'
+            ? 'mcq'
+            : msg.questionFormat === 'adaptive'
+            ? 'adaptive'
+            : 'typed';
+        const preserveOrder = Boolean(msg.preserveOrder);
         const brawlDifficulty: BrawlDifficulty = normalizeBrawlDifficulty(msg.brawlDifficulty);
         const brawlMode: BrawlPlayMode = msg.brawlMode === 'compete' ? 'compete' : 'collab';
         const selectedSections = Array.isArray(msg.selectedSections)
@@ -984,21 +1003,11 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
             })
             .filter((c) => c.question && c.answer);
         } else {
-          const deck = getDeckById(deckId);
-          if (!deck) {
-            sendJson(ws, {
-              type: 'quiz:error',
-              message: 'Selected deck was not found. Pick a saved deck or current flashcards.',
-            });
-            return;
-          }
-          resolvedDeckId = deck.id;
-          resolvedDeckTitle = deck.title;
-          const secFilter = new Set(selectedSections);
-          cards =
-            secFilter.size > 0
-              ? deck.cards.filter((c) => secFilter.has(c.section))
-              : deck.cards;
+          sendJson(ws, {
+            type: 'quiz:error',
+            message: 'Could not load that deck. Refresh your library and try again.',
+          });
+          return;
         }
 
         if (!cards.length) {
@@ -1042,7 +1051,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           brawlDifficulty,
           brawlMode,
           status: 'lobby',
-          questions: shuffleCards(cards),
+          questions: preserveOrder ? cards : shuffleCards(cards),
           questionChoices: new Map(),
           currentIndex: 0,
           roundId: makeRoundId(-1),
@@ -1054,6 +1063,7 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           pendingGrades: new Map(),
           lastBrawlBroadcastAt: 0,
           hostAiConfig,
+          preserveOrder,
         };
         rebuildQuestionChoices(room);
 
@@ -1206,7 +1216,9 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           return;
         }
         if (room.status !== 'lobby') return;
-        room.questions = shuffleCards(room.questions);
+        if (!room.preserveOrder) {
+          room.questions = shuffleCards(room.questions);
+        }
         rebuildQuestionChoices(room);
         if (room.gameMode === 'monster-brawl') {
           clearRoomTimers(room);
@@ -1350,23 +1362,42 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
         if (room.gameMode !== 'monster-brawl' || room.status !== 'question') return;
         const questionId = String(msg.questionId || '');
         const requestId = String(msg.requestId || '');
-        const answerText = String(msg.answer || '').trim();
+        const rawAnswer = String(msg.answer || '');
+        const decoded = decodeQuizSubmission(rawAnswer);
+        const explicitMode: QuizAnswerMode | null =
+          msg.answerMode === 'mcq' || msg.answerMode === 'blank' || msg.answerMode === 'typed'
+            ? msg.answerMode
+            : decoded.mode;
+        const blankParts = Array.isArray(msg.blankParts)
+          ? msg.blankParts.map((p) => String(p || '').trim())
+          : decoded.parts;
+        const answerText = decoded.answer;
         const card = room.questions.find((q) => q.id === questionId) || room.questions[0];
         if (!card) return;
 
         const isMcqCard =
-          room.questionFormat === 'mcq' ||
-          (Array.isArray(card.options) && card.options.length >= 2);
+          explicitMode === 'mcq' ||
+          (explicitMode === null &&
+            (room.questionFormat === 'mcq' ||
+              (Array.isArray(card.options) && card.options.length >= 2)));
         let outcome: GradeOutcome;
         if (!answerText) {
           outcome = { correct: false, source: 'local', latencyMs: 0 };
+        } else if (explicitMode === 'blank') {
+          const ch = extractKeyPhraseChallenge(card.answer);
+          const passed =
+            gradeKeyPhraseAttempt(blankParts, ch) || fastLocalQuizCheck(answerText, card.answer);
+          outcome = { correct: passed, source: 'local', latencyMs: 0 };
         } else if (isMcqCard) {
           outcome = {
             correct: isMcqSelectionCorrect(answerText, card.answer),
             source: 'local',
             latencyMs: 0,
           };
-        } else if (fastLocalQuizCheck(answerText, card.answer)) {
+        } else if (
+          fastLocalQuizCheck(answerText, card.answer) ||
+          smartSemanticFallbackCheck(answerText, card.answer)
+        ) {
           outcome = { correct: true, source: 'local', latencyMs: 0 };
         } else {
           const playerAiConfig = parseUserAiConfig(msg.byok);
@@ -1457,7 +1488,16 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
 
         const submittedAt = Date.now();
         const elapsedMs = Math.max(0, submittedAt - (room.questionStartedAt || submittedAt));
-        const answerText = String(msg.answer || '').trim();
+        const rawAnswer = String(msg.answer || '');
+        const decoded = decodeQuizSubmission(rawAnswer);
+        const explicitMode: QuizAnswerMode | null =
+          msg.answerMode === 'mcq' || msg.answerMode === 'blank' || msg.answerMode === 'typed'
+            ? msg.answerMode
+            : decoded.mode;
+        const blankParts = Array.isArray(msg.blankParts)
+          ? msg.blankParts.map((p) => String(p || '').trim())
+          : decoded.parts;
+        const answerText = decoded.answer;
 
         if (!answerText) {
           const rec: PlayerAnswerRecord = {
@@ -1479,10 +1519,40 @@ export function attachQuizWebSocketServer(httpServer: Server): WebSocketServer {
           return;
         }
 
+        // Fast 0ms grading for Fill-in-the-Blank (adaptive Stage 2)
+        if (explicitMode === 'blank') {
+          const ch = extractKeyPhraseChallenge(card.answer);
+          const passed =
+            gradeKeyPhraseAttempt(blankParts, ch) || fastLocalQuizCheck(answerText, card.answer);
+          const rec: PlayerAnswerRecord = {
+            questionIndex: qIdx,
+            roundId: lockedRoundId,
+            answer: answerText,
+            submittedAt,
+            elapsedMs,
+            gradingStatus: 'grading',
+            correct: false,
+            gradingSource: 'local',
+            pointsAwarded: 0,
+            streakBonus: 0,
+          };
+          applyGradedOutcome(room, player, rec, {
+            correct: passed,
+            source: 'local',
+            latencyMs: 0,
+          });
+          player.answers.set(lockedRoundId, rec);
+          broadcastRoomState(room);
+          checkAllPlayersDoneAndMaybeReveal(room, lockedRoundId);
+          return;
+        }
+
         // Fast 0ms grading for Multiple Choice or exact/local match (never calls AI for 4-option MCQ)
         const isMcqCard =
-          room.questionFormat === 'mcq' ||
-          (Array.isArray(card.options) && card.options.length >= 2);
+          explicitMode === 'mcq' ||
+          (explicitMode === null &&
+            (room.questionFormat === 'mcq' ||
+              (Array.isArray(card.options) && card.options.length >= 2)));
         const isMcqCorrect = isMcqCard ? isMcqSelectionCorrect(answerText, card.answer) : false;
         if (isMcqCard || fastLocalQuizCheck(answerText, card.answer)) {
           const rec: PlayerAnswerRecord = {

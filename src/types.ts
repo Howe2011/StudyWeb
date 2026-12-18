@@ -613,7 +613,7 @@ export interface QuizDeckDetail extends QuizDeckSummary {
 }
 
 export type QuizGameMode = 'classic' | 'monster-brawl';
-export type QuizQuestionFormat = 'typed' | 'mcq';
+export type QuizQuestionFormat = 'typed' | 'mcq' | 'adaptive';
 export type BrawlDifficulty = 'easy' | 'medium' | 'hard' | 'impossible';
 export type BrawlPlayMode = 'collab' | 'compete';
 export type BrawlMonsterKind =
@@ -815,6 +815,13 @@ export interface QuizRoomState {
     question: string;
     section: string;
     choices?: string[];
+    blankPrompt?: {
+      mode: 'phrase-cloze' | 'word-scaffold';
+      segments: Array<{ text: string; isBlank: boolean; blankIndex?: number }>;
+      blankCount: number;
+      wordCount?: number;
+      isNumeric?: boolean;
+    };
     officialAnswer?: string;
     cardId?: string;
   } | null;

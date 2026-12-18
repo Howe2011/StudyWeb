@@ -1,9 +1,8 @@
 import {
-  cacheLocalQuizDeck,
   CloudQuizCard,
-  CloudQuizDeck,
   deleteCloudDeck,
   getCachedCloudDeckCards,
+  getDeckOwnerKey,
   loadCloudDecks,
   readCachedCloudDecks,
   saveCloudDeck,
@@ -11,13 +10,19 @@ import {
   updateCloudDeckMeta,
 } from './liveQuizCloud';
 import { parseQuizInputText } from './quizMcq';
-import { QuizDeckDetail, QuizDeckSummary } from '../types';
+import { QuizDeckSummary } from '../types';
 
 export type McqBackendMode = 'server' | 'cloud';
 
 let serverBlockedUntil = 0;
 let inflightDecksFetch: Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> | null = null;
-let lastDecksResult: { decks: QuizDeckSummary[]; mode: McqBackendMode; ts: number } | null = null;
+let inflightDecksOwnerKey: string | null = null;
+let lastDecksResult: {
+  decks: QuizDeckSummary[];
+  mode: McqBackendMode;
+  ownerKey: string;
+  ts: number;
+} | null = null;
 const DECKS_CACHE_TTL_MS = 2500;
 
 export function isServerReachable(): boolean {
@@ -30,23 +35,8 @@ export function markServerUnavailable() {
 
 export function invalidateMcqDecksCache() {
   lastDecksResult = null;
-}
-
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit = {},
-  timeoutMs = 2500
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer =
-    typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), timeoutMs)
-      : setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  inflightDecksFetch = null;
+  inflightDecksOwnerKey = null;
 }
 
 export function getStoredMcqBackendMode(): McqBackendMode {
@@ -67,71 +57,95 @@ export function notifyMcqDecksUpdated() {
   }
 }
 
+function resolveTransportMode(): McqBackendMode {
+  return isServerReachable() ? 'server' : 'cloud';
+}
+
+function sanitizeIncomingCards(
+  rawCards: Array<{
+    question: string;
+    answer: string;
+    section: string;
+    options?: string[];
+    correctIndex?: number;
+  }>
+) {
+  return rawCards
+    .map((c) => {
+      const opts = Array.isArray(c.options)
+        ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
+        : undefined;
+      const validIdx =
+        opts &&
+        opts.length >= 2 &&
+        typeof c.correctIndex === 'number' &&
+        Number.isInteger(c.correctIndex) &&
+        c.correctIndex >= 0 &&
+        c.correctIndex < opts.length
+          ? c.correctIndex
+          : opts && opts.length >= 2
+          ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
+          : undefined;
+      const resolvedAnswer =
+        opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
+      return {
+        question: String(c.question || '').trim(),
+        answer: resolvedAnswer,
+        section: String(c.section || '').trim() || 'General',
+        ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
+      };
+    })
+    .filter((c) => c.question && c.answer);
+}
+
+/**
+ * Decks are always stored privately per account in Firestore + user-scoped
+ * localStorage (never in the shared unauthenticated server SQLite table).
+ * We still return `mode: 'server'` whenever the server is reachable so
+ * Live Quiz keeps using the fast `/ws/quiz` WebSocket transport.
+ */
 export async function fetchMcqDecksApi(
-  preferredMode: McqBackendMode = 'server',
+  _preferredMode: McqBackendMode = 'server',
   opts?: { force?: boolean }
 ): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> {
+  const ownerKey = getDeckOwnerKey();
   const now = Date.now();
-  if (!opts?.force && lastDecksResult && now - lastDecksResult.ts < DECKS_CACHE_TTL_MS) {
+  if (
+    !opts?.force &&
+    lastDecksResult &&
+    lastDecksResult.ownerKey === ownerKey &&
+    now - lastDecksResult.ts < DECKS_CACHE_TTL_MS
+  ) {
     return { decks: lastDecksResult.decks, mode: lastDecksResult.mode };
   }
-  if (!opts?.force && inflightDecksFetch) {
+  if (!opts?.force && inflightDecksFetch && inflightDecksOwnerKey === ownerKey) {
     return inflightDecksFetch;
   }
 
-  const run = async (): Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }> => {
-    if (preferredMode === 'cloud' || !isServerReachable()) {
-      const cloudList = await loadCloudDecks();
-      return { decks: cloudList, mode: 'cloud' };
-    }
-    try {
-      const [res, cloudList] = await Promise.all([
-        fetchWithTimeout('/api/quiz/decks', {}, 1800),
-        loadCloudDecks().catch(() => readCachedCloudDecks()),
-      ]);
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json') || res.status >= 500 || res.status === 404) {
-        markServerUnavailable();
-        return { decks: cloudList, mode: 'cloud' };
-      }
-      const data = (await res.json()) as { decks?: QuizDeckSummary[]; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not load decks.');
-      const serverDecks = Array.isArray(data.decks) ? data.decks : [];
-      const byId = new Map<string, QuizDeckSummary>();
-      for (const d of cloudList) {
-        if (d && d.id) byId.set(d.id, d);
-      }
-      for (const d of serverDecks) {
-        if (d && d.id) byId.set(d.id, d);
-      }
-      const merged = Array.from(byId.values()).sort((a, b) =>
-        a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0
-      );
-      return { decks: merged, mode: 'server' };
-    } catch {
-      markServerUnavailable();
-      const cloudList = await loadCloudDecks().catch(() => readCachedCloudDecks());
-      return { decks: cloudList, mode: 'cloud' };
-    }
-  };
-
-  const promise = run()
-    .then((result) => {
-      lastDecksResult = { ...result, ts: Date.now() };
+  let promise: Promise<{ decks: QuizDeckSummary[]; mode: McqBackendMode }>;
+  promise = loadCloudDecks()
+    .catch(() => readCachedCloudDecks())
+    .then((decks) => {
+      const mode = resolveTransportMode();
+      const result = { decks, mode };
+      const resolvedOwnerKey = getDeckOwnerKey();
+      lastDecksResult = { ...result, ownerKey: resolvedOwnerKey, ts: Date.now() };
       return result;
     })
     .finally(() => {
       if (inflightDecksFetch === promise) {
         inflightDecksFetch = null;
+        inflightDecksOwnerKey = null;
       }
     });
 
   inflightDecksFetch = promise;
+  inflightDecksOwnerKey = ownerKey;
   return promise;
 }
 
 export async function persistMcqDeckApi(
-  mode: McqBackendMode,
+  _mode: McqBackendMode,
   title: string,
   payload: {
     subject?: string;
@@ -160,81 +174,21 @@ export async function persistMcqDeckApi(
       ? parseQuizInputText(rawSource).cards
       : [];
 
-  const cleanCards = rawCards
-    .map((c) => {
-      const opts = Array.isArray(c.options)
-        ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
-        : undefined;
-      const validIdx =
-        opts &&
-        opts.length >= 2 &&
-        typeof c.correctIndex === 'number' &&
-        Number.isInteger(c.correctIndex) &&
-        c.correctIndex >= 0 &&
-        c.correctIndex < opts.length
-          ? c.correctIndex
-          : opts && opts.length >= 2
-          ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
-          : undefined;
-      const resolvedAnswer =
-        opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
-      return {
-        question: String(c.question || '').trim(),
-        answer: resolvedAnswer,
-        section: String(c.section || '').trim() || 'General',
-        ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
-      };
-    })
-    .filter((c) => c.question && c.answer);
-
+  const cleanCards = sanitizeIncomingCards(rawCards);
   if (!cleanCards.length) {
     throw new Error(
       'No valid questions found. Add or paste at least 1 question with an answer.'
     );
   }
 
-  if (mode === 'server' && isServerReachable()) {
-    try {
-      const res = await fetchWithTimeout(
-        '/api/quiz/decks',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: cleanTitle,
-            subject: cleanSubject,
-            cards: cleanCards,
-          }),
-        },
-        3000
-      );
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { deck?: QuizDeckDetail };
-        if (data.deck) {
-          cacheLocalQuizDeck({
-            ...data.deck,
-            cards: Array.isArray(data.deck.cards) ? data.deck.cards : [],
-            updatedAt: new Date().toISOString(),
-            pendingSync: false,
-          });
-          if (!options?.suppressEvent) notifyMcqDecksUpdated();
-          return { deck: data.deck, mode: 'server' };
-        }
-      }
-      markServerUnavailable();
-    } catch {
-      markServerUnavailable();
-    }
-  }
-
   const deck = await saveCloudDeck(cleanTitle, cleanCards, cleanSubject);
+  invalidateMcqDecksCache();
   if (!options?.suppressEvent) notifyMcqDecksUpdated();
-  return { deck, mode: 'cloud' };
+  return { deck, mode: resolveTransportMode() };
 }
 
 export async function updateMcqDeckFullApi(
-  mode: McqBackendMode,
+  _mode: McqBackendMode,
   deckId: string,
   updates: {
     title?: string;
@@ -249,70 +203,8 @@ export async function updateMcqDeckFullApi(
   }
 ): Promise<{ deck: QuizDeckSummary | null; mode: McqBackendMode }> {
   const cleanCards = Array.isArray(updates.cards)
-    ? updates.cards
-        .map((c) => {
-          const opts = Array.isArray(c.options)
-            ? c.options.map((x) => String(x || '').trim()).filter(Boolean)
-            : undefined;
-          const validIdx =
-            opts &&
-            opts.length >= 2 &&
-            typeof c.correctIndex === 'number' &&
-            Number.isInteger(c.correctIndex) &&
-            c.correctIndex >= 0 &&
-            c.correctIndex < opts.length
-              ? c.correctIndex
-              : opts && opts.length >= 2
-              ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
-              : undefined;
-          const resolvedAnswer =
-            opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
-          return {
-            question: String(c.question || '').trim(),
-            answer: resolvedAnswer,
-            section: String(c.section || '').trim() || 'General',
-            ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
-          };
-        })
-        .filter((c) => c.question && c.answer)
+    ? sanitizeIncomingCards(updates.cards)
     : undefined;
-
-  if (mode === 'server' && isServerReachable()) {
-    try {
-      const res = await fetchWithTimeout(
-        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...(typeof updates.title === 'string' ? { title: updates.title } : {}),
-            ...(typeof updates.subject === 'string' ? { subject: updates.subject } : {}),
-            ...(cleanCards ? { cards: cleanCards } : {}),
-          }),
-        },
-        3000
-      );
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { deck?: QuizDeckDetail };
-        if (data.deck) {
-          cacheLocalQuizDeck({
-            ...data.deck,
-            cards: Array.isArray(data.deck.cards) ? data.deck.cards : [],
-            updatedAt: new Date().toISOString(),
-            pendingSync: false,
-          });
-          notifyMcqDecksUpdated();
-          return { deck: data.deck, mode: 'server' };
-        }
-      }
-      if (res.status !== 404) {
-        markServerUnavailable();
-      }
-    } catch {
-      markServerUnavailable();
-    }
-  }
 
   const updated = await updateCloudDeckFull(deckId, {
     ...(typeof updates.title === 'string' ? { title: updates.title } : {}),
@@ -320,104 +212,38 @@ export async function updateMcqDeckFullApi(
     ...(cleanCards ? { cards: cleanCards } : {}),
   });
   notifyMcqDecksUpdated();
-  return { deck: updated, mode: 'cloud' };
+  return { deck: updated, mode: resolveTransportMode() };
 }
 
 export async function updateMcqDeckMetaApi(
-  mode: McqBackendMode,
+  _mode: McqBackendMode,
   deckId: string,
   updates: { title?: string; subject?: string }
 ): Promise<McqBackendMode> {
-  if (mode === 'server' && isServerReachable()) {
-    try {
-      const res = await fetchWithTimeout(
-        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updates),
-        },
-        2500
-      );
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && (res.ok || res.status === 404)) {
-        await updateCloudDeckMeta(deckId, updates).catch(() => null);
-        notifyMcqDecksUpdated();
-        return 'server';
-      }
-      markServerUnavailable();
-    } catch {
-      markServerUnavailable();
-    }
-  }
   await updateCloudDeckMeta(deckId, updates);
   notifyMcqDecksUpdated();
-  return 'cloud';
+  return resolveTransportMode();
 }
 
 export async function loadMcqDeckCardsApi(
-  mode: McqBackendMode,
+  _mode: McqBackendMode,
   deckId: string
 ): Promise<CloudQuizCard[]> {
-  // Fast local cache check (instant 0ms load when deck is cached locally)
   const localCards = getCachedCloudDeckCards(deckId);
   if (localCards && localCards.length > 0) {
     return localCards;
   }
-
-  if (mode === 'cloud' || !isServerReachable()) {
-    const cloudList = await loadCloudDecks();
-    return cloudList.find((d) => d.id === deckId)?.cards || [];
-  }
-
-  try {
-    const res = await fetchWithTimeout(`/api/quiz/decks/${encodeURIComponent(deckId)}`, {}, 1500);
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
-      const data = (await res.json()) as { deck?: CloudQuizDeck };
-      if (data.deck && Array.isArray(data.deck.cards)) {
-        cacheLocalQuizDeck({
-          ...data.deck,
-          updatedAt: new Date().toISOString(),
-          pendingSync: false,
-        });
-        return data.deck.cards;
-      }
-    } else if (res.status >= 500 || !contentType.includes('application/json')) {
-      markServerUnavailable();
-    }
-  } catch {
-    markServerUnavailable();
-  }
   const cloudList = await loadCloudDecks();
-  const found = cloudList.find((d) => d.id === deckId);
-  return found?.cards || [];
+  return cloudList.find((d) => d.id === deckId)?.cards || [];
 }
 
 export async function deleteMcqDeckApi(
-  mode: McqBackendMode,
+  _mode: McqBackendMode,
   deckId: string,
   options?: { suppressEvent?: boolean }
 ): Promise<McqBackendMode> {
-  if (mode === 'server' && isServerReachable()) {
-    try {
-      const res = await fetchWithTimeout(
-        `/api/quiz/decks/${encodeURIComponent(deckId)}`,
-        { method: 'DELETE' },
-        2500
-      );
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json') && (res.ok || res.status === 404)) {
-        await deleteCloudDeck(deckId);
-        if (!options?.suppressEvent) notifyMcqDecksUpdated();
-        return 'server';
-      }
-      markServerUnavailable();
-    } catch {
-      markServerUnavailable();
-    }
-  }
   await deleteCloudDeck(deckId);
+  invalidateMcqDecksCache();
   if (!options?.suppressEvent) notifyMcqDecksUpdated();
-  return 'cloud';
+  return resolveTransportMode();
 }
