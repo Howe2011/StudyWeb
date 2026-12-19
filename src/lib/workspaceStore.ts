@@ -13,6 +13,7 @@ import {
   CustomCountdownItem,
   DailyStudyTaskItem,
   DeckFlashcard,
+  DeckGroup,
   DeckSection,
   DeckSnapshot,
   DeckSubject,
@@ -20,6 +21,7 @@ import {
   HomeWidgetId,
   HomeWidgetLayoutItem,
   HomeWidgetPrefs,
+  McqFolderGroup,
   PastPaperScore,
   PlannerSchedulePrefs,
   SharedFlashcardLink,
@@ -149,6 +151,7 @@ export function createEmptyWorkspace(): WorkspaceData {
     deckGroups: [],
     mcqSubjects: [],
     mcqFolders: [],
+    mcqFoldersInitialized: true,
     sharedFlashcardRefs: [],
     todos: [],
     plannerGroups: DEFAULT_PLANNER_GROUPS.map((g) => ({ ...g })),
@@ -657,9 +660,92 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
     ...(r.homeWidgets && typeof r.homeWidgets === 'object' ? r.homeWidgets : {}),
   };
   const homeLayout = normalizeHomeLayout(r.homeLayout, mergedLegacyWidgets);
+  const normalizedSubjects = Array.isArray(r.subjects) ? r.subjects : [];
+  const normalizedDeckGroups: DeckGroup[] = Array.isArray(r.deckGroups)
+    ? r.deckGroups.map((g: any) => ({
+        id: String(g.id || makeId('dg')),
+        name: String(g.name || 'Untitled Group'),
+        subjectId: String(g.subjectId || ''),
+        sectionNames: Array.isArray(g.sectionNames) ? g.sectionNames.map(String) : [],
+        linkedTopicIds: Array.isArray(g.linkedTopicIds)
+          ? Array.from(new Set(g.linkedTopicIds.map(String).filter(Boolean)))
+          : undefined,
+        createdAt: String(g.createdAt || new Date().toISOString()),
+      }))
+    : [];
+
+  const dedupeTitles = (list: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const rawTitle of list) {
+      const clean = String(rawTitle || '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  };
+
+  const normalizedMcqFolders: McqFolderGroup[] = Array.isArray(r.mcqFolders)
+    ? r.mcqFolders.map((f: any) => {
+        const titles = Array.isArray(f.deckTitles) ? dedupeTitles(f.deckTitles) : [];
+        return {
+          id: String(f.id || makeId('mcqf')),
+          name: String(f.name || 'Untitled Folder').trim() || 'Untitled Folder',
+          subject: String(f.subject || 'General').trim() || 'General',
+          deckIds: Array.isArray(f.deckIds)
+            ? Array.from(new Set(f.deckIds.map(String).filter(Boolean)))
+            : [],
+          ...(titles.length > 0 ? { deckTitles: titles } : {}),
+          createdAt: String(f.createdAt || new Date().toISOString()),
+        };
+      })
+    : [];
+
+  // One-time deterministic snapshot of legacy deckGroups into mcqFolders so MCQ/Practice
+  // keeps its existing folder layout on upgrade without ever sharing hierarchy with Flashcards again.
+  if (r.mcqFoldersInitialized !== true && normalizedDeckGroups.length > 0) {
+    const subjNameById = new Map(
+      normalizedSubjects.map((s) => [s.id, (s.name || 'General').trim() || 'General'])
+    );
+    const normPath = (rawName: string) =>
+      rawName
+        .split(/\s*\/\s*/)
+        .map((seg) => seg.trim())
+        .filter(Boolean)
+        .join(' / ');
+    for (const g of normalizedDeckGroups) {
+      const subjName = subjNameById.get(g.subjectId);
+      if (!subjName) continue;
+      const folderName = normPath(g.name) || g.name.trim();
+      if (!folderName) continue;
+      const existing = normalizedMcqFolders.find(
+        (f) =>
+          f.subject.trim().toLowerCase() === subjName.toLowerCase() &&
+          normPath(f.name).toLowerCase() === folderName.toLowerCase()
+      );
+      if (existing) {
+        const merged = dedupeTitles([...(existing.deckTitles || []), ...g.sectionNames]);
+        if (merged.length > 0) existing.deckTitles = merged;
+      } else {
+        const titles = dedupeTitles(g.sectionNames);
+        normalizedMcqFolders.push({
+          id: `mcqf_mig_${g.id}`,
+          name: folderName,
+          subject: subjName,
+          deckIds: [],
+          ...(titles.length > 0 ? { deckTitles: titles } : {}),
+          createdAt: g.createdAt,
+        });
+      }
+    }
+  }
+
   return {
     version: 2,
-    subjects: Array.isArray(r.subjects) ? r.subjects : [],
+    subjects: normalizedSubjects,
     topics: sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []),
     flashcards: Array.isArray(r.flashcards)
       ? r.flashcards.map((fc) => {
@@ -671,18 +757,7 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
           };
         })
       : [],
-    deckGroups: Array.isArray(r.deckGroups)
-      ? r.deckGroups.map((g: any) => ({
-          id: String(g.id || makeId('dg')),
-          name: String(g.name || 'Untitled Group'),
-          subjectId: String(g.subjectId || ''),
-          sectionNames: Array.isArray(g.sectionNames) ? g.sectionNames.map(String) : [],
-          linkedTopicIds: Array.isArray(g.linkedTopicIds)
-            ? Array.from(new Set(g.linkedTopicIds.map(String).filter(Boolean)))
-            : undefined,
-          createdAt: String(g.createdAt || new Date().toISOString()),
-        }))
-      : [],
+    deckGroups: normalizedDeckGroups,
     mcqSubjects: Array.isArray(r.mcqSubjects)
       ? Array.from(
           new Set(
@@ -692,17 +767,8 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
           )
         )
       : [],
-    mcqFolders: Array.isArray(r.mcqFolders)
-      ? r.mcqFolders.map((f: any) => ({
-          id: String(f.id || makeId('mcqf')),
-          name: String(f.name || 'Untitled Folder').trim() || 'Untitled Folder',
-          subject: String(f.subject || 'General').trim() || 'General',
-          deckIds: Array.isArray(f.deckIds)
-            ? Array.from(new Set(f.deckIds.map(String).filter(Boolean)))
-            : [],
-          createdAt: String(f.createdAt || new Date().toISOString()),
-        }))
-      : [],
+    mcqFolders: normalizedMcqFolders,
+    mcqFoldersInitialized: true,
     sharedFlashcardRefs: Array.isArray(r.sharedFlashcardRefs)
       ? r.sharedFlashcardRefs
           .filter((x: unknown): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
@@ -1945,6 +2011,17 @@ export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): W
     );
     if (existing) {
       existing.deckIds = Array.from(new Set([...existing.deckIds, ...mf.deckIds]));
+      if (mf.deckTitles && mf.deckTitles.length > 0) {
+        const seen = new Set((existing.deckTitles || []).map((t) => t.trim().toLowerCase()));
+        const merged = [...(existing.deckTitles || [])];
+        for (const t of mf.deckTitles) {
+          const clean = t.trim();
+          if (!clean || seen.has(clean.toLowerCase())) continue;
+          seen.add(clean.toLowerCase());
+          merged.push(clean);
+        }
+        existing.deckTitles = merged;
+      }
     } else {
       next.mcqFolders = [
         ...(next.mcqFolders || []),
@@ -1952,10 +2029,12 @@ export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): W
           ...mf,
           id: makeId('mcqf'),
           deckIds: [...mf.deckIds],
+          ...(mf.deckTitles && mf.deckTitles.length > 0 ? { deckTitles: [...mf.deckTitles] } : {}),
         },
       ];
     }
   }
+  next.mcqFoldersInitialized = true;
 
   for (const ref of incoming.sharedFlashcardRefs || []) {
     const mappedSubjId = subjIdRemap.get(ref.subjectId) || ref.subjectId;

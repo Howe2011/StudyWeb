@@ -64,6 +64,13 @@ import {
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
 
+const FC_DRAG_MIME = 'application/x-studyweb-fc-drag';
+const normDeckName = (s: string | undefined | null) => (s || '').trim().toLowerCase();
+
+type FcDragItem =
+  | { type: 'deck'; subjectId: string; deckName: string }
+  | { type: 'folder'; folderId: string; subjectId: string };
+
 interface FlashcardsViewProps {
   workspace: WorkspaceData;
   selectedSubjectId: string;
@@ -625,6 +632,7 @@ export function FlashcardsView({
   const handleOpenCreateFolder = (presetSubjectId?: string) => {
     const sId =
       presetSubjectId ||
+      effectiveSubjectId ||
       (selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
         : workspace.subjects[0]?.id || '');
@@ -638,6 +646,7 @@ export function FlashcardsView({
     const cleanName = inlineNewFolderName.trim();
     const targetSubjId =
       inlineNewFolderSubjectId ||
+      effectiveSubjectId ||
       (selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
         : workspace.subjects[0]?.id || '');
@@ -732,26 +741,52 @@ export function FlashcardsView({
     setMoveFeedback('Folder removed (cards and decks remain safe).');
   };
 
-  const handleMoveDeckToFolder = (subjectId: string, deckName: string, targetFolderId: string | null) => {
+  const handleMoveDeckToFolder = (
+    subjectId: string,
+    deckName: string,
+    targetFolderId: string | null,
+    sourceSubjectId?: string
+  ) => {
+    const cleanDeck = (deckName || '').trim() || 'Core Deck';
+    const deckKey = normDeckName(cleanDeck);
+    const fromSubjectId = sourceSubjectId || subjectId;
+    const isCrossSubject = Boolean(fromSubjectId && subjectId && fromSubjectId !== subjectId);
     const targetFolder = targetFolderId
       ? (workspace.deckGroups || []).find((g) => g.id === targetFolderId)
       : null;
     onUpdateWorkspace((prev) => ({
       ...prev,
+      ...(isCrossSubject
+        ? {
+            flashcards: prev.flashcards.map((c) => {
+              const sec = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
+              if (c.subjectId === fromSubjectId && normDeckName(sec) === deckKey) {
+                const { topicId: _dropTopic, ...rest } = c;
+                return { ...rest, subjectId };
+              }
+              return c;
+            }),
+          }
+        : {}),
       deckGroups: (prev.deckGroups || []).map((g) => {
-        if (g.subjectId !== subjectId) return g;
-        const without = g.sectionNames.filter((s) => s !== deckName);
-        if (targetFolderId && g.id === targetFolderId) {
-          return { ...g, sectionNames: [...without, deckName] };
+        if (g.subjectId !== subjectId && (!isCrossSubject || g.subjectId !== fromSubjectId)) {
+          return g;
         }
-        return { ...g, sectionNames: without };
+        const without = g.sectionNames.filter((s) => normDeckName(s) !== deckKey);
+        if (g.subjectId === subjectId && targetFolderId && g.id === targetFolderId) {
+          return { ...g, sectionNames: [...without, cleanDeck] };
+        }
+        return without.length === g.sectionNames.length ? g : { ...g, sectionNames: without };
       }),
       updatedAt: new Date().toISOString(),
     }));
+    if (isCrossSubject) {
+      setSelectedSections((prev) => prev.filter((k) => !k.startsWith(`${fromSubjectId}::`)));
+    }
     setMoveFeedback(
       targetFolder
-        ? `Moved deck "${deckName}" into folder "${targetFolder.name}".`
-        : `Removed deck "${deckName}" from folders.`
+        ? `Moved deck "${cleanDeck}" into folder "${targetFolder.name}".`
+        : `Removed deck "${cleanDeck}" from folders.`
     );
   };
 
@@ -774,12 +809,85 @@ export function FlashcardsView({
     });
   };
 
-  const [fcDragItem, setFcDragItem] = useState<
-    | { type: 'deck'; subjectId: string; deckName: string }
-    | { type: 'folder'; folderId: string; subjectId: string }
-    | null
-  >(null);
+  const [fcDragItem, setFcDragItem] = useState<FcDragItem | null>(null);
+  const fcDragItemRef = useRef<FcDragItem | null>(null);
+  const fcDragRafRef = useRef<number | null>(null);
   const [fcDropTarget, setFcDropTarget] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (fcDragRafRef.current !== null) {
+        cancelAnimationFrame(fcDragRafRef.current);
+      }
+    };
+  }, []);
+
+  const startFcDrag = (e: DragEvent<HTMLElement>, item: FcDragItem, label: string) => {
+    if (fcDragRafRef.current !== null) {
+      cancelAnimationFrame(fcDragRafRef.current);
+      fcDragRafRef.current = null;
+    }
+    fcDragItemRef.current = item;
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData(FC_DRAG_MIME, JSON.stringify(item));
+    } catch {
+      // Ignore browsers/iframes restricting custom MIME types
+    }
+    e.dataTransfer.setData('text/plain', label);
+    fcDragRafRef.current = requestAnimationFrame(() => {
+      fcDragRafRef.current = null;
+      if (fcDragItemRef.current === item) {
+        setFcDragItem(item);
+      }
+    });
+  };
+
+  const readFcDragItem = (e: DragEvent<HTMLElement>): FcDragItem | null => {
+    if (fcDragItemRef.current) return fcDragItemRef.current;
+    try {
+      const raw = e.dataTransfer.getData(FC_DRAG_MIME);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<FcDragItem>;
+        if (
+          parsed.type === 'deck' &&
+          typeof parsed.subjectId === 'string' &&
+          typeof parsed.deckName === 'string'
+        ) {
+          return { type: 'deck', subjectId: parsed.subjectId, deckName: parsed.deckName };
+        }
+        if (
+          parsed.type === 'folder' &&
+          typeof parsed.folderId === 'string' &&
+          typeof parsed.subjectId === 'string'
+        ) {
+          return { type: 'folder', folderId: parsed.folderId, subjectId: parsed.subjectId };
+        }
+      }
+    } catch {
+      // Ignore inaccessible or malformed drag data
+    }
+    return fcDragItem;
+  };
+
+  const hasFcDrag = (e: DragEvent<HTMLElement>): boolean => {
+    if (fcDragItemRef.current || fcDragItem) return true;
+    try {
+      return Array.from(e.dataTransfer.types || []).includes(FC_DRAG_MIME);
+    } catch {
+      return false;
+    }
+  };
+
+  const clearFcDrag = () => {
+    if (fcDragRafRef.current !== null) {
+      cancelAnimationFrame(fcDragRafRef.current);
+      fcDragRafRef.current = null;
+    }
+    fcDragItemRef.current = null;
+    setFcDragItem(null);
+    setFcDropTarget(null);
+  };
 
   const handleMoveDeckToSubject = (
     sourceSubjectId: string,
@@ -787,11 +895,13 @@ export function FlashcardsView({
     targetSubjectId: string
   ) => {
     if (!targetSubjectId || sourceSubjectId === targetSubjectId) return;
+    const deckKey = normDeckName((deckName || '').trim() || 'Core Deck');
     const targetSubj = subjById.get(targetSubjectId);
     onUpdateWorkspace((prev) => ({
       ...prev,
       flashcards: prev.flashcards.map((c) => {
-        if (c.subjectId === sourceSubjectId && (c.sectionName || 'General') === deckName) {
+        const sec = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
+        if (c.subjectId === sourceSubjectId && normDeckName(sec) === deckKey) {
           const { topicId: _dropTopic, ...rest } = c;
           return { ...rest, subjectId: targetSubjectId };
         }
@@ -799,7 +909,7 @@ export function FlashcardsView({
       }),
       deckGroups: (prev.deckGroups || []).map((g) =>
         g.subjectId === sourceSubjectId
-          ? { ...g, sectionNames: g.sectionNames.filter((s) => s !== deckName) }
+          ? { ...g, sectionNames: g.sectionNames.filter((s) => normDeckName(s) !== deckKey) }
           : g
       ),
       updatedAt: new Date().toISOString(),
@@ -812,11 +922,12 @@ export function FlashcardsView({
     const folder = (workspace.deckGroups || []).find((g) => g.id === folderId);
     if (!folder || !targetSubjectId || folder.subjectId === targetSubjectId) return;
     const targetSubj = subjById.get(targetSubjectId);
-    const memberSet = new Set(folder.sectionNames);
+    const memberSet = new Set(folder.sectionNames.map((n) => normDeckName(n)).filter(Boolean));
     onUpdateWorkspace((prev) => ({
       ...prev,
       flashcards: prev.flashcards.map((c) => {
-        if (c.subjectId === folder.subjectId && memberSet.has(c.sectionName || 'General')) {
+        const sec = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
+        if (c.subjectId === folder.subjectId && memberSet.has(normDeckName(sec))) {
           const { topicId: _dropTopic, ...rest } = c;
           return { ...rest, subjectId: targetSubjectId };
         }
@@ -827,7 +938,10 @@ export function FlashcardsView({
           return { ...g, subjectId: targetSubjectId, linkedTopicIds: [] };
         }
         if (g.subjectId === folder.subjectId) {
-          return { ...g, sectionNames: g.sectionNames.filter((s) => !memberSet.has(s)) };
+          return {
+            ...g,
+            sectionNames: g.sectionNames.filter((s) => !memberSet.has(normDeckName(s))),
+          };
         }
         return g;
       }),
@@ -1662,15 +1776,21 @@ export function FlashcardsView({
       if (manageSectionFilter !== 'ALL' && sec !== manageSectionFilter) return false;
       if (manageFolderFilter !== 'ALL') {
         const allGroups = workspace.deckGroups || [];
+        const secNorm = normDeckName(sec);
         if (manageFolderFilter === '__unfoldered__') {
           const inAnyGroup = allGroups.some(
-            (g) => g.subjectId === c.subjectId && g.sectionNames.includes(sec)
+            (g) =>
+              g.subjectId === c.subjectId &&
+              g.sectionNames.some((n) => normDeckName(n) === secNorm)
           );
           if (inAnyGroup) return false;
         } else {
           const targetGroup = allGroups.find((g) => g.id === manageFolderFilter);
           if (!targetGroup) return false;
-          if (c.subjectId !== targetGroup.subjectId || !targetGroup.sectionNames.includes(sec)) {
+          if (
+            c.subjectId !== targetGroup.subjectId ||
+            !targetGroup.sectionNames.some((n) => normDeckName(n) === secNorm)
+          ) {
             return false;
           }
         }
@@ -1849,10 +1969,12 @@ export function FlashcardsView({
       const assignedSectionNames = new Set<string>();
       const folderEntries = filteredSubjectFolders
         .map((folder) => {
-          const memberSections = sectionList.filter((sec) =>
-            folder.sectionNames.includes(sec.sectionName)
-          );
-          memberSections.forEach((sec) => assignedSectionNames.add(sec.sectionName));
+          const nameSet = new Set(folder.sectionNames.map((n) => normDeckName(n)).filter(Boolean));
+          const memberSections = sectionList.filter((sec) => {
+            const key = normDeckName(sec.sectionName);
+            return !assignedSectionNames.has(key) && nameSet.has(key);
+          });
+          memberSections.forEach((sec) => assignedSectionNames.add(normDeckName(sec.sectionName)));
           const totalCards = memberSections.reduce((sum, sec) => sum + sec.cards.length, 0);
           const dueCards = memberSections.reduce(
             (sum, sec) => sum + sec.cards.filter((c) => c.dueAt <= now).length,
@@ -1870,7 +1992,7 @@ export function FlashcardsView({
       const unfolderedSections =
         manageFolderFilter !== 'ALL' && manageFolderFilter !== '__unfoldered__'
           ? []
-          : sectionList.filter((sec) => !assignedSectionNames.has(sec.sectionName));
+          : sectionList.filter((sec) => !assignedSectionNames.has(normDeckName(sec.sectionName)));
 
       if (folderEntries.length === 0 && unfolderedSections.length === 0) return;
 
@@ -2254,13 +2376,23 @@ export function FlashcardsView({
       deckGroups:
         subjectId && oldName
           ? (prev.deckGroups || []).map((g) => {
-              if (g.subjectId !== subjectId || !g.sectionNames.includes(oldName)) return g;
-              return {
-                ...g,
-                sectionNames: Array.from(
-                  new Set(g.sectionNames.map((s) => (s === oldName ? clean : s)))
-                ),
-              };
+              const oldKey = normDeckName(oldName);
+              if (
+                g.subjectId !== subjectId ||
+                !g.sectionNames.some((s) => normDeckName(s) === oldKey)
+              ) {
+                return g;
+              }
+              const seen = new Set<string>();
+              const nextNames: string[] = [];
+              for (const s of g.sectionNames) {
+                const candidate = normDeckName(s) === oldKey ? clean : (s || '').trim();
+                const key = normDeckName(candidate);
+                if (!key || seen.has(key)) continue;
+                seen.add(key);
+                nextNames.push(candidate);
+              }
+              return { ...g, sectionNames: nextNames };
             })
           : prev.deckGroups,
       updatedAt: new Date().toISOString(),
@@ -2333,8 +2465,24 @@ export function FlashcardsView({
                   onSelectSubjectId(subj.id);
                   setSelectedTopicFilter('ALL');
                 }}
+                onDragEnter={(e: DragEvent<HTMLButtonElement>) => {
+                  const dragged = readFcDragItem(e);
+                  if (!dragged) {
+                    if (!hasFcDrag(e)) return;
+                  } else if (dragged.subjectId === subj.id) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
+                }}
                 onDragOver={(e: DragEvent<HTMLButtonElement>) => {
-                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
+                  const dragged = readFcDragItem(e);
+                  if (!dragged) {
+                    if (!hasFcDrag(e)) return;
+                  } else if (dragged.subjectId === subj.id) {
+                    return;
+                  }
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
                   if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
@@ -2344,14 +2492,14 @@ export function FlashcardsView({
                 }}
                 onDrop={(e: DragEvent<HTMLButtonElement>) => {
                   e.preventDefault();
-                  setFcDropTarget(null);
-                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
-                  if (fcDragItem.type === 'deck') {
-                    handleMoveDeckToSubject(fcDragItem.subjectId, fcDragItem.deckName, subj.id);
+                  const dragged = readFcDragItem(e);
+                  clearFcDrag();
+                  if (!dragged || dragged.subjectId === subj.id) return;
+                  if (dragged.type === 'deck') {
+                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id);
                   } else {
-                    handleMoveFolderToSubject(fcDragItem.folderId, subj.id);
+                    handleMoveFolderToSubject(dragged.folderId, subj.id);
                   }
-                  setFcDragItem(null);
                 }}
                 className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-all ${
                   isDropOver
@@ -2457,8 +2605,24 @@ export function FlashcardsView({
             return (
               <div
                 key={subj.id}
+                onDragEnter={(e: DragEvent<HTMLDivElement>) => {
+                  const dragged = readFcDragItem(e);
+                  if (!dragged) {
+                    if (!hasFcDrag(e)) return;
+                  } else if (dragged.subjectId === subj.id) {
+                    return;
+                  }
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
+                }}
                 onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                  if (!canDropHere) return;
+                  const dragged = readFcDragItem(e);
+                  if (!dragged) {
+                    if (!hasFcDrag(e)) return;
+                  } else if (dragged.subjectId === subj.id) {
+                    return;
+                  }
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
                   if (fcDropTarget !== dropKey) setFcDropTarget(dropKey);
@@ -2470,14 +2634,14 @@ export function FlashcardsView({
                 }}
                 onDrop={(e: DragEvent<HTMLDivElement>) => {
                   e.preventDefault();
-                  setFcDropTarget(null);
-                  if (!fcDragItem || fcDragItem.subjectId === subj.id) return;
-                  if (fcDragItem.type === 'deck') {
-                    handleMoveDeckToSubject(fcDragItem.subjectId, fcDragItem.deckName, subj.id);
+                  const dragged = readFcDragItem(e);
+                  clearFcDrag();
+                  if (!dragged || dragged.subjectId === subj.id) return;
+                  if (dragged.type === 'deck') {
+                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id);
                   } else {
-                    handleMoveFolderToSubject(fcDragItem.folderId, subj.id);
+                    handleMoveFolderToSubject(dragged.folderId, subj.id);
                   }
-                  setFcDragItem(null);
                 }}
                 className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-all ${
                   isDropOver
@@ -3156,10 +3320,16 @@ export function FlashcardsView({
                           const assignedDeckNames = new Set<string>();
                           const folderBundles = activeSubjectDeckGroups
                             .map((folder) => {
-                              const memberBuckets = sectionBuckets.filter((b) =>
-                                folder.sectionNames.includes(b.name)
+                              const nameSet = new Set(
+                                folder.sectionNames.map((n) => normDeckName(n)).filter(Boolean)
                               );
-                              memberBuckets.forEach((b) => assignedDeckNames.add(b.name));
+                              const memberBuckets = sectionBuckets.filter((b) => {
+                                const key = normDeckName(b.name);
+                                return !assignedDeckNames.has(key) && nameSet.has(key);
+                              });
+                              memberBuckets.forEach((b) =>
+                                assignedDeckNames.add(normDeckName(b.name))
+                              );
                               return { folder, buckets: memberBuckets };
                             })
                             .filter(
@@ -3167,7 +3337,7 @@ export function FlashcardsView({
                             );
 
                           const unfolderedBuckets = sectionBuckets.filter(
-                            (b) => !assignedDeckNames.has(b.name)
+                            (b) => !assignedDeckNames.has(normDeckName(b.name))
                           );
 
                           const renderSetupDeckCard = (b: (typeof sectionBuckets)[number]) => {
@@ -3228,17 +3398,18 @@ export function FlashcardsView({
                                 draggable
                                 onDragStart={(e: DragEvent<HTMLDivElement>) => {
                                   e.stopPropagation();
-                                  setFcDragItem({
-                                    type: 'deck',
-                                    subjectId: b.subjectId,
-                                    deckName: b.name,
-                                  });
-                                  e.dataTransfer.effectAllowed = 'move';
-                                  e.dataTransfer.setData('text/plain', b.name);
+                                  startFcDrag(
+                                    e,
+                                    {
+                                      type: 'deck',
+                                      subjectId: b.subjectId,
+                                      deckName: b.name,
+                                    },
+                                    b.name
+                                  );
                                 }}
                                 onDragEnd={() => {
-                                  setFcDragItem(null);
-                                  setFcDropTarget(null);
+                                  clearFcDrag();
                                 }}
                                 style={{
                                   borderColor: active ? b.color : undefined,
@@ -3246,12 +3417,13 @@ export function FlashcardsView({
                                     ? `color-mix(in srgb, ${b.color} 9%, var(--card))`
                                     : undefined,
                                 }}
-                                className={`group relative cursor-grab overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-all hover:border-[var(--mute)] active:cursor-grabbing ${
-                                  isBeingDragged ? 'scale-[0.98] opacity-40' : ''
+                                className={`group relative cursor-grab overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] transition-[border-color,background-color,opacity] hover:border-[var(--mute)] active:cursor-grabbing ${
+                                  isBeingDragged ? 'opacity-40' : ''
                                 }`}
                               >
-                                <button
-                                  type="button"
+                                <div
+                                  role="button"
+                                  tabIndex={0}
                                   aria-pressed={active}
                                   onClick={() =>
                                     setSelectedSections((prev) =>
@@ -3260,7 +3432,17 @@ export function FlashcardsView({
                                         : [...prev, b.key]
                                     )
                                   }
-                                  className="flex w-full cursor-pointer items-start gap-2 px-3 py-3 pb-4 pr-16 text-left"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      setSelectedSections((prev) =>
+                                        prev.includes(b.key)
+                                          ? prev.filter((x) => x !== b.key)
+                                          : [...prev, b.key]
+                                      );
+                                    }
+                                  }}
+                                  className="flex w-full cursor-grab select-none items-start gap-2 px-3 py-3 pb-4 pr-16 text-left active:cursor-grabbing"
                                 >
                                   <GripVertical
                                     className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]/50 transition-colors group-hover:text-[var(--mute)]"
@@ -3274,10 +3456,12 @@ export function FlashcardsView({
                                       {b.cards.length} cards · {mastered} mastered
                                     </div>
                                   </div>
-                                </button>
+                                </div>
                                 <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
                                   <button
                                     type="button"
+                                    draggable={false}
+                                    onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setQuickMoveDeckKey((prev) => (prev === b.key ? null : b.key));
@@ -3290,6 +3474,8 @@ export function FlashcardsView({
                                   </button>
                                   <button
                                     type="button"
+                                    draggable={false}
+                                    onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setRenamingSectionKey(b.key);
@@ -3312,6 +3498,8 @@ export function FlashcardsView({
                                 </div>
                                 {quickMoveDeckKey === b.key && (
                                   <div
+                                    draggable={false}
+                                    onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => e.stopPropagation()}
                                     className="border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs"
                                   >
@@ -3337,7 +3525,9 @@ export function FlashcardsView({
                                         Unfoldered
                                       </button>
                                       {activeSubjectDeckGroups.map((f) => {
-                                        const isMember = f.sectionNames.includes(b.name);
+                                        const isMember = f.sectionNames.some(
+                                          (n) => normDeckName(n) === normDeckName(b.name)
+                                        );
                                         return (
                                           <button
                                             key={f.id}
@@ -3405,11 +3595,29 @@ export function FlashcardsView({
                                 return (
                                   <div
                                     key={folder.id}
+                                    onDragEnter={(e: DragEvent<HTMLDivElement>) => {
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (
+                                        dragged.type === 'folder' &&
+                                        dragged.folderId === folder.id
+                                      ) {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
+                                      if (fcDropTarget !== folderDropKey) {
+                                        setFcDropTarget(folderDropKey);
+                                      }
+                                    }}
                                     onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                      if (!fcDragItem) return;
-                                      if (
-                                        fcDragItem.type === 'folder' &&
-                                        fcDragItem.folderId === folder.id
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (
+                                        dragged.type === 'folder' &&
+                                        dragged.folderId === folder.id
                                       ) {
                                         return;
                                       }
@@ -3427,13 +3635,15 @@ export function FlashcardsView({
                                     onDrop={(e: DragEvent<HTMLDivElement>) => {
                                       e.preventDefault();
                                       e.stopPropagation();
-                                      setFcDropTarget(null);
-                                      if (!fcDragItem) return;
-                                      if (fcDragItem.type === 'deck') {
+                                      const dragged = readFcDragItem(e);
+                                      clearFcDrag();
+                                      if (!dragged) return;
+                                      if (dragged.type === 'deck') {
                                         handleMoveDeckToFolder(
                                           folder.subjectId,
-                                          fcDragItem.deckName,
-                                          folder.id
+                                          dragged.deckName,
+                                          folder.id,
+                                          dragged.subjectId
                                         );
                                         setExpandedSetupFolders((prev) => {
                                           const next = new Set(prev);
@@ -3441,14 +3651,13 @@ export function FlashcardsView({
                                           return next;
                                         });
                                       } else if (
-                                        fcDragItem.type === 'folder' &&
-                                        fcDragItem.folderId !== folder.id
+                                        dragged.type === 'folder' &&
+                                        dragged.folderId !== folder.id
                                       ) {
-                                        handleReorderDeckFolder(fcDragItem.folderId, folder.id);
+                                        handleReorderDeckFolder(dragged.folderId, folder.id);
                                       }
-                                      setFcDragItem(null);
                                     }}
-                                    className={`relative overflow-hidden rounded-xl border transition-all ${
+                                    className={`relative overflow-hidden rounded-xl border transition-[border-color,background-color,opacity,box-shadow] ${
                                       isFolderDragged ? 'opacity-40' : ''
                                     } ${
                                       isDeckHoveringFolder || isFolderHoveringFolder
@@ -3461,17 +3670,19 @@ export function FlashcardsView({
                                     <div
                                       draggable={renamingFolderId !== folder.id}
                                       onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                        setFcDragItem({
-                                          type: 'folder',
-                                          folderId: folder.id,
-                                          subjectId: folder.subjectId,
-                                        });
-                                        e.dataTransfer.effectAllowed = 'move';
-                                        e.dataTransfer.setData('text/plain', folder.name);
+                                        e.stopPropagation();
+                                        startFcDrag(
+                                          e,
+                                          {
+                                            type: 'folder',
+                                            folderId: folder.id,
+                                            subjectId: folder.subjectId,
+                                          },
+                                          folder.name
+                                        );
                                       }}
                                       onDragEnd={() => {
-                                        setFcDragItem(null);
-                                        setFcDropTarget(null);
+                                        clearFcDrag();
                                       }}
                                       className="flex cursor-grab flex-wrap items-center justify-between gap-2 px-3 py-3 active:cursor-grabbing"
                                     >
@@ -3508,8 +3719,9 @@ export function FlashcardsView({
                                             className="h-4 w-4 shrink-0 text-[var(--mute)]/60 hover:text-[var(--ink)]"
                                             aria-hidden="true"
                                           />
-                                          <button
-                                            type="button"
+                                          <div
+                                            role="button"
+                                            tabIndex={0}
                                             onClick={() =>
                                               setExpandedSetupFolders((prev) => {
                                                 const next = new Set(prev);
@@ -3518,8 +3730,19 @@ export function FlashcardsView({
                                                 return next;
                                               })
                                             }
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter' || e.key === ' ') {
+                                                e.preventDefault();
+                                                setExpandedSetupFolders((prev) => {
+                                                  const next = new Set(prev);
+                                                  if (next.has(folder.id)) next.delete(folder.id);
+                                                  else next.add(folder.id);
+                                                  return next;
+                                                });
+                                              }
+                                            }}
                                             aria-expanded={isExpanded}
-                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                                            className="flex min-w-0 flex-1 cursor-grab select-none items-center gap-2.5 text-left active:cursor-grabbing"
                                           >
                                             {isExpanded ? (
                                               <ChevronDown className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
@@ -3547,7 +3770,7 @@ export function FlashcardsView({
                                                 {folderCards.length} cards · {folderMastered} mastered
                                               </div>
                                             </div>
-                                          </button>
+                                          </div>
                                         </div>
                                       )}
 
@@ -3637,8 +3860,26 @@ export function FlashcardsView({
                                 (folderBundles.length > 0 && fcDragItem?.type === 'deck')) && (
                                 folderBundles.length > 0 ? (
                                   <div
+                                    onDragEnter={(e: DragEvent<HTMLDivElement>) => {
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (dragged.type !== 'deck') {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
+                                      if (fcDropTarget !== unfolderedDropKey) {
+                                        setFcDropTarget(unfolderedDropKey);
+                                      }
+                                    }}
                                     onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                      if (fcDragItem?.type !== 'deck') return;
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (dragged.type !== 'deck') {
+                                        return;
+                                      }
                                       e.preventDefault();
                                       e.dataTransfer.dropEffect = 'move';
                                       if (fcDropTarget !== unfolderedDropKey) {
@@ -3654,12 +3895,14 @@ export function FlashcardsView({
                                     }}
                                     onDrop={(e: DragEvent<HTMLDivElement>) => {
                                       e.preventDefault();
-                                      setFcDropTarget(null);
-                                      if (fcDragItem?.type === 'deck') {
+                                      const dragged = readFcDragItem(e);
+                                      clearFcDrag();
+                                      if (dragged?.type === 'deck') {
                                         handleMoveDeckToFolder(
                                           effectiveSubjectId,
-                                          fcDragItem.deckName,
-                                          null
+                                          dragged.deckName,
+                                          null,
+                                          dragged.subjectId
                                         );
                                         setExpandedSetupFolders((prev) => {
                                           const next = new Set(prev);
@@ -3667,7 +3910,6 @@ export function FlashcardsView({
                                           return next;
                                         });
                                       }
-                                      setFcDragItem(null);
                                     }}
                                     className={`overflow-hidden rounded-xl border transition-all ${
                                       fcDropTarget === unfolderedDropKey
@@ -5087,28 +5329,37 @@ export function FlashcardsView({
                           );
                           const isRenaming = renamingSectionKey === sec.key;
 
+                          const isDeckDragged =
+                            fcDragItem?.type === 'deck' &&
+                            fcDragItem.subjectId === sec.subjectId &&
+                            fcDragItem.deckName === sec.sectionName;
+
                           return (
                             <div
                               key={`${currentFolderId || 'unfoldered'}::${sec.key}`}
-                              draggable={!isRenaming}
-                              onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                e.stopPropagation();
-                                setFcDragItem({
-                                  type: 'deck',
-                                  subjectId: sec.subjectId,
-                                  deckName: sec.sectionName,
-                                });
-                                e.dataTransfer.effectAllowed = 'move';
-                                e.dataTransfer.setData('text/plain', sec.sectionName);
-                              }}
-                              onDragEnd={() => {
-                                setFcDragItem(null);
-                                setFcDropTarget(null);
-                              }}
                               className={nestedInFolder ? 'bg-[var(--card)]' : ''}
                             >
                               <div
-                                className={`flex cursor-grab flex-wrap items-center justify-between gap-2 px-4 py-2.5 active:cursor-grabbing ${
+                                draggable={!isRenaming}
+                                onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                  if (isRenaming) return;
+                                  e.stopPropagation();
+                                  startFcDrag(
+                                    e,
+                                    {
+                                      type: 'deck',
+                                      subjectId: sec.subjectId,
+                                      deckName: sec.sectionName,
+                                    },
+                                    sec.sectionName
+                                  );
+                                }}
+                                onDragEnd={() => {
+                                  clearFcDrag();
+                                }}
+                                className={`flex cursor-grab flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition-opacity active:cursor-grabbing ${
+                                  isDeckDragged ? 'opacity-40' : ''
+                                } ${
                                   nestedInFolder
                                     ? 'bg-[color-mix(in_srgb,var(--bg)_35%,var(--card))] pl-7'
                                     : 'bg-[color-mix(in_srgb,var(--bg)_45%,var(--card))]'
@@ -5119,8 +5370,9 @@ export function FlashcardsView({
                                     className="h-4 w-4 shrink-0 text-[var(--mute)]/50 hover:text-[var(--ink)]"
                                     aria-hidden="true"
                                   />
-                                  <button
-                                    type="button"
+                                  <div
+                                    role="button"
+                                    tabIndex={0}
                                     onClick={() =>
                                       setCollapsedManageGroups((prev) => {
                                         const next = new Set(prev);
@@ -5129,7 +5381,19 @@ export function FlashcardsView({
                                         return next;
                                       })
                                     }
-                                    className="flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        setCollapsedManageGroups((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(sec.key)) next.delete(sec.key);
+                                          else next.add(sec.key);
+                                          return next;
+                                        });
+                                      }
+                                    }}
+                                    aria-expanded={!isCollapsed}
+                                    className="flex min-w-0 cursor-grab select-none items-center gap-1.5 text-left active:cursor-grabbing"
                                   >
                                     {isCollapsed ? (
                                       <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
@@ -5142,7 +5406,7 @@ export function FlashcardsView({
                                         {sec.sectionName}
                                       </span>
                                     )}
-                                  </button>
+                                  </div>
 
                                   {isRenaming ? (
                                     <form
@@ -5304,10 +5568,34 @@ export function FlashcardsView({
                                 return (
                                   <div
                                     key={folder.id}
-                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                      if (!fcDragItem) return;
-                                      if (fcDragItem.type === 'folder' && fcDragItem.folderId === folder.id) return;
+                                    onDragEnter={(e: DragEvent<HTMLDivElement>) => {
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (
+                                        dragged.type === 'folder' &&
+                                        dragged.folderId === folder.id
+                                      ) {
+                                        return;
+                                      }
                                       e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
+                                      if (fcDropTarget !== `mfolder:${folder.id}`) {
+                                        setFcDropTarget(`mfolder:${folder.id}`);
+                                      }
+                                    }}
+                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                      const dragged = readFcDragItem(e);
+                                      if (!dragged) {
+                                        if (!hasFcDrag(e)) return;
+                                      } else if (
+                                        dragged.type === 'folder' &&
+                                        dragged.folderId === folder.id
+                                      ) {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      e.dataTransfer.dropEffect = 'move';
                                       if (fcDropTarget !== `mfolder:${folder.id}`) {
                                         setFcDropTarget(`mfolder:${folder.id}`);
                                       }
@@ -5320,19 +5608,24 @@ export function FlashcardsView({
                                     onDrop={(e: DragEvent<HTMLDivElement>) => {
                                       e.preventDefault();
                                       e.stopPropagation();
-                                      setFcDropTarget(null);
-                                      if (!fcDragItem) return;
-                                      if (fcDragItem.type === 'deck') {
-                                        handleMoveDeckToFolder(folder.subjectId, fcDragItem.deckName, folder.id);
+                                      const dragged = readFcDragItem(e);
+                                      clearFcDrag();
+                                      if (!dragged) return;
+                                      if (dragged.type === 'deck') {
+                                        handleMoveDeckToFolder(
+                                          folder.subjectId,
+                                          dragged.deckName,
+                                          folder.id,
+                                          dragged.subjectId
+                                        );
                                         setCollapsedManageFolders((prev) => {
                                           const next = new Set(prev);
                                           next.delete(folder.id);
                                           return next;
                                         });
-                                      } else if (fcDragItem.folderId !== folder.id) {
-                                        handleReorderDeckFolder(fcDragItem.folderId, folder.id);
+                                      } else if (dragged.folderId !== folder.id) {
+                                        handleReorderDeckFolder(dragged.folderId, folder.id);
                                       }
-                                      setFcDragItem(null);
                                     }}
                                     className={
                                       fcDropTarget === `mfolder:${folder.id}`
@@ -5344,16 +5637,19 @@ export function FlashcardsView({
                                     <div
                                       draggable={renamingFolderId !== folder.id}
                                       onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                        setFcDragItem({
-                                          type: 'folder',
-                                          folderId: folder.id,
-                                          subjectId: folder.subjectId,
-                                        });
-                                        e.dataTransfer.effectAllowed = 'move';
+                                        e.stopPropagation();
+                                        startFcDrag(
+                                          e,
+                                          {
+                                            type: 'folder',
+                                            folderId: folder.id,
+                                            subjectId: folder.subjectId,
+                                          },
+                                          folder.name
+                                        );
                                       }}
                                       onDragEnd={() => {
-                                        setFcDragItem(null);
-                                        setFcDropTarget(null);
+                                        clearFcDrag();
                                       }}
                                       className="flex cursor-grab flex-wrap items-center justify-between gap-2 bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))] px-4 py-3 active:cursor-grabbing"
                                     >
@@ -5391,8 +5687,9 @@ export function FlashcardsView({
                                               className="h-4 w-4 shrink-0 text-[var(--mute)]/55"
                                               aria-hidden="true"
                                             />
-                                            <button
-                                              type="button"
+                                            <div
+                                              role="button"
+                                              tabIndex={0}
                                               onClick={() =>
                                                 setCollapsedManageFolders((prev) => {
                                                   const next = new Set(prev);
@@ -5401,7 +5698,19 @@ export function FlashcardsView({
                                                   return next;
                                                 })
                                               }
-                                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter' || e.key === ' ') {
+                                                  e.preventDefault();
+                                                  setCollapsedManageFolders((prev) => {
+                                                    const next = new Set(prev);
+                                                    if (next.has(folder.id)) next.delete(folder.id);
+                                                    else next.add(folder.id);
+                                                    return next;
+                                                  });
+                                                }
+                                              }}
+                                              aria-expanded={!folderCollapsed}
+                                              className="flex min-w-0 flex-1 cursor-grab select-none items-center gap-2 text-left active:cursor-grabbing"
                                             >
                                               {folderCollapsed ? (
                                                 <ChevronRight className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
@@ -5421,7 +5730,7 @@ export function FlashcardsView({
                                                 {folder.sectionNames.length === 1 ? '' : 's'} · {totalCards} cards
                                                 {dueCards > 0 ? ` · ${dueCards} due` : ''}
                                               </span>
-                                            </button>
+                                            </div>
                                           </>
                                         )}
                                       </div>
@@ -5503,9 +5812,30 @@ export function FlashcardsView({
                               {(sg.unfolderedSections.length > 0 ||
                                 (sg.folders.length > 0 && fcDragItem?.type === 'deck')) && (
                                 <div
-                                  onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                    if (fcDragItem?.type !== 'deck' || sg.folders.length === 0) return;
+                                  onDragEnter={(e: DragEvent<HTMLDivElement>) => {
+                                    if (sg.folders.length === 0) return;
+                                    const dragged = readFcDragItem(e);
+                                    if (!dragged) {
+                                      if (!hasFcDrag(e)) return;
+                                    } else if (dragged.type !== 'deck') {
+                                      return;
+                                    }
                                     e.preventDefault();
+                                    e.dataTransfer.dropEffect = 'move';
+                                    if (fcDropTarget !== `munfoldered:${sg.subjectId}`) {
+                                      setFcDropTarget(`munfoldered:${sg.subjectId}`);
+                                    }
+                                  }}
+                                  onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                    if (sg.folders.length === 0) return;
+                                    const dragged = readFcDragItem(e);
+                                    if (!dragged) {
+                                      if (!hasFcDrag(e)) return;
+                                    } else if (dragged.type !== 'deck') {
+                                      return;
+                                    }
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = 'move';
                                     if (fcDropTarget !== `munfoldered:${sg.subjectId}`) {
                                       setFcDropTarget(`munfoldered:${sg.subjectId}`);
                                     }
@@ -5518,11 +5848,17 @@ export function FlashcardsView({
                                     }
                                   }}
                                   onDrop={(e: DragEvent<HTMLDivElement>) => {
-                                    if (fcDragItem?.type !== 'deck' || sg.folders.length === 0) return;
+                                    if (sg.folders.length === 0) return;
                                     e.preventDefault();
-                                    setFcDropTarget(null);
-                                    handleMoveDeckToFolder(sg.subjectId, fcDragItem.deckName, null);
-                                    setFcDragItem(null);
+                                    const dragged = readFcDragItem(e);
+                                    clearFcDrag();
+                                    if (dragged?.type !== 'deck') return;
+                                    handleMoveDeckToFolder(
+                                      sg.subjectId,
+                                      dragged.deckName,
+                                      null,
+                                      dragged.subjectId
+                                    );
                                   }}
                                   className={
                                     fcDropTarget === `munfoldered:${sg.subjectId}`

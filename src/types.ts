@@ -425,6 +425,7 @@ export interface McqFolderGroup {
   name: string;
   subject: string;
   deckIds: string[];
+  deckTitles?: string[];
   createdAt: string;
 }
 
@@ -448,6 +449,7 @@ export interface WorkspaceData {
   deckGroups?: DeckGroup[];
   mcqSubjects?: string[];
   mcqFolders?: McqFolderGroup[];
+  mcqFoldersInitialized?: boolean;
   sharedFlashcardRefs?: SharedFlashcardLink[];
   todos: TodoTaskItem[];
   plannerGroups?: PlannerGroupItem[];

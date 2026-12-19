@@ -1,4 +1,4 @@
-import { DeckGroup, McqFolderGroup, WorkspaceData } from '../types';
+import { McqFolderGroup, WorkspaceData } from '../types';
 
 export function normalizeFolderPath(raw: string): string {
   return raw
@@ -19,9 +19,75 @@ function makeFolderId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function mergeTitlesCaseInsensitive(a: string[] = [], b: string[] = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...a, ...b]) {
+    const clean = (raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
 /**
- * Renames a folder (or parent folder path) across both deckGroups and mcqFolders,
- * cascading cleanly to any nested subfolder paths under `oldPath / ...`.
+ * Groups decks strictly by `McqFolderGroup` (never reading Flashcards `deckGroups`).
+ * Pass 1 matches explicit `deckIds` so MCQ decks always honor their exact folder;
+ * Pass 2 matches remaining items by `deckTitles` (case-insensitive) for flashcard-only
+ * or newly migrated legacy decks.
+ */
+export function partitionDecksByMcqFolders<T>(
+  subjectFolders: McqFolderGroup[],
+  items: T[],
+  getMeta: (item: T) => { key: string; title: string; mcqId?: string }
+): {
+  bundles: Array<{ folder: McqFolderGroup; decks: T[] }>;
+  unfoldered: T[];
+} {
+  const metas = items.map((item) => ({ item, ...getMeta(item) }));
+  const assignedKeys = new Set<string>();
+  const buckets = subjectFolders.map(() => [] as T[]);
+
+  // Pass 1: explicit MCQ deck ID match
+  subjectFolders.forEach((folder, idx) => {
+    const idSet = new Set(folder.deckIds || []);
+    if (idSet.size === 0) return;
+    for (const m of metas) {
+      if (assignedKeys.has(m.key)) continue;
+      if (m.mcqId && idSet.has(m.mcqId)) {
+        assignedKeys.add(m.key);
+        buckets[idx].push(m.item);
+      }
+    }
+  });
+
+  // Pass 2: title match for flashcard-only or legacy migrated decks
+  subjectFolders.forEach((folder, idx) => {
+    const titleSet = new Set(
+      (folder.deckTitles || []).map((t) => (t || '').trim().toLowerCase()).filter(Boolean)
+    );
+    if (titleSet.size === 0) return;
+    for (const m of metas) {
+      if (assignedKeys.has(m.key)) continue;
+      if (titleSet.has(m.title.trim().toLowerCase())) {
+        assignedKeys.add(m.key);
+        buckets[idx].push(m.item);
+      }
+    }
+  });
+
+  const bundles = subjectFolders.map((folder, idx) => ({ folder, decks: buckets[idx] }));
+  const unfoldered = metas.filter((m) => !assignedKeys.has(m.key)).map((m) => m.item);
+  return { bundles, unfoldered };
+}
+
+/**
+ * Renames an MCQ/Practice folder (or parent folder path) in `mcqFolders` only,
+ * cascading cleanly to nested subfolder paths under `oldPath / ...`.
+ * Flashcard `deckGroups` are intentionally left untouched.
  */
 export function renameFolderPathInWorkspace(
   ws: WorkspaceData,
@@ -53,37 +119,19 @@ export function renameFolderPathInWorkspace(
     return null;
   };
 
-  // Deduplicate/merge if renaming collides with an existing folder path
-  const rawDeckGroups = (ws.deckGroups || []).map((g) => {
-    if (g.subjectId !== params.subjectId) return g;
-    const rewritten = rewritePath(g.name);
-    return rewritten ? { ...g, name: rewritten } : g;
-  });
-
-  const mergedDeckGroups: DeckGroup[] = [];
-  const fcByKey = new Map<string, DeckGroup>();
-  for (const g of rawDeckGroups) {
-    const key = `${g.subjectId}::${normalizeFolderPath(g.name).toLowerCase()}`;
-    const existing = fcByKey.get(key);
-    if (existing) {
-      existing.sectionNames = Array.from(new Set([...existing.sectionNames, ...g.sectionNames]));
-      existing.linkedTopicIds = Array.from(
-        new Set([...(existing.linkedTopicIds || []), ...(g.linkedTopicIds || [])])
-      );
-    } else {
-      const copy = { ...g };
-      fcByKey.set(key, copy);
-      mergedDeckGroups.push(copy);
-    }
-  }
-
+  let changed = false;
   const rawMcqFolders = (ws.mcqFolders || []).map((f) => {
     const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
     if (fSubj !== subjLower) return f;
     const rewritten = rewritePath(f.name);
-    return rewritten ? { ...f, name: rewritten } : f;
+    if (!rewritten) return f;
+    changed = true;
+    return { ...f, name: rewritten };
   });
 
+  if (!changed) return ws;
+
+  // Deduplicate/merge if renaming collides with an existing folder path
   const mergedMcqFolders: McqFolderGroup[] = [];
   const mcqByKey = new Map<string, McqFolderGroup>();
   for (const f of rawMcqFolders) {
@@ -92,8 +140,14 @@ export function renameFolderPathInWorkspace(
     const existing = mcqByKey.get(key);
     if (existing) {
       existing.deckIds = Array.from(new Set([...(existing.deckIds || []), ...(f.deckIds || [])]));
+      const mergedTitles = mergeTitlesCaseInsensitive(existing.deckTitles, f.deckTitles);
+      existing.deckTitles = mergedTitles.length > 0 ? mergedTitles : undefined;
     } else {
-      const copy = { ...f };
+      const copy: McqFolderGroup = {
+        ...f,
+        deckIds: [...(f.deckIds || [])],
+        ...(f.deckTitles && f.deckTitles.length > 0 ? { deckTitles: [...f.deckTitles] } : {}),
+      };
       mcqByKey.set(key, copy);
       mergedMcqFolders.push(copy);
     }
@@ -101,15 +155,16 @@ export function renameFolderPathInWorkspace(
 
   return {
     ...ws,
-    deckGroups: mergedDeckGroups,
     mcqFolders: mergedMcqFolders,
+    mcqFoldersInitialized: true,
     updatedAt: new Date().toISOString(),
   };
 }
 
 /**
- * Nests a folder (and any of its subfolders) inside `targetParentPath`, or moves it
- * to top-level when `targetParentPath` is null. Prevents circular nesting.
+ * Nests an MCQ/Practice folder (and any of its subfolders) inside `targetParentPath`,
+ * or moves it to top-level when `targetParentPath` is null. Prevents circular nesting.
+ * Flashcard `deckGroups` are intentionally left untouched.
  */
 export function nestFolderIntoTargetPath(
   ws: WorkspaceData,
@@ -144,14 +199,17 @@ export function nestFolderIntoTargetPath(
 }
 
 /**
- * Assigns a unified deck entry to an existing folder ID, a tree folder path (creating the
- * folder record cleanly if dropping onto an intermediate parent container), or unfoldered (null).
+ * Assigns a deck inside `mcqFolders` only (creating the folder record cleanly when
+ * dropping onto an intermediate parent path), or moves it to unfoldered (null).
+ * Flashcard `deckGroups` are never modified when organizing folders; cross-subject moves
+ * of an MCQ deck leave any same-named flashcard deck untouched.
  */
 export function assignDeckInWorkspaceFolders(
   ws: WorkspaceData,
   params: {
     entryTitle: string;
     entrySubjectId: string;
+    entrySubjectName?: string;
     entryMcqId?: string;
     destSubjectId: string;
     destSubjectName: string;
@@ -160,15 +218,24 @@ export function assignDeckInWorkspaceFolders(
   }
 ): WorkspaceData {
   const sameSubject = params.entrySubjectId === params.destSubjectId;
-  const titleLower = params.entryTitle.trim().toLowerCase();
-  const destSubjLower = params.destSubjectName.trim().toLowerCase();
+  const cleanTitle = params.entryTitle.trim();
+  const titleLower = cleanTitle.toLowerCase();
+  const destSubjClean = (params.destSubjectName || 'General').trim() || 'General';
+  const destSubjLower = destSubjClean.toLowerCase();
+  const entrySubjName =
+    params.entrySubjectName ||
+    ws.subjects.find((s) => s.id === params.entrySubjectId)?.name ||
+    destSubjClean;
+  const entrySubjLower = (entrySubjName.trim() || 'General').toLowerCase();
   const normalizedTargetPath = params.targetFolderPath
     ? normalizeFolderPath(params.targetFolderPath)
     : null;
 
-  const nextCards = sameSubject
-    ? ws.flashcards
-    : ws.flashcards.map((c) => {
+  // Only move flashcards across subjects when this entry is flashcard-only (no MCQ deck).
+  // Once created, MCQ decks and flashcard decks are organized independently.
+  const moveFlashcardOnlyCrossSubject = !sameSubject && !params.entryMcqId;
+  const nextCards = moveFlashcardOnlyCrossSubject
+    ? ws.flashcards.map((c) => {
         if (
           c.subjectId === params.entrySubjectId &&
           ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() === titleLower
@@ -176,87 +243,77 @@ export function assignDeckInWorkspaceFolders(
           return { ...c, subjectId: params.destSubjectId };
         }
         return c;
-      });
+      })
+    : ws.flashcards;
 
-  let matchedDeckGroup = false;
-  const nextDeckGroups = (ws.deckGroups || []).map((g) => {
-    const without = g.sectionNames.filter((n) => n.trim().toLowerCase() !== titleLower);
+  // If a flashcard-only deck changed subjects, drop its stale title from the old subject's deckGroups.
+  const nextDeckGroups = moveFlashcardOnlyCrossSubject
+    ? (ws.deckGroups || []).map((g) => {
+        if (g.subjectId !== params.entrySubjectId) return g;
+        const without = g.sectionNames.filter((n) => (n || '').trim().toLowerCase() !== titleLower);
+        return without.length === g.sectionNames.length ? g : { ...g, sectionNames: without };
+      })
+    : ws.deckGroups;
+
+  let matchedMcqFolder = false;
+  const nextMcqFolders = (ws.mcqFolders || []).map((f) => {
+    const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
+    const withoutIds = params.entryMcqId
+      ? (f.deckIds || []).filter((id) => id !== params.entryMcqId)
+      : [...(f.deckIds || [])];
+    const shouldStripTitle = fSubj === entrySubjLower || fSubj === destSubjLower;
+    const withoutTitles = shouldStripTitle
+      ? (f.deckTitles || []).filter((t) => (t || '').trim().toLowerCase() !== titleLower)
+      : [...(f.deckTitles || [])];
+
     const isIdMatch = Boolean(
-      params.targetFolderId && g.id === params.targetFolderId && g.subjectId === params.destSubjectId
+      params.targetFolderId && f.id === params.targetFolderId && fSubj === destSubjLower
     );
     const isPathMatch = Boolean(
       normalizedTargetPath &&
-        g.subjectId === params.destSubjectId &&
-        normalizeFolderPath(g.name).toLowerCase() === normalizedTargetPath.toLowerCase()
+        fSubj === destSubjLower &&
+        normalizeFolderPath(f.name).toLowerCase() === normalizedTargetPath.toLowerCase()
     );
+
     if (isIdMatch || isPathMatch) {
-      matchedDeckGroup = true;
-      return { ...g, sectionNames: [...without, params.entryTitle] };
+      matchedMcqFolder = true;
+      const nextIds = params.entryMcqId ? [...withoutIds, params.entryMcqId] : withoutIds;
+      const nextTitles =
+        !params.entryMcqId && cleanTitle ? [...withoutTitles, cleanTitle] : withoutTitles;
+      return {
+        ...f,
+        deckIds: nextIds,
+        ...(nextTitles.length > 0 ? { deckTitles: nextTitles } : { deckTitles: undefined }),
+      };
     }
-    if (g.subjectId === params.entrySubjectId || g.subjectId === params.destSubjectId) {
-      return { ...g, sectionNames: without };
-    }
-    return g;
+
+    const idsChanged = withoutIds.length !== (f.deckIds || []).length;
+    const titlesChanged = withoutTitles.length !== (f.deckTitles || []).length;
+    if (!idsChanged && !titlesChanged) return f;
+    return {
+      ...f,
+      deckIds: withoutIds,
+      ...(withoutTitles.length > 0 ? { deckTitles: withoutTitles } : { deckTitles: undefined }),
+    };
   });
 
-  if (!matchedDeckGroup && (params.targetFolderId || normalizedTargetPath)) {
-    const refMcqFolder = params.targetFolderId
-      ? (ws.mcqFolders || []).find((f) => f.id === params.targetFolderId)
-      : undefined;
-    const folderName =
-      normalizedTargetPath || (refMcqFolder ? normalizeFolderPath(refMcqFolder.name) : '');
-    if (folderName) {
-      nextDeckGroups.push({
-        id: makeFolderId('grp'),
-        name: folderName,
-        subjectId: params.destSubjectId,
-        sectionNames: [params.entryTitle],
-        createdAt: new Date().toISOString(),
-      });
-    }
-  }
-
-  let matchedMcqFolder = false;
-  const nextMcqFolders = params.entryMcqId
-    ? (ws.mcqFolders || []).map((f) => {
-        const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
-        const without = (f.deckIds || []).filter((id) => id !== params.entryMcqId);
-        const isIdMatch = Boolean(params.targetFolderId && f.id === params.targetFolderId);
-        const isPathMatch = Boolean(
-          normalizedTargetPath &&
-            fSubj === destSubjLower &&
-            normalizeFolderPath(f.name).toLowerCase() === normalizedTargetPath.toLowerCase()
-        );
-        if (isIdMatch || isPathMatch) {
-          matchedMcqFolder = true;
-          return { ...f, deckIds: [...without, params.entryMcqId!] };
-        }
-        return { ...f, deckIds: without };
-      })
-    : ws.mcqFolders;
-
-  if (params.entryMcqId && !matchedMcqFolder && (normalizedTargetPath || params.targetFolderId) && nextMcqFolders) {
-    const refDeckGroup = params.targetFolderId
-      ? (ws.deckGroups || []).find((g) => g.id === params.targetFolderId)
-      : undefined;
-    const mcqFolderName =
-      normalizedTargetPath || (refDeckGroup ? normalizeFolderPath(refDeckGroup.name) : '');
-    if (mcqFolderName) {
-      nextMcqFolders.push({
-        id: makeFolderId('mfol'),
-        name: mcqFolderName,
-        subject: params.destSubjectName,
-        deckIds: [params.entryMcqId],
-        createdAt: new Date().toISOString(),
-      });
-    }
+  if (!matchedMcqFolder && normalizedTargetPath) {
+    nextMcqFolders.push({
+      id: makeFolderId('mfol'),
+      name: normalizedTargetPath,
+      subject: destSubjClean,
+      deckIds: params.entryMcqId ? [params.entryMcqId] : [],
+      ...(!params.entryMcqId && cleanTitle ? { deckTitles: [cleanTitle] } : {}),
+      createdAt: new Date().toISOString(),
+    });
   }
 
   return {
     ...ws,
     flashcards: nextCards,
-    deckGroups: nextDeckGroups,
+    ...(nextDeckGroups !== ws.deckGroups ? { deckGroups: nextDeckGroups } : {}),
     mcqFolders: nextMcqFolders,
+    mcqFoldersInitialized: true,
     updatedAt: new Date().toISOString(),
   };
 }

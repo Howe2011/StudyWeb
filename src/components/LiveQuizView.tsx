@@ -89,6 +89,7 @@ import {
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
+import { normalizeFolderPath, partitionDecksByMcqFolders } from '../lib/folderTreeOps';
 import { dedupeExactCards, dedupeExactFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
 import { applyFlashcardReview, makeId } from '../lib/workspaceStore';
 import { BRAWL_DIFFICULTIES, BRAWL_DIFFICULTY_ORDER } from '../lib/brawlDifficulty';
@@ -2120,72 +2121,28 @@ function LiveQuizViewInner({
     selectedCurrentSecIds,
   ]);
 
-  const embeddedActiveWsSubjectId = useMemo(() => {
-    const cleanLower = embeddedActiveSubjectName.trim().toLowerCase();
-    const matched = workspace?.subjects.find((s) => s.name.trim().toLowerCase() === cleanLower);
-    return matched?.id || activeFlashcardSubjectId || '';
-  }, [workspace?.subjects, embeddedActiveSubjectName, activeFlashcardSubjectId]);
-
   const embeddedFolderBundles = useMemo(() => {
     const cleanLower = embeddedActiveSubjectName.trim().toLowerCase();
-    const fcFolders = (workspace?.deckGroups || []).filter(
-      (g) => g.subjectId === embeddedActiveWsSubjectId
-    );
     const mcqFolders = (workspace?.mcqFolders || []).filter(
       (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === cleanLower
     );
 
-    const assignedKeys = new Set<string>();
-    const bundles: Array<{
-      id: string;
-      name: string;
-      source: 'fc' | 'mcq';
-      decks: typeof embeddedUnifiedDecks;
-    }> = [];
+    const { bundles, unfoldered } = partitionDecksByMcqFolders(
+      mcqFolders,
+      embeddedUnifiedDecks,
+      (d) => ({ key: d.key, title: d.title, mcqId: d.mcqDeck?.id })
+    );
 
-    for (const g of fcFolders) {
-      const secSet = new Set(g.sectionNames.map((n) => n.trim().toLowerCase()));
-      const matchingMcqFolder = mcqFolders.find(
-        (mf) => mf.name.trim().toLowerCase() === g.name.trim().toLowerCase()
-      );
-      const mcqIdSet = new Set(matchingMcqFolder?.deckIds || []);
-      const members = embeddedUnifiedDecks.filter(
-        (d) => secSet.has(d.title.trim().toLowerCase()) || (d.mcqDeck && mcqIdSet.has(d.mcqDeck.id))
-      );
-      members.forEach((m) => assignedKeys.add(m.key));
-      bundles.push({
-        id: g.id,
-        name: g.name,
-        source: 'fc',
-        decks: members,
-      });
-    }
-
-    const fcFolderNames = new Set(fcFolders.map((g) => g.name.trim().toLowerCase()));
-    for (const mf of mcqFolders) {
-      if (fcFolderNames.has(mf.name.trim().toLowerCase())) continue;
-      const idSet = new Set(mf.deckIds || []);
-      const members = embeddedUnifiedDecks.filter(
-        (d) => !assignedKeys.has(d.key) && d.mcqDeck && idSet.has(d.mcqDeck.id)
-      );
-      members.forEach((m) => assignedKeys.add(m.key));
-      bundles.push({
-        id: mf.id,
-        name: mf.name,
-        source: 'mcq',
-        decks: members,
-      });
-    }
-
-    const unfoldered = embeddedUnifiedDecks.filter((d) => !assignedKeys.has(d.key));
-    return { folders: bundles, unfoldered };
-  }, [
-    embeddedActiveSubjectName,
-    embeddedActiveWsSubjectId,
-    workspace?.deckGroups,
-    workspace?.mcqFolders,
-    embeddedUnifiedDecks,
-  ]);
+    return {
+      folders: bundles.map(({ folder, decks }) => ({
+        id: folder.id,
+        name: folder.name,
+        source: 'mcq' as const,
+        decks,
+      })),
+      unfoldered,
+    };
+  }, [embeddedActiveSubjectName, workspace?.mcqFolders, embeddedUnifiedDecks]);
 
   const embeddedAllFolderKeys = useMemo(() => {
     const keys = embeddedFolderBundles.folders.map((f) => `emb:${f.id}`);
@@ -2197,60 +2154,38 @@ function LiveQuizViewInner({
 
   const handleCreateLiveFolder = useCallback(
     (nameRaw: string, subjectNameOverride?: string) => {
-      const clean = nameRaw.trim();
+      const clean = normalizeFolderPath(nameRaw);
       if (!clean || !onUpdateWorkspace) return;
       const subjName = (subjectNameOverride || embeddedActiveSubjectName || 'General').trim() || 'General';
       const subjLower = subjName.toLowerCase();
-      const createdId = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const createdId = makeId('mfol');
       onUpdateWorkspace((prev) => {
-        const matchedSubj = prev.subjects.find((s) => s.name.trim().toLowerCase() === subjLower);
-        const existingFc = matchedSubj
-          ? (prev.deckGroups || []).some(
-              (g) => g.subjectId === matchedSubj.id && g.name.trim().toLowerCase() === clean.toLowerCase()
-            )
-          : false;
         const existingMcq = (prev.mcqFolders || []).some(
           (f) =>
             ((f.subject || 'General').trim() || 'General').toLowerCase() === subjLower &&
-            f.name.trim().toLowerCase() === clean.toLowerCase()
+            normalizeFolderPath(f.name).toLowerCase() === clean.toLowerCase()
         );
+        if (existingMcq) return prev;
         return {
           ...prev,
-          ...(matchedSubj && !existingFc
-            ? {
-                deckGroups: [
-                  ...(prev.deckGroups || []),
-                  {
-                    id: createdId,
-                    name: clean,
-                    subjectId: matchedSubj.id,
-                    sectionNames: [],
-                    createdAt: new Date().toISOString(),
-                  },
-                ],
-              }
-            : {}),
-          ...(!existingMcq
-            ? {
-                mcqFolders: [
-                  ...(prev.mcqFolders || []),
-                  {
-                    id: matchedSubj ? `mf_${createdId}` : createdId,
-                    name: clean,
-                    subject: subjName,
-                    deckIds: [],
-                    createdAt: new Date().toISOString(),
-                  },
-                ],
-              }
-            : {}),
+          mcqFolders: [
+            ...(prev.mcqFolders || []),
+            {
+              id: createdId,
+              name: clean,
+              subject: subjName,
+              deckIds: [],
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          mcqFoldersInitialized: true,
+          updatedAt: new Date().toISOString(),
         };
       });
       setExpandedQuizFolders((prev) => {
         const next = new Set(prev);
         next.add(`emb:${createdId}`);
         next.add(`mcq_f:${createdId}`);
-        next.add(`mcq_f:mf_${createdId}`);
         return next;
       });
       setNewLiveFolderName('');
@@ -2267,44 +2202,54 @@ function LiveQuizViewInner({
     ) => {
       if (!onUpdateWorkspace) return;
       const subjLower = (params.subjectName || 'General').trim().toLowerCase();
+      const cleanTitle = (params.title || '').trim();
+      const titleLower = cleanTitle.toLowerCase();
       onUpdateWorkspace((prev) => {
-        const matchedSubj = prev.subjects.find((s) => s.name.trim().toLowerCase() === subjLower);
-        const targetFcFolder = matchedSubj
-          ? (prev.deckGroups || []).find((g) => g.id === targetFolderId)
-          : undefined;
         const targetMcqFolder = (prev.mcqFolders || []).find((f) => f.id === targetFolderId);
-        const targetNameLower = (targetFcFolder?.name || targetMcqFolder?.name || '').trim().toLowerCase();
+        const targetNameLower = targetMcqFolder
+          ? normalizeFolderPath(targetMcqFolder.name).toLowerCase()
+          : '';
 
-        const nextDeckGroups = matchedSubj
-          ? (prev.deckGroups || []).map((g) => {
-              if (g.subjectId !== matchedSubj.id) return g;
-              const cleaned = g.sectionNames.filter(
-                (n) => n.trim().toLowerCase() !== params.title.trim().toLowerCase()
-              );
-              if (targetFolderId && (g.id === targetFolderId || (targetNameLower && g.name.trim().toLowerCase() === targetNameLower))) {
-                return { ...g, sectionNames: [...cleaned, params.title] };
-              }
-              return { ...g, sectionNames: cleaned };
-            })
-          : prev.deckGroups;
-
-        const nextMcqFolders = params.mcqDeckId
-          ? (prev.mcqFolders || []).map((f) => {
-              if (((f.subject || 'General').trim() || 'General').toLowerCase() !== subjLower) {
-                return f;
-              }
-              const cleaned = (f.deckIds || []).filter((id) => id !== params.mcqDeckId);
-              if (targetFolderId && (f.id === targetFolderId || (targetNameLower && f.name.trim().toLowerCase() === targetNameLower))) {
-                return { ...f, deckIds: [...cleaned, params.mcqDeckId!] };
-              }
-              return { ...f, deckIds: cleaned };
-            })
-          : prev.mcqFolders;
+        const nextMcqFolders = (prev.mcqFolders || []).map((f) => {
+          if (((f.subject || 'General').trim() || 'General').toLowerCase() !== subjLower) {
+            return f;
+          }
+          const cleanedIds = params.mcqDeckId
+            ? (f.deckIds || []).filter((id) => id !== params.mcqDeckId)
+            : [...(f.deckIds || [])];
+          const cleanedTitles = (f.deckTitles || []).filter(
+            (t) => (t || '').trim().toLowerCase() !== titleLower
+          );
+          const isTarget = Boolean(
+            targetFolderId &&
+              (f.id === targetFolderId ||
+                (targetNameLower && normalizeFolderPath(f.name).toLowerCase() === targetNameLower))
+          );
+          if (isTarget) {
+            const nextIds = params.mcqDeckId ? [...cleanedIds, params.mcqDeckId] : cleanedIds;
+            const nextTitles =
+              !params.mcqDeckId && cleanTitle ? [...cleanedTitles, cleanTitle] : cleanedTitles;
+            return {
+              ...f,
+              deckIds: nextIds,
+              deckTitles: nextTitles.length > 0 ? nextTitles : undefined,
+            };
+          }
+          const idsChanged = cleanedIds.length !== (f.deckIds || []).length;
+          const titlesChanged = cleanedTitles.length !== (f.deckTitles || []).length;
+          if (!idsChanged && !titlesChanged) return f;
+          return {
+            ...f,
+            deckIds: cleanedIds,
+            deckTitles: cleanedTitles.length > 0 ? cleanedTitles : undefined,
+          };
+        });
 
         return {
           ...prev,
-          ...(nextDeckGroups !== prev.deckGroups ? { deckGroups: nextDeckGroups } : {}),
-          ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
+          mcqFolders: nextMcqFolders,
+          mcqFoldersInitialized: true,
+          updatedAt: new Date().toISOString(),
         };
       });
     },

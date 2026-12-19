@@ -84,6 +84,7 @@ import {
   isSameOrDescendantPath,
   nestFolderIntoTargetPath,
   normalizeFolderPath,
+  partitionDecksByMcqFolders,
   renameFolderPathInWorkspace,
 } from '../lib/folderTreeOps';
 import {
@@ -97,8 +98,8 @@ import { extractExplicitHighlightSpans, stripInlineRichTags } from '../lib/inlin
 import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
-  DeckGroup,
   DeckSnapshot,
+  McqFolderGroup,
   QuizDeckSummary,
   SharedStudyItem,
   StudyFlashcard,
@@ -113,6 +114,8 @@ import { ProgressivePracticePlayer } from './ProgressivePracticePlayer';
 import type { QuizLaunchRequest } from './QuizView';
 
 const MemoFlashcardsView = memo(FlashcardsView);
+
+const PRACTICE_DRAG_MIME = 'application/x-studyweb-practice-drag';
 
 export type PracticeSubMode = 'library' | 'flashcards' | 'live';
 
@@ -526,57 +529,36 @@ function PracticeViewInner({
     return list;
   }, [activeSubject, workspace.flashcards, mcqDecks, searchQuery, deckSortMode, adaptiveMapSnapshot]);
 
-  // Unified folders for active subject (merged deckGroups + mcqFolders)
+  // MCQ / Practice folders for active subject (strictly isolated from Flashcards deckGroups)
   const subjectFolderBundles = useMemo(() => {
-    if (!activeSubject) return { folders: [] as Array<{ id: string; name: string; source: 'fc' | 'mcq'; decks: UnifiedDeckEntry[] }>, unfoldered: [] as UnifiedDeckEntry[] };
+    if (!activeSubject) {
+      return {
+        folders: [] as Array<{ id: string; name: string; source: 'fc' | 'mcq'; decks: UnifiedDeckEntry[] }>,
+        unfoldered: [] as UnifiedDeckEntry[],
+      };
+    }
 
-    const fcFolders = (workspace.deckGroups || []).filter(
-      (g) => g.subjectId === activeSubject.id
-    );
+    const activeSubjLower = activeSubject.name.trim().toLowerCase();
     const mcqFolders = (workspace.mcqFolders || []).filter(
-      (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubject.name.toLowerCase()
+      (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower
     );
 
-    const assignedKeys = new Set<string>();
-    const bundles: Array<{ id: string; name: string; source: 'fc' | 'mcq'; decks: UnifiedDeckEntry[] }> = [];
+    const { bundles, unfoldered } = partitionDecksByMcqFolders(
+      mcqFolders,
+      unifiedSubjectDecks,
+      (d) => ({ key: d.key, title: d.title, mcqId: d.mcqDeck?.id })
+    );
 
-    for (const g of fcFolders) {
-      const secSet = new Set(g.sectionNames.map((n) => n.trim().toLowerCase()));
-      const matchingMcqFolder = mcqFolders.find(
-        (mf) => mf.name.trim().toLowerCase() === g.name.trim().toLowerCase()
-      );
-      const mcqIdSet = new Set(matchingMcqFolder?.deckIds || []);
-      const members = unifiedSubjectDecks.filter(
-        (d) => secSet.has(d.title.toLowerCase()) || (d.mcqDeck && mcqIdSet.has(d.mcqDeck.id))
-      );
-      members.forEach((m) => assignedKeys.add(m.key));
-      bundles.push({
-        id: g.id,
-        name: g.name,
-        source: 'fc',
-        decks: members,
-      });
-    }
-
-    const fcFolderNames = new Set(fcFolders.map((g) => g.name.trim().toLowerCase()));
-    for (const mf of mcqFolders) {
-      if (fcFolderNames.has(mf.name.trim().toLowerCase())) continue;
-      const idSet = new Set(mf.deckIds || []);
-      const members = unifiedSubjectDecks.filter(
-        (d) => !assignedKeys.has(d.key) && d.mcqDeck && idSet.has(d.mcqDeck.id)
-      );
-      members.forEach((m) => assignedKeys.add(m.key));
-      bundles.push({
-        id: mf.id,
-        name: mf.name,
-        source: 'mcq',
-        decks: members,
-      });
-    }
-
-    const unfoldered = unifiedSubjectDecks.filter((d) => !assignedKeys.has(d.key));
-    return { folders: bundles, unfoldered };
-  }, [activeSubject, workspace.deckGroups, workspace.mcqFolders, unifiedSubjectDecks]);
+    return {
+      folders: bundles.map(({ folder, decks }) => ({
+        id: folder.id,
+        name: folder.name,
+        source: 'mcq' as const,
+        decks,
+      })),
+      unfoldered,
+    };
+  }, [activeSubject, workspace.mcqFolders, unifiedSubjectDecks]);
 
   interface PracticeFolderTreeNode {
     nodeKey: string;
@@ -873,8 +855,8 @@ function PracticeViewInner({
   const [loadingEditMcq, setLoadingEditMcq] = useState(false);
   const [savingEditMcq, setSavingEditMcq] = useState(false);
 
-  // Drag & drop state
-  const [dragPayload, setDragPayload] = useState<
+  // Drag & drop state (backed by ref + rAF so dragstart never cancels on synchronous re-render)
+  type PracticeDragPayload =
     | { type: 'deck'; entry: UnifiedDeckEntry }
     | {
         type: 'folder';
@@ -883,10 +865,53 @@ function PracticeViewInner({
         fullPath: string;
         subjectId: string;
         subjectName: string;
-      }
-    | null
-  >(null);
+      };
+  const [dragPayload, setDragPayload] = useState<PracticeDragPayload | null>(null);
+  const dragPayloadRef = useRef<PracticeDragPayload | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+
+  const startPracticeDrag = (
+    e: DragEvent<HTMLElement>,
+    payload: PracticeDragPayload,
+    label: string
+  ) => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    dragPayloadRef.current = payload;
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData(
+        PRACTICE_DRAG_MIME,
+        JSON.stringify(
+          payload.type === 'deck'
+            ? { type: 'deck', key: payload.entry.key }
+            : { type: 'folder', fullPath: payload.fullPath }
+        )
+      );
+    } catch {
+      // Ignore environments disallowing custom MIME types
+    }
+    e.dataTransfer.setData('text/plain', label);
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = null;
+      if (dragPayloadRef.current === payload) {
+        setDragPayload(payload);
+      }
+    });
+  };
+
+  const clearPracticeDrag = () => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    dragPayloadRef.current = null;
+    setDragPayload(null);
+    setDropTargetKey(null);
+  };
 
   const toggleFolder = (folderId: string) => {
     setCollapsedFolders((prev) => {
@@ -1013,14 +1038,11 @@ function PracticeViewInner({
     const cleanName = normalizeFolderPath(inlineNewFolderName);
     if (!cleanName) return;
 
-    const resolvedSubjId = activeSubject.isRegisteredSubject
-      ? activeSubject.id
-      : ensureWorkspaceSubjectId(activeSubject.name);
-
-    const existing = (workspace.deckGroups || []).find(
-      (g) =>
-        g.subjectId === resolvedSubjId &&
-        normalizeFolderPath(g.name).toLowerCase() === cleanName.toLowerCase()
+    const activeSubjLower = activeSubject.name.trim().toLowerCase();
+    const existing = (workspace.mcqFolders || []).find(
+      (f) =>
+        ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower &&
+        normalizeFolderPath(f.name).toLowerCase() === cleanName.toLowerCase()
     );
     if (existing) {
       setInlineNewFolderOpen(false);
@@ -1034,17 +1056,18 @@ function PracticeViewInner({
       return;
     }
 
-    const grp: DeckGroup = {
-      id: makeId('grp'),
+    const folder: McqFolderGroup = {
+      id: makeId('mfol'),
       name: cleanName,
-      subjectId: resolvedSubjId,
-      sectionNames: [],
+      subject: activeSubject.name,
+      deckIds: [],
       createdAt: new Date().toISOString(),
     };
 
     onUpdateWorkspace((prev) => ({
       ...prev,
-      deckGroups: [...(prev.deckGroups || []), grp],
+      mcqFolders: [...(prev.mcqFolders || []), folder],
+      mcqFoldersInitialized: true,
       updatedAt: new Date().toISOString(),
     }));
 
@@ -1104,26 +1127,25 @@ function PracticeViewInner({
     const cleanChild = normalizeFolderPath(childNameRaw);
     if (!cleanChild) return;
     const fullPath = normalizeFolderPath(`${parentPath} / ${cleanChild}`);
-    const resolvedSubjId = activeSubject.isRegisteredSubject
-      ? activeSubject.id
-      : ensureWorkspaceSubjectId(activeSubject.name);
+    const activeSubjLower = activeSubject.name.trim().toLowerCase();
 
-    const existing = (workspace.deckGroups || []).find(
-      (g) =>
-        g.subjectId === resolvedSubjId &&
-        normalizeFolderPath(g.name).toLowerCase() === fullPath.toLowerCase()
+    const existing = (workspace.mcqFolders || []).find(
+      (f) =>
+        ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower &&
+        normalizeFolderPath(f.name).toLowerCase() === fullPath.toLowerCase()
     );
     if (!existing) {
-      const grp: DeckGroup = {
-        id: makeId('grp'),
+      const folder: McqFolderGroup = {
+        id: makeId('mfol'),
         name: fullPath,
-        subjectId: resolvedSubjId,
-        sectionNames: [],
+        subject: activeSubject.name,
+        deckIds: [],
         createdAt: new Date().toISOString(),
       };
       onUpdateWorkspace((prev) => ({
         ...prev,
-        deckGroups: [...(prev.deckGroups || []), grp],
+        mcqFolders: [...(prev.mcqFolders || []), folder],
+        mcqFoldersInitialized: true,
         updatedAt: new Date().toISOString(),
       }));
     }
@@ -1151,17 +1173,13 @@ function PracticeViewInner({
 
     onUpdateWorkspace((prev) => ({
       ...prev,
-      deckGroups: (prev.deckGroups || []).filter((g) => {
-        if (g.subjectId !== activeSubject.id) return true;
-        const gLower = normalizeFolderPath(g.name).toLowerCase();
-        return gLower !== normPathLower && !gLower.startsWith(prefixLower);
-      }),
       mcqFolders: (prev.mcqFolders || []).filter((f) => {
         const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
         if (fSubjLower !== activeSubjLower) return true;
         const fLower = normalizeFolderPath(f.name).toLowerCase();
         return fLower !== normPathLower && !fLower.startsWith(prefixLower);
       }),
+      mcqFoldersInitialized: true,
       updatedAt: new Date().toISOString(),
     }));
     setInfoMsg(`Removed folder "${node.segment}" (decks kept safe).`);
@@ -1194,11 +1212,12 @@ function PracticeViewInner({
         setMcqRefreshNonce((n) => n + 1);
       }
 
-      // 2. Move Flashcards + update Folders cleanly in workspace
+      // 2. Update MCQ/Practice folders cleanly in workspace (Flashcards deckGroups stay independent)
       onUpdateWorkspace((prev) =>
         assignDeckInWorkspaceFolders(prev, {
           entryTitle: entry.title,
           entrySubjectId: entry.subjectId,
+          entrySubjectName: entry.subjectName,
           entryMcqId: entry.mcqDeck?.id,
           destSubjectId: destSubjId,
           destSubjectName: destSubj.name,
@@ -1240,7 +1259,9 @@ function PracticeViewInner({
       return bLower === normPathLower || bLower.startsWith(prefixLower);
     });
     const memberEntries = matchingBundles.flatMap((b) => b.decks);
-    const memberTitlesLower = new Set(memberEntries.map((d) => d.title.toLowerCase()));
+    const flashcardOnlyTitlesLower = new Set(
+      memberEntries.filter((d) => !d.mcqDeck).map((d) => d.title.trim().toLowerCase())
+    );
     const memberMcqIds = Array.from(
       new Set(memberEntries.map((d) => d.mcqDeck?.id).filter(Boolean) as string[])
     );
@@ -1257,23 +1278,33 @@ function PracticeViewInner({
       const fromSubjLower = fromSubjName.trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
-        flashcards: prev.flashcards.map((c) => {
-          if (
-            c.subjectId === fromSubjId &&
-            memberTitlesLower.has(((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase())
-          ) {
-            return { ...c, subjectId: destSubjId };
-          }
-          return c;
-        }),
-        deckGroups: (prev.deckGroups || []).map((g) => {
-          if (g.subjectId !== fromSubjId) return g;
-          const gLower = normalizeFolderPath(g.name).toLowerCase();
-          if (gLower === normPathLower || gLower.startsWith(prefixLower)) {
-            return { ...g, subjectId: destSubjId, linkedTopicIds: [] };
-          }
-          return g;
-        }),
+        flashcards:
+          flashcardOnlyTitlesLower.size > 0
+            ? prev.flashcards.map((c) => {
+                if (
+                  c.subjectId === fromSubjId &&
+                  flashcardOnlyTitlesLower.has(
+                    ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase()
+                  )
+                ) {
+                  return { ...c, subjectId: destSubjId };
+                }
+                return c;
+              })
+            : prev.flashcards,
+        ...(flashcardOnlyTitlesLower.size > 0
+          ? {
+              deckGroups: (prev.deckGroups || []).map((g) => {
+                if (g.subjectId !== fromSubjId) return g;
+                const without = g.sectionNames.filter(
+                  (n) => !flashcardOnlyTitlesLower.has((n || '').trim().toLowerCase())
+                );
+                return without.length === g.sectionNames.length
+                  ? g
+                  : { ...g, sectionNames: without };
+              }),
+            }
+          : {}),
         mcqFolders: (prev.mcqFolders || []).map((f) => {
           const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
           if (fSubjLower !== fromSubjLower) return f;
@@ -1283,6 +1314,7 @@ function PracticeViewInner({
           }
           return f;
         }),
+        mcqFoldersInitialized: true,
         updatedAt: new Date().toISOString(),
       }));
       setInfoMsg(`Moved folder "${folderPath}" from ${fromSubjName} to ${destSubj.name}.`);
@@ -1304,6 +1336,8 @@ function PracticeViewInner({
         setMcqRefreshNonce((n) => n + 1);
       }
 
+      const entrySubjLower = (entry.subjectName || 'General').trim().toLowerCase();
+      const oldTitleLower = entry.title.trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.map((c) => {
@@ -1321,6 +1355,25 @@ function PracticeViewInner({
             ...g,
             sectionNames: g.sectionNames.map((n) => (n === entry.title ? clean : n)),
           };
+        }),
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          if (fSubjLower !== entrySubjLower || !f.deckTitles?.length) return f;
+          let touched = false;
+          const seen = new Set<string>();
+          const nextTitles: string[] = [];
+          for (const t of f.deckTitles) {
+            const tClean = (t || '').trim();
+            if (!tClean) continue;
+            const isMatch = tClean.toLowerCase() === oldTitleLower;
+            if (isMatch) touched = true;
+            const candidate = isMatch ? clean : tClean;
+            const key = candidate.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            nextTitles.push(candidate);
+          }
+          return touched ? { ...f, deckTitles: nextTitles } : f;
         }),
         updatedAt: new Date().toISOString(),
       }));
@@ -1340,6 +1393,7 @@ function PracticeViewInner({
         setMcqRefreshNonce((n) => n + 1);
       }
       const entryTitleLower = entry.title.trim().toLowerCase();
+      const entrySubjLower = (entry.subjectName || 'General').trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.filter(
@@ -1360,12 +1414,24 @@ function PracticeViewInner({
               }
             : g
         ),
-        mcqFolders: entry.mcqDeck
-          ? (prev.mcqFolders || []).map((f) => ({
-              ...f,
-              deckIds: (f.deckIds || []).filter((id) => id !== entry.mcqDeck!.id),
-            }))
-          : prev.mcqFolders,
+        mcqFolders: (prev.mcqFolders || []).map((f) => {
+          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          const nextIds = entry.mcqDeck
+            ? (f.deckIds || []).filter((id) => id !== entry.mcqDeck!.id)
+            : f.deckIds || [];
+          const nextTitles =
+            fSubjLower === entrySubjLower && f.deckTitles?.length
+              ? f.deckTitles.filter((t) => (t || '').trim().toLowerCase() !== entryTitleLower)
+              : f.deckTitles;
+          const idsChanged = nextIds.length !== (f.deckIds || []).length;
+          const titlesChanged = (nextTitles?.length || 0) !== (f.deckTitles?.length || 0);
+          if (!idsChanged && !titlesChanged) return f;
+          return {
+            ...f,
+            deckIds: nextIds,
+            deckTitles: nextTitles && nextTitles.length > 0 ? nextTitles : undefined,
+          };
+        }),
         updatedAt: new Date().toISOString(),
       }));
       setSelectedDeckKeys((prev) => {
@@ -1412,28 +1478,26 @@ function PracticeViewInner({
       const removePaths = opts?.removeFolderPaths || [];
       const activeSubjLower = (activeSubject?.name || '').trim().toLowerCase();
 
+      const affectedSubjectNamesLower = new Set(
+        entries.map((e) => (e.subjectName || 'General').trim().toLowerCase())
+      );
+
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.filter((c) => {
           const secLower = ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase();
           return !deletedPairs.has(`${c.subjectId}:::${secLower}`);
         }),
-        deckGroups: (prev.deckGroups || [])
-          .filter((g) => {
-            if (!removePaths.length || !affectedSubjectIds.has(g.subjectId)) return true;
-            const gLower = normalizeFolderPath(g.name).toLowerCase();
-            return !removePaths.some((rp) => gLower === rp || gLower.startsWith(`${rp} / `));
-          })
-          .map((g) =>
-            affectedSubjectIds.has(g.subjectId)
-              ? {
-                  ...g,
-                  sectionNames: g.sectionNames.filter(
-                    (n) => !deletedTitleLowerSet.has((n || '').trim().toLowerCase())
-                  ),
-                }
-              : g
-          ),
+        deckGroups: (prev.deckGroups || []).map((g) =>
+          affectedSubjectIds.has(g.subjectId)
+            ? {
+                ...g,
+                sectionNames: g.sectionNames.filter(
+                  (n) => !deletedTitleLowerSet.has((n || '').trim().toLowerCase())
+                ),
+              }
+            : g
+        ),
         mcqFolders: (prev.mcqFolders || [])
           .filter((f) => {
             if (!removePaths.length) return true;
@@ -1442,10 +1506,24 @@ function PracticeViewInner({
             const fLower = normalizeFolderPath(f.name).toLowerCase();
             return !removePaths.some((rp) => fLower === rp || fLower.startsWith(`${rp} / `));
           })
-          .map((f) => ({
-            ...f,
-            deckIds: (f.deckIds || []).filter((id) => !deletedMcqIds.has(id)),
-          })),
+          .map((f) => {
+            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            const nextIds = (f.deckIds || []).filter((id) => !deletedMcqIds.has(id));
+            const nextTitles =
+              affectedSubjectNamesLower.has(fSubjLower) && f.deckTitles?.length
+                ? f.deckTitles.filter(
+                    (t) => !deletedTitleLowerSet.has((t || '').trim().toLowerCase())
+                  )
+                : f.deckTitles;
+            return {
+              ...f,
+              deckIds: nextIds,
+              ...(nextTitles && nextTitles.length > 0
+                ? { deckTitles: nextTitles }
+                : { deckTitles: undefined }),
+            };
+          }),
+        ...(removePaths.length > 0 ? { mcqFoldersInitialized: true } : {}),
         updatedAt: new Date().toISOString(),
       }));
 
@@ -1528,6 +1606,7 @@ function PracticeViewInner({
           nextWs = assignDeckInWorkspaceFolders(nextWs, {
             entryTitle: copyTitle,
             entrySubjectId: entry.subjectId,
+            entrySubjectName: entry.subjectName,
             entryMcqId: newMcqId,
             destSubjectId: entry.subjectId,
             destSubjectName: entry.subjectName,
@@ -1698,6 +1777,7 @@ function PracticeViewInner({
           ws = assignDeckInWorkspaceFolders(ws, {
             entryTitle: entry.title,
             entrySubjectId: entry.subjectId,
+            entrySubjectName: entry.subjectName,
             entryMcqId: entry.mcqDeck?.id,
             destSubjectId: destSubjId,
             destSubjectName: destSubj.name,
@@ -1899,7 +1979,7 @@ function PracticeViewInner({
         '';
 
       if (resolvedFolderName) {
-        if (nextSubjId) {
+        if (shouldConvertToFlashcards && nextSubjId) {
           const existingFcGroup = nextDeckGroups.find(
             (g) =>
               g.id === folderId ||
@@ -1963,6 +2043,7 @@ function PracticeViewInner({
         ...nextWorkspace,
         deckGroups: nextDeckGroups,
         mcqFolders: nextMcqFolders,
+        mcqFoldersInitialized: true,
         ...(nextMcqSubjects !== nextWorkspace.mcqSubjects
           ? { mcqSubjects: nextMcqSubjects }
           : {}),
@@ -2262,6 +2343,7 @@ function PracticeViewInner({
             ...nextWorkspace,
             deckGroups: nextDeckGroups,
             mcqFolders: nextMcqFolders,
+            mcqFoldersInitialized: true,
             ...(addedMcqSubs.length
               ? { mcqSubjects: [...(nextWorkspace.mcqSubjects || []), ...addedMcqSubs] }
               : {}),
@@ -2731,30 +2813,32 @@ function PracticeViewInner({
             folderSet.add(sd.folder);
             const subj = ensureSubjInWs(sd.subject);
 
-            const existingFcGroup = nextDeckGroups.find(
-              (g) =>
-                g.subjectId === subj.id &&
-                (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
-            );
-            if (existingFcGroup) {
-              const hasDeck = existingFcGroup.sectionNames.some(
-                (n) => (n || '').trim().toLowerCase() === sd.title.toLowerCase()
+            if (autoConvertToFlashcards) {
+              const existingFcGroup = nextDeckGroups.find(
+                (g) =>
+                  g.subjectId === subj.id &&
+                  (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
               );
-              if (!hasDeck) {
-                nextDeckGroups = nextDeckGroups.map((g) =>
-                  g.id === existingFcGroup.id
-                    ? { ...g, sectionNames: [...g.sectionNames, sd.title] }
-                    : g
+              if (existingFcGroup) {
+                const hasDeck = existingFcGroup.sectionNames.some(
+                  (n) => (n || '').trim().toLowerCase() === sd.title.toLowerCase()
                 );
+                if (!hasDeck) {
+                  nextDeckGroups = nextDeckGroups.map((g) =>
+                    g.id === existingFcGroup.id
+                      ? { ...g, sectionNames: [...g.sectionNames, sd.title] }
+                      : g
+                  );
+                }
+              } else {
+                nextDeckGroups.push({
+                  id: makeId('grp'),
+                  name: sd.folder,
+                  subjectId: subj.id,
+                  sectionNames: [sd.title],
+                  createdAt: nowIso,
+                });
               }
-            } else {
-              nextDeckGroups.push({
-                id: makeId('grp'),
-                name: sd.folder,
-                subjectId: subj.id,
-                sectionNames: [sd.title],
-                createdAt: nowIso,
-              });
             }
 
             const existingMcqFol = nextMcqFolders.find(
@@ -2790,6 +2874,7 @@ function PracticeViewInner({
             ...nextWorkspace,
             deckGroups: nextDeckGroups,
             mcqFolders: nextMcqFolders,
+            mcqFoldersInitialized: true,
             ...(addedMcqSubs.length
               ? { mcqSubjects: [...(nextWorkspace.mcqSubjects || []), ...addedMcqSubs] }
               : {}),
@@ -3422,38 +3507,65 @@ function PracticeViewInner({
             : prev.flashcards;
 
         let insertedFcFolder = false;
-        const nextGroups = (prev.deckGroups || []).map((g) => {
-          if (g.subjectId !== targetSubjId) return g;
-          const hadMatch = g.sectionNames.some((n) => sourceTitleSet.has(n.trim().toLowerCase()));
-          const cleaned = g.sectionNames.filter((n) => !sourceTitleSet.has(n.trim().toLowerCase()));
-          if (hadMatch && !insertedFcFolder && fcKeptCount > 0) {
-            insertedFcFolder = true;
-            if (!cleaned.some((n) => n.trim().toLowerCase() === targetTitle.toLowerCase())) {
-              cleaned.push(targetTitle);
-            }
-          }
-          return { ...g, sectionNames: cleaned };
-        });
+        const nextGroups =
+          sourceCardIds.size > 0
+            ? (prev.deckGroups || []).map((g) => {
+                if (g.subjectId !== targetSubjId) return g;
+                const hadMatch = g.sectionNames.some((n) =>
+                  sourceTitleSet.has(n.trim().toLowerCase())
+                );
+                const cleaned = g.sectionNames.filter(
+                  (n) => !sourceTitleSet.has(n.trim().toLowerCase())
+                );
+                if (hadMatch && !insertedFcFolder && fcKeptCount > 0) {
+                  insertedFcFolder = true;
+                  if (!cleaned.some((n) => n.trim().toLowerCase() === targetTitle.toLowerCase())) {
+                    cleaned.push(targetTitle);
+                  }
+                }
+                return { ...g, sectionNames: cleaned };
+              })
+            : prev.deckGroups;
 
         let insertedMcqFolder = false;
         const nextMcqFolders =
-          sourceMcqIdSet.size > 0
+          sourceMcqIdSet.size > 0 || sourceCardIds.size > 0
             ? (prev.mcqFolders || []).map((f) => {
-                const deckIds = f.deckIds || [];
-                const hadMatch = deckIds.some((id) => sourceMcqIdSet.has(id));
-                if (!hadMatch) return f;
-                const cleaned = deckIds.filter((id) => !sourceMcqIdSet.has(id));
                 const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
-                if (
-                  !insertedMcqFolder &&
-                  createdMcqDeck &&
+                const deckIds = f.deckIds || [];
+                const deckTitles = f.deckTitles || [];
+                const hadIdMatch = deckIds.some((id) => sourceMcqIdSet.has(id));
+                const hadTitleMatch =
                   fSubjLower === cleanSubjLower &&
-                  !cleaned.includes(createdMcqDeck.id)
-                ) {
-                  insertedMcqFolder = true;
-                  cleaned.push(createdMcqDeck.id);
+                  deckTitles.some((t) => sourceTitleSet.has((t || '').trim().toLowerCase()));
+                if (!hadIdMatch && !hadTitleMatch) return f;
+                const cleanedIds = deckIds.filter((id) => !sourceMcqIdSet.has(id));
+                const cleanedTitles =
+                  fSubjLower === cleanSubjLower
+                    ? deckTitles.filter((t) => !sourceTitleSet.has((t || '').trim().toLowerCase()))
+                    : [...deckTitles];
+                if (!insertedMcqFolder && fSubjLower === cleanSubjLower) {
+                  if (createdMcqDeck) {
+                    insertedMcqFolder = true;
+                    if (!cleanedIds.includes(createdMcqDeck.id)) {
+                      cleanedIds.push(createdMcqDeck.id);
+                    }
+                  } else if (fcKeptCount > 0) {
+                    insertedMcqFolder = true;
+                    if (
+                      !cleanedTitles.some(
+                        (t) => t.trim().toLowerCase() === targetTitle.toLowerCase()
+                      )
+                    ) {
+                      cleanedTitles.push(targetTitle);
+                    }
+                  }
                 }
-                return { ...f, deckIds: cleaned };
+                return {
+                  ...f,
+                  deckIds: cleanedIds,
+                  deckTitles: cleanedTitles.length > 0 ? cleanedTitles : undefined,
+                };
               })
             : prev.mcqFolders;
 
@@ -3461,8 +3573,10 @@ function PracticeViewInner({
           ...prev,
           subjects: nextSubjects,
           flashcards: nextFlashcards,
-          deckGroups: nextGroups,
-          ...(nextMcqFolders !== prev.mcqFolders ? { mcqFolders: nextMcqFolders } : {}),
+          ...(nextGroups !== prev.deckGroups ? { deckGroups: nextGroups } : {}),
+          ...(nextMcqFolders !== prev.mcqFolders
+            ? { mcqFolders: nextMcqFolders, mcqFoldersInitialized: true }
+            : {}),
           updatedAt: nowIso,
         };
       });
@@ -3685,19 +3799,16 @@ function PracticeViewInner({
         draggable
         onDragStart={(e: DragEvent<HTMLDivElement>) => {
           e.stopPropagation();
-          setDragPayload({ type: 'deck', entry });
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', entry.title);
+          startPracticeDrag(e, { type: 'deck', entry }, entry.title);
         }}
         onDragEnd={() => {
-          setDragPayload(null);
-          setDropTargetKey(null);
+          clearPracticeDrag();
         }}
-        className={`group flex flex-col justify-between rounded-xl border p-4 transition-[border-color,background-color,transform,opacity] duration-100 ${
+        className={`group flex flex-col justify-between rounded-xl border p-4 transition-[border-color,background-color,opacity] duration-100 ${
           isSelected
             ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_6%,var(--card))]'
             : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-        } ${isDragging ? 'scale-[0.98] opacity-40' : ''}`}
+        } ${isDragging ? 'opacity-40' : ''}`}
       >
         <div>
           <div className="flex items-start justify-between gap-2">
@@ -4272,29 +4383,38 @@ function PracticeViewInner({
                       return (
                         <div
                           key={s.id}
-                          onDragOver={(e) => {
-                            if (!dragPayload) return;
+                          onDragEnter={(e) => {
+                            if (!dragPayloadRef.current && !dragPayload) return;
                             e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
                             if (dropTargetKey !== dropKey) setDropTargetKey(dropKey);
                           }}
-                          onDragLeave={() => {
-                            if (dropTargetKey === dropKey) setDropTargetKey(null);
+                          onDragOver={(e) => {
+                            if (!dragPayloadRef.current && !dragPayload) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dropTargetKey !== dropKey) setDropTargetKey(dropKey);
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                              if (dropTargetKey === dropKey) setDropTargetKey(null);
+                            }
                           }}
                           onDrop={(e) => {
                             e.preventDefault();
-                            setDropTargetKey(null);
-                            if (!dragPayload) return;
-                            if (dragPayload.type === 'deck') {
-                              void assignEntryToFolder(dragPayload.entry, null, s);
-                            } else if (dragPayload.type === 'folder') {
+                            const activeDrag = dragPayloadRef.current || dragPayload;
+                            clearPracticeDrag();
+                            if (!activeDrag) return;
+                            if (activeDrag.type === 'deck') {
+                              void assignEntryToFolder(activeDrag.entry, null, s);
+                            } else if (activeDrag.type === 'folder') {
                               void moveFolderToSubject(
-                                dragPayload.fullPath,
-                                dragPayload.subjectId,
-                                dragPayload.subjectName,
+                                activeDrag.fullPath,
+                                activeDrag.subjectId,
+                                activeDrag.subjectName,
                                 s
                               );
                             }
-                            setDragPayload(null);
                           }}
                           className={`group flex items-center justify-between rounded-lg transition-colors ${
                             isDrop
@@ -4878,25 +4998,46 @@ function PracticeViewInner({
                             onDragStart={(e) => {
                               if (!activeSubject || isRenamingThis) return;
                               e.stopPropagation();
-                              setDragPayload({
-                                type: 'folder',
-                                folderId: folder?.id,
-                                source: folder?.source,
-                                fullPath: node.fullPath,
-                                subjectId: activeSubject.id,
-                                subjectName: activeSubject.name,
-                              });
-                              e.dataTransfer.effectAllowed = 'move';
-                              e.dataTransfer.setData('text/plain', node.fullPath);
+                              startPracticeDrag(
+                                e,
+                                {
+                                  type: 'folder',
+                                  folderId: folder?.id,
+                                  source: folder?.source,
+                                  fullPath: node.fullPath,
+                                  subjectId: activeSubject.id,
+                                  subjectName: activeSubject.name,
+                                },
+                                node.fullPath
+                              );
                             }}
                             onDragEnd={() => {
-                              setDragPayload(null);
-                              setDropTargetKey(null);
+                              clearPracticeDrag();
                             }}
-                            onDragOver={(e) => {
-                              if (!canAcceptDeck && !canAcceptFolder) return;
+                            onDragEnter={(e) => {
+                              const current = dragPayloadRef.current || dragPayload;
+                              if (!current) return;
+                              const ok =
+                                current.type === 'deck' ||
+                                (current.type === 'folder' &&
+                                  !isSameOrDescendantPath(node.fullPath, current.fullPath));
+                              if (!ok) return;
                               e.preventDefault();
                               e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'move';
+                              if (dropTargetKey !== folderDropKey) setDropTargetKey(folderDropKey);
+                            }}
+                            onDragOver={(e) => {
+                              const current = dragPayloadRef.current || dragPayload;
+                              if (!current) return;
+                              const ok =
+                                current.type === 'deck' ||
+                                (current.type === 'folder' &&
+                                  !isSameOrDescendantPath(node.fullPath, current.fullPath));
+                              if (!ok) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'move';
                               if (dropTargetKey !== folderDropKey) setDropTargetKey(folderDropKey);
                             }}
                             onDragLeave={(e) => {
@@ -4907,20 +5048,24 @@ function PracticeViewInner({
                             onDrop={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              setDropTargetKey(null);
-                              if (dragPayload?.type === 'deck') {
+                              const current = dragPayloadRef.current || dragPayload;
+                              clearPracticeDrag();
+                              if (!current) return;
+                              if (current.type === 'deck') {
                                 void assignEntryToFolder(
-                                  dragPayload.entry,
+                                  current.entry,
                                   folder?.id || null,
                                   undefined,
                                   folder ? undefined : node.fullPath
                                 );
                                 if (isCollapsed) toggleFolder(collapseKey);
-                              } else if (dragPayload?.type === 'folder' && canAcceptFolder) {
-                                handleNestFolder(dragPayload.fullPath, node.fullPath);
+                              } else if (
+                                current.type === 'folder' &&
+                                !isSameOrDescendantPath(node.fullPath, current.fullPath)
+                              ) {
+                                handleNestFolder(current.fullPath, node.fullPath);
                                 if (isCollapsed) toggleFolder(collapseKey);
                               }
-                              setDragPayload(null);
                             }}
                             className={`rounded-2xl border p-4 transition-colors ${
                               isThisFolderDragging ? 'opacity-45' : ''
@@ -4967,10 +5112,17 @@ function PracticeViewInner({
                                     className="h-4 w-4 shrink-0 cursor-grab text-[var(--mute)]/50 hover:text-[var(--ink)] active:cursor-grabbing"
                                     aria-hidden="true"
                                   />
-                                  <button
-                                    type="button"
+                                  <div
+                                    role="button"
+                                    tabIndex={0}
                                     onClick={() => toggleFolder(collapseKey)}
-                                    className="flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        toggleFolder(collapseKey);
+                                      }
+                                    }}
+                                    className="flex min-w-0 cursor-pointer select-none items-center gap-2 text-left"
                                   >
                                     {isCollapsed ? (
                                       <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
@@ -4995,7 +5147,7 @@ function PracticeViewInner({
                                           : '· Drop deck here'}
                                       </span>
                                     )}
-                                  </button>
+                                  </div>
                                 </div>
                               )}
 
@@ -5229,13 +5381,26 @@ function PracticeViewInner({
                     {(() => {
                       const draggingNestedFolder =
                         dragPayload?.type === 'folder' && dragPayload.fullPath.includes(' / ');
-                      const canDropUnfoldered =
-                        dragPayload?.type === 'deck' || draggingNestedFolder;
                       return (
                         <div
-                          onDragOver={(e) => {
-                            if (!canDropUnfoldered) return;
+                          onDragEnter={(e) => {
+                            const current = dragPayloadRef.current || dragPayload;
+                            const ok =
+                              current?.type === 'deck' ||
+                              (current?.type === 'folder' && current.fullPath.includes(' / '));
+                            if (!ok) return;
                             e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dropTargetKey !== 'unfoldered') setDropTargetKey('unfoldered');
+                          }}
+                          onDragOver={(e) => {
+                            const current = dragPayloadRef.current || dragPayload;
+                            const ok =
+                              current?.type === 'deck' ||
+                              (current?.type === 'folder' && current.fullPath.includes(' / '));
+                            if (!ok) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
                             if (dropTargetKey !== 'unfoldered') setDropTargetKey('unfoldered');
                           }}
                           onDragLeave={(e) => {
@@ -5245,13 +5410,14 @@ function PracticeViewInner({
                           }}
                           onDrop={(e) => {
                             e.preventDefault();
-                            setDropTargetKey(null);
-                            if (dragPayload?.type === 'deck') {
-                              void assignEntryToFolder(dragPayload.entry, null);
-                            } else if (draggingNestedFolder && dragPayload?.type === 'folder') {
-                              handleNestFolder(dragPayload.fullPath, null);
+                            const current = dragPayloadRef.current || dragPayload;
+                            clearPracticeDrag();
+                            if (!current) return;
+                            if (current.type === 'deck') {
+                              void assignEntryToFolder(current.entry, null);
+                            } else if (current.type === 'folder' && current.fullPath.includes(' / ')) {
+                              handleNestFolder(current.fullPath, null);
                             }
-                            setDragPayload(null);
                           }}
                           className={`space-y-3 rounded-2xl transition-colors ${
                             dropTargetKey === 'unfoldered'
@@ -5485,24 +5651,14 @@ function PracticeViewInner({
 
                   {/* Folder selector matching selected subject + inline new folder */}
                   {(() => {
-                    const matchedSubj = workspace.subjects.find(
-                      (s) => s.name.trim().toLowerCase() === builderSubject.trim().toLowerCase()
-                    );
-                    const fcFolders = matchedSubj
-                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
-                      : [];
-                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
-                      (mf) =>
-                        ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
-                          builderSubject.trim().toLowerCase() &&
-                        !fcFolders.some(
-                          (g) => (g.name || '').trim().toLowerCase() === (mf.name || '').trim().toLowerCase()
-                        )
-                    );
-                    const availFolders = [
-                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
-                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
-                    ];
+                    const subjLower = builderSubject.trim().toLowerCase();
+                    const availFolders = (workspace.mcqFolders || [])
+                      .filter(
+                        (mf) =>
+                          ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
+                          subjLower
+                      )
+                      .map((f) => ({ id: f.id, name: f.name }));
                     return (
                       <div className="grid gap-3 sm:grid-cols-2">
                         <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -5746,21 +5902,11 @@ function PracticeViewInner({
                     const matchedSubj = workspace.subjects.find(
                       (s) => s.name.trim().toLowerCase() === fcDeckSubject.trim().toLowerCase()
                     );
-                    const fcFolders = matchedSubj
-                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
-                      : [];
-                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
-                      (mf) =>
-                        ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
-                          fcDeckSubject.trim().toLowerCase() &&
-                        !fcFolders.some(
-                          (g) => (g.name || '').trim().toLowerCase() === (mf.name || '').trim().toLowerCase()
-                        )
-                    );
-                    const availFolders = [
-                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
-                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
-                    ];
+                    const availFolders = (
+                      matchedSubj
+                        ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
+                        : []
+                    ).map((f) => ({ id: f.id, name: f.name }));
                     return (
                       <div className="grid gap-3 sm:grid-cols-2">
                         <label className="block text-xs font-semibold text-[var(--mute)]">
@@ -5941,21 +6087,14 @@ function PracticeViewInner({
                   </div>
 
                   {(() => {
-                    const matchedSubj = workspace.subjects.find(
-                      (s) => s.name.trim().toLowerCase() === importSubject.trim().toLowerCase()
-                    );
-                    const fcFolders = matchedSubj
-                      ? (workspace.deckGroups || []).filter((g) => g.subjectId === matchedSubj.id)
-                      : [];
-                    const mcqFoldersOnly = (workspace.mcqFolders || []).filter(
-                      (mf) =>
-                        mf.subject.trim().toLowerCase() === importSubject.trim().toLowerCase() &&
-                        !fcFolders.some((g) => g.name.trim().toLowerCase() === mf.name.trim().toLowerCase())
-                    );
-                    const availFolders = [
-                      ...fcFolders.map((f) => ({ id: f.id, name: f.name })),
-                      ...mcqFoldersOnly.map((f) => ({ id: f.id, name: f.name })),
-                    ];
+                    const subjLower = importSubject.trim().toLowerCase();
+                    const availFolders = (workspace.mcqFolders || [])
+                      .filter(
+                        (mf) =>
+                          ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
+                          subjLower
+                      )
+                      .map((f) => ({ id: f.id, name: f.name }));
                     return (
                       <div className="grid gap-3 sm:grid-cols-2">
                         <label className="block text-xs font-semibold text-[var(--mute)]">
