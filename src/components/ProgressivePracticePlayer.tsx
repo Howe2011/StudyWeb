@@ -12,6 +12,7 @@ import {
   Lightbulb,
   Loader2,
   RotateCcw,
+  SkipForward,
   Sparkles,
   XCircle,
 } from 'lucide-react';
@@ -57,7 +58,7 @@ interface ProgressivePracticePlayerProps {
   ) => void;
 }
 
-type StudyFilterMode = 'adaptive' | 'due-only' | 'cram';
+type StudyFilterMode = 'adaptive' | 'cram';
 
 interface AnswerFeedbackState {
   correct: boolean;
@@ -119,6 +120,7 @@ export function ProgressivePracticePlayer({
   // Wave telemetry
   const [totalAttempts, setTotalAttempts] = useState<number>(0);
   const [correctAttempts, setCorrectAttempts] = useState<number>(0);
+  const [skippedCount, setSkippedCount] = useState<number>(0);
   const [latenciesMs, setLatenciesMs] = useState<number[]>([]);
   const [lapsedItemsMap, setLapsedItemsMap] = useState<Map<string, PracticeItemInput>>(new Map());
 
@@ -157,6 +159,7 @@ export function ProgressivePracticePlayer({
       setWaveComplete(waveQueue.length === 0);
       setTotalAttempts(0);
       setCorrectAttempts(0);
+      setSkippedCount(0);
       setLatenciesMs([]);
       setLapsedItemsMap(new Map());
       setMcqPicked(null);
@@ -572,7 +575,7 @@ export function ProgressivePracticePlayer({
 
   // Reveal answer ("I don't know") cleanly without guessing
   const handleRevealGiveUp = () => {
-    if (!currentEntry || feedback) return;
+    if (!currentEntry || feedback || checkingAi) return;
     studyTracker.pingActivity();
     recordOutcomeAndShowFeedback({
       correct: false,
@@ -581,6 +584,27 @@ export function ProgressivePracticePlayer({
       canOverride: false,
     });
   };
+
+  // Skip current question for this session without affecting mastery or accuracy
+  const handleSkipQuestion = useCallback(() => {
+    if (!currentEntry || feedback || checkingAi) return;
+    studyTracker.pingActivity();
+    const rest = queue.slice(1);
+    setSkippedCount((n) => n + 1);
+    setMcqPicked(null);
+    setFreeRecallText('');
+    setHintRevealedCount(0);
+    setFeedback(null);
+    const nextEntry = rest[0];
+    setPhraseInputs(
+      nextEntry ? Array(Math.max(1, nextEntry.keyPhraseChallenge.blanks.length)).fill('') : []
+    );
+    cardStartTimeRef.current = Date.now();
+    setQueue(rest);
+    if (rest.length === 0) {
+      setWaveComplete(true);
+    }
+  }, [currentEntry, feedback, checkingAi, queue, studyTracker]);
 
   // Keyboard shortcuts: 1-6 or A-F for MCQ, Enter to advance after feedback
   useEffect(() => {
@@ -637,7 +661,8 @@ export function ProgressivePracticePlayer({
                 {title}
               </h2>
               <p className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
-                {leveledUpKeys.size}/{waveTotalItems} completed this session · {deckStats.masteryPct}% deck mastery
+                {leveledUpKeys.size}/{waveTotalItems} completed this session
+                {skippedCount > 0 ? ` · ${skippedCount} skipped` : ''} · {deckStats.masteryPct}% deck mastery
                 {studyTracker.activeSeconds > 0 && (
                   <>
                     {' · '}
@@ -655,7 +680,6 @@ export function ProgressivePracticePlayer({
               {(
                 [
                   ['adaptive', 'Adaptive'],
-                  ['due-only', 'Due'],
                   ['cram', 'Cram All'],
                 ] as const
               ).map(([id, label]) => (
@@ -721,6 +745,14 @@ export function ProgressivePracticePlayer({
                 }%`,
               }}
             />
+            {skippedCount > 0 && waveTotalItems > 0 && (
+              <div
+                className="h-full bg-[var(--mute)]/35 transition-[width] duration-300"
+                style={{
+                  width: `${Math.round((skippedCount / waveTotalItems) * 100)}%`,
+                }}
+              />
+            )}
           </div>
           <div className="font-mono-num flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--mute)] tabular-nums">
             <span>
@@ -747,8 +779,8 @@ export function ProgressivePracticePlayer({
                 {allMastered
                   ? `You've mastered ${items.length === 1 ? 'this card' : `all ${items.length} cards`} in this deck.`
                   : waveTotalItems === 0
-                  ? 'No concepts are due right now. Start a Cram All session anytime to review.'
-                  : `Your progress is saved — ${unmasteredCount} ${unmasteredCount === 1 ? 'card remains' : 'cards remain'} to master.`}
+                  ? 'No cards to review right now. Start a Cram All session anytime to practice again.'
+                  : `${skippedCount > 0 ? `${skippedCount} skipped · ` : ''}Your progress is saved — ${unmasteredCount} ${unmasteredCount === 1 ? 'card remains' : 'cards remain'} to master.`}
               </p>
             </div>
 
@@ -756,7 +788,7 @@ export function ProgressivePracticePlayer({
               <div className="mx-auto grid max-w-md grid-cols-3 gap-3">
                 <div className="rounded-xl bg-[var(--bg)] p-3">
                   <div className="font-mono-num text-xl font-extrabold text-[var(--ok)] tabular-nums">
-                    {waveAccuracyPct}%
+                    {totalAttempts > 0 ? `${waveAccuracyPct}%` : '—'}
                   </div>
                   <div className="text-[11px] text-[var(--mute)]">Accuracy</div>
                 </div>
@@ -770,7 +802,7 @@ export function ProgressivePracticePlayer({
                 </div>
                 <div className="rounded-xl bg-[var(--bg)] p-3">
                   <div className="font-mono-num text-xl font-extrabold text-[var(--ink)] tabular-nums">
-                    {avgSec}s
+                    {latenciesMs.length > 0 ? `${avgSec}s` : '—'}
                   </div>
                   <div className="text-[11px] text-[var(--mute)]">Avg Recall</div>
                 </div>
@@ -837,7 +869,7 @@ export function ProgressivePracticePlayer({
                     >
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
-                        {waveTotalItems === 0
+                        {waveTotalItems === 0 || (skippedCount > 0 && leveledUpKeys.size === 0)
                           ? `Practice Remaining (${Math.min(12, unmasteredCount)})`
                           : `Start Next Stage (${Math.min(12, unmasteredCount)} ${
                               Math.min(12, unmasteredCount) === 1 ? 'card' : 'cards'
@@ -913,53 +945,68 @@ export function ProgressivePracticePlayer({
 
             {/* STAGE 1: MULTIPLE CHOICE (RECOGNITION) */}
             {currentEntry.sessionStage === 1 && (
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {currentEntry.mcqChoices.map((choice, idx) => {
-                  const isPicked = mcqPicked === choice;
-                  const isRightOpt = isMcqSelectionCorrect(choice, currentEntry.item.answer);
-                  let cls =
-                    'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--e3)] text-[var(--ink)]';
-                  if (feedback) {
-                    if (isRightOpt) {
-                      cls =
-                        'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ink)]';
-                    } else if (isPicked && !isRightOpt) {
-                      cls =
-                        'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_12%,var(--card))] text-[var(--bad)]';
-                    } else {
-                      cls = 'border-[var(--line)] bg-[var(--bg)] opacity-55 text-[var(--mute)]';
+              <div className="space-y-3">
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {currentEntry.mcqChoices.map((choice, idx) => {
+                    const isPicked = mcqPicked === choice;
+                    const isRightOpt = isMcqSelectionCorrect(choice, currentEntry.item.answer);
+                    let cls =
+                      'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--e3)] text-[var(--ink)]';
+                    if (feedback) {
+                      if (isRightOpt) {
+                        cls =
+                          'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ink)]';
+                      } else if (isPicked && !isRightOpt) {
+                        cls =
+                          'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_12%,var(--card))] text-[var(--bad)]';
+                      } else {
+                        cls = 'border-[var(--line)] bg-[var(--bg)] opacity-55 text-[var(--mute)]';
+                      }
                     }
-                  }
 
-                  return (
-                    <button
-                      key={`${choice}-${idx}`}
-                      type="button"
-                      disabled={Boolean(feedback)}
-                      onClick={() => handlePickMcq(choice)}
-                      className={`flex min-h-[52px] cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-left text-sm font-medium transition-colors ${cls}`}
-                    >
-                      <span
-                        className={`font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
-                          feedback && isRightOpt
-                            ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
-                            : feedback && isPicked && !isRightOpt
-                            ? 'border-[var(--bad)] bg-[var(--bad)] text-white'
-                            : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
-                        }`}
+                    return (
+                      <button
+                        key={`${choice}-${idx}`}
+                        type="button"
+                        disabled={Boolean(feedback)}
+                        onClick={() => handlePickMcq(choice)}
+                        className={`flex min-h-[52px] cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-left text-sm font-medium transition-colors ${cls}`}
                       >
-                        {String.fromCharCode(65 + idx)}
-                      </span>
-                      <span className="flex-1 leading-snug">{renderRichInline(choice, { hideHighlights: true })}</span>
-                      {feedback && isRightOpt && (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
-                      )}
-                      {feedback && isPicked && !isRightOpt && (
-                        <XCircle className="h-4 w-4 shrink-0 text-[var(--bad)]" aria-hidden="true" />
-                      )}
+                        <span
+                          className={`font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
+                            feedback && isRightOpt
+                              ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                              : feedback && isPicked && !isRightOpt
+                              ? 'border-[var(--bad)] bg-[var(--bad)] text-white'
+                              : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]'
+                          }`}
+                        >
+                          {String.fromCharCode(65 + idx)}
+                        </span>
+                        <span className="flex-1 leading-snug">{renderRichInline(choice, { hideHighlights: true })}</span>
+                        {feedback && isRightOpt && (
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                        )}
+                        {feedback && isPicked && !isRightOpt && (
+                          <XCircle className="h-4 w-4 shrink-0 text-[var(--bad)]" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                {!feedback && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSkipQuestion}
+                      title="Skip this question without affecting your mastery"
+                      className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                    >
+                      <span>Skip</span>
+                      <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1077,14 +1124,25 @@ export function ProgressivePracticePlayer({
                         <span>Show Answer</span>
                       </button>
                     </div>
-                    <button
-                      type="submit"
-                      disabled={phraseInputs.every((v) => !v.trim())}
-                      className="sd-btn-pri min-h-[42px] sm:min-h-0 px-5 py-2 text-xs disabled:opacity-45"
-                    >
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Check Answer</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSkipQuestion}
+                        title="Skip this question without affecting your mastery"
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                      >
+                        <span>Skip</span>
+                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={phraseInputs.every((v) => !v.trim())}
+                        className="sd-btn-pri min-h-[42px] sm:min-h-0 px-5 py-2 text-xs disabled:opacity-45"
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Check Answer</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </form>
@@ -1140,18 +1198,30 @@ export function ProgressivePracticePlayer({
                       </button>
                     </div>
 
-                    <button
-                      type="submit"
-                      disabled={!freeRecallText.trim() || checkingAi}
-                      className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
-                    >
-                      {checkingAi ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      <span>{checkingAi ? 'Checking…' : 'Check Answer'}</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingAi}
+                        onClick={handleSkipQuestion}
+                        title="Skip this question without affecting your mastery"
+                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap disabled:opacity-45"
+                      >
+                        <span>Skip</span>
+                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!freeRecallText.trim() || checkingAi}
+                        className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
+                      >
+                        {checkingAi ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>{checkingAi ? 'Checking…' : 'Check Answer'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </form>
