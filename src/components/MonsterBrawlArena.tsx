@@ -23,10 +23,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  ADAPTIVE_STAGE_META,
   AdaptiveOutcomeDelta,
   AdaptiveStage,
   extractKeyPhraseChallenge,
+  getAdaptiveStageLabel,
   KeyPhraseChallenge,
   normalizeAdaptiveQuestion,
   QuizAnswerMode,
@@ -2073,9 +2073,7 @@ export function MonsterBrawlArena({
       let mode: QuizAnswerMode;
       let challenge: KeyPhraseChallenge | null = null;
       if (questionFormat === 'adaptive') {
-        if (stage >= 3) {
-          mode = 'typed';
-        } else if (stage === 2) {
+        if (stage >= 2) {
           const ch = q.answer ? extractKeyPhraseChallenge(q.answer) : null;
           if (ch && ch.blanks.length > 0) {
             mode = 'blank';
@@ -11621,7 +11619,7 @@ export function MonsterBrawlArena({
                   </span>
                   <span className="flex flex-wrap items-center justify-end gap-2 text-slate-400">
                     <span className="font-mono-num text-emerald-300/90">
-                      {ADAPTIVE_STAGE_META[activePresentation.stage].label} ({activePresentation.score}/100)
+                      {getAdaptiveStageLabel(activePresentation.stage, questionFormat === 'adaptive')} ({activePresentation.score}/100)
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{renderRichInline(activeQuestion.section, { hideHighlights: true })}</span>
@@ -11792,7 +11790,7 @@ export function MonsterBrawlArena({
                           Mastery: {answerFeedback.masteryDelta.prevScore} → {answerFeedback.masteryDelta.nextScore}{' '}
                           ({answerFeedback.masteryDelta.delta >= 0 ? '+' : ''}
                           {answerFeedback.masteryDelta.delta}) ·{' '}
-                          {ADAPTIVE_STAGE_META[answerFeedback.masteryDelta.nextStage].label}
+                          {getAdaptiveStageLabel(answerFeedback.masteryDelta.nextStage, questionFormat === 'adaptive')}
                         </div>
                       )}
                       {answerFeedback.officialAnswer && (
@@ -11976,7 +11974,7 @@ export function MonsterBrawlArena({
                   </span>
                   <span className="flex shrink-0 items-center gap-2 pl-2">
                     <span className="font-mono-num text-emerald-300/90">
-                      {ADAPTIVE_STAGE_META[activePresentation.stage].label} ({activePresentation.score}/100)
+                      {getAdaptiveStageLabel(activePresentation.stage, questionFormat === 'adaptive')} ({activePresentation.score}/100)
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{renderRichInline(activeQuestion.section, { hideHighlights: true })}</span>
@@ -12132,7 +12130,7 @@ export function MonsterBrawlArena({
                           Mastery: {answerFeedback.masteryDelta.prevScore} → {answerFeedback.masteryDelta.nextScore}{' '}
                           ({answerFeedback.masteryDelta.delta >= 0 ? '+' : ''}
                           {answerFeedback.masteryDelta.delta}) ·{' '}
-                          {ADAPTIVE_STAGE_META[answerFeedback.masteryDelta.nextStage].label}
+                          {getAdaptiveStageLabel(answerFeedback.masteryDelta.nextStage, questionFormat === 'adaptive')}
                         </div>
                       )}
                       {answerFeedback.officialAnswer && (

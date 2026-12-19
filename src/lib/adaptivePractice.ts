@@ -110,6 +110,15 @@ export const ADAPTIVE_STAGE_META: Record<
   4: { box: 4, short: 'Mastered', label: 'Box 4 · Mastered', minScore: 90 },
 };
 
+export function getAdaptiveStageLabel(stage: AdaptiveStage, twoStep = false): string {
+  if (twoStep) {
+    if (stage <= 1) return 'Box 1 · Multiple Choice';
+    if (stage <= 3) return 'Box 2 · Fill in the Blank';
+    return 'Mastered';
+  }
+  return ADAPTIVE_STAGE_META[stage].label;
+}
+
 const COMMON_FILLER = new Set([
   'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'is', 'are',
   'was', 'were', 'be', 'being', 'been', 'it', 'its', 'with', 'from', 'that', 'this',
@@ -261,6 +270,7 @@ export function updateAdaptiveRecord(
     latencyMs: number;
     flashcardBox?: 1 | 2 | 3 | 4 | 5;
     source?: AdaptiveSource;
+    twoStep?: boolean;
     subjectName?: string;
     section?: string;
     questionPreview?: string;
@@ -341,7 +351,7 @@ export function updateAdaptiveRecord(
     };
   }
 
-  const isPracticeTwoStep = outcome.source === 'practice';
+  const isPracticeTwoStep = outcome.twoStep ?? outcome.source === 'practice';
   const stageMultiplier =
     outcome.stageTested >= 3 || (isPracticeTwoStep && outcome.stageTested >= 2)
       ? 2.45
@@ -608,6 +618,7 @@ export function recordGlobalQuizOutcome(params: {
   stageTested: AdaptiveStage;
   latencyMs: number;
   source: AdaptiveSource;
+  twoStep?: boolean;
   flashcardBox?: 1 | 2 | 3 | 4 | 5;
 }): AdaptiveOutcomeDelta {
   const map = loadAdaptiveMemoryMap();
@@ -625,6 +636,7 @@ export function recordGlobalQuizOutcome(params: {
     latencyMs: params.latencyMs,
     flashcardBox: params.flashcardBox,
     source: params.source,
+    twoStep: params.twoStep,
     subjectName: params.subjectName,
     section: params.section,
     questionPreview: stripInlineRichTags(params.question || ''),

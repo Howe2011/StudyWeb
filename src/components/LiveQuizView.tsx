@@ -43,10 +43,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  ADAPTIVE_STAGE_META,
   type AdaptiveOutcomeDelta,
   type AdaptiveStage,
   extractKeyPhraseChallenge,
+  getAdaptiveStageLabel,
   gradeFreeRecallLocal,
   gradeKeyPhraseAttempt,
   normalizeAdaptiveQuestion,
@@ -982,6 +982,7 @@ function LiveQuizViewInner({
       if (!q) return null;
       const matchedFc = findMatchingFlashcard(params.cardId, q);
       const subjectName = resolveSubjectNameForCard(matchedFc);
+      const isAdaptiveTwoStep = room?.questionFormat === 'adaptive';
       const delta = recordGlobalQuizOutcome({
         question: q,
         subjectName,
@@ -990,6 +991,7 @@ function LiveQuizViewInner({
         stageTested: params.stageTested,
         latencyMs: Math.max(500, params.elapsedMs || 4500),
         source: params.source,
+        twoStep: isAdaptiveTwoStep,
         flashcardBox: matchedFc?.box,
       });
 
@@ -1005,7 +1007,8 @@ function LiveQuizViewInner({
             changed = true;
             const rating: 1 | 3 | 4 = !params.correct
               ? 1
-              : delta.nextStage >= 4 && params.stageTested >= 3
+              : delta.nextStage >= 4 &&
+                (params.stageTested >= 3 || (isAdaptiveTwoStep && params.stageTested >= 2))
               ? 4
               : 3;
             return applyFlashcardReview(fc, rating);
@@ -1018,7 +1021,13 @@ function LiveQuizViewInner({
 
       return delta;
     },
-    [findMatchingFlashcard, onUpdateWorkspace, resolveSubjectNameForCard, room?.deckTitle]
+    [
+      findMatchingFlashcard,
+      onUpdateWorkspace,
+      resolveSubjectNameForCard,
+      room?.deckTitle,
+      room?.questionFormat,
+    ]
   );
 
   // Clear answer input when advancing to a new round + record global mastery & audio cue on reveal/finish
@@ -1049,11 +1058,15 @@ function LiveQuizViewInner({
         const wasCorrect = Boolean(mePlayer?.lastSubmission?.correct);
         playQuizTone(wasCorrect ? 'correct' : 'wrong', muted);
         if (room.currentQuestion) {
-          const lockedStage =
+          const lockedStage: AdaptiveStage =
             lastSubmittedStageRef.current?.roundKey === roundKey
               ? lastSubmittedStageRef.current.stage
               : lockedClassicRoundRef.current?.roundKey === roundKey
-              ? lockedClassicRoundRef.current.stage
+              ? lockedClassicRoundRef.current.mode === 'mcq'
+                ? 1
+                : lockedClassicRoundRef.current.mode === 'blank'
+                ? 2
+                : lockedClassicRoundRef.current.stage
               : room.questionFormat === 'mcq'
               ? 1
               : room.questionFormat === 'typed'
@@ -3326,7 +3339,18 @@ function LiveQuizViewInner({
       });
       attachCloudSubscription(created.code, created.playerId, created.questions, created.initialRoom);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to create Live Quiz room.');
+      let msg = err instanceof Error ? err.message : 'Unable to create Live Quiz room.';
+      if (msg.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg) as { error?: string };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) {
+            msg = parsed.error.trim();
+          }
+        } catch {
+          // keep original message
+        }
+      }
+      setErrorMsg(msg);
     } finally {
       setCreatingRoom(false);
     }
@@ -3650,15 +3674,15 @@ function LiveQuizViewInner({
       stage = 3;
       mode = 'typed';
     } else {
-      // Smart Adaptive: Box 1 -> MCQ, Box 2 -> Fill in the Blank, Box 3/4 -> Type Answer
+      // Smart Adaptive: Box 1 -> MCQ, Box 2+ -> Fill in the Blank (never full-answer typing)
       if (stage <= 1 && hasChoices) {
         mode = 'mcq';
-      } else if (stage === 2 && q.blankPrompt && q.blankPrompt.blankCount > 0) {
+      } else if (stage >= 2 && q.blankPrompt && q.blankPrompt.blankCount > 0) {
         mode = 'blank';
-      } else if (stage >= 2) {
-        mode = 'typed';
+      } else if (hasChoices) {
+        mode = 'mcq';
       } else {
-        mode = hasChoices ? 'mcq' : 'typed';
+        mode = 'typed';
       }
     }
     lockedClassicRoundRef.current = { roundKey, format: fmt, stage, score: resolved.score, mode };
@@ -4134,7 +4158,7 @@ function LiveQuizViewInner({
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono-num text-[var(--mute)]">
-                      {ADAPTIVE_STAGE_META[classicPresentation.stage].label} ({classicPresentation.score}/100)
+                      {getAdaptiveStageLabel(classicPresentation.stage, room.questionFormat === 'adaptive')} ({classicPresentation.score}/100)
                     </span>
                   </div>
 
@@ -4241,7 +4265,7 @@ function LiveQuizViewInner({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)] sm:text-sm">
                         <span className="font-semibold">
-                          Fill in the blank{room.currentQuestion.blankPrompt.blankCount > 1 ? 's' : ''} (Box 2)
+                          Fill in the blank{room.currentQuestion.blankPrompt.blankCount > 1 ? 's' : ''}
                         </span>
                         <span className="font-mono-num">Small typos are forgiven</span>
                       </div>
@@ -4277,7 +4301,7 @@ function LiveQuizViewInner({
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs text-[var(--mute)]">
-                          Press Enter to submit. Get it right to advance to Box 3 (Type Answer).
+                          Press Enter to submit. Get it right to master this card.
                         </span>
                         <button
                           type="submit"
@@ -4453,10 +4477,10 @@ function LiveQuizViewInner({
                     </span>
                     <span className="font-mono-num text-[var(--mute)]">
                       {lastMasteryDelta.nextStage > lastMasteryDelta.prevStage
-                        ? `Promoted to ${ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}`
+                        ? `Promoted to ${getAdaptiveStageLabel(lastMasteryDelta.nextStage, room.questionFormat === 'adaptive')}`
                         : lastMasteryDelta.nextStage < lastMasteryDelta.prevStage
-                        ? `Moved back to ${ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}`
-                        : ADAPTIVE_STAGE_META[lastMasteryDelta.nextStage].label}
+                        ? `Moved back to ${getAdaptiveStageLabel(lastMasteryDelta.nextStage, room.questionFormat === 'adaptive')}`
+                        : getAdaptiveStageLabel(lastMasteryDelta.nextStage, room.questionFormat === 'adaptive')}
                     </span>
                   </div>
                 )}
@@ -4819,7 +4843,7 @@ function LiveQuizViewInner({
                 <span>Smart Adaptive</span>
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                Weak cards first. Grows harder as you know them: MCQ → Blank → Type.
+                Weak cards first. Grows harder as you know them: MCQ → Fill in the Blank.
               </div>
             </div>
           </button>
