@@ -56,6 +56,7 @@ import {
   persistMcqDeckApi,
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
+  validateMcqEditorCards,
 } from '../lib/mcqDeckApi';
 import {
   dedupeExactCards,
@@ -2945,8 +2946,13 @@ function PracticeViewInner({
     setErrorMsg(null);
     try {
       const cards = await loadMcqDeckCardsApi(backendMode, deck.id);
+      if ((deck.cardCount || 0) > 0 && cards.length === 0) {
+        setErrorMsg('Could not load this quiz’s questions right now. Please try again.');
+        setEditingMcqDeck(null);
+        return;
+      }
       setEditMcqCards(
-        cards.map((c, idx) => {
+        cards.map((c) => {
           const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
           while (opts.length < 4) opts.push('');
           const resolvedCorrectIdx =
@@ -2957,7 +2963,7 @@ function PracticeViewInner({
               ? c.correctIndex
               : Math.max(0, opts.findIndex((o) => o === c.answer));
           return {
-            id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
+            id: c.id || makeId('mc'),
             question: c.question,
             answer: opts[resolvedCorrectIdx] || c.answer,
             section: c.section || deck.title,
@@ -2975,69 +2981,87 @@ function PracticeViewInner({
   };
 
   const handleSaveEditMcq = async () => {
-    if (!editingMcqDeck) return;
+    if (!editingMcqDeck || savingEditMcq || loadingEditMcq) return;
     const title = editMcqTitle.trim();
     if (!title) {
       setErrorMsg('Quiz title cannot be empty.');
       return;
     }
-    const validCards = editMcqCards
-      .map((c) => {
-        const indexed = c.options
-          .map((o, idx) => ({ text: o.trim(), idx }))
-          .filter((x) => Boolean(x.text));
-        const cleanOpts = indexed.map((x) => x.text);
-        const newCorrectIdx = Math.max(
-          0,
-          indexed.findIndex((x) => x.idx === c.correctIndex)
-        );
-        const ans =
-          cleanOpts.length >= 2
-            ? cleanOpts[newCorrectIdx] || cleanOpts[0]
-            : c.answer.trim() || cleanOpts[0] || '';
-        return {
-          question: c.question.trim(),
-          answer: ans,
-          section: c.section.trim() || title,
-          ...(cleanOpts.length >= 2 ? { options: cleanOpts, correctIndex: newCorrectIdx } : {}),
-        };
-      })
-      .filter((c) => c.question && c.answer);
-
-    if (!validCards.length) {
-      setErrorMsg('Keep at least one valid question with an answer.');
+    const validation = validateMcqEditorCards(editMcqCards, title);
+    if (!validation.ok) {
+      setErrorMsg(validation.message);
       return;
     }
+    const validCards = validation.cards;
 
     setSavingEditMcq(true);
     setErrorMsg(null);
     try {
       const deckId = editingMcqDeck.id;
       const oldTitle = editingMcqDeck.title;
+      const oldSubject = (editingMcqDeck.subject || 'General').trim() || 'General';
       const targetSub = editMcqSubject.trim() || 'General';
-      const { deck: updatedDeck, mode: savedMode } = await updateMcqDeckFullApi(backendMode, deckId, {
-        title,
-        subject: targetSub,
-        cards: validCards,
-      });
+      const subjectChanged = targetSub.toLowerCase() !== oldSubject.toLowerCase();
+      const { deck: updatedDeck, mode: savedMode, pendingSync } = await updateMcqDeckFullApi(
+        backendMode,
+        deckId,
+        {
+          title,
+          subject: targetSub,
+          cards: validCards,
+        }
+      );
       if (savedMode !== backendMode) setBackendMode(savedMode);
 
       let syncedCount = 0;
       onUpdateWorkspace((prev) => {
-        const subjObj = prev.subjects.find(
+        let next = prev;
+        if (subjectChanged) {
+          const oldSubjLower = oldSubject.toLowerCase();
+          const oldTitleLower = oldTitle.trim().toLowerCase();
+          const nextMcqFolders = (prev.mcqFolders || []).map((f) => {
+            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            if (fSubjLower !== oldSubjLower) return f;
+            const filteredIds = (f.deckIds || []).filter((id) => id !== deckId);
+            const filteredTitles = (f.deckTitles || []).filter(
+              (t) => t.trim().toLowerCase() !== oldTitleLower
+            );
+            if (
+              filteredIds.length === (f.deckIds || []).length &&
+              filteredTitles.length === (f.deckTitles || []).length
+            ) {
+              return f;
+            }
+            return { ...f, deckIds: filteredIds, deckTitles: filteredTitles };
+          });
+          const hasTargetSubject =
+            targetSub.toLowerCase() === 'general' ||
+            prev.subjects.some((s) => s.name.trim().toLowerCase() === targetSub.toLowerCase()) ||
+            (prev.mcqSubjects || []).some((s) => s.trim().toLowerCase() === targetSub.toLowerCase());
+          next = {
+            ...prev,
+            mcqFolders: nextMcqFolders,
+            ...(hasTargetSubject
+              ? {}
+              : { mcqSubjects: [...(prev.mcqSubjects || []), targetSub] }),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+
+        const subjObj = next.subjects.find(
           (s) => s.name.trim().toLowerCase() === targetSub.toLowerCase()
         );
         const hasExistingLinkedCards = Boolean(
           subjObj &&
-            prev.flashcards.some(
+            next.flashcards.some(
               (fc) =>
                 fc.subjectId === subjObj.id &&
                 ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
                   (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase())
             )
         );
-        if (!hasExistingLinkedCards) return prev;
-        const synced = syncMcqToFlashcards(prev, {
+        if (!hasExistingLinkedCards) return next;
+        const synced = syncMcqToFlashcards(next, {
           subjectName: targetSub,
           deckTitle: title,
           cards: validCards.map((c) => ({
@@ -3051,6 +3075,7 @@ function PracticeViewInner({
         return synced.workspace;
       });
 
+      setMcqDecks(readCachedCloudDecks());
       await refreshMcqDecks(savedMode);
       setMcqRefreshNonce((n) => n + 1);
       setEditingMcqDeck(null);
@@ -3059,7 +3084,7 @@ function PracticeViewInner({
       setInfoMsg(
         `Updated "${savedTitle}" (${savedCount} Qs)${
           syncedCount > 0 ? ` and added ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
-        }.`
+        }.${pendingSync ? ' Saved locally — will sync when online.' : ''}`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save changes.');
@@ -6291,7 +6316,10 @@ function PracticeViewInner({
           aria-modal="true"
           aria-label="Edit MCQ Quiz"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setEditingMcqDeck(null);
+            if (e.target === e.currentTarget && !savingEditMcq) {
+              setEditingMcqDeck(null);
+              setErrorMsg(null);
+            }
           }}
         >
           <div className="sd-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden">
@@ -6306,8 +6334,14 @@ function PracticeViewInner({
               </div>
               <button
                 type="button"
-                onClick={() => setEditingMcqDeck(null)}
-                className="sd-btn h-8 w-8 p-0"
+                disabled={savingEditMcq}
+                onClick={() => {
+                  if (!savingEditMcq) {
+                    setEditingMcqDeck(null);
+                    setErrorMsg(null);
+                  }
+                }}
+                className="sd-btn h-8 w-8 p-0 disabled:opacity-50"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -6320,21 +6354,21 @@ function PracticeViewInner({
               </div>
             ) : (
               <>
-                <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
-                  {errorMsg && (
-                    <div
-                      role="alert"
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3.5 py-2.5 text-xs font-medium text-[var(--bad)]"
-                    >
-                      <div className="flex items-center gap-2">
-                        <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                        <span>{errorMsg}</span>
-                      </div>
-                      <button type="button" onClick={() => setErrorMsg(null)} className="p-0.5">
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                {errorMsg && (
+                  <div
+                    role="alert"
+                    className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3.5 py-2.5 text-xs font-medium text-[var(--bad)]"
+                  >
+                    <div className="flex items-center gap-2">
+                      <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>{errorMsg}</span>
                     </div>
-                  )}
+                    <button type="button" onClick={() => setErrorMsg(null)} className="p-0.5">
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+                <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-xs font-semibold text-[var(--mute)]">
                       Deck Title
@@ -6352,6 +6386,10 @@ function PracticeViewInner({
                         onChange={(e) => setEditMcqSubject(e.target.value)}
                         className="sd-input mt-1 text-xs"
                       >
+                        {editMcqSubject &&
+                          !subjectCatalog.some((s) => s.name === editMcqSubject) && (
+                            <option value={editMcqSubject}>{editMcqSubject}</option>
+                          )}
                         {subjectCatalog.map((s) => (
                           <option key={s.id} value={s.name}>
                             {s.name}
@@ -6411,7 +6449,11 @@ function PracticeViewInner({
                                   setEditMcqCards((prev) =>
                                     prev.map((item, i) =>
                                       i === cardIdx
-                                        ? { ...item, correctIndex: optIdx, answer: opt }
+                                        ? {
+                                            ...item,
+                                            correctIndex: optIdx,
+                                            answer: item.options[optIdx] || '',
+                                          }
                                         : item
                                     )
                                   )
@@ -6438,7 +6480,7 @@ function PracticeViewInner({
                                       return {
                                         ...item,
                                         options: nextOpts,
-                                        answer: isCorrect ? val : item.answer,
+                                        answer: item.correctIndex === optIdx ? val : item.answer,
                                       };
                                     })
                                   );
@@ -6505,7 +6547,7 @@ function PracticeViewInner({
                       setEditMcqCards((prev) => [
                         ...prev,
                         {
-                          id: `mc_${Date.now().toString(36)}`,
+                          id: makeId('mc'),
                           question: '',
                           answer: '',
                           section: editMcqTitle.trim() || 'General',
@@ -6522,16 +6564,22 @@ function PracticeViewInner({
                   <div className="flex gap-2">
                     <button
                       type="button"
-                      onClick={() => setEditingMcqDeck(null)}
-                      className="sd-btn px-3 py-1.5 text-xs"
+                      disabled={savingEditMcq}
+                      onClick={() => {
+                        if (!savingEditMcq) {
+                          setEditingMcqDeck(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      className="sd-btn px-3 py-1.5 text-xs disabled:opacity-50"
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
-                      disabled={savingEditMcq}
+                      disabled={savingEditMcq || loadingEditMcq}
                       onClick={() => void handleSaveEditMcq()}
-                      className="sd-btn-pri px-4 py-1.5 text-xs"
+                      className="sd-btn-pri px-4 py-1.5 text-xs disabled:opacity-50"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{savingEditMcq ? 'Saving…' : 'Save Changes'}</span>

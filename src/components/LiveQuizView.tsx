@@ -88,6 +88,7 @@ import {
   persistMcqDeckApi,
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
+  validateMcqEditorCards,
 } from '../lib/mcqDeckApi';
 import { normalizeFolderPath, partitionDecksByMcqFolders } from '../lib/folderTreeOps';
 import { dedupeExactCards, dedupeExactFlashcards, syncMcqToFlashcards } from '../lib/practiceSync';
@@ -471,7 +472,7 @@ function LiveQuizViewInner({
         const { decks: loadedDecks, mode } = await fetchMcqDecksApi(targetMode, opts);
         setBackendMode(mode);
         applyFetchedDecks(loadedDecks);
-        setErrorMsg(null);
+        setErrorMsg((prev) => (prev === 'Failed to fetch saved decks.' ? null : prev));
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch saved decks.');
       } finally {
@@ -2801,8 +2802,13 @@ function LiveQuizViewInner({
     setEditingMcqSubject((deck.subject || 'General').trim() || 'General');
     try {
       const cards = await loadDeckCards(deck.id);
+      if ((deck.cardCount || 0) > 0 && cards.length === 0) {
+        setErrorMsg('Could not load this quiz’s questions right now. Please try again.');
+        setEditingMcqDeckId(null);
+        return;
+      }
       setEditingMcqCards(
-        cards.map((c, idx) => {
+        cards.map((c) => {
           const opts = Array.isArray(c.options) && c.options.length > 0 ? [...c.options] : [c.answer];
           while (opts.length < 4) opts.push('');
           const resolvedIdx =
@@ -2813,7 +2819,7 @@ function LiveQuizViewInner({
               ? c.correctIndex
               : Math.max(0, opts.findIndex((o) => o === c.answer));
           return {
-            id: c.id || `mc_${idx}_${Date.now().toString(36)}`,
+            id: c.id || makeId('mc'),
             question: c.question,
             answer: opts[resolvedIdx] || c.answer,
             section: c.section || 'General',
@@ -2831,56 +2837,79 @@ function LiveQuizViewInner({
   };
 
   const handleSaveEditedMcqDeck = async () => {
-    if (!editingMcqDeckId) return;
+    if (!editingMcqDeckId || savingMcqEdit || loadingEditMcq) return;
     const title = editingMcqTitle.trim();
     if (!title) {
       setErrorMsg('Enter a set name before saving.');
       return;
     }
-    const validCards = editingMcqCards
-      .map((c) => {
-        const indexed = c.options
-          .map((o, idx) => ({ text: o.trim(), idx }))
-          .filter((x) => Boolean(x.text));
-        const cleanOpts = indexed.map((x) => x.text);
-        const newCorrectIdx = Math.max(
-          0,
-          indexed.findIndex((x) => x.idx === c.correctIndex)
-        );
-        const answer =
-          cleanOpts.length >= 2
-            ? cleanOpts[newCorrectIdx] || cleanOpts[0]
-            : c.answer.trim() || cleanOpts[0] || '';
-        return {
-          question: c.question.trim(),
-          answer,
-          section: c.section.trim() || 'General',
-          ...(cleanOpts.length >= 2 ? { options: cleanOpts, correctIndex: newCorrectIdx } : {}),
-        };
-      })
-      .filter((c) => c.question && c.answer);
-
-    if (!validCards.length) {
-      setErrorMsg('Add at least one valid question with an answer.');
+    const validation = validateMcqEditorCards(editingMcqCards, 'General');
+    if (!validation.ok) {
+      setErrorMsg(validation.message);
       return;
     }
+    const validCards = validation.cards;
 
     const targetSubject = editingMcqSubject.trim() || 'General';
+    const deckId = editingMcqDeckId;
+    const previousDeck = decks.find((d) => d.id === deckId) || null;
+    const oldSubject = (previousDeck?.subject || 'General').trim() || 'General';
+    const oldTitle = previousDeck?.title || '';
+    const subjectChanged = targetSubject.toLowerCase() !== oldSubject.toLowerCase();
+
     setSavingMcqEdit(true);
     setErrorMsg(null);
     try {
-      const deckId = editingMcqDeckId;
-      const { deck: updated, mode: savedMode } = await updateMcqDeckFullApi(backendMode, deckId, {
-        title,
-        subject: targetSubject,
-        cards: validCards,
-      });
+      const { deck: updated, mode: savedMode, pendingSync } = await updateMcqDeckFullApi(
+        backendMode,
+        deckId,
+        {
+          title,
+          subject: targetSubject,
+          cards: validCards,
+        }
+      );
       if (savedMode !== backendMode) setBackendMode(savedMode);
+      applyFetchedDecks(readCachedCloudDecks());
       await fetchDecks(savedMode);
       let syncedCount = 0;
       if (onUpdateWorkspace) {
         onUpdateWorkspace((prev) => {
-          const synced = syncMcqToFlashcards(prev, {
+          let next = prev;
+          if (subjectChanged) {
+            const oldSubjLower = oldSubject.toLowerCase();
+            const oldTitleLower = oldTitle.trim().toLowerCase();
+            const nextMcqFolders = (prev.mcqFolders || []).map((f) => {
+              const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+              if (fSubjLower !== oldSubjLower) return f;
+              const filteredIds = (f.deckIds || []).filter((id) => id !== deckId);
+              const filteredTitles = (f.deckTitles || []).filter(
+                (t) => t.trim().toLowerCase() !== oldTitleLower
+              );
+              if (
+                filteredIds.length === (f.deckIds || []).length &&
+                filteredTitles.length === (f.deckTitles || []).length
+              ) {
+                return f;
+              }
+              return { ...f, deckIds: filteredIds, deckTitles: filteredTitles };
+            });
+            const hasTargetSubject =
+              targetSubject.toLowerCase() === 'general' ||
+              prev.subjects.some((s) => s.name.trim().toLowerCase() === targetSubject.toLowerCase()) ||
+              (prev.mcqSubjects || []).some(
+                (s) => s.trim().toLowerCase() === targetSubject.toLowerCase()
+              );
+            next = {
+              ...prev,
+              mcqFolders: nextMcqFolders,
+              ...(hasTargetSubject
+                ? {}
+                : { mcqSubjects: [...(prev.mcqSubjects || []), targetSubject] }),
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          const synced = syncMcqToFlashcards(next, {
             subjectName: targetSubject,
             deckTitle: updated?.title || title,
             cards: validCards.map((c) => ({
@@ -2902,7 +2931,7 @@ function LiveQuizViewInner({
       setInfoMsg(
         `Saved updates to "${updated?.title || title}" in ${updated?.subject || targetSubject} (${updated?.cardCount ?? validCards.length} questions)${
           syncedCount > 0 ? ` + synced ${syncedCount} Flashcard${syncedCount === 1 ? '' : 's'}` : ''
-        }.`
+        }.${pendingSync ? ' Saved locally — will sync when online.' : ''}`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save changes.');
@@ -7968,7 +7997,7 @@ D) Vacuole`}
                               setEditingMcqCards((prev) => [
                                 ...prev,
                                 {
-                                  id: `new_mc_${Date.now().toString(36)}`,
+                                  id: makeId('new_mc'),
                                   question: '',
                                   answer: '',
                                   section: 'General',
@@ -7986,20 +8015,41 @@ D) Vacuole`}
                             type="button"
                             disabled={savingMcqEdit || loadingEditMcq}
                             onClick={() => void handleSaveEditedMcqDeck()}
-                            className="sd-btn-pri px-3 py-1.5 text-xs"
+                            className="sd-btn-pri px-3 py-1.5 text-xs disabled:opacity-50"
                           >
                             <Check className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{savingMcqEdit ? 'Saving…' : 'Save Changes'}</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => setEditingMcqDeckId(null)}
-                            className="sd-btn px-2.5 py-1.5 text-xs"
+                            disabled={savingMcqEdit}
+                            onClick={() => {
+                              if (!savingMcqEdit) {
+                                setEditingMcqDeckId(null);
+                                setErrorMsg(null);
+                              }
+                            }}
+                            className="sd-btn px-2.5 py-1.5 text-xs disabled:opacity-50"
                           >
                             Cancel
                           </button>
                         </div>
                       </div>
+
+                      {errorMsg && (
+                        <div
+                          role="alert"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_10%,var(--card))] px-3.5 py-2.5 text-xs font-medium text-[var(--bad)]"
+                        >
+                          <div className="flex items-center gap-2">
+                            <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span>{errorMsg}</span>
+                          </div>
+                          <button type="button" onClick={() => setErrorMsg(null)} className="p-0.5">
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
 
                       {loadingEditMcq ? (
                         <div className="py-6 text-center text-xs text-[var(--mute)]">
@@ -8106,7 +8156,7 @@ D) Vacuole`}
                                               return {
                                                 ...row,
                                                 options: nextOpts,
-                                                answer: isAns ? nextText : row.answer,
+                                                answer: row.correctIndex === optIdx ? nextText : row.answer,
                                               };
                                             })
                                           );

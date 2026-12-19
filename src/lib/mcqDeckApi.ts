@@ -3,7 +3,9 @@ import {
   deleteCloudDeck,
   getCachedCloudDeckCards,
   getDeckOwnerKey,
+  invalidateInflightCloudDecksLoad,
   loadCloudDecks,
+  loadSingleCloudDeck,
   readCachedCloudDecks,
   saveCloudDeck,
   updateCloudDeckFull,
@@ -37,6 +39,7 @@ export function invalidateMcqDecksCache() {
   lastDecksResult = null;
   inflightDecksFetch = null;
   inflightDecksOwnerKey = null;
+  invalidateInflightCloudDecksLoad();
 }
 
 export function getStoredMcqBackendMode(): McqBackendMode {
@@ -61,15 +64,95 @@ function resolveTransportMode(): McqBackendMode {
   return isServerReachable() ? 'server' : 'cloud';
 }
 
+export interface EditableMcqCardDraft {
+  id?: string;
+  question: string;
+  answer: string;
+  section: string;
+  options: string[];
+  correctIndex: number;
+}
+
+export interface SanitizedMcqCard {
+  id?: string;
+  question: string;
+  answer: string;
+  section: string;
+  options?: string[];
+  correctIndex?: number;
+}
+
+export function validateMcqEditorCards(
+  drafts: EditableMcqCardDraft[],
+  defaultSection = 'General'
+): { ok: true; cards: SanitizedMcqCard[] } | { ok: false; message: string } {
+  const cards: SanitizedMcqCard[] = [];
+  const fallbackSection = defaultSection.trim() || 'General';
+
+  for (let i = 0; i < drafts.length; i++) {
+    const c = drafts[i];
+    const qText = String(c.question || '').trim();
+    const indexed = (Array.isArray(c.options) ? c.options : [])
+      .map((o, idx) => ({ text: String(o || '').trim(), idx }))
+      .filter((x) => Boolean(x.text));
+    const cleanOpts = indexed.map((x) => x.text);
+    const rawAnswer = String(c.answer || '').trim();
+
+    if (!qText && cleanOpts.length === 0 && !rawAnswer) {
+      continue;
+    }
+    if (!qText) {
+      return { ok: false, message: `Question ${i + 1} needs a question prompt before saving.` };
+    }
+    if (cleanOpts.length === 0 && !rawAnswer) {
+      return { ok: false, message: `Question ${i + 1} needs an answer before saving.` };
+    }
+
+    const baseId = typeof c.id === 'string' && c.id.trim() ? { id: c.id.trim() } : {};
+    const section = String(c.section || '').trim() || fallbackSection;
+
+    if (cleanOpts.length >= 2) {
+      const selectedPos = indexed.findIndex((x) => x.idx === c.correctIndex);
+      if (selectedPos === -1) {
+        return {
+          ok: false,
+          message: `Question ${i + 1}: select a non-empty option as the correct answer.`,
+        };
+      }
+      cards.push({
+        ...baseId,
+        question: qText,
+        answer: cleanOpts[selectedPos],
+        section,
+        options: cleanOpts,
+        correctIndex: selectedPos,
+      });
+    } else {
+      cards.push({
+        ...baseId,
+        question: qText,
+        answer: cleanOpts[0] || rawAnswer,
+        section,
+      });
+    }
+  }
+
+  if (!cards.length) {
+    return { ok: false, message: 'Keep at least one valid question with an answer.' };
+  }
+  return { ok: true, cards };
+}
+
 function sanitizeIncomingCards(
   rawCards: Array<{
+    id?: string;
     question: string;
     answer: string;
     section: string;
     options?: string[];
     correctIndex?: number;
   }>
-) {
+): SanitizedMcqCard[] {
   return rawCards
     .map((c) => {
       const opts = Array.isArray(c.options)
@@ -87,8 +170,14 @@ function sanitizeIncomingCards(
           ? Math.max(0, opts.findIndex((o) => o === String(c.answer || '').trim()))
           : undefined;
       const resolvedAnswer =
-        opts && typeof validIdx === 'number' ? opts[validIdx] : String(c.answer || '').trim();
+        opts && opts.length >= 2 && typeof validIdx === 'number'
+          ? opts[validIdx]
+          : opts && opts.length === 1
+          ? opts[0]
+          : String(c.answer || '').trim();
+      const baseId = typeof c.id === 'string' && c.id.trim() ? { id: c.id.trim() } : {};
       return {
+        ...baseId,
         question: String(c.question || '').trim(),
         answer: resolvedAnswer,
         section: String(c.section || '').trim() || 'General',
@@ -194,6 +283,7 @@ export async function updateMcqDeckFullApi(
     title?: string;
     subject?: string;
     cards?: Array<{
+      id?: string;
       question: string;
       answer: string;
       section: string;
@@ -201,10 +291,13 @@ export async function updateMcqDeckFullApi(
       correctIndex?: number;
     }>;
   }
-): Promise<{ deck: QuizDeckSummary | null; mode: McqBackendMode }> {
+): Promise<{ deck: QuizDeckSummary | null; mode: McqBackendMode; pendingSync?: boolean }> {
   const cleanCards = Array.isArray(updates.cards)
     ? sanitizeIncomingCards(updates.cards)
     : undefined;
+  if (Array.isArray(updates.cards) && (!cleanCards || cleanCards.length === 0)) {
+    throw new Error('Keep at least one valid question with an answer.');
+  }
 
   const updated = await updateCloudDeckFull(deckId, {
     ...(typeof updates.title === 'string' ? { title: updates.title } : {}),
@@ -212,7 +305,7 @@ export async function updateMcqDeckFullApi(
     ...(cleanCards ? { cards: cleanCards } : {}),
   });
   notifyMcqDecksUpdated();
-  return { deck: updated, mode: resolveTransportMode() };
+  return { deck: updated, mode: resolveTransportMode(), pendingSync: Boolean(updated?.pendingSync) };
 }
 
 export async function updateMcqDeckMetaApi(
@@ -232,6 +325,10 @@ export async function loadMcqDeckCardsApi(
   const localCards = getCachedCloudDeckCards(deckId);
   if (localCards && localCards.length > 0) {
     return localCards;
+  }
+  const singleDeck = await loadSingleCloudDeck(deckId);
+  if (singleDeck && Array.isArray(singleDeck.cards) && singleDeck.cards.length > 0) {
+    return singleDeck.cards;
   }
   const cloudList = await loadCloudDecks();
   return cloudList.find((d) => d.id === deckId)?.cards || [];
