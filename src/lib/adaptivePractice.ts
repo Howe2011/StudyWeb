@@ -90,7 +90,7 @@ export interface KeyPhraseChallenge {
 export interface AdaptiveQueueItem {
   item: PracticeItemInput;
   key: string;
-  sessionStage: AdaptiveStage; // 1 | 2 | 3 (graduated at 4)
+  sessionStage: AdaptiveStage; // 1 | 2 in Practice (graduated at 4)
   mcqChoices: string[];
   keyPhraseChallenge: KeyPhraseChallenge;
   attemptsInSession: number;
@@ -341,8 +341,13 @@ export function updateAdaptiveRecord(
     };
   }
 
+  const isPracticeTwoStep = outcome.source === 'practice';
   const stageMultiplier =
-    outcome.stageTested >= 3 ? 2.45 : outcome.stageTested === 2 ? 1.8 : 1.4;
+    outcome.stageTested >= 3 || (isPracticeTwoStep && outcome.stageTested >= 2)
+      ? 2.45
+      : outcome.stageTested === 2
+      ? 1.8
+      : 1.4;
   const difficultyDamping = 1.28 - baseDifficulty * 0.58;
   const nextStability = Math.min(
     24 * 120,
@@ -353,7 +358,9 @@ export function updateAdaptiveRecord(
   );
 
   // Fast confident mastery jump: instant recall on Stage 1 with existing streak >= 1 & 0 lapses jumps to Stage 3
+  // (Skipped in Practice mode so learners always go MCQ -> Fill in the Blank -> Mastered.)
   const fastTrackStage3 =
+    !isPracticeTwoStep &&
     outcome.stageTested === 1 &&
     prevStage === 1 &&
     latencySec <= 3.2 &&
@@ -376,10 +383,16 @@ export function updateAdaptiveRecord(
     } else {
       // Pure-MCQ review on an already-known card contributes smoothly without skipping directly to Mastered
       nextScore = Math.min(86, prevScore + 8 + Math.round(speedPts / 2));
-      nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+      nextStage = isPracticeTwoStep
+        ? (Math.max(prevStage, 2) as AdaptiveStage)
+        : (Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage);
     }
   } else if (outcome.stageTested === 2) {
-    if (prevStage <= 2) {
+    if (isPracticeTwoStep) {
+      // Practice is 2-step: passing Fill in the Blank masters the card directly
+      nextStage = 4;
+      nextScore = Math.min(100, Math.max(92, prevScore + 26 + speedPts + streakPts));
+    } else if (prevStage <= 2) {
       nextStage = 3;
       nextScore = Math.min(86, Math.max(66, prevScore + 22 + speedPts + streakPts));
     } else {
@@ -1189,23 +1202,15 @@ export function buildAdaptiveWaveQueue(
     const poolIdx = indexById.get(entry.item.id) ?? 0;
     const rawChoices = buildMcqChoices(choicePool, poolIdx);
 
-    // Connect flashcard mastery probabilistically to Fill-in-the-Blank presentation:
+    // Practice uses a 2-step flow (MCQ -> Fill in the Blank), never Stage 3 free-recall typing.
     // Better-known flashcards are progressively more likely to present as Stage 2 Fill-in-the-Blank.
-    let sessionStage: AdaptiveStage =
-      options.mode === 'cram' && entry.stage === 4
-        ? 2
-        : entry.stage >= 4
-        ? 3
-        : entry.stage;
+    let sessionStage: AdaptiveStage = entry.stage >= 2 ? 2 : 1;
 
     const blankProb = computeFlashcardBlankProbability(entry.item);
     if (sessionStage === 1 && blankProb > 0 && (!entry.rec || entry.rec.lapses === 0)) {
       if (cryptoRandomInt(100) < Math.round(blankProb * 100)) {
         sessionStage = 2;
       }
-    } else if (entry.stage >= 4 && entry.item.flashcardBox === 5 && options.mode !== 'cram') {
-      // Box-5 flashcards mix Stage 2 Fill-in-the-Blank (~45%) and Stage 3 Free Recall (~55%)
-      sessionStage = cryptoRandomInt(100) < 45 ? 2 : 3;
     }
 
     return {

@@ -7,10 +7,8 @@ import {
   CheckCircle2,
   Eye,
   Gamepad2,
-  HelpCircle,
   Layers,
   Lightbulb,
-  Loader2,
   RotateCcw,
   SkipForward,
   Sparkles,
@@ -23,7 +21,6 @@ import {
   buildAdaptiveWaveQueue,
   containsNumericToken,
   formatWordCountUnderscores,
-  gradeFreeRecallLocal,
   gradeKeyPhraseAttempt,
   loadAdaptiveMemoryMap,
   PracticeItemInput,
@@ -33,9 +30,7 @@ import {
   saveAdaptiveMemoryMap,
   updateAdaptiveRecord,
 } from '../lib/adaptivePractice';
-import { useByokConfig } from '../lib/byokStore';
-import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
-import { renderRichInline, stripInlineRichTags } from '../lib/inlineRichText';
+import { renderRichInline } from '../lib/inlineRichText';
 import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 
@@ -67,29 +62,15 @@ interface AnswerFeedbackState {
   typedTexts?: string[];
   headline: string;
   detail: string;
-  aiReason?: string;
   canOverride?: boolean;
   wasOverrideApplied?: boolean;
   nextAction: 'promote' | 'hold' | 'demote' | 'graduate';
 }
 
-function hintWordMask(text: string): string {
-  const plain = stripInlineRichTags(text);
-  // Mask non-numeric words with first letter; never reveal partial digits of a number
-  return plain
-    .split(/(\s+)/)
-    .map((tok) => {
-      if (!tok.trim()) return tok;
-      if (/\d/.test(tok)) return '____';
-      return tok.replace(/[A-Za-zÀ-ÿ]+/g, (w) => w[0] + '_'.repeat(Math.min(w.length - 1, 6)));
-    })
-    .join('');
-}
-
 const STAGE_LABEL: Record<AdaptiveStage, string> = {
-  1: 'Step 1 of 3 · Multiple Choice',
-  2: 'Step 2 of 3 · Complete Key Phrase',
-  3: 'Step 3 of 3 · Type Full Answer',
+  1: 'Step 1 of 2 · Multiple Choice',
+  2: 'Step 2 of 2 · Fill in the Blank',
+  3: 'Step 2 of 2 · Fill in the Blank',
   4: 'Mastered',
 };
 
@@ -104,7 +85,6 @@ export function ProgressivePracticePlayer({
   onOpenLiveArena,
   onSyncItemMastery,
 }: ProgressivePracticePlayerProps) {
-  const byokConfig = useByokConfig();
 
   const [filterMode, setFilterMode] = useState<StudyFilterMode>('adaptive');
   const [memoryMap, setMemoryMap] = useState<Record<string, AdaptiveMemoryRecord>>(() =>
@@ -127,15 +107,12 @@ export function ProgressivePracticePlayer({
   // Active question interaction state
   const [mcqPicked, setMcqPicked] = useState<string | null>(null);
   const [phraseInputs, setPhraseInputs] = useState<string[]>([]);
-  const [freeRecallText, setFreeRecallText] = useState<string>('');
   const [hintRevealedCount, setHintRevealedCount] = useState<number>(0);
-  const [checkingAi, setCheckingAi] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<AnswerFeedbackState | null>(null);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
 
   const cardStartTimeRef = useRef<number>(Date.now());
   const phraseInputRefs = useRef<Array<HTMLInputElement | null>>([]);
-  const freeRecallInputRef = useRef<HTMLTextAreaElement | null>(null);
   const prevDeckSigRef = useRef<string>('');
 
   const startNewWave = useCallback(
@@ -164,7 +141,6 @@ export function ProgressivePracticePlayer({
       setLapsedItemsMap(new Map());
       setMcqPicked(null);
       setPhraseInputs([]);
-      setFreeRecallText('');
       setHintRevealedCount(0);
       setFeedback(null);
       cardStartTimeRef.current = Date.now();
@@ -204,42 +180,36 @@ export function ProgressivePracticePlayer({
     cardStartTimeRef.current = Date.now();
     setMcqPicked(null);
     setHintRevealedCount(0);
-    setFreeRecallText('');
     setFeedback(null);
-    setCheckingAi(false);
 
     const blankCount = Math.max(1, currentEntry.keyPhraseChallenge.blanks.length);
     setPhraseInputs(Array(blankCount).fill(''));
 
     const timer = window.setTimeout(() => {
-      if (currentEntry.sessionStage === 2) {
+      if (currentEntry.sessionStage >= 2) {
         phraseInputRefs.current[0]?.focus();
-      } else if (currentEntry.sessionStage === 3) {
-        freeRecallInputRef.current?.focus();
       }
     }, 30);
     return () => window.clearTimeout(timer);
   }, [currentEntry?.key, currentEntry?.sessionStage, currentEntry?.attemptsInSession]);
 
-  // Overall deck stage breakdown synced cleanly with adaptive memoryMap
+  // Overall deck stage breakdown synced cleanly with adaptive memoryMap (2-step: MCQ -> Fill in the Blank -> Mastered)
   const deckStats = useMemo(() => {
     let s1 = 0;
     let s2 = 0;
-    let s3 = 0;
     let s4 = 0;
     for (const it of items) {
       const st = resolveCurrentStage(it, memoryMap);
       if (st === 1) s1 += 1;
-      else if (st === 2) s2 += 1;
-      else if (st === 3) s3 += 1;
+      else if (st < 4) s2 += 1;
       else s4 += 1;
     }
     const total = Math.max(1, items.length);
-    const weightedScore = s2 * 0.35 + s3 * 0.7 + s4 * 1.0;
+    const weightedScore = s2 * 0.5 + s4 * 1.0;
     const masteryPct = Math.round((weightedScore / total) * 100);
-    return { s1, s2, s3, s4, masteryPct };
+    return { s1, s2, s4, masteryPct };
   }, [items, memoryMap]);
-  const unmasteredCount = deckStats.s1 + deckStats.s2 + deckStats.s3;
+  const unmasteredCount = deckStats.s1 + deckStats.s2;
   const allMastered = items.length > 0 && unmasteredCount === 0;
 
   const recordOutcomeAndShowFeedback = useCallback(
@@ -248,7 +218,6 @@ export function ProgressivePracticePlayer({
       usedHint: boolean;
       selectedChoice?: string;
       typedTexts?: string[];
-      aiReason?: string;
       canOverride?: boolean;
     }) => {
       if (!currentEntry) return;
@@ -292,7 +261,7 @@ export function ProgressivePracticePlayer({
         headline = 'Not quite';
         detail =
           currentEntry.sessionStage > 1
-            ? `Stepping back to ${droppedStage === 1 ? 'Multiple Choice' : 'Key Phrase'} in 3 cards to rebuild recall.`
+            ? 'Stepping back to Multiple Choice in 3 cards to rebuild recall.'
             : 'Re-queued in 3 cards to reinforce recognition.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: false,
@@ -308,10 +277,10 @@ export function ProgressivePracticePlayer({
           mastered: false,
           stageAfter: currentEntry.sessionStage,
         });
-      } else if (currentEntry.sessionStage >= 3) {
+      } else if (currentEntry.sessionStage >= 2) {
         nextAction = 'graduate';
         headline = 'Concept Mastered';
-        detail = 'Recalled freely from memory — scheduled for spaced long-term review.';
+        detail = 'Completed the fill-in-the-blank — scheduled for spaced long-term review.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: true,
@@ -319,18 +288,14 @@ export function ProgressivePracticePlayer({
         });
       } else {
         nextAction = 'promote';
-        const nextStage = Math.min(3, nextRec.stage) as AdaptiveStage;
-        headline =
-          nextStage === 2
-            ? 'Leveled Up · Next: Key Phrase'
-            : 'Leveled Up · Next: Type Full Answer';
+        headline = 'Leveled Up · Next: Fill in the Blank';
         detail = currentEntry.missedInSession && currentEntry.attemptsInSession < 4
-          ? 'Passed! Re-queued shortly to confirm recall cleanly.'
-          : 'Progress saved across sessions — this concept advances in your next session.';
+          ? 'Passed! Re-queued shortly to confirm with Fill in the Blank.'
+          : 'Progress saved across sessions — this concept moves to Fill in the Blank next.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
-          stageAfter: nextStage,
+          stageAfter: 2,
         });
       }
 
@@ -341,7 +306,6 @@ export function ProgressivePracticePlayer({
         typedTexts: params.typedTexts,
         headline,
         detail,
-        aiReason: params.aiReason,
         canOverride: params.canOverride,
         nextAction,
       });
@@ -386,8 +350,8 @@ export function ProgressivePracticePlayer({
       feedback.nextAction === 'demote'
         ? (Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage)
         : needsReverifyAfterLapse
-        ? ((savedStage && savedStage <= 3 ? savedStage : Math.min(3, currentEntry.sessionStage + 1)) as AdaptiveStage)
-        : currentEntry.sessionStage;
+        ? ((savedStage && savedStage <= 2 ? savedStage : 2) as AdaptiveStage)
+        : (Math.min(2, currentEntry.sessionStage) as AdaptiveStage);
 
     const updatedItem: AdaptiveQueueItem = {
       ...currentEntry,
@@ -430,17 +394,17 @@ export function ProgressivePracticePlayer({
       return next;
     });
 
-    const isGrad = !feedback.usedHint && currentEntry.sessionStage >= 3;
+    const isGrad = !feedback.usedHint && currentEntry.sessionStage >= 2;
     const nextAction: AnswerFeedbackState['nextAction'] = feedback.usedHint
       ? 'hold'
       : isGrad
       ? 'graduate'
       : 'promote';
     const stageAfter: AdaptiveStage = feedback.usedHint
-      ? currentEntry.sessionStage
+      ? (Math.min(2, currentEntry.sessionStage) as AdaptiveStage)
       : isGrad
       ? 4
-      : ((currentEntry.sessionStage + 1) as AdaptiveStage);
+      : 2;
 
     onSyncItemMastery?.(currentEntry.item, {
       passed: true,
@@ -457,11 +421,11 @@ export function ProgressivePracticePlayer({
       headline: isGrad
         ? 'Marked Correct · Mastered'
         : nextAction === 'promote'
-        ? `Marked Correct · Saved Step ${stageAfter}`
+        ? 'Marked Correct · Next: Fill in the Blank'
         : 'Marked Correct',
       detail: isGrad
         ? 'Counted as recalled cleanly.'
-        : 'Saved for your next practice session at the harder recall level.',
+        : 'Saved for your next practice session as Fill in the Blank.',
     });
   };
 
@@ -481,10 +445,10 @@ export function ProgressivePracticePlayer({
     [currentEntry, feedback, recordOutcomeAndShowFeedback, studyTracker]
   );
 
-  // Stage 2: Submit Key-Phrase Completion
+  // Stage 2: Submit Fill in the Blank
   const handleSubmitKeyPhrase = (e?: FormEvent) => {
     e?.preventDefault();
-    if (!currentEntry || currentEntry.sessionStage !== 2 || feedback) return;
+    if (!currentEntry || currentEntry.sessionStage < 2 || feedback) return;
     studyTracker.pingActivity();
     const filled = phraseInputs.map((v) => v.trim());
     if (filled.every((v) => !v)) return;
@@ -497,63 +461,14 @@ export function ProgressivePracticePlayer({
     });
   };
 
-  // Stage 3: Submit Free Recall Full Answer
-  const handleSubmitFreeRecall = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!currentEntry || currentEntry.sessionStage !== 3 || feedback || checkingAi) return;
-    studyTracker.pingActivity();
-    const val = freeRecallText.trim();
-    if (!val) return;
-
-    const localOk = gradeFreeRecallLocal(val, currentEntry.item.answer);
-    if (localOk) {
-      recordOutcomeAndShowFeedback({
-        correct: true,
-        usedHint: hintRevealedCount > 0,
-        typedTexts: [val],
-      });
-      return;
-    }
-
-    // If user imported personal BYOK API key and answer is multi-word, check semantic meaning with AI
-    if (byokConfig?.apiKey && val.length >= 4) {
-      setCheckingAi(true);
-      try {
-        const aiRes = await gradeAnswerViaVercelOrLocal(
-          currentEntry.item.question,
-          currentEntry.item.answer,
-          val
-        );
-        setCheckingAi(false);
-        recordOutcomeAndShowFeedback({
-          correct: aiRes.correct,
-          usedHint: hintRevealedCount > 0,
-          typedTexts: [val],
-          aiReason: aiRes.reason,
-          canOverride: !aiRes.correct,
-        });
-        return;
-      } catch {
-        setCheckingAi(false);
-      }
-    }
-
-    recordOutcomeAndShowFeedback({
-      correct: false,
-      usedHint: hintRevealedCount > 0,
-      typedTexts: [val],
-      canOverride: true,
-    });
-  };
-
-  // Show hint helper for Stage 2 & 3
+  // Show hint helper for Stage 2 (Fill in the Blank)
   const handleTriggerHint = () => {
     if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     const nextHintLevel = hintRevealedCount + 1;
     setHintRevealedCount(nextHintLevel);
 
-    if (currentEntry.sessionStage === 2) {
+    if (currentEntry.sessionStage >= 2) {
       const blanks = currentEntry.keyPhraseChallenge.blanks;
       setPhraseInputs((prev) =>
         blanks.map((expected, idx) => {
@@ -568,31 +483,28 @@ export function ProgressivePracticePlayer({
         })
       );
       phraseInputRefs.current[0]?.focus();
-    } else if (currentEntry.sessionStage === 3) {
-      freeRecallInputRef.current?.focus();
     }
   };
 
-  // Reveal answer ("I don't know") cleanly without guessing
+  // Reveal answer ("Show Answer") cleanly without guessing
   const handleRevealGiveUp = () => {
-    if (!currentEntry || feedback || checkingAi) return;
+    if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     recordOutcomeAndShowFeedback({
       correct: false,
       usedHint: false,
-      typedTexts: currentEntry.sessionStage === 3 ? [freeRecallText] : phraseInputs,
+      typedTexts: phraseInputs,
       canOverride: false,
     });
   };
 
   // Skip current question for this session without affecting mastery or accuracy
   const handleSkipQuestion = useCallback(() => {
-    if (!currentEntry || feedback || checkingAi) return;
+    if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     const rest = queue.slice(1);
     setSkippedCount((n) => n + 1);
     setMcqPicked(null);
-    setFreeRecallText('');
     setHintRevealedCount(0);
     setFeedback(null);
     const nextEntry = rest[0];
@@ -604,7 +516,7 @@ export function ProgressivePracticePlayer({
     if (rest.length === 0) {
       setWaveComplete(true);
     }
-  }, [currentEntry, feedback, checkingAi, queue, studyTracker]);
+  }, [currentEntry, feedback, queue, studyTracker]);
 
   // Keyboard shortcuts: 1-6 or A-F for MCQ, Enter to advance after feedback
   useEffect(() => {
@@ -756,7 +668,7 @@ export function ProgressivePracticePlayer({
           </div>
           <div className="font-mono-num flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--mute)] tabular-nums">
             <span>
-              Deck stages: {deckStats.s1} MCQ · {deckStats.s2} Key Phrase · {deckStats.s3} Type ·{' '}
+              Deck stages: {deckStats.s1} MCQ · {deckStats.s2} Fill in the Blank ·{' '}
               <strong className="text-[var(--ok)]">{deckStats.s4} Mastered</strong>
             </span>
             {!waveComplete && <span>{queue.length} left in session</span>}
@@ -1011,7 +923,7 @@ export function ProgressivePracticePlayer({
             )}
 
             {/* STAGE 2: FILL IN THE BLANK (ACTIVE RECALL WITH WORD-COUNT UNDERSCORES) */}
-            {currentEntry.sessionStage === 2 && (
+            {currentEntry.sessionStage >= 2 && (
               <form onSubmit={handleSubmitKeyPhrase} className="space-y-4">
                 {currentEntry.keyPhraseChallenge.mode === 'phrase-cloze' ? (
                   <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
@@ -1148,85 +1060,6 @@ export function ProgressivePracticePlayer({
               </form>
             )}
 
-            {/* STAGE 3: TYPE FULL ANSWER (FREE RECALL) */}
-            {currentEntry.sessionStage === 3 && (
-              <form onSubmit={(e) => void handleSubmitFreeRecall(e)} className="space-y-4">
-                <div className="space-y-2">
-                  <textarea
-                    ref={freeRecallInputRef}
-                    rows={2}
-                    disabled={Boolean(feedback) || checkingAi}
-                    value={freeRecallText}
-                    onChange={(e) => {
-                      studyTracker.pingActivity();
-                      setFreeRecallText(e.target.value);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSubmitFreeRecall();
-                      }
-                    }}
-                    placeholder="Type the answer from memory (Enter to check)…"
-                    className="sd-input text-sm font-medium leading-relaxed"
-                  />
-                  {hintRevealedCount > 0 && !feedback && (
-                    <p className="font-mono-num text-xs tracking-wide text-[var(--mute)]">
-                      Hint: {hintWordMask(currentEntry.item.answer)}
-                    </p>
-                  )}
-                </div>
-
-                {!feedback && (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleTriggerHint}
-                        className="sd-btn px-3 py-2 text-xs"
-                      >
-                        <HelpCircle className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                        <span>Hint</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRevealGiveUp}
-                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)]"
-                      >
-                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Show Answer</span>
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={checkingAi}
-                        onClick={handleSkipQuestion}
-                        title="Skip this question without affecting your mastery"
-                        className="sd-btn px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap disabled:opacity-45"
-                      >
-                        <span>Skip</span>
-                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={!freeRecallText.trim() || checkingAi}
-                        className="sd-btn-pri px-5 py-2 text-xs disabled:opacity-45"
-                      >
-                        {checkingAi ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        ) : (
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                        <span>{checkingAi ? 'Checking…' : 'Check Answer'}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </form>
-            )}
-
             {/* Answer Feedback Banner + Continue */}
             {feedback && (
               <div
@@ -1253,9 +1086,6 @@ export function ProgressivePracticePlayer({
                         {feedback.headline}
                       </div>
                       <p className="mt-0.5 text-xs text-[var(--mute)]">{feedback.detail}</p>
-                      {feedback.aiReason && (
-                        <p className="mt-1 text-xs font-medium text-[var(--ink)]">{feedback.aiReason}</p>
-                      )}
                     </div>
                   </div>
 

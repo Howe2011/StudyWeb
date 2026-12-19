@@ -326,7 +326,7 @@ function PracticeViewInner({
     copied: boolean;
   } | null>(null);
 
-  // Progressive Adaptive Practice Session (Gizmo-style: MCQ -> Key Phrase -> Type Answer)
+  // Progressive Adaptive Practice Session (MCQ -> Fill in the Blank)
   const [progressiveSession, setProgressiveSession] = useState<{
     title: string;
     items: PracticeItemInput[];
@@ -4123,7 +4123,7 @@ function PracticeViewInner({
             type="button"
             disabled={isLaunching || itemCount === 0}
             onClick={() => void handleStartProgressivePractice([entry], entry.title, entry.key)}
-            title="Adaptive Practice: MCQ → Key Phrase → Type Full Answer"
+            title="Adaptive Practice: MCQ → Fill in the Blank"
             className="sd-btn-pri flex-1 px-3 py-1.5 text-xs whitespace-nowrap"
           >
             {isLaunching ? (
