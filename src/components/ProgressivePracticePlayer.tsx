@@ -7,20 +7,21 @@ import {
   CheckCircle2,
   Eye,
   Gamepad2,
+  Keyboard,
   Layers,
   Lightbulb,
   RotateCcw,
   SkipForward,
   Sparkles,
+  Swords,
   XCircle,
 } from 'lucide-react';
 import {
   AdaptiveMemoryRecord,
-  AdaptiveQueueItem,
   AdaptiveStage,
-  buildAdaptiveWaveQueue,
   containsNumericToken,
   formatWordCountUnderscores,
+  gradeFreeRecallLocal,
   gradeKeyPhraseAttempt,
   loadAdaptiveMemoryMap,
   PracticeItemInput,
@@ -30,8 +31,18 @@ import {
   saveAdaptiveMemoryMap,
   updateAdaptiveRecord,
 } from '../lib/adaptivePractice';
-import { renderRichInline } from '../lib/inlineRichText';
+import { stripInlineRichTags, renderRichInline } from '../lib/inlineRichText';
+import { MONSTER_ARCHETYPES } from '../lib/monsterAssets';
 import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
+import {
+  ACTIVITY_FORMAT_LABEL,
+  buildVariedStudySession,
+  pickRecoveryFormatForEntry,
+  SESSION_STYLE_META,
+  StudyActivityFormat,
+  StudySessionEntry,
+  StudySessionStyle,
+} from '../lib/studySessionBuilder';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 
 interface ProgressivePracticePlayerProps {
@@ -39,6 +50,8 @@ interface ProgressivePracticePlayerProps {
   items: PracticeItemInput[];
   isActive?: boolean;
   subjectId?: string;
+  initialStyle?: StudySessionStyle;
+  onStyleChange?: (style: StudySessionStyle) => void;
   onRecordStudyMinute?: (
     sessionId: string,
     minutes: number,
@@ -47,9 +60,15 @@ interface ProgressivePracticePlayerProps {
   onClose: () => void;
   onOpenFlashcards?: (itemsToStudy: PracticeItemInput[]) => void;
   onOpenLiveArena?: () => void;
+  onOpenMonsterBrawl?: () => void;
   onSyncItemMastery?: (
     item: PracticeItemInput,
-    result: { passed: boolean; mastered: boolean; stageAfter: AdaptiveStage }
+    result: {
+      passed: boolean;
+      mastered: boolean;
+      stageAfter: AdaptiveStage;
+      flashcardRating?: 1 | 2 | 3 | 4;
+    }
   ) => void;
 }
 
@@ -65,37 +84,75 @@ interface AnswerFeedbackState {
   canOverride?: boolean;
   wasOverrideApplied?: boolean;
   nextAction: 'promote' | 'hold' | 'demote' | 'graduate';
+  answeredFormat: StudyActivityFormat;
 }
 
-const STAGE_LABEL: Record<AdaptiveStage, string> = {
-  1: 'Step 1 of 2 · Multiple Choice',
-  2: 'Step 2 of 2 · Fill in the Blank',
-  3: 'Step 2 of 2 · Fill in the Blank',
-  4: 'Mastered',
-};
+function getEffectiveInputMode(
+  entry: StudySessionEntry | null
+): 'flashcard' | 'mcq' | 'blank' | 'typed' {
+  if (!entry) return 'mcq';
+  if (entry.format === 'monster') {
+    return entry.monsterAttackFormat || 'mcq';
+  }
+  return entry.format;
+}
+
+function buildTypedRecallHint(answerRaw: string, hintLevel: number): string {
+  const plain = stripInlineRichTags(answerRaw).replace(/\s+/g, ' ').trim();
+  if (!plain) return '';
+  const words = plain.split(/\s+/).filter(Boolean);
+  if (words.length > 1 && hintLevel === 1) {
+    return `${words.length} words (${words.map((w) => formatWordCountUnderscores(w)).join(' ')})`;
+  }
+  return words
+    .map((w) => {
+      if (containsNumericToken(w)) return '____';
+      const reveal = Math.min(w.length, hintLevel === 1 ? 1 : hintLevel);
+      return `${w.slice(0, reveal)}${w.length > reveal ? '…' : ''}`;
+    })
+    .join(' ');
+}
+
+function renderFormatIcon(format: StudyActivityFormat) {
+  if (format === 'flashcard') return <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />;
+  if (format === 'typed') return <Keyboard className="h-4 w-4 shrink-0" aria-hidden="true" />;
+  if (format === 'monster') return <Swords className="h-4 w-4 shrink-0" aria-hidden="true" />;
+  return <Brain className="h-4 w-4 shrink-0" aria-hidden="true" />;
+}
 
 export function ProgressivePracticePlayer({
   title,
   items,
   isActive = true,
   subjectId,
+  initialStyle = 'varied',
+  onStyleChange,
   onRecordStudyMinute,
   onClose,
   onOpenFlashcards,
   onOpenLiveArena,
+  onOpenMonsterBrawl,
   onSyncItemMastery,
 }: ProgressivePracticePlayerProps) {
-
+  const [sessionStyle, setSessionStyle] = useState<StudySessionStyle>(initialStyle);
   const [filterMode, setFilterMode] = useState<StudyFilterMode>('adaptive');
   const [memoryMap, setMemoryMap] = useState<Record<string, AdaptiveMemoryRecord>>(() =>
     loadAdaptiveMemoryMap()
   );
-  const [queue, setQueue] = useState<AdaptiveQueueItem[]>([]);
+  const [queue, setQueue] = useState<StudySessionEntry[]>([]);
   const [waveTotalItems, setWaveTotalItems] = useState<number>(0);
+  const [completedStepCount, setCompletedStepCount] = useState<number>(0);
   const [graduatedKeys, setGraduatedKeys] = useState<Set<string>>(new Set());
   const [leveledUpKeys, setLeveledUpKeys] = useState<Set<string>>(new Set());
   const [remainingAfterWave, setRemainingAfterWave] = useState<number>(0);
   const [waveComplete, setWaveComplete] = useState<boolean>(false);
+  const [completedFormats, setCompletedFormats] = useState<Record<StudyActivityFormat, number>>({
+    flashcard: 0,
+    mcq: 0,
+    blank: 0,
+    typed: 0,
+    monster: 0,
+  });
 
   // Wave telemetry
   const [totalAttempts, setTotalAttempts] = useState<number>(0);
@@ -104,36 +161,58 @@ export function ProgressivePracticePlayer({
   const [latenciesMs, setLatenciesMs] = useState<number[]>([]);
   const [lapsedItemsMap, setLapsedItemsMap] = useState<Map<string, PracticeItemInput>>(new Map());
 
-  // Active question interaction state
+  // Active interaction state
   const [mcqPicked, setMcqPicked] = useState<string | null>(null);
   const [phraseInputs, setPhraseInputs] = useState<string[]>([]);
+  const [typedInput, setTypedInput] = useState<string>('');
+  const [flashcardFlipped, setFlashcardFlipped] = useState<boolean>(false);
   const [hintRevealedCount, setHintRevealedCount] = useState<number>(0);
   const [feedback, setFeedback] = useState<AnswerFeedbackState | null>(null);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
+  const [monsterSecondsLeft, setMonsterSecondsLeft] = useState<number>(0);
+  const [formatTransitionNote, setFormatTransitionNote] = useState<string | null>(null);
+  const [cardRenderNonce, setCardRenderNonce] = useState<number>(0);
 
   const cardStartTimeRef = useRef<number>(Date.now());
   const phraseInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const typedInputRef = useRef<HTMLInputElement | null>(null);
   const prevDeckSigRef = useRef<string>('');
+  const prevFormatRef = useRef<StudyActivityFormat | null>(null);
 
   const startNewWave = useCallback(
-    (modeOverride?: StudyFilterMode, customItems?: PracticeItemInput[]) => {
+    (
+      styleOverride?: StudySessionStyle,
+      modeOverride?: StudyFilterMode,
+      customItems?: PracticeItemInput[]
+    ) => {
       const sourceItems = customItems || items;
+      const resolvedStyle = styleOverride || sessionStyle;
       const resolvedMode = modeOverride || filterMode;
       const latestMap = loadAdaptiveMemoryMap();
       setMemoryMap(latestMap);
 
-      const { waveQueue, remainingItemCount } = buildAdaptiveWaveQueue(sourceItems, {
-        mode: resolvedMode,
-        waveSize: 12,
+      const plan = buildVariedStudySession(sourceItems, {
+        style: resolvedStyle,
+        filterMode: resolvedMode,
+        waveSize: resolvedStyle === 'deep' ? 10 : 12,
         memoryMap: latestMap,
       });
 
-      setQueue(waveQueue);
-      setWaveTotalItems(waveQueue.length);
+      prevFormatRef.current = null;
+      setQueue(plan.queue);
+      setWaveTotalItems(plan.queue.length);
+      setCompletedStepCount(0);
       setGraduatedKeys(new Set());
       setLeveledUpKeys(new Set());
-      setRemainingAfterWave(remainingItemCount);
-      setWaveComplete(waveQueue.length === 0);
+      setRemainingAfterWave(plan.remainingItemCount);
+      setWaveComplete(plan.queue.length === 0);
+      setCompletedFormats({
+        flashcard: 0,
+        mcq: 0,
+        blank: 0,
+        typed: 0,
+        monster: 0,
+      });
       setTotalAttempts(0);
       setCorrectAttempts(0);
       setSkippedCount(0);
@@ -141,23 +220,33 @@ export function ProgressivePracticePlayer({
       setLapsedItemsMap(new Map());
       setMcqPicked(null);
       setPhraseInputs([]);
+      setTypedInput('');
+      setFlashcardFlipped(false);
       setHintRevealedCount(0);
       setFeedback(null);
+      setFormatTransitionNote(null);
+      setCardRenderNonce((n) => n + 1);
       cardStartTimeRef.current = Date.now();
     },
-    [items, filterMode]
+    [items, sessionStyle, filterMode]
   );
+
+  // Sync external initialStyle if changed before/between sessions
+  useEffect(() => {
+    setSessionStyle(initialStyle);
+  }, [initialStyle]);
 
   // Initialize wave when deck items change
   useEffect(() => {
     const sig = `${title}::${items.map((i) => i.id).join(',')}`;
     if (sig !== prevDeckSigRef.current) {
       prevDeckSigRef.current = sig;
-      startNewWave(filterMode, items);
+      startNewWave(initialStyle, filterMode, items);
     }
-  }, [title, items, filterMode, startNewWave]);
+  }, [title, items, initialStyle, filterMode, startNewWave]);
 
   const currentEntry = queue[0] || null;
+  const activeInputMode = getEffectiveInputMode(currentEntry);
 
   const commitStudyMinute = useCallback(
     (sid: string, mins: number, meta: { subjectId?: string; note?: string }) => {
@@ -168,32 +257,77 @@ export function ProgressivePracticePlayer({
 
   const studyTracker = useActiveStudyTracker({
     enabled: Boolean(isActive && !waveComplete && currentEntry),
-    sessionKey: `mcq_${title}_${subjectId || items[0]?.subjectId || ''}`,
+    sessionKey: `practice_${sessionStyle}_${title}_${subjectId || items[0]?.subjectId || ''}`,
     subjectId: currentEntry?.item.subjectId || subjectId || items[0]?.subjectId,
-    note: `MCQ Practice · ${title}`,
+    note: `${SESSION_STYLE_META[sessionStyle].label} Practice · ${title}`,
     onCommitMinutes: commitStudyMinute,
   });
 
-  // Reset per-card inputs & focus whenever top card shifts
+  // Reset per-card inputs, focus, and smooth transition note whenever top card changes
   useEffect(() => {
     if (!currentEntry) return;
     cardStartTimeRef.current = Date.now();
     setMcqPicked(null);
+    setTypedInput('');
+    setFlashcardFlipped(false);
     setHintRevealedCount(0);
     setFeedback(null);
+    setCardRenderNonce((n) => n + 1);
+
+    if (prevFormatRef.current && prevFormatRef.current !== currentEntry.format) {
+      setFormatTransitionNote(`Switched to ${ACTIVITY_FORMAT_LABEL[currentEntry.format]}`);
+    } else {
+      setFormatTransitionNote(null);
+    }
+    prevFormatRef.current = currentEntry.format;
 
     const blankCount = Math.max(1, currentEntry.keyPhraseChallenge.blanks.length);
     setPhraseInputs(Array(blankCount).fill(''));
 
-    const timer = window.setTimeout(() => {
-      if (currentEntry.sessionStage >= 2) {
-        phraseInputRefs.current[0]?.focus();
-      }
-    }, 30);
-    return () => window.clearTimeout(timer);
-  }, [currentEntry?.key, currentEntry?.sessionStage, currentEntry?.attemptsInSession]);
+    const monsterTimeLimit =
+      currentEntry.format === 'monster'
+        ? sessionStyle === 'challenge'
+          ? 16
+          : 22
+        : 0;
+    setMonsterSecondsLeft(monsterTimeLimit);
 
-  // Overall deck stage breakdown synced cleanly with adaptive memoryMap (2-step: MCQ -> Fill in the Blank -> Mastered)
+    const timer = window.setTimeout(() => {
+      const modeNow = getEffectiveInputMode(currentEntry);
+      if (modeNow === 'blank') {
+        phraseInputRefs.current[0]?.focus();
+      } else if (modeNow === 'typed') {
+        typedInputRef.current?.focus();
+      }
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [
+    currentEntry?.key,
+    currentEntry?.format,
+    currentEntry?.sessionStage,
+    currentEntry?.attemptsInSession,
+    currentEntry?.isFollowUpVerification,
+    sessionStyle,
+  ]);
+
+  // Calm countdown timer only during active Monster Challenge encounter
+  useEffect(() => {
+    if (
+      !currentEntry ||
+      currentEntry.format !== 'monster' ||
+      feedback ||
+      waveComplete ||
+      monsterSecondsLeft <= 0
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setMonsterSecondsLeft((s) => Math.max(0, s - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [currentEntry, feedback, waveComplete, monsterSecondsLeft]);
+
+  // Overall deck stage breakdown synced cleanly with adaptive memoryMap
   const deckStats = useMemo(() => {
     let s1 = 0;
     let s2 = 0;
@@ -219,6 +353,7 @@ export function ProgressivePracticePlayer({
       selectedChoice?: string;
       typedTexts?: string[];
       canOverride?: boolean;
+      flashcardRating?: 1 | 2 | 3 | 4;
     }) => {
       if (!currentEntry) return;
       const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
@@ -234,14 +369,22 @@ export function ProgressivePracticePlayer({
         });
       }
 
+      const stageTested: AdaptiveStage =
+        activeInputMode === 'typed'
+          ? 3
+          : activeInputMode === 'blank'
+          ? 2
+          : 1;
+
       const prevRec = memoryMap[currentEntry.key];
       const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
         correct: params.correct,
         usedHint: params.usedHint,
-        stageTested: currentEntry.sessionStage,
+        stageTested,
         latencyMs: elapsed,
         flashcardBox: currentEntry.item.flashcardBox,
-        source: 'practice',
+        source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
+        twoStep: sessionStyle === 'varied' && stageTested <= 2,
         subjectName: currentEntry.item.subjectName,
         section: currentEntry.item.section,
         questionPreview: currentEntry.item.question,
@@ -257,45 +400,66 @@ export function ProgressivePracticePlayer({
 
       if (!params.correct) {
         nextAction = 'demote';
-        const droppedStage = Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage;
-        headline = 'Not quite';
-        detail =
-          currentEntry.sessionStage > 1
-            ? 'Stepping back to Multiple Choice in 3 cards to rebuild recall.'
-            : 'Re-queued in 3 cards to reinforce recognition.';
+        headline =
+          currentEntry.format === 'monster'
+            ? 'Monster Blocked Your Strike'
+            : currentEntry.format === 'flashcard'
+            ? 'Marked for Quick Re-Recall'
+            : 'Not quite';
+        detail = 'Re-queued with spacing in a few cards using another format to rebuild recall.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: false,
           mastered: false,
-          stageAfter: droppedStage,
+          stageAfter: nextRec.stage,
+          flashcardRating: params.flashcardRating ?? 1,
         });
-      } else if (params.usedHint) {
+      } else if (params.usedHint || params.flashcardRating === 2) {
         nextAction = 'hold';
-        headline = 'Correct with hint';
-        detail = "You'll see this again in 4 cards to confirm without hints.";
+        headline =
+          params.flashcardRating === 2 ? 'Saved · Hard Rating' : 'Correct with Hint';
+        detail = "You'll revisit this concept in a few cards to confirm without cues.";
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
-          stageAfter: currentEntry.sessionStage,
+          stageAfter: nextRec.stage,
+          flashcardRating: params.flashcardRating,
         });
-      } else if (currentEntry.sessionStage >= 2) {
+      } else if (nextRec.stage >= 4) {
         nextAction = 'graduate';
-        headline = 'Concept Mastered';
-        detail = 'Completed the fill-in-the-blank — scheduled for spaced long-term review.';
+        headline =
+          currentEntry.format === 'monster'
+            ? 'Monster Defeated · Concept Mastered'
+            : 'Concept Mastered';
+        detail = 'Strong recall across multiple steps — scheduled for long-term spaced review.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: true,
           stageAfter: 4,
+          flashcardRating: params.flashcardRating ?? 4,
         });
       } else {
         nextAction = 'promote';
-        headline = 'Leveled Up · Next: Fill in the Blank';
-        detail = currentEntry.missedInSession && currentEntry.attemptsInSession < 4
-          ? 'Passed! Re-queued shortly to confirm with Fill in the Blank.'
-          : 'Progress saved across sessions — this concept moves to Fill in the Blank next.';
+        const nextHint =
+          nextRec.stage >= 3
+            ? 'Typed Recall'
+            : nextRec.stage === 2
+            ? 'Fill in the Blank'
+            : 'Reinforcement';
+        headline =
+          currentEntry.format === 'monster'
+            ? `Direct Strike · Promoted to ${nextHint}`
+            : currentEntry.isFollowUpVerification
+            ? 'Verified Across Formats'
+            : `Progress Saved · Next: ${nextHint}`;
+        detail =
+          currentEntry.missedInSession && currentEntry.attemptsInSession < 4
+            ? 'Good recovery! One more spaced pass will lock it in.'
+            : 'Adaptive mastery updated across flashcards and quizzes.';
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
-          stageAfter: 2,
+          stageAfter: nextRec.stage,
+          flashcardRating: params.flashcardRating ?? 3,
         });
       }
 
@@ -308,9 +472,10 @@ export function ProgressivePracticePlayer({
         detail,
         canOverride: params.canOverride,
         nextAction,
+        answeredFormat: currentEntry.format,
       });
     },
-    [currentEntry, memoryMap, onSyncItemMastery]
+    [currentEntry, activeInputMode, memoryMap, sessionStyle, onSyncItemMastery]
   );
 
   const handleAdvanceNext = useCallback(() => {
@@ -326,6 +491,11 @@ export function ProgressivePracticePlayer({
       feedback.nextAction === 'graduate' ||
       (feedback.nextAction === 'promote' && !needsReverifyAfterLapse)
     ) {
+      setCompletedStepCount((n) => n + 1);
+      setCompletedFormats((prev) => ({
+        ...prev,
+        [currentEntry.format]: (prev[currentEntry.format] || 0) + 1,
+      }));
       setLeveledUpKeys((prev) => {
         const next = new Set(prev);
         next.add(currentEntry.key);
@@ -345,41 +515,46 @@ export function ProgressivePracticePlayer({
       return;
     }
 
-    const savedStage = memoryMap[currentEntry.key]?.stage;
+    const prevNeighbourFormat = rest.length >= 3 ? rest[2]?.format ?? null : rest[rest.length - 1]?.format ?? null;
+    const recoveryFormat = pickRecoveryFormatForEntry(
+      currentEntry,
+      prevNeighbourFormat,
+      sessionStyle
+    );
     const nextStage: AdaptiveStage =
-      feedback.nextAction === 'demote'
-        ? (Math.max(1, currentEntry.sessionStage - 1) as AdaptiveStage)
-        : needsReverifyAfterLapse
-        ? ((savedStage && savedStage <= 2 ? savedStage : 2) as AdaptiveStage)
-        : (Math.min(2, currentEntry.sessionStage) as AdaptiveStage);
+      recoveryFormat === 'typed' ? 3 : recoveryFormat === 'blank' ? 2 : 1;
 
-    const updatedItem: AdaptiveQueueItem = {
+    const updatedItem: StudySessionEntry = {
       ...currentEntry,
+      format: recoveryFormat,
       sessionStage: nextStage,
       mcqChoices:
-        nextStage === 1
+        recoveryFormat === 'mcq'
           ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
           : currentEntry.mcqChoices,
       attemptsInSession: currentEntry.attemptsInSession + 1,
-      missedInSession: feedback.nextAction === 'demote' ? true : false,
+      missedInSession: feedback.nextAction === 'demote',
     };
 
     const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
     setQueue(nextQueue);
-  }, [currentEntry, feedback, queue, memoryMap]);
+  }, [currentEntry, feedback, queue, sessionStyle, studyTracker]);
 
-  // Override false negative on Stage 2 / Stage 3
+  // Override false negative on Blank / Typed / Monster recall
   const handleOverrideAsCorrect = () => {
     if (!currentEntry || !feedback || feedback.wasOverrideApplied) return;
     const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
+    const stageTested: AdaptiveStage =
+      activeInputMode === 'typed' ? 3 : activeInputMode === 'blank' ? 2 : 1;
     const prevRec = memoryMap[currentEntry.key];
     const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
       correct: true,
       usedHint: feedback.usedHint,
-      stageTested: currentEntry.sessionStage,
+      stageTested,
       latencyMs: elapsed,
       flashcardBox: currentEntry.item.flashcardBox,
-      source: 'practice',
+      source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
+      twoStep: sessionStyle === 'varied' && stageTested <= 2,
       subjectName: currentEntry.item.subjectName,
       section: currentEntry.item.section,
       questionPreview: currentEntry.item.question,
@@ -394,22 +569,17 @@ export function ProgressivePracticePlayer({
       return next;
     });
 
-    const isGrad = !feedback.usedHint && currentEntry.sessionStage >= 2;
+    const isGrad = !feedback.usedHint && nextRec.stage >= 4;
     const nextAction: AnswerFeedbackState['nextAction'] = feedback.usedHint
       ? 'hold'
       : isGrad
       ? 'graduate'
       : 'promote';
-    const stageAfter: AdaptiveStage = feedback.usedHint
-      ? (Math.min(2, currentEntry.sessionStage) as AdaptiveStage)
-      : isGrad
-      ? 4
-      : 2;
 
     onSyncItemMastery?.(currentEntry.item, {
       passed: true,
       mastered: isGrad,
-      stageAfter,
+      stageAfter: nextRec.stage,
     });
 
     setFeedback({
@@ -418,21 +588,31 @@ export function ProgressivePracticePlayer({
       wasOverrideApplied: true,
       canOverride: false,
       nextAction,
-      headline: isGrad
-        ? 'Marked Correct · Mastered'
-        : nextAction === 'promote'
-        ? 'Marked Correct · Next: Fill in the Blank'
-        : 'Marked Correct',
+      headline: isGrad ? 'Marked Correct · Mastered' : 'Marked Correct',
       detail: isGrad
         ? 'Counted as recalled cleanly.'
-        : 'Saved for your next practice session as Fill in the Blank.',
+        : 'Saved to your adaptive mastery record.',
     });
   };
 
-  // Stage 1: Pick Multiple Choice option
+  // Flashcard rating handler (1=Again, 2=Hard, 3=Good, 4=Easy)
+  const handleFlashcardRate = useCallback(
+    (rating: 1 | 2 | 3 | 4) => {
+      if (!currentEntry || currentEntry.format !== 'flashcard' || feedback) return;
+      studyTracker.pingActivity();
+      recordOutcomeAndShowFeedback({
+        correct: rating >= 2,
+        usedHint: rating === 2 || hintRevealedCount > 0,
+        flashcardRating: rating,
+      });
+    },
+    [currentEntry, feedback, hintRevealedCount, recordOutcomeAndShowFeedback, studyTracker]
+  );
+
+  // Pick Multiple Choice option (regular MCQ or MCQ-backed Monster Challenge)
   const handlePickMcq = useCallback(
     (choice: string) => {
-      if (!currentEntry || currentEntry.sessionStage !== 1 || feedback) return;
+      if (!currentEntry || activeInputMode !== 'mcq' || feedback) return;
       studyTracker.pingActivity();
       const isRight = isMcqSelectionCorrect(choice, currentEntry.item.answer);
       setMcqPicked(choice);
@@ -442,13 +622,13 @@ export function ProgressivePracticePlayer({
         selectedChoice: choice,
       });
     },
-    [currentEntry, feedback, recordOutcomeAndShowFeedback, studyTracker]
+    [currentEntry, activeInputMode, feedback, recordOutcomeAndShowFeedback, studyTracker]
   );
 
-  // Stage 2: Submit Fill in the Blank
+  // Submit Fill in the Blank
   const handleSubmitKeyPhrase = (e?: FormEvent) => {
     e?.preventDefault();
-    if (!currentEntry || currentEntry.sessionStage < 2 || feedback) return;
+    if (!currentEntry || activeInputMode !== 'blank' || feedback) return;
     studyTracker.pingActivity();
     const filled = phraseInputs.map((v) => v.trim());
     if (filled.every((v) => !v)) return;
@@ -461,18 +641,33 @@ export function ProgressivePracticePlayer({
     });
   };
 
-  // Show hint helper for Stage 2 (Fill in the Blank)
+  // Submit Typed Free Recall
+  const handleSubmitTypedRecall = (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!currentEntry || activeInputMode !== 'typed' || feedback) return;
+    studyTracker.pingActivity();
+    const clean = typedInput.trim();
+    if (!clean) return;
+    const passed = gradeFreeRecallLocal(clean, currentEntry.item.answer);
+    recordOutcomeAndShowFeedback({
+      correct: passed,
+      usedHint: hintRevealedCount > 0,
+      typedTexts: [clean],
+      canOverride: !passed,
+    });
+  };
+
+  // Show hint helper across Flashcard, Blank, and Typed Recall
   const handleTriggerHint = () => {
     if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     const nextHintLevel = hintRevealedCount + 1;
     setHintRevealedCount(nextHintLevel);
 
-    if (currentEntry.sessionStage >= 2) {
+    if (activeInputMode === 'blank') {
       const blanks = currentEntry.keyPhraseChallenge.blanks;
       setPhraseInputs((prev) =>
         blanks.map((expected, idx) => {
-          // Do not auto-type partial digits for numeric blanks (whole numbers must be recalled)
           if (containsNumericToken(expected)) {
             return prev[idx] || '';
           }
@@ -483,28 +678,32 @@ export function ProgressivePracticePlayer({
         })
       );
       phraseInputRefs.current[0]?.focus();
+    } else if (activeInputMode === 'typed') {
+      typedInputRef.current?.focus();
     }
   };
 
-  // Reveal answer ("Show Answer") cleanly without guessing
+  // Reveal answer cleanly without guessing
   const handleRevealGiveUp = () => {
     if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     recordOutcomeAndShowFeedback({
       correct: false,
       usedHint: false,
-      typedTexts: phraseInputs,
+      typedTexts: activeInputMode === 'typed' ? [typedInput] : phraseInputs,
       canOverride: false,
     });
   };
 
-  // Skip current question for this session without affecting mastery or accuracy
+  // Skip current card without affecting mastery or accuracy
   const handleSkipQuestion = useCallback(() => {
     if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
     const rest = queue.slice(1);
     setSkippedCount((n) => n + 1);
     setMcqPicked(null);
+    setTypedInput('');
+    setFlashcardFlipped(false);
     setHintRevealedCount(0);
     setFeedback(null);
     const nextEntry = rest[0];
@@ -518,13 +717,14 @@ export function ProgressivePracticePlayer({
     }
   }, [currentEntry, feedback, queue, studyTracker]);
 
-  // Keyboard shortcuts: 1-6 or A-F for MCQ, Enter to advance after feedback
+  // Keyboard shortcuts: Space to flip flashcard, 1-4 to rate flipped flashcard, 1-6/A-F for MCQ, Enter to advance
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (waveComplete || !currentEntry) return;
       const target = e.target as HTMLElement | null;
       const inInput =
-        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
       if (feedback) {
         if (e.key === 'Enter' || (e.key === ' ' && !inInput)) {
@@ -534,7 +734,20 @@ export function ProgressivePracticePlayer({
         return;
       }
 
-      if (currentEntry.sessionStage === 1 && !inInput) {
+      if (activeInputMode === 'flashcard' && !inInput) {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          setFlashcardFlipped((v) => !v);
+          return;
+        }
+        if (flashcardFlipped && ['1', '2', '3', '4'].includes(e.key)) {
+          e.preventDefault();
+          handleFlashcardRate(Number(e.key) as 1 | 2 | 3 | 4);
+          return;
+        }
+      }
+
+      if (activeInputMode === 'mcq' && !inInput) {
         const numIdx = ['1', '2', '3', '4', '5', '6'].indexOf(e.key);
         const letterIdx = ['a', 'b', 'c', 'd', 'e', 'f'].indexOf(e.key.toLowerCase());
         const idx = numIdx >= 0 ? numIdx : letterIdx;
@@ -546,7 +759,16 @@ export function ProgressivePracticePlayer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [waveComplete, currentEntry, feedback, handleAdvanceNext, handlePickMcq]);
+  }, [
+    waveComplete,
+    currentEntry,
+    activeInputMode,
+    flashcardFlipped,
+    feedback,
+    handleAdvanceNext,
+    handleFlashcardRate,
+    handlePickMcq,
+  ]);
 
   const waveAccuracyPct = totalAttempts > 0 ? Math.round((correctAttempts / totalAttempts) * 100) : 100;
   const avgSec =
@@ -554,12 +776,23 @@ export function ProgressivePracticePlayer({
       ? (latenciesMs.reduce((s, x) => s + x, 0) / latenciesMs.length / 1000).toFixed(1)
       : '0.0';
 
+  const completedFormatParts = (
+    ['flashcard', 'mcq', 'blank', 'typed', 'monster'] as StudyActivityFormat[]
+  )
+    .filter((fmt) => completedFormats[fmt] > 0)
+    .map((fmt) => `${completedFormats[fmt]} ${ACTIVITY_FORMAT_LABEL[fmt]}`);
+
+  const monsterInfo =
+    currentEntry?.format === 'monster'
+      ? MONSTER_ARCHETYPES[currentEntry.monsterArchetypeId || 'slime']
+      : null;
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg)] px-4 py-5 sm:px-6">
-      <div className="mx-auto max-w-3xl space-y-5">
+      <div className="mx-auto max-w-3xl space-y-4">
         {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onClose}
@@ -573,7 +806,7 @@ export function ProgressivePracticePlayer({
                 {title}
               </h2>
               <p className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
-                {leveledUpKeys.size}/{waveTotalItems} completed this session
+                {completedStepCount}/{waveTotalItems} done
                 {skippedCount > 0 ? ` · ${skippedCount} skipped` : ''} · {deckStats.masteryPct}% deck mastery
                 {studyTracker.activeSeconds > 0 && (
                   <>
@@ -588,11 +821,34 @@ export function ProgressivePracticePlayer({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="sd-seg" role="group" aria-label="Study mode">
+            {/* Lightweight Session Styles (Varied = Default, plus Pure MCQ) */}
+            <div className="sd-seg" role="group" aria-label="Session style">
+              {(['varied', 'deep', 'challenge', 'mcq-only'] as StudySessionStyle[]).map((styleId) => {
+                const meta = SESSION_STYLE_META[styleId];
+                return (
+                  <button
+                    key={styleId}
+                    type="button"
+                    aria-pressed={sessionStyle === styleId}
+                    title={meta.shortDesc}
+                    onClick={() => {
+                      setSessionStyle(styleId);
+                      onStyleChange?.(styleId);
+                      startNewWave(styleId, filterMode);
+                    }}
+                    className="sd-seg-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                  >
+                    {meta.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="sd-seg" role="group" aria-label="Card scope">
               {(
                 [
-                  ['adaptive', 'Adaptive'],
-                  ['cram', 'Cram All'],
+                  ['adaptive', 'Due'],
+                  ['cram', 'All'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -601,7 +857,7 @@ export function ProgressivePracticePlayer({
                   aria-pressed={filterMode === id}
                   onClick={() => {
                     setFilterMode(id);
-                    startNewWave(id);
+                    startNewWave(sessionStyle, id);
                   }}
                   className="sd-seg-btn px-2.5 py-1 text-[11px]"
                 >
@@ -617,7 +873,7 @@ export function ProgressivePracticePlayer({
                   onClick={() => {
                     resetAdaptiveDeckProgress(items);
                     setConfirmReset(false);
-                    startNewWave(filterMode);
+                    startNewWave(sessionStyle, filterMode);
                   }}
                   className="cursor-pointer rounded-lg bg-[var(--bad)] px-2.5 py-1 text-[11px] font-bold text-white"
                 >
@@ -644,32 +900,32 @@ export function ProgressivePracticePlayer({
           </div>
         </div>
 
-        {/* Multi-Stage Progress Distribution Strip */}
+        {/* Multi-Stage Progress Strip */}
         <div className="space-y-1.5">
           <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
             <div
-              className="h-full bg-[var(--ok)] transition-[width] duration-300"
+              className="h-full bg-[var(--ok)] transition-[width] duration-200"
               style={{
                 width: `${
                   waveTotalItems > 0
-                    ? Math.round((leveledUpKeys.size / waveTotalItems) * 100)
+                    ? Math.min(100, Math.round((completedStepCount / waveTotalItems) * 100))
                     : 100
                 }%`,
               }}
             />
             {skippedCount > 0 && waveTotalItems > 0 && (
               <div
-                className="h-full bg-[var(--mute)]/35 transition-[width] duration-300"
+                className="h-full bg-[var(--mute)]/35 transition-[width] duration-200"
                 style={{
-                  width: `${Math.round((skippedCount / waveTotalItems) * 100)}%`,
+                  width: `${Math.min(100, Math.round((skippedCount / waveTotalItems) * 100))}%`,
                 }}
               />
             )}
           </div>
           <div className="font-mono-num flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--mute)] tabular-nums">
             <span>
-              Deck stages: {deckStats.s1} MCQ · {deckStats.s2} Fill in the Blank ·{' '}
-              <strong className="text-[var(--ok)]">{deckStats.s4} Mastered</strong>
+              {SESSION_STYLE_META[sessionStyle].label} · {deckStats.s1} learning · {deckStats.s2}{' '}
+              active recall · <strong className="text-[var(--ok)]">{deckStats.s4} mastered</strong>
             </span>
             {!waveComplete && <span>{queue.length} left in session</span>}
           </div>
@@ -677,22 +933,26 @@ export function ProgressivePracticePlayer({
 
         {/* Wave Complete / Empty State */}
         {waveComplete ? (
-          <div className="sd-card space-y-5 p-7 text-center">
+          <div className="sd-card sd-fade-in space-y-5 p-6 text-center sm:p-8">
             <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
             <div>
               <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
-                {allMastered
-                  ? 'All Cards Mastered'
+                {allMastered && !(waveTotalItems === 0 && sessionStyle === 'mcq-only')
+                  ? 'All Concepts Mastered'
+                  : waveTotalItems === 0 && sessionStyle === 'mcq-only'
+                  ? 'No MCQ Questions Available'
                   : waveTotalItems === 0
                   ? 'Everything Caught Up'
-                  : 'Session Complete'}
+                  : `${SESSION_STYLE_META[sessionStyle].label} Session Complete`}
               </h3>
               <p className="mt-1 text-xs text-[var(--mute)]">
-                {allMastered
-                  ? `You've mastered ${items.length === 1 ? 'this card' : `all ${items.length} cards`} in this deck.`
+                {waveTotalItems === 0 && sessionStyle === 'mcq-only'
+                  ? 'This selection does not contain authored MCQ questions with distractors yet. Switch to Varied to study these cards.'
+                  : allMastered
+                  ? `You've demonstrated recall across ${items.length === 1 ? 'this concept' : `all ${items.length} concepts`} in this deck.`
                   : waveTotalItems === 0
-                  ? 'No cards to review right now. Start a Cram All session anytime to practice again.'
-                  : `${skippedCount > 0 ? `${skippedCount} skipped · ` : ''}Your progress is saved — ${unmasteredCount} ${unmasteredCount === 1 ? 'card remains' : 'cards remain'} to master.`}
+                  ? 'No due concepts right now. Switch to All Cards or try Challenge mode anytime.'
+                  : `${skippedCount > 0 ? `${skippedCount} skipped · ` : ''}Progress synced — ${unmasteredCount} ${unmasteredCount === 1 ? 'concept remains' : 'concepts remain'} to master.`}
               </p>
             </div>
 
@@ -706,10 +966,10 @@ export function ProgressivePracticePlayer({
                 </div>
                 <div className="rounded-xl bg-[var(--bg)] p-3">
                   <div className="font-mono-num text-xl font-extrabold text-[var(--e3)] tabular-nums">
-                    {leveledUpKeys.size}
+                    {completedStepCount}
                   </div>
                   <div className="text-[11px] text-[var(--mute)]">
-                    Leveled Up{graduatedKeys.size > 0 ? ` (${graduatedKeys.size} mastered)` : ''}
+                    Steps Done{graduatedKeys.size > 0 ? ` (${graduatedKeys.size} mastered)` : ''}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[var(--bg)] p-3">
@@ -721,6 +981,12 @@ export function ProgressivePracticePlayer({
               </div>
             )}
 
+            {completedFormatParts.length > 0 && (
+              <p className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
+                Activity mix: {completedFormatParts.join(' · ')}
+              </p>
+            )}
+
             {lapsedItemsMap.size > 0 && (
               <div className="mx-auto max-w-lg rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5 text-left">
                 <div className="text-xs font-bold text-[var(--ink)]">
@@ -728,9 +994,16 @@ export function ProgressivePracticePlayer({
                 </div>
                 <ul className="mt-2 space-y-1.5 text-xs">
                   {Array.from(lapsedItemsMap.values()).map((it) => (
-                    <li key={it.id} className="flex flex-col gap-0.5 border-t border-[var(--line)]/50 pt-1.5 first:border-t-0 first:pt-0">
-                      <span className="font-semibold text-[var(--ink)]">{renderRichInline(it.question, { hideHighlights: true })}</span>
-                      <span className="text-[var(--ok)]">{renderRichInline(it.answer, { hideHighlights: true })}</span>
+                    <li
+                      key={it.id}
+                      className="flex flex-col gap-0.5 border-t border-[var(--line)]/50 pt-1.5 first:border-t-0 first:pt-0"
+                    >
+                      <span className="font-semibold text-[var(--ink)]">
+                        {renderRichInline(it.question, { hideHighlights: true })}
+                      </span>
+                      <span className="text-[var(--ok)]">
+                        {renderRichInline(it.answer, { hideHighlights: true })}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -738,7 +1011,7 @@ export function ProgressivePracticePlayer({
             )}
 
             <div className="flex flex-wrap justify-center gap-2.5 pt-1">
-              {allMastered ? (
+              {allMastered && !(waveTotalItems === 0 && sessionStyle === 'mcq-only') ? (
                 <>
                   <button
                     type="button"
@@ -751,12 +1024,36 @@ export function ProgressivePracticePlayer({
                     type="button"
                     onClick={() => {
                       setFilterMode('cram');
-                      startNewWave('cram');
+                      startNewWave('challenge', 'cram');
                     }}
                     className="sd-btn px-4 py-2.5 text-xs"
                   >
                     <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Review Again</span>
+                    <span>Challenge Review</span>
+                  </button>
+                </>
+              ) : waveTotalItems === 0 && sessionStyle === 'mcq-only' ? (
+                <>
+                  {items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionStyle('varied');
+                        onStyleChange?.('varied');
+                        startNewWave('varied', filterMode);
+                      }}
+                      className="sd-btn-pri px-5 py-2.5 text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Switch to Varied</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="sd-btn px-4 py-2.5 text-xs"
+                  >
+                    Back to Decks
                   </button>
                 </>
               ) : (
@@ -764,7 +1061,7 @@ export function ProgressivePracticePlayer({
                   {remainingAfterWave > 0 ? (
                     <button
                       type="button"
-                      onClick={() => startNewWave(filterMode)}
+                      onClick={() => startNewWave(sessionStyle, filterMode)}
                       className="sd-btn-pri px-5 py-2.5 text-xs"
                     >
                       <span>
@@ -773,22 +1070,39 @@ export function ProgressivePracticePlayer({
                       </span>
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
-                  ) : unmasteredCount > 0 ? (
+                  ) : unmasteredCount > 0 || waveTotalItems === 0 ? (
                     <button
                       type="button"
-                      onClick={() => startNewWave(filterMode === 'cram' ? 'cram' : 'adaptive')}
+                      onClick={() =>
+                        startNewWave(
+                          sessionStyle,
+                          waveTotalItems === 0 ? 'cram' : filterMode
+                        )
+                      }
                       className="sd-btn-pri px-5 py-2.5 text-xs"
                     >
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
-                        {waveTotalItems === 0 || (skippedCount > 0 && leveledUpKeys.size === 0)
-                          ? `Practice Remaining (${Math.min(12, unmasteredCount)})`
-                          : `Start Next Stage (${Math.min(12, unmasteredCount)} ${
-                              Math.min(12, unmasteredCount) === 1 ? 'card' : 'cards'
-                            })`}
+                        {waveTotalItems === 0
+                          ? `Practice All (${Math.min(12, items.length)})`
+                          : `Next ${SESSION_STYLE_META[sessionStyle].label} Round`}
                       </span>
                     </button>
                   ) : null}
+                  {sessionStyle !== 'challenge' && items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionStyle('challenge');
+                        onStyleChange?.('challenge');
+                        startNewWave('challenge', filterMode);
+                      }}
+                      className="sd-btn px-4 py-2.5 text-xs"
+                    >
+                      <Swords className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                      <span>Try Challenge</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onClose}
@@ -812,8 +1126,18 @@ export function ProgressivePracticePlayer({
                   <span>
                     {lapsedItemsMap.size > 0
                       ? `Flashcards (${lapsedItemsMap.size} missed)`
-                      : 'Study as Flashcards'}
+                      : 'Flashcards Studio'}
                   </span>
+                </button>
+              )}
+              {onOpenMonsterBrawl && items.length >= 3 && (
+                <button
+                  type="button"
+                  onClick={onOpenMonsterBrawl}
+                  className="sd-btn px-4 py-2.5 text-xs"
+                >
+                  <Swords className="h-3.5 w-3.5 text-[var(--e1)]" aria-hidden="true" />
+                  <span>Monster Brawl</span>
                 </button>
               )}
               {onOpenLiveArena && (
@@ -829,13 +1153,19 @@ export function ProgressivePracticePlayer({
             </div>
           </div>
         ) : currentEntry ? (
-          /* Active Question Stage Card */
-          <div className="sd-card space-y-5 p-4 sm:space-y-6 sm:p-7">
-            {/* Quiet Typographic Stage Header (zero pill enclosures) */}
+          /* Active Activity Card */
+          <div key={cardRenderNonce} className="sd-card sd-fade-in space-y-5 p-4 sm:space-y-6 sm:p-7">
+            {/* Quiet Activity Header (zero pills, clean typography) */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-[var(--e3)]">
-                <Brain className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{STAGE_LABEL[currentEntry.sessionStage]}</span>
+              <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--e3)]">
+                {renderFormatIcon(currentEntry.format)}
+                <span>{ACTIVITY_FORMAT_LABEL[currentEntry.format]}</span>
+                {currentEntry.isFollowUpVerification && (
+                  <span className="font-normal text-[var(--mute)]">· Format Switch Check</span>
+                )}
+                {!currentEntry.isFollowUpVerification && formatTransitionNote && (
+                  <span className="font-normal text-[var(--mute)]">· {formatTransitionNote}</span>
+                )}
               </div>
               <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
                 <span>{renderRichInline(currentEntry.item.section, { hideHighlights: true })}</span>
@@ -848,15 +1178,195 @@ export function ProgressivePracticePlayer({
               </div>
             </div>
 
-            {/* Question Stem */}
-            <div>
-              <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
-                {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
-              </h3>
-            </div>
+            {/* Monster Challenge Opponent Header (compact, distraction-free) */}
+            {monsterInfo && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+                <div className="flex items-center gap-3">
+                  <img
+                    src={monsterInfo.imageUrl}
+                    alt={monsterInfo.name}
+                    className="h-12 w-12 rounded-xl object-cover border border-[var(--line)] shrink-0"
+                  />
+                  <div>
+                    <div className="font-display text-sm font-bold text-[var(--ink)]">
+                      {monsterInfo.name}
+                    </div>
+                    <div className="text-[11px] text-[var(--mute)]">
+                      Answer cleanly via {ACTIVITY_FORMAT_LABEL[activeInputMode]} to defeat
+                    </div>
+                  </div>
+                </div>
+                <div className="w-full sm:w-40 space-y-1">
+                  <div className="font-mono-num flex justify-between text-[11px] text-[var(--mute)] tabular-nums">
+                    <span>Focus timer</span>
+                    <span>{monsterSecondsLeft > 0 ? `${monsterSecondsLeft}s` : 'Elapsed'}</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
+                    <div
+                      className="h-full transition-[width] duration-300"
+                      style={{
+                        backgroundColor: monsterInfo.auraColor,
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (monsterSecondsLeft / (sessionStyle === 'challenge' ? 16 : 22)) * 100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
 
-            {/* STAGE 1: MULTIPLE CHOICE (RECOGNITION) */}
-            {currentEntry.sessionStage === 1 && (
+            {/* Question Stem (skip external duplicate stem on Flashcard because card front already displays it) */}
+            {activeInputMode !== 'flashcard' && (
+              <div>
+                <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                  {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
+                </h3>
+              </div>
+            )}
+
+            {/* FORMAT A: FLASHCARD RECALL (3D flip + honest Leitner self-rating) */}
+            {activeInputMode === 'flashcard' && (
+              <div className="space-y-4">
+                <div
+                  tabIndex={0}
+                  role="button"
+                  aria-label="Flashcard. Press Space to flip"
+                  style={{ '--fc-accent': 'var(--e3)' } as React.CSSProperties}
+                  className={`fc3 ${flashcardFlipped ? 'fc3-flipped' : ''}`}
+                  onClick={() => {
+                    if (!feedback) {
+                      studyTracker.pingActivity();
+                      setFlashcardFlipped((v) => !v);
+                    }
+                  }}
+                >
+                  <div className="fc3-inner">
+                    {/* Front */}
+                    <div className="fc3-face">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--mute)]">
+                        <span className="font-bold uppercase tracking-wider text-[var(--e3)]">
+                          Prompt
+                        </span>
+                        <span className="font-mono-num tabular-nums">
+                          {currentEntry.item.flashcardBox
+                            ? `Box ${currentEntry.item.flashcardBox}/5`
+                            : 'Active Recall'}
+                        </span>
+                      </div>
+                      <div className="my-auto py-4 text-center">
+                        <div className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                          {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
+                        </div>
+                        {hintRevealedCount > 0 && (
+                          <p className="mt-3 font-mono-num text-xs text-[var(--mute)]">
+                            Hint: {buildTypedRecallHint(currentEntry.item.answer, hintRevealedCount)}
+                          </p>
+                        )}
+                      </div>
+                      <div className="text-center text-xs text-[var(--mute)]">
+                        Recall the answer mentally, then tap or press Space to flip
+                      </div>
+                    </div>
+
+                    {/* Back */}
+                    <div className="fc3-face fc3-back">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--mute)]">
+                        <span className="font-bold uppercase tracking-wider text-[var(--e3)]">
+                          Answer
+                        </span>
+                        <span className="font-mono-num tabular-nums">
+                          Rate recall honestly below
+                        </span>
+                      </div>
+                      <p className="mt-3 text-center text-sm text-[var(--mute)]">
+                        {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
+                      </p>
+                      <div className="my-auto py-4 text-center">
+                        <div className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                          {renderRichInline(currentEntry.item.answer, { hideHighlights: true })}
+                        </div>
+                      </div>
+                      <div className="text-center text-xs text-[var(--mute)]">
+                        Tap card to flip back · Keys 1–4 rate
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {!feedback && (
+                  !flashcardFlipped ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTriggerHint}
+                        className="sd-btn px-3 py-2 text-xs"
+                      >
+                        <Lightbulb className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Hint</span>
+                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleSkipQuestion}
+                          className="sd-btn px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)]"
+                        >
+                          <span>Skip</span>
+                          <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            studyTracker.pingActivity();
+                            setFlashcardFlipped(true);
+                          }}
+                          className="sd-btn-pri px-4 py-2 text-xs"
+                        >
+                          <span>Show Answer</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <button
+                        type="button"
+                        onClick={() => handleFlashcardRate(1)}
+                        className="sd-btn border-[var(--bad)]/45 py-2.5 text-xs font-bold text-[var(--bad)]"
+                      >
+                        1 · Again
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleFlashcardRate(2)}
+                        className="sd-btn border-[var(--e2)]/45 py-2.5 text-xs font-bold text-[var(--e2)]"
+                      >
+                        2 · Hard
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleFlashcardRate(3)}
+                        className="sd-btn border-[var(--ok)]/45 py-2.5 text-xs font-bold text-[var(--ok)]"
+                      >
+                        3 · Good
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleFlashcardRate(4)}
+                        className="sd-btn-pri py-2.5 text-xs font-bold"
+                      >
+                        4 · Easy
+                      </button>
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+
+            {/* FORMAT B: MULTIPLE CHOICE */}
+            {activeInputMode === 'mcq' && (
               <div className="space-y-3">
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   {currentEntry.mcqChoices.map((choice, idx) => {
@@ -895,7 +1405,9 @@ export function ProgressivePracticePlayer({
                         >
                           {String.fromCharCode(65 + idx)}
                         </span>
-                        <span className="flex-1 leading-snug">{renderRichInline(choice, { hideHighlights: true })}</span>
+                        <span className="flex-1 leading-snug">
+                          {renderRichInline(choice, { hideHighlights: true })}
+                        </span>
                         {feedback && isRightOpt && (
                           <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
                         )}
@@ -922,15 +1434,17 @@ export function ProgressivePracticePlayer({
               </div>
             )}
 
-            {/* STAGE 2: FILL IN THE BLANK (ACTIVE RECALL WITH WORD-COUNT UNDERSCORES) */}
-            {currentEntry.sessionStage >= 2 && (
+            {/* FORMAT C: FILL IN THE BLANK */}
+            {activeInputMode === 'blank' && (
               <form onSubmit={handleSubmitKeyPhrase} className="space-y-4">
                 {currentEntry.keyPhraseChallenge.mode === 'phrase-cloze' ? (
                   <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
                     <div className="text-base leading-loose text-[var(--ink)] sm:text-lg">
                       {currentEntry.keyPhraseChallenge.segments.map((seg, idx) => {
                         if (!seg.isBlank) {
-                          return <span key={idx}>{renderRichInline(seg.text, { hideHighlights: true })}</span>;
+                          return (
+                            <span key={idx}>{renderRichInline(seg.text, { hideHighlights: true })}</span>
+                          );
                         }
                         const bIdx = seg.blankIndex ?? 0;
                         const expected = seg.expected || seg.text;
@@ -982,7 +1496,6 @@ export function ProgressivePracticePlayer({
                     </p>
                   </div>
                 ) : (
-                  /* Single-word / Formula / Whole-number active recall (underscores show word count only) */
                   <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono-num text-sm font-bold tracking-widest text-[var(--e3)] sm:text-base">
@@ -1060,6 +1573,82 @@ export function ProgressivePracticePlayer({
               </form>
             )}
 
+            {/* FORMAT D: TYPED FREE RECALL (No choices, unprompted retrieval) */}
+            {activeInputMode === 'typed' && (
+              <form onSubmit={handleSubmitTypedRecall} className="space-y-4">
+                <div className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
+                    <span>Type your answer from memory (no word choices)</span>
+                    {hintRevealedCount > 0 && (
+                      <span className="font-mono-num font-semibold text-[var(--e2)]">
+                        Hint: {buildTypedRecallHint(currentEntry.item.answer, hintRevealedCount)}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    ref={typedInputRef}
+                    type="text"
+                    disabled={Boolean(feedback)}
+                    value={typedInput}
+                    onChange={(e) => {
+                      studyTracker.pingActivity();
+                      setTypedInput(e.target.value);
+                    }}
+                    placeholder="Recall and type the key concept or answer…"
+                    className={`sd-input text-sm font-semibold ${
+                      feedback
+                        ? feedback.correct
+                          ? 'border-[var(--ok)] text-[var(--ok)]'
+                          : 'border-[var(--bad)] text-[var(--bad)]'
+                        : ''
+                    }`}
+                  />
+                </div>
+
+                {!feedback && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTriggerHint}
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs"
+                      >
+                        <Lightbulb className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                        <span>Hint</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRevealGiveUp}
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)]"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Show Answer</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSkipQuestion}
+                        title="Skip this question without affecting your mastery"
+                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+                      >
+                        <span>Skip</span>
+                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!typedInput.trim()}
+                        className="sd-btn-pri min-h-[42px] sm:min-h-0 px-5 py-2 text-xs disabled:opacity-45"
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Check Recall</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
+
             {/* Answer Feedback Banner + Continue */}
             {feedback && (
               <div
@@ -1111,7 +1700,7 @@ export function ProgressivePracticePlayer({
                   </div>
                 </div>
 
-                {(!feedback.correct || currentEntry.sessionStage >= 2) && (
+                {(!feedback.correct || activeInputMode === 'blank' || activeInputMode === 'typed') && (
                   <div className="border-t border-[var(--line)]/60 pt-2.5 text-xs">
                     <span className="font-semibold text-[var(--mute)]">Official Answer: </span>
                     <span className="font-bold text-[var(--ink)]">

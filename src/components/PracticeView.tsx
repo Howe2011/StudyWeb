@@ -97,6 +97,7 @@ import {
 } from '../lib/importConflictOps';
 import { extractExplicitHighlightSpans, stripInlineRichTags } from '../lib/inlineRichText';
 import { parseUniversalStudyImport } from '../lib/smartImporter';
+import { SESSION_STYLE_META, StudySessionStyle } from '../lib/studySessionBuilder';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
   DeckSnapshot,
@@ -326,11 +327,13 @@ function PracticeViewInner({
     copied: boolean;
   } | null>(null);
 
-  // Progressive Adaptive Practice Session (MCQ -> Fill in the Blank)
+  // Varied Adaptive Practice Session
+  const [sessionStyle, setSessionStyle] = useState<StudySessionStyle>('varied');
   const [progressiveSession, setProgressiveSession] = useState<{
     title: string;
     items: PracticeItemInput[];
     entries: UnifiedDeckEntry[];
+    style: StudySessionStyle;
   } | null>(null);
   const [loadingProgressiveKey, setLoadingProgressiveKey] = useState<string | null>(null);
   const [adaptiveMemoryTick, setAdaptiveMemoryTick] = useState(0);
@@ -3097,7 +3100,8 @@ function PracticeViewInner({
   const handleStartProgressivePractice = async (
     entries: UnifiedDeckEntry[],
     sessionTitle: string,
-    loadingKey: string
+    loadingKey: string,
+    styleOverride?: StudySessionStyle
   ) => {
     if (!entries.length || loadingProgressiveKey) return;
     setLoadingProgressiveKey(loadingKey);
@@ -3144,13 +3148,19 @@ function PracticeViewInner({
           const matchedFc =
             fcByLowerQ.get(qNorm) ||
             subjectFcBySubjAndQ.get(`${entry.subjectId}::${qNorm}`);
+          const aTier = extractExplicitHighlightSpans(aClean).tier;
+          const fcTier = matchedFc ? extractExplicitHighlightSpans(matchedFc.a).tier : 'none';
           const resolvedAnswer =
             matchedFc &&
             normPlain(matchedFc.a) === normPlain(aClean) &&
-            extractExplicitHighlightSpans(aClean).tier === 'none' &&
-            extractExplicitHighlightSpans(matchedFc.a).tier !== 'none'
+            ((aTier === 'none' && fcTier !== 'none') || (aTier !== 'mark' && fcTier === 'mark'))
               ? matchedFc.a.trim()
               : aClean;
+          const mcChoicesRaw = Array.isArray(mc.options)
+            ? mc.options
+            : Array.isArray((mc as { choices?: string[] }).choices)
+            ? (mc as { choices?: string[] }).choices
+            : undefined;
           collected.push({
             id: mc.id || `pr_${collected.length}`,
             question: qClean,
@@ -3158,7 +3168,7 @@ function PracticeViewInner({
             section: entry.title,
             subjectName: entry.subjectName,
             subjectId: entry.subjectId,
-            options: Array.isArray(mc.options) ? mc.options : undefined,
+            options: mcChoicesRaw,
             flashcardId: matchedFc?.id,
             flashcardBox: matchedFc?.box,
             flashcardDueAt: matchedFc?.dueAt,
@@ -3204,6 +3214,7 @@ function PracticeViewInner({
         title: sessionTitle,
         items: collected,
         entries,
+        style: styleOverride || sessionStyle,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not open practice session.');
@@ -3215,7 +3226,12 @@ function PracticeViewInner({
   const handleSyncAdaptiveItemMastery = useCallback(
     (
       item: PracticeItemInput,
-      result: { passed: boolean; mastered: boolean; stageAfter: AdaptiveStage }
+      result: {
+        passed: boolean;
+        mastered: boolean;
+        stageAfter: AdaptiveStage;
+        flashcardRating?: 1 | 2 | 3 | 4;
+      }
     ) => {
       setAdaptiveMemoryTick((n) => n + 1);
       const normPlain = (s: string) =>
@@ -3241,7 +3257,8 @@ function PracticeViewInner({
           );
         }
         if (idx < 0) return prev;
-        const rating: 1 | 3 | 4 = !result.passed ? 1 : result.mastered ? 4 : 3;
+        const rating: 1 | 2 | 3 | 4 =
+          result.flashcardRating ?? (!result.passed ? 1 : result.mastered ? 4 : 3);
         const updatedCard = applyFlashcardReview(prev.flashcards[idx], rating);
         const nextCards = [...prev.flashcards];
         nextCards[idx] = updatedCard;
@@ -4123,7 +4140,7 @@ function PracticeViewInner({
             type="button"
             disabled={isLaunching || itemCount === 0}
             onClick={() => void handleStartProgressivePractice([entry], entry.title, entry.key)}
-            title="Adaptive Practice: MCQ → Fill in the Blank"
+            title={`${SESSION_STYLE_META[sessionStyle].label} Practice: ${SESSION_STYLE_META[sessionStyle].shortDesc}`}
             className="sd-btn-pri flex-1 px-3 py-1.5 text-xs whitespace-nowrap"
           >
             {isLaunching ? (
@@ -4298,6 +4315,11 @@ function PracticeViewInner({
           items={progressiveSession.items}
           isActive={Boolean(isActiveTab && mode === 'library' && progressiveSession)}
           subjectId={activeSubject?.id}
+          initialStyle={progressiveSession.style}
+          onStyleChange={(st) => {
+            setSessionStyle(st);
+            setProgressiveSession((prev) => (prev ? { ...prev, style: st } : prev));
+          }}
           onRecordStudyMinute={(sessionId, minutes, meta) => {
             onUpdateWorkspace((prev) =>
               upsertActiveStudyMinute(prev, sessionId, minutes, {
@@ -4310,6 +4332,9 @@ function PracticeViewInner({
           onClose={() => setProgressiveSession(null)}
           onOpenFlashcards={() => handleStudyFlashcardsEntries(progressiveSession.entries)}
           onOpenLiveArena={() => handleLaunchLiveForEntries(progressiveSession.entries, 'classic')}
+          onOpenMonsterBrawl={() =>
+            handleLaunchLiveForEntries(progressiveSession.entries, 'monster-brawl')
+          }
           onSyncItemMastery={handleSyncAdaptiveItemMastery}
         />
       ) : mode === 'library' && (
@@ -4885,16 +4910,38 @@ function PracticeViewInner({
                   </div>
                 ) : unifiedSubjectDecks.length > 0 && activeSubjectSummary.totalItems > 0 ? (
                   <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <div className="font-mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--mute)] tabular-nums">
-                      <span className="font-semibold text-[var(--ink)]">
-                        {activeSubjectSummary.pct}% mastered
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{activeSubjectSummary.totalDue} due</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{activeSubjectSummary.totalItems} items</span>
+                    <div className="space-y-1">
+                      <div className="font-mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--mute)] tabular-nums">
+                        <span className="font-semibold text-[var(--ink)]">
+                          {activeSubjectSummary.pct}% mastered
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{activeSubjectSummary.totalDue} due</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{activeSubjectSummary.totalItems} items</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--mute)]">
+                        {SESSION_STYLE_META[sessionStyle].shortDesc}
+                      </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      <div className="sd-seg" role="group" aria-label="Session style">
+                        {(['varied', 'deep', 'challenge', 'mcq-only'] as StudySessionStyle[]).map((styleId) => {
+                          const meta = SESSION_STYLE_META[styleId];
+                          return (
+                            <button
+                              key={styleId}
+                              type="button"
+                              aria-pressed={sessionStyle === styleId}
+                              title={meta.shortDesc}
+                              onClick={() => setSessionStyle(styleId)}
+                              className="sd-seg-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+                            >
+                              {meta.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                       <button
                         type="button"
                         disabled={loadingProgressiveKey === '__subject__'}
@@ -4911,7 +4958,7 @@ function PracticeViewInner({
                         <span>
                           {activeSubjectSummary.totalDue > 0
                             ? `Practice Due (${activeSubjectSummary.totalDue})`
-                            : 'Practice Subject'}
+                            : 'Start Practice'}
                         </span>
                       </button>
                       {workspace.flashcards.some((c) => c.subjectId === activeSubject?.id) && (

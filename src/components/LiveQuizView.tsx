@@ -3547,7 +3547,7 @@ function LiveQuizViewInner({
         if (resolvedMode === 'mcq') {
           correct = isMcqSelectionCorrect(answerText, official);
         } else if (resolvedMode === 'blank') {
-          const ch = extractKeyPhraseChallenge(official);
+          const ch = extractKeyPhraseChallenge(official, { highlightedOnly: true });
           const parts = opts?.blankParts?.length ? opts.blankParts : [answerText];
           correct = gradeKeyPhraseAttempt(parts, ch) || gradeFreeRecallLocal(answerText, official);
         } else {

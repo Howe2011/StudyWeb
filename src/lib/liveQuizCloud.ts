@@ -2135,7 +2135,7 @@ export function gradeBrawlAnswerLocalOrCloud(params: {
     return Promise.resolve({ correct: false, source: 'local' });
   }
   if (mode === 'blank') {
-    const ch = extractKeyPhraseChallenge(params.officialAnswer);
+    const ch = extractKeyPhraseChallenge(params.officialAnswer, { highlightedOnly: true });
     const passed =
       gradeKeyPhraseAttempt(parts, ch) || fastLocalQuizCheck(display, params.officialAnswer);
     return Promise.resolve({ correct: passed, source: 'local' });

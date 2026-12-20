@@ -382,6 +382,9 @@ export function updateAdaptiveRecord(
   let nextScore = prevScore;
   let nextStage: AdaptiveStage = prevStage;
 
+  const prevDemonstrated =
+    prevStage >= 2 || prevCorrect >= 1 || (outcome.flashcardBox ?? 0) >= 3;
+
   if (outcome.stageTested === 1) {
     if (fastTrackStage3) {
       nextStage = 3;
@@ -398,20 +401,25 @@ export function updateAdaptiveRecord(
         : (Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage);
     }
   } else if (outcome.stageTested === 2) {
-    if (isPracticeTwoStep) {
-      // Practice is 2-step: passing Fill in the Blank masters the card directly
+    if (isPracticeTwoStep && prevDemonstrated) {
+      // Practice is 2-step once prior recall is shown: passing Fill in the Blank masters the card
       nextStage = 4;
       nextScore = Math.min(100, Math.max(92, prevScore + 26 + speedPts + streakPts));
     } else if (prevStage <= 2) {
-      nextStage = 3;
-      nextScore = Math.min(86, Math.max(66, prevScore + 22 + speedPts + streakPts));
+      nextStage = isPracticeTwoStep ? 2 : 3;
+      nextScore = Math.min(82, Math.max(64, prevScore + 22 + speedPts + streakPts));
     } else {
       nextScore = Math.min(94, prevScore + 10 + Math.round(speedPts / 2));
       nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
     }
   } else if (outcome.stageTested === 3) {
-    nextStage = 4;
-    nextScore = Math.min(100, Math.max(92, prevScore + 24 + speedPts + streakPts));
+    if (prevDemonstrated) {
+      nextStage = 4;
+      nextScore = Math.min(100, Math.max(92, prevScore + 24 + speedPts + streakPts));
+    } else {
+      nextStage = 3;
+      nextScore = Math.min(84, Math.max(72, prevScore + 24 + speedPts + streakPts));
+    }
   } else {
     nextStage = 4;
     nextScore = Math.min(100, Math.max(92, prevScore + 6 + speedPts));
@@ -660,7 +668,7 @@ export function recordGlobalQuizOutcome(params: {
  * and surrounding context — never leaks expected answer strings.
  */
 export function buildSafeBlankPrompt(answerRaw: string): SafeBlankPrompt {
-  const ch = extractKeyPhraseChallenge(answerRaw);
+  const ch = extractKeyPhraseChallenge(answerRaw, { highlightedOnly: true });
   return {
     mode: ch.mode,
     segments: ch.segments.map((s) => ({
@@ -844,13 +852,15 @@ export function resolveCurrentStage(
  * - Multi-word answers show space-separated word underscores (e.g. "____ ____" for 2 words).
  * - Numeric tokens are always blanked as full whole numbers (never "19 _ _").
  */
-export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge {
+export function extractKeyPhraseChallenge(
+  answerRaw: string,
+  options?: { highlightedOnly?: boolean }
+): KeyPhraseChallenge {
   const raw = String(answerRaw || '').trim();
   const plainAnswer = stripInlineRichTags(raw).replace(/\s+/g, ' ').trim() || raw;
   const cleanForWords = plainAnswer.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim() || plainAnswer;
 
   // Prioritize explicit author-highlighted spans (<mark>/==...== first, then **bold**, then colored text)
-  // before falling back to single-word or heuristic selection.
   const { spans: explicitMatches, tier: highlightTier } = extractExplicitHighlightSpans(raw);
   if (explicitMatches.length > 0) {
     const pickedExplicit = explicitMatches.slice(0, 8);
@@ -908,6 +918,11 @@ export function extractKeyPhraseChallenge(answerRaw: string): KeyPhraseChallenge
         isNumeric: containsNumericToken(onlyCore),
       };
     }
+    if (options?.highlightedOnly) {
+      return { mode: 'phrase-cloze', segments: [], blanks: [] };
+    }
+  } else if (options?.highlightedOnly) {
+    return { mode: 'phrase-cloze', segments: [], blanks: [] };
   }
 
   // Single-word / single-number answer: require full recall without digit or letter leaks
@@ -1247,11 +1262,11 @@ export function buildAdaptiveWaveQueue(
  * Inserts a re-queued card back into the queue with scientifically spaced micro-interleaving
  * (2..6 positions ahead depending on lapse vs verification—never back-to-back).
  */
-export function reinsertWithMicroSpacing(
-  restQueue: AdaptiveQueueItem[],
-  updatedCard: AdaptiveQueueItem,
+export function reinsertWithMicroSpacing<T extends AdaptiveQueueItem>(
+  restQueue: T[],
+  updatedCard: T,
   wasWrong: boolean
-): AdaptiveQueueItem[] {
+): T[] {
   if (restQueue.length === 0) return [updatedCard];
   const targetOffset = wasWrong
     ? Math.min(3, Math.max(1, restQueue.length >= 4 ? 3 : 2))
