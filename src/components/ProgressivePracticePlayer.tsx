@@ -37,6 +37,7 @@ import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
 import {
   ACTIVITY_FORMAT_LABEL,
   buildVariedStudySession,
+  describeNextQueueStep,
   pickRecoveryFormatForEntry,
   SESSION_STYLE_META,
   StudyActivityFormat,
@@ -85,6 +86,8 @@ interface AnswerFeedbackState {
   wasOverrideApplied?: boolean;
   nextAction: 'promote' | 'hold' | 'demote' | 'graduate';
   answeredFormat: StudyActivityFormat;
+  upNextLabel: string;
+  isFinalCardDone: boolean;
 }
 
 function getEffectiveInputMode(
@@ -172,12 +175,25 @@ export function ProgressivePracticePlayer({
   const [monsterSecondsLeft, setMonsterSecondsLeft] = useState<number>(0);
   const [formatTransitionNote, setFormatTransitionNote] = useState<string | null>(null);
   const [cardRenderNonce, setCardRenderNonce] = useState<number>(0);
+  const [stageAnim, setStageAnim] = useState<
+    'idle' | 'enter-fwd' | 'enter-activity' | 'exit-fwd' | 'exit-activity'
+  >('enter-activity');
 
   const cardStartTimeRef = useRef<number>(Date.now());
   const phraseInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const typedInputRef = useRef<HTMLInputElement | null>(null);
   const prevDeckSigRef = useRef<string>('');
   const prevFormatRef = useRef<StudyActivityFormat | null>(null);
+  const transitionTimerRef = useRef<number | null>(null);
+  const isTransitioningRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current);
+      }
+    };
+  }, []);
 
   const startNewWave = useCallback(
     (
@@ -198,6 +214,11 @@ export function ProgressivePracticePlayer({
         memoryMap: latestMap,
       });
 
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current);
+        transitionTimerRef.current = null;
+      }
+      isTransitioningRef.current = false;
       prevFormatRef.current = null;
       setQueue(plan.queue);
       setWaveTotalItems(plan.queue.length);
@@ -225,6 +246,7 @@ export function ProgressivePracticePlayer({
       setHintRevealedCount(0);
       setFeedback(null);
       setFormatTransitionNote(null);
+      setStageAnim('enter-activity');
       setCardRenderNonce((n) => n + 1);
       cardStartTimeRef.current = Date.now();
     },
@@ -272,7 +294,6 @@ export function ProgressivePracticePlayer({
     setFlashcardFlipped(false);
     setHintRevealedCount(0);
     setFeedback(null);
-    setCardRenderNonce((n) => n + 1);
 
     if (prevFormatRef.current && prevFormatRef.current !== currentEntry.format) {
       setFormatTransitionNote(`Switched to ${ACTIVITY_FORMAT_LABEL[currentEntry.format]}`);
@@ -394,43 +415,52 @@ export function ProgressivePracticePlayer({
       setMemoryMap(nextMap);
       saveAdaptiveMemoryMap(nextMap);
 
-      let nextAction: AnswerFeedbackState['nextAction'];
+      const nextAction: AnswerFeedbackState['nextAction'] = !params.correct
+        ? 'demote'
+        : params.usedHint || params.flashcardRating === 2
+        ? 'hold'
+        : nextRec.stage >= 4
+        ? 'graduate'
+        : 'promote';
       let headline = '';
       let detail = '';
 
+      const nextStep = describeNextQueueStep(queue, nextAction, sessionStyle);
+
       if (!params.correct) {
-        nextAction = 'demote';
         headline =
           currentEntry.format === 'monster'
             ? 'Monster Blocked Your Strike'
             : currentEntry.format === 'flashcard'
             ? 'Marked for Quick Re-Recall'
             : 'Not quite';
-        detail = 'Re-queued with spacing in a few cards using another format to rebuild recall.';
+        detail = `Re-queued with spacing · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: false,
           mastered: false,
           stageAfter: nextRec.stage,
           flashcardRating: params.flashcardRating ?? 1,
         });
-      } else if (params.usedHint || params.flashcardRating === 2) {
-        nextAction = 'hold';
+      } else if (nextAction === 'hold') {
         headline =
           params.flashcardRating === 2 ? 'Saved · Hard Rating' : 'Correct with Hint';
-        detail = "You'll revisit this concept in a few cards to confirm without cues.";
+        detail = nextStep.isRoundComplete
+          ? 'Final check re-queued in this round to confirm without hints.'
+          : `Revisit queued · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
           stageAfter: nextRec.stage,
           flashcardRating: params.flashcardRating,
         });
-      } else if (nextRec.stage >= 4) {
-        nextAction = 'graduate';
+      } else if (nextAction === 'graduate') {
         headline =
           currentEntry.format === 'monster'
             ? 'Monster Defeated · Concept Mastered'
             : 'Concept Mastered';
-        detail = 'Strong recall across multiple steps — scheduled for long-term spaced review.';
+        detail = nextStep.isRoundComplete
+          ? 'Strong recall across multiple steps — round complete!'
+          : `Scheduled for long-term review · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: true,
@@ -438,23 +468,20 @@ export function ProgressivePracticePlayer({
           flashcardRating: params.flashcardRating ?? 4,
         });
       } else {
-        nextAction = 'promote';
-        const nextHint =
-          nextRec.stage >= 3
-            ? 'Typed Recall'
-            : nextRec.stage === 2
-            ? 'Fill in the Blank'
-            : 'Reinforcement';
         headline =
           currentEntry.format === 'monster'
-            ? `Direct Strike · Promoted to ${nextHint}`
+            ? 'Direct Strike · Concept Advanced'
             : currentEntry.isFollowUpVerification
             ? 'Verified Across Formats'
-            : `Progress Saved · Next: ${nextHint}`;
+            : nextStep.isRoundComplete
+            ? 'Progress Saved · Final Card Complete'
+            : `Progress Saved · Next: ${nextStep.label}`;
         detail =
           currentEntry.missedInSession && currentEntry.attemptsInSession < 4
-            ? 'Good recovery! One more spaced pass will lock it in.'
-            : 'Adaptive mastery updated across flashcards and quizzes.';
+            ? `Good recovery! Scheduled one more spaced pass · Up next: ${nextStep.label}.`
+            : nextStep.isRoundComplete
+            ? 'Adaptive mastery updated across flashcards and quizzes.'
+            : `Adaptive mastery updated · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
@@ -473,13 +500,42 @@ export function ProgressivePracticePlayer({
         canOverride: params.canOverride,
         nextAction,
         answeredFormat: currentEntry.format,
+        upNextLabel: nextStep.label,
+        isFinalCardDone: nextStep.isRoundComplete,
       });
     },
-    [currentEntry, activeInputMode, memoryMap, sessionStyle, onSyncItemMastery]
+    [currentEntry, activeInputMode, memoryMap, sessionStyle, queue, onSyncItemMastery]
+  );
+
+  const runStageTransition = useCallback(
+    (isActivitySwitch: boolean, applySwap: () => void) => {
+      if (isTransitioningRef.current) return;
+      isTransitioningRef.current = true;
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (prefersReduced) {
+        applySwap();
+        setCardRenderNonce((n) => n + 1);
+        setStageAnim('idle');
+        isTransitioningRef.current = false;
+        return;
+      }
+      setStageAnim(isActivitySwitch ? 'exit-activity' : 'exit-fwd');
+      transitionTimerRef.current = window.setTimeout(() => {
+        transitionTimerRef.current = null;
+        applySwap();
+        setCardRenderNonce((n) => n + 1);
+        setStageAnim(isActivitySwitch ? 'enter-activity' : 'enter-fwd');
+        isTransitioningRef.current = false;
+      }, 115);
+    },
+    []
   );
 
   const handleAdvanceNext = useCallback(() => {
-    if (!currentEntry || !feedback) return;
+    if (!currentEntry || !feedback || isTransitioningRef.current) return;
     studyTracker.pingActivity();
     const rest = queue.slice(1);
     const needsReverifyAfterLapse =
@@ -487,58 +543,66 @@ export function ProgressivePracticePlayer({
       currentEntry.missedInSession &&
       currentEntry.attemptsInSession < 4;
 
-    if (
-      feedback.nextAction === 'graduate' ||
-      (feedback.nextAction === 'promote' && !needsReverifyAfterLapse)
-    ) {
-      setCompletedStepCount((n) => n + 1);
-      setCompletedFormats((prev) => ({
-        ...prev,
-        [currentEntry.format]: (prev[currentEntry.format] || 0) + 1,
-      }));
-      setLeveledUpKeys((prev) => {
-        const next = new Set(prev);
-        next.add(currentEntry.key);
-        return next;
-      });
-      if (feedback.nextAction === 'graduate') {
-        setGraduatedKeys((prev) => {
+    const nextStepPreview = describeNextQueueStep(queue, feedback.nextAction, sessionStyle);
+    const isActivitySwitch =
+      nextStepPreview.isRoundComplete ||
+      (nextStepPreview.nextFormat !== null && nextStepPreview.nextFormat !== currentEntry.format);
+
+    runStageTransition(isActivitySwitch, () => {
+      if (
+        feedback.nextAction === 'graduate' ||
+        (feedback.nextAction === 'promote' && !needsReverifyAfterLapse)
+      ) {
+        setCompletedStepCount((n) => n + 1);
+        setCompletedFormats((prev) => ({
+          ...prev,
+          [currentEntry.format]: (prev[currentEntry.format] || 0) + 1,
+        }));
+        setLeveledUpKeys((prev) => {
           const next = new Set(prev);
           next.add(currentEntry.key);
           return next;
         });
+        if (feedback.nextAction === 'graduate') {
+          setGraduatedKeys((prev) => {
+            const next = new Set(prev);
+            next.add(currentEntry.key);
+            return next;
+          });
+        }
+        setQueue(rest);
+        if (rest.length === 0) {
+          setWaveComplete(true);
+        }
+        return;
       }
-      setQueue(rest);
-      if (rest.length === 0) {
-        setWaveComplete(true);
-      }
-      return;
-    }
 
-    const prevNeighbourFormat = rest.length >= 3 ? rest[2]?.format ?? null : rest[rest.length - 1]?.format ?? null;
-    const recoveryFormat = pickRecoveryFormatForEntry(
-      currentEntry,
-      prevNeighbourFormat,
-      sessionStyle
-    );
-    const nextStage: AdaptiveStage =
-      recoveryFormat === 'typed' ? 3 : recoveryFormat === 'blank' ? 2 : 1;
+      const prevNeighbourFormat =
+        rest.length >= 3 ? rest[2]?.format ?? null : rest[rest.length - 1]?.format ?? null;
+      const recoveryFormat = pickRecoveryFormatForEntry(
+        currentEntry,
+        prevNeighbourFormat,
+        sessionStyle
+      );
+      const nextStage: AdaptiveStage =
+        recoveryFormat === 'typed' ? 3 : recoveryFormat === 'blank' ? 2 : 1;
 
-    const updatedItem: StudySessionEntry = {
-      ...currentEntry,
-      format: recoveryFormat,
-      sessionStage: nextStage,
-      mcqChoices:
-        recoveryFormat === 'mcq'
-          ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
-          : currentEntry.mcqChoices,
-      attemptsInSession: currentEntry.attemptsInSession + 1,
-      missedInSession: feedback.nextAction === 'demote',
-    };
+      const updatedItem: StudySessionEntry = {
+        ...currentEntry,
+        format: recoveryFormat,
+        sessionStage: nextStage,
+        mcqChoices:
+          recoveryFormat === 'mcq'
+            ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
+            : currentEntry.mcqChoices,
+        attemptsInSession: currentEntry.attemptsInSession + 1,
+        missedInSession: feedback.nextAction === 'demote',
+      };
 
-    const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
-    setQueue(nextQueue);
-  }, [currentEntry, feedback, queue, sessionStyle, studyTracker]);
+      const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
+      setQueue(nextQueue);
+    });
+  }, [currentEntry, feedback, queue, sessionStyle, studyTracker, runStageTransition]);
 
   // Override false negative on Blank / Typed / Monster recall
   const handleOverrideAsCorrect = () => {
@@ -575,6 +639,7 @@ export function ProgressivePracticePlayer({
       : isGrad
       ? 'graduate'
       : 'promote';
+    const nextStep = describeNextQueueStep(queue, nextAction, sessionStyle);
 
     onSyncItemMastery?.(currentEntry.item, {
       passed: true,
@@ -589,9 +654,11 @@ export function ProgressivePracticePlayer({
       canOverride: false,
       nextAction,
       headline: isGrad ? 'Marked Correct · Mastered' : 'Marked Correct',
-      detail: isGrad
-        ? 'Counted as recalled cleanly.'
-        : 'Saved to your adaptive mastery record.',
+      detail: nextStep.isRoundComplete
+        ? 'Counted as recalled cleanly · Final card complete.'
+        : `Saved to adaptive mastery · Up next: ${nextStep.label}.`,
+      upNextLabel: nextStep.label,
+      isFinalCardDone: nextStep.isRoundComplete,
     });
   };
 
@@ -697,25 +764,29 @@ export function ProgressivePracticePlayer({
 
   // Skip current card without affecting mastery or accuracy
   const handleSkipQuestion = useCallback(() => {
-    if (!currentEntry || feedback) return;
+    if (!currentEntry || feedback || isTransitioningRef.current) return;
     studyTracker.pingActivity();
     const rest = queue.slice(1);
-    setSkippedCount((n) => n + 1);
-    setMcqPicked(null);
-    setTypedInput('');
-    setFlashcardFlipped(false);
-    setHintRevealedCount(0);
-    setFeedback(null);
     const nextEntry = rest[0];
-    setPhraseInputs(
-      nextEntry ? Array(Math.max(1, nextEntry.keyPhraseChallenge.blanks.length)).fill('') : []
-    );
-    cardStartTimeRef.current = Date.now();
-    setQueue(rest);
-    if (rest.length === 0) {
-      setWaveComplete(true);
-    }
-  }, [currentEntry, feedback, queue, studyTracker]);
+    const isActivitySwitch = !nextEntry || nextEntry.format !== currentEntry.format;
+
+    runStageTransition(isActivitySwitch, () => {
+      setSkippedCount((n) => n + 1);
+      setMcqPicked(null);
+      setTypedInput('');
+      setFlashcardFlipped(false);
+      setHintRevealedCount(0);
+      setFeedback(null);
+      setPhraseInputs(
+        nextEntry ? Array(Math.max(1, nextEntry.keyPhraseChallenge.blanks.length)).fill('') : []
+      );
+      cardStartTimeRef.current = Date.now();
+      setQueue(rest);
+      if (rest.length === 0) {
+        setWaveComplete(true);
+      }
+    });
+  }, [currentEntry, feedback, queue, studyTracker, runStageTransition]);
 
   // Keyboard shortcuts: Space to flip flashcard, 1-4 to rate flipped flashcard, 1-6/A-F for MCQ, Enter to advance
   useEffect(() => {
@@ -904,7 +975,7 @@ export function ProgressivePracticePlayer({
         <div className="space-y-1.5">
           <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--line)]">
             <div
-              className="h-full bg-[var(--ok)] transition-[width] duration-200"
+              className="h-full bg-[var(--ok)] transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
               style={{
                 width: `${
                   waveTotalItems > 0
@@ -915,7 +986,7 @@ export function ProgressivePracticePlayer({
             />
             {skippedCount > 0 && waveTotalItems > 0 && (
               <div
-                className="h-full bg-[var(--mute)]/35 transition-[width] duration-200"
+                className="h-full bg-[var(--mute)]/35 transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
                 style={{
                   width: `${Math.min(100, Math.round((skippedCount / waveTotalItems) * 100))}%`,
                 }}
@@ -933,8 +1004,8 @@ export function ProgressivePracticePlayer({
 
         {/* Wave Complete / Empty State */}
         {waveComplete ? (
-          <div className="sd-card sd-fade-in space-y-5 p-6 text-center sm:p-8">
-            <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
+          <div className="sd-card sd-complete-enter space-y-5 p-6 text-center sm:p-8">
+            <CheckCircle2 className="sd-check-pop mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
             <div>
               <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
                 {allMastered && !(waveTotalItems === 0 && sessionStyle === 'mcq-only')
@@ -1153,98 +1224,115 @@ export function ProgressivePracticePlayer({
             </div>
           </div>
         ) : currentEntry ? (
-          /* Active Activity Card */
-          <div key={cardRenderNonce} className="sd-card sd-fade-in space-y-5 p-4 sm:space-y-6 sm:p-7">
-            {/* Quiet Activity Header (zero pills, clean typography) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 text-xs">
-              <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--e3)]">
-                {renderFormatIcon(currentEntry.format)}
-                <span>{ACTIVITY_FORMAT_LABEL[currentEntry.format]}</span>
-                {currentEntry.isFollowUpVerification && (
-                  <span className="font-normal text-[var(--mute)]">· Format Switch Check</span>
-                )}
-                {!currentEntry.isFollowUpVerification && formatTransitionNote && (
-                  <span className="font-normal text-[var(--mute)]">· {formatTransitionNote}</span>
-                )}
-              </div>
-              <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
-                <span>{renderRichInline(currentEntry.item.section, { hideHighlights: true })}</span>
-                {currentEntry.attemptsInSession > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>Try {currentEntry.attemptsInSession + 1}</span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Monster Challenge Opponent Header (compact, distraction-free) */}
-            {monsterInfo && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="flex items-center gap-3">
-                  <img
-                    src={monsterInfo.imageUrl}
-                    alt={monsterInfo.name}
-                    className="h-12 w-12 rounded-xl object-cover border border-[var(--line)] shrink-0"
-                  />
-                  <div>
-                    <div className="font-display text-sm font-bold text-[var(--ink)]">
-                      {monsterInfo.name}
-                    </div>
-                    <div className="text-[11px] text-[var(--mute)]">
-                      Answer cleanly via {ACTIVITY_FORMAT_LABEL[activeInputMode]} to defeat
-                    </div>
-                  </div>
+          /* Persistent Card Shell — inner stage animates smoothly without flashing blank voids */
+          <div className="sd-card sd-q-stage-wrap p-4 sm:p-7">
+            <div
+              key={cardRenderNonce}
+              className={`sd-q-stage space-y-5 sm:space-y-6 ${
+                stageAnim === 'exit-activity'
+                  ? 'sd-q-exit-activity'
+                  : stageAnim === 'exit-fwd'
+                  ? 'sd-q-exit-fwd'
+                  : stageAnim === 'enter-fwd'
+                  ? 'sd-q-enter-fwd'
+                  : stageAnim === 'enter-activity'
+                  ? 'sd-q-enter-activity'
+                  : ''
+              }`}
+            >
+              {/* Quiet Activity Header (zero pills, clean typography) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--e3)]">
+                  {renderFormatIcon(currentEntry.format)}
+                  <span>{ACTIVITY_FORMAT_LABEL[currentEntry.format]}</span>
+                  {currentEntry.isFollowUpVerification && (
+                    <span className="font-normal text-[var(--mute)]">· Format Switch Check</span>
+                  )}
+                  {!currentEntry.isFollowUpVerification && formatTransitionNote && (
+                    <span className="font-normal text-[var(--mute)]">· {formatTransitionNote}</span>
+                  )}
                 </div>
-                <div className="w-full sm:w-40 space-y-1">
-                  <div className="font-mono-num flex justify-between text-[11px] text-[var(--mute)] tabular-nums">
-                    <span>Focus timer</span>
-                    <span>{monsterSecondsLeft > 0 ? `${monsterSecondsLeft}s` : 'Elapsed'}</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
-                    <div
-                      className="h-full transition-[width] duration-300"
-                      style={{
-                        backgroundColor: monsterInfo.auraColor,
-                        width: `${Math.min(
-                          100,
-                          Math.round(
-                            (monsterSecondsLeft / (sessionStyle === 'challenge' ? 16 : 22)) * 100
-                          )
-                        )}%`,
-                      }}
+                <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
+                  <span>{renderRichInline(currentEntry.item.section, { hideHighlights: true })}</span>
+                  {currentEntry.attemptsInSession > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>Try {currentEntry.attemptsInSession + 1}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Monster Challenge Opponent Header (compact, distraction-free) */}
+              {monsterInfo && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+                  <div className="flex items-center gap-3">
+                    <img
+                      src={monsterInfo.imageUrl}
+                      alt={monsterInfo.name}
+                      className="h-12 w-12 rounded-xl object-cover border border-[var(--line)] shrink-0"
                     />
+                    <div>
+                      <div className="font-display text-sm font-bold text-[var(--ink)]">
+                        {monsterInfo.name}
+                      </div>
+                      <div className="text-[11px] text-[var(--mute)]">
+                        Answer cleanly via {ACTIVITY_FORMAT_LABEL[activeInputMode]} to defeat
+                      </div>
+                    </div>
+                  </div>
+                  <div className="w-full sm:w-40 space-y-1">
+                    <div className="font-mono-num flex justify-between text-[11px] text-[var(--mute)] tabular-nums">
+                      <span>Focus timer</span>
+                      <span>{monsterSecondsLeft > 0 ? `${monsterSecondsLeft}s` : 'Elapsed'}</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--line)]">
+                      <div
+                        className="h-full transition-[width] duration-300"
+                        style={{
+                          backgroundColor: monsterInfo.auraColor,
+                          width: `${Math.min(
+                            100,
+                            Math.round(
+                              (monsterSecondsLeft / (sessionStyle === 'challenge' ? 16 : 22)) * 100
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {/* Question Stem (skip external duplicate stem on Flashcard because card front already displays it) */}
-            {activeInputMode !== 'flashcard' && (
-              <div>
-                <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
-                  {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
-                </h3>
-              </div>
-            )}
+              {/* Question Stem (skip external duplicate stem on Flashcard because card front already displays it) */}
+              {activeInputMode !== 'flashcard' && (
+                <div>
+                  <h3 className="font-display text-xl font-bold leading-snug text-[var(--ink)] sm:text-2xl">
+                    {renderRichInline(currentEntry.item.question, { hideHighlights: true })}
+                  </h3>
+                </div>
+              )}
 
-            {/* FORMAT A: FLASHCARD RECALL (3D flip + honest Leitner self-rating) */}
-            {activeInputMode === 'flashcard' && (
-              <div className="space-y-4">
-                <div
-                  tabIndex={0}
-                  role="button"
-                  aria-label="Flashcard. Press Space to flip"
-                  style={{ '--fc-accent': 'var(--e3)' } as React.CSSProperties}
-                  className={`fc3 ${flashcardFlipped ? 'fc3-flipped' : ''}`}
-                  onClick={() => {
-                    if (!feedback) {
+              {/* FORMAT A: FLASHCARD RECALL (3D flip + honest Leitner self-rating) */}
+              {activeInputMode === 'flashcard' && (
+                <div className="space-y-4">
+                  <div
+                    tabIndex={0}
+                    role="button"
+                    aria-label="Flashcard. Press Space to flip"
+                    aria-pressed={flashcardFlipped}
+                    style={{ '--fc-accent': 'var(--e3)' } as React.CSSProperties}
+                    className={`fc3 ${flashcardFlipped ? 'fc3-flipped' : ''}`}
+                    onClick={() => {
+                      if (feedback || stageAnim.startsWith('exit')) return;
+                      if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
+                        return;
+                      }
                       studyTracker.pingActivity();
                       setFlashcardFlipped((v) => !v);
-                    }
-                  }}
-                >
-                  <div className="fc3-inner">
+                    }}
+                  >
+                    <div className="fc3-inner">
                     {/* Front */}
                     <div className="fc3-face">
                       <div className="flex items-center justify-between gap-2 text-xs text-[var(--mute)]">
@@ -1334,28 +1422,28 @@ export function ProgressivePracticePlayer({
                       <button
                         type="button"
                         onClick={() => handleFlashcardRate(1)}
-                        className="sd-btn border-[var(--bad)]/45 py-2.5 text-xs font-bold text-[var(--bad)]"
+                        className="sd-btn sd-rate-btn border-[var(--bad)]/45 py-2.5 text-xs font-bold text-[var(--bad)]"
                       >
                         1 · Again
                       </button>
                       <button
                         type="button"
                         onClick={() => handleFlashcardRate(2)}
-                        className="sd-btn border-[var(--e2)]/45 py-2.5 text-xs font-bold text-[var(--e2)]"
+                        className="sd-btn sd-rate-btn border-[var(--e2)]/45 py-2.5 text-xs font-bold text-[var(--e2)]"
                       >
                         2 · Hard
                       </button>
                       <button
                         type="button"
                         onClick={() => handleFlashcardRate(3)}
-                        className="sd-btn border-[var(--ok)]/45 py-2.5 text-xs font-bold text-[var(--ok)]"
+                        className="sd-btn sd-rate-btn border-[var(--ok)]/45 py-2.5 text-xs font-bold text-[var(--ok)]"
                       >
                         3 · Good
                       </button>
                       <button
                         type="button"
                         onClick={() => handleFlashcardRate(4)}
-                        className="sd-btn-pri py-2.5 text-xs font-bold"
+                        className="sd-btn-pri sd-rate-btn py-2.5 text-xs font-bold"
                       >
                         4 · Easy
                       </button>
@@ -1374,13 +1462,16 @@ export function ProgressivePracticePlayer({
                     const isRightOpt = isMcqSelectionCorrect(choice, currentEntry.item.answer);
                     let cls =
                       'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--e3)] text-[var(--ink)]';
+                    let animCls = '';
                     if (feedback) {
                       if (isRightOpt) {
                         cls =
                           'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_12%,var(--card))] text-[var(--ink)]';
+                        if (isPicked) animCls = 'sd-choice-picked-ok';
                       } else if (isPicked && !isRightOpt) {
                         cls =
                           'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_12%,var(--card))] text-[var(--bad)]';
+                        animCls = 'sd-shake';
                       } else {
                         cls = 'border-[var(--line)] bg-[var(--bg)] opacity-55 text-[var(--mute)]';
                       }
@@ -1392,10 +1483,10 @@ export function ProgressivePracticePlayer({
                         type="button"
                         disabled={Boolean(feedback)}
                         onClick={() => handlePickMcq(choice)}
-                        className={`flex min-h-[52px] cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-left text-sm font-medium transition-colors ${cls}`}
+                        className={`sd-choice-btn flex min-h-[52px] cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-left text-sm font-medium ${cls} ${animCls}`}
                       >
                         <span
-                          className={`font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-xs font-bold ${
+                          className={`font-mono-num flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-xs font-bold transition-colors duration-150 ${
                             feedback && isRightOpt
                               ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
                               : feedback && isPicked && !isRightOpt
@@ -1409,7 +1500,7 @@ export function ProgressivePracticePlayer({
                           {renderRichInline(choice, { hideHighlights: true })}
                         </span>
                         {feedback && isRightOpt && (
-                          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                          <CheckCircle2 className="sd-check-pop h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
                         )}
                         {feedback && isPicked && !isRightOpt && (
                           <XCircle className="h-4 w-4 shrink-0 text-[var(--bad)]" aria-hidden="true" />
@@ -1653,18 +1744,18 @@ export function ProgressivePracticePlayer({
             {feedback && (
               <div
                 role="status"
-                className={`space-y-3 rounded-xl border p-4 ${
+                className={`space-y-3 rounded-xl border p-4 transition-colors duration-150 ${
                   feedback.correct
-                    ? 'border-[var(--ok)]/50 bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))]'
-                    : 'border-[var(--bad)]/50 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))]'
+                    ? 'sd-fb-correct border-[var(--ok)]/50 bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))]'
+                    : 'sd-fb-wrong border-[var(--bad)]/50 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))]'
                 }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5">
                     {feedback.correct ? (
-                      <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                      <CheckCircle2 className="sd-check-pop mt-0.5 h-5 w-5 shrink-0 text-[var(--ok)]" aria-hidden="true" />
                     ) : (
-                      <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--bad)]" aria-hidden="true" />
+                      <XCircle className="sd-shake mt-0.5 h-5 w-5 shrink-0 text-[var(--bad)]" aria-hidden="true" />
                     )}
                     <div>
                       <div
@@ -1694,7 +1785,7 @@ export function ProgressivePracticePlayer({
                       onClick={handleAdvanceNext}
                       className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
                     >
-                      <span>Continue</span>
+                      <span>{feedback.isFinalCardDone ? 'Finish Round' : 'Continue'}</span>
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
@@ -1710,6 +1801,7 @@ export function ProgressivePracticePlayer({
                 )}
               </div>
             )}
+            </div>
           </div>
         ) : null}
       </div>

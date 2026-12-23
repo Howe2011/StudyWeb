@@ -663,7 +663,7 @@
   outline-offset: 2px;
 }
 
-/* Original 3D Flip Flashcards & Slide Transitions */
+/* Hardware-Accelerated 3D Flip Flashcards & Glide Transitions */
 .fc3 {
   position: relative;
   height: clamp(270px, 44vh, 390px);
@@ -673,17 +673,27 @@
   --fc-accent: var(--e3);
   -webkit-tap-highlight-color: transparent;
   touch-action: pan-y;
+  user-select: text;
 }
 
 .fc3-inner {
   position: absolute;
   inset: 0;
-  transition: transform 0.65s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 0.46s cubic-bezier(0.22, 1, 0.36, 1);
   transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.fc3:active:not(.fc3-flipped) .fc3-inner {
+  transform: scale(0.992);
 }
 
 .fc3.fc3-flipped .fc3-inner {
   transform: rotateY(180deg);
+}
+
+.fc3.fc3-flipped:active .fc3-inner {
+  transform: rotateY(180deg) scale(0.992);
 }
 
 .fc3-face {
@@ -691,6 +701,7 @@
   inset: 0;
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
+  transform: rotateY(0deg) translateZ(1px);
   border-radius: 22px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -699,6 +710,11 @@
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.fc3:hover .fc3-face {
+  border-color: color-mix(in srgb, var(--fc-accent) 42%, var(--line));
 }
 
 .fc3-face::before {
@@ -713,7 +729,15 @@
 }
 
 .fc3-back {
-  transform: rotateY(180deg);
+  transform: rotateY(180deg) translateZ(1px);
+}
+
+.fc3.fc3-flipped .fc3-face:not(.fc3-back) {
+  pointer-events: none;
+}
+
+.fc3:not(.fc3-flipped) .fc3-back {
+  pointer-events: none;
 }
 
 .fc3:focus-visible .fc3-face {
@@ -722,21 +746,53 @@
 }
 
 .fc3-in {
-  animation: fc3-cin 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: fc3-cin 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.fc3-in-r {
+  animation: fc3-cin-r 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.fc3-in-l {
+  animation: fc3-cin-l 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .fc3-out-r {
-  animation: fc3-outr 0.28s cubic-bezier(0.5, 0, 0.9, 0.5) both;
+  animation: fc3-outr 0.17s cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
 }
 
 .fc3-out-l {
-  animation: fc3-outl 0.28s cubic-bezier(0.5, 0, 0.9, 0.5) both;
+  animation: fc3-outl 0.17s cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
 }
 
 @keyframes fc3-cin {
   from {
     opacity: 0;
-    transform: translateY(22px) scale(0.95);
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fc3-cin-r {
+  from {
+    opacity: 0;
+    transform: translateX(26px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fc3-cin-l {
+  from {
+    opacity: 0;
+    transform: translateX(-26px) scale(0.988);
   }
   to {
     opacity: 1;
@@ -747,14 +803,14 @@
 @keyframes fc3-outr {
   to {
     opacity: 0;
-    transform: translateX(70px) rotate(5deg);
+    transform: translateX(32px) rotate(1.5deg);
   }
 }
 
 @keyframes fc3-outl {
   to {
     opacity: 0;
-    transform: translateX(-70px) rotate(-5deg);
+    transform: translateX(-32px) rotate(-1.5deg);
   }
 }
 
@@ -834,10 +890,19 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .fc3-inner {
+  .fc3-inner,
+  .fc3-face {
     transition: none;
   }
+  .fc3:active:not(.fc3-flipped) .fc3-inner {
+    transform: none;
+  }
+  .fc3.fc3-flipped:active .fc3-inner {
+    transform: rotateY(180deg);
+  }
   .fc3-in,
+  .fc3-in-r,
+  .fc3-in-l,
   .fc3-out-r,
   .fc3-out-l {
     animation: none;
@@ -1506,20 +1571,256 @@ mark .sd-bold-term,
   transform: scale(1.015);
 }
 
+/* ============================================================================
+   Practice & Active Recall Motion System (Compositor-Only 60fps Animations)
+   ============================================================================ */
+.sd-q-stage-wrap {
+  contain: layout style;
+}
+
+.sd-q-stage {
+  will-change: transform, opacity;
+}
+
+@keyframes sdQEnterFwd {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sdQEnterBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sdQEnterActivity {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sdQExitFwd {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0);
+  }
+}
+
+@keyframes sdQExitActivity {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.988);
+  }
+}
+
+.sd-q-enter-fwd {
+  animation: sdQEnterFwd 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-q-enter-back {
+  animation: sdQEnterBack 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-q-enter-activity {
+  animation: sdQEnterActivity 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-q-exit-fwd {
+  animation: sdQExitFwd 115ms cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
+}
+
+.sd-q-exit-activity {
+  animation: sdQExitActivity 115ms cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
+}
+
+@keyframes sdFeedbackIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sdCheckPop {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.65);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes sdChoiceHitOk {
+  0% {
+    transform: scale(0.985);
+  }
+  55% {
+    transform: scale(1.012);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes sdMicroShake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(-5px, 0, 0);
+  }
+  42% {
+    transform: translate3d(5px, 0, 0);
+  }
+  64% {
+    transform: translate3d(-3px, 0, 0);
+  }
+  82% {
+    transform: translate3d(2px, 0, 0);
+  }
+}
+
+@keyframes sdCompleteEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.sd-fb-correct {
+  animation: sdFeedbackIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-fb-wrong {
+  animation: sdFeedbackIn 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-check-pop {
+  animation: sdCheckPop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-shake {
+  animation: sdMicroShake 280ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+.sd-choice-picked-ok {
+  animation: sdChoiceHitOk 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-complete-enter {
+  animation: sdCompleteEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sd-choice-btn {
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms ease,
+    background-color 120ms ease,
+    box-shadow 120ms ease,
+    opacity 140ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sd-choice-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.sd-choice-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.sd-choice-btn:focus-visible {
+  outline: 2px solid var(--e3);
+  outline-offset: 2px;
+}
+
+.sd-rate-btn {
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms ease,
+    background-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.sd-rate-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.sd-rate-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sd-fade-in,
-  .sd-drawer-slide-in {
+  .sd-drawer-slide-in,
+  .sd-q-enter-fwd,
+  .sd-q-enter-back,
+  .sd-q-enter-activity,
+  .sd-q-exit-fwd,
+  .sd-q-exit-activity,
+  .sd-fb-correct,
+  .sd-fb-wrong,
+  .sd-check-pop,
+  .sd-shake,
+  .sd-choice-picked-ok,
+  .sd-complete-enter {
     animation: none;
   }
   .sd-btn,
   .sd-btn-pri,
   .sd-seg-btn,
   .sd-nav-item,
-  .sd-launch-overlay {
+  .sd-launch-overlay,
+  .sd-choice-btn,
+  .sd-rate-btn {
     transition: none;
   }
   .sd-btn:hover:not(:disabled),
   .sd-btn-pri:hover:not(:disabled),
+  .sd-choice-btn:hover:not(:disabled),
+  .sd-choice-btn:active:not(:disabled),
+  .sd-rate-btn:hover:not(:disabled),
+  .sd-rate-btn:active:not(:disabled),
   .sd-launch-exit {
     transform: none;
   }
@@ -2163,16 +2464,72 @@ mark .sd-bold-term,
   box-shadow: 2px 2px 0 var(--ink-sh);
 }
 
+:root[data-style="tactile"] .sd-choice-btn {
+  border-width: 2px;
+  border-radius: 13px;
+  box-shadow: 0 2.5px 0 color-mix(in srgb, var(--ink) 12%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-choice-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3.5px 0 color-mix(in srgb, var(--ink) 16%, var(--line));
+}
+
+:root[data-style="tactile"] .sd-choice-btn:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 transparent;
+}
+
+:root[data-style="floating"] .sd-choice-btn {
+  border-radius: 16px;
+}
+
+:root[data-style="floating"] .sd-choice-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 18px -8px color-mix(in srgb, var(--ink) 16%, transparent);
+}
+
+:root[data-style="editorial"] .sd-choice-btn {
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+:root[data-style="editorial"] .sd-choice-btn:hover:not(:disabled) {
+  transform: none;
+  box-shadow: none;
+  border-color: var(--ink);
+}
+
+:root[data-style="brutalist"] .sd-choice-btn {
+  border: 2px solid var(--ink-edge);
+  border-radius: 6px;
+  box-shadow: 2px 2px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-choice-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--ink-sh);
+}
+
+:root[data-style="brutalist"] .sd-choice-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--ink-sh);
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root[data-style] .sd-btn,
   :root[data-style] .sd-btn-pri,
-  :root[data-style] .sd-btn-soft {
+  :root[data-style] .sd-btn-soft,
+  :root[data-style] .sd-choice-btn,
+  :root[data-style] .sd-rate-btn {
     transition: none;
   }
   :root[data-style] .sd-btn:hover:not(:disabled),
   :root[data-style] .sd-btn:active:not(:disabled),
   :root[data-style] .sd-btn-pri:hover:not(:disabled),
-  :root[data-style] .sd-btn-pri:active:not(:disabled) {
+  :root[data-style] .sd-btn-pri:active:not(:disabled),
+  :root[data-style] .sd-choice-btn:hover:not(:disabled),
+  :root[data-style] .sd-choice-btn:active:not(:disabled) {
     transform: none;
   }
 }

@@ -299,8 +299,17 @@ export function FlashcardsView({
   const [typedChecking, setTypedChecking] = useState<boolean>(false);
   const [typedReason, setTypedReason] = useState<string | null>(null);
   const gradeSeqRef = useRef<number>(0);
-  const [animPhase, setAnimPhase] = useState<'in' | 'out-l' | 'out-r' | 'idle'>('in');
+  const stepTimerRef = useRef<number | null>(null);
+  const [animPhase, setAnimPhase] = useState<'in' | 'in-l' | 'in-r' | 'out-l' | 'out-r' | 'idle'>('in');
   const [busy, setBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      if (stepTimerRef.current !== null) {
+        window.clearTimeout(stepTimerRef.current);
+      }
+    };
+  }, []);
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
   const [shuffleToast, setShuffleToast] = useState<boolean>(false);
   const [hasPausedSession, setHasPausedSession] = useState<boolean>(false);
@@ -1248,6 +1257,10 @@ export function FlashcardsView({
       if (sessionLimit > 0) {
         ids = ids.slice(0, sessionLimit);
       }
+      if (stepTimerRef.current !== null) {
+        window.clearTimeout(stepTimerRef.current);
+        stepTimerRef.current = null;
+      }
       setQueue(ids);
       setTotalInRound(ids.length);
       setDoneCount(0);
@@ -1460,18 +1473,30 @@ export function FlashcardsView({
     (dir: 1 | -1) => {
       if (screen !== 'play' || busy || queue.length < 2) return;
       studyTracker.pingActivity();
-      setBusy(true);
-      setAnimPhase(dir > 0 ? 'out-l' : 'out-r');
-      window.setTimeout(() => {
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const applyStep = () => {
         setQueue((prev) => {
           if (prev.length < 2) return prev;
           if (dir > 0) return [...prev.slice(1), prev[0]];
           return [prev[prev.length - 1], ...prev.slice(0, prev.length - 1)];
         });
         resetCardFaceForCurrent();
-        setAnimPhase('in');
+        setAnimPhase(dir > 0 ? 'in-r' : 'in-l');
         setBusy(false);
-      }, 240);
+      };
+      if (prefersReduced) {
+        applyStep();
+        return;
+      }
+      setBusy(true);
+      setAnimPhase(dir > 0 ? 'out-l' : 'out-r');
+      stepTimerRef.current = window.setTimeout(() => {
+        stepTimerRef.current = null;
+        applyStep();
+      }, 165);
     },
     [screen, busy, queue.length, resetCardFaceForCurrent, studyTracker]
   );
@@ -1480,7 +1505,10 @@ export function FlashcardsView({
     (rating: 1 | 2 | 3 | 4) => {
       if (screen !== 'play' || !seenAnswer || busy || !currentCard) return;
       studyTracker.pingActivity();
-      setBusy(true);
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
       const updated = applyFlashcardReview(currentCard, rating);
       const subjectName = subjById.get(updated.subjectId)?.name || 'General';
@@ -1492,9 +1520,7 @@ export function FlashcardsView({
         updatedAt: new Date().toISOString(),
       }));
 
-      setAnimPhase(rating === 1 ? 'out-l' : 'out-r');
-
-      window.setTimeout(() => {
+      const finishRate = () => {
         setQueue((prevQueue) => {
           const rest = prevQueue.slice(1);
           if (rating === 1) {
@@ -1519,9 +1545,21 @@ export function FlashcardsView({
         }
 
         resetCardFaceForCurrent();
-        setAnimPhase('in');
+        setAnimPhase(rating === 1 ? 'in-r' : 'in');
         setBusy(false);
-      }, 250);
+      };
+
+      if (prefersReduced) {
+        finishRate();
+        return;
+      }
+
+      setBusy(true);
+      setAnimPhase(rating === 1 ? 'out-l' : 'out-r');
+      stepTimerRef.current = window.setTimeout(() => {
+        stepTimerRef.current = null;
+        finishRate();
+      }, 170);
     },
     [screen, seenAnswer, busy, currentCard, subjById, onUpdateWorkspace, resetCardFaceForCurrent, studyTracker]
   );
@@ -4153,10 +4191,15 @@ export function FlashcardsView({
               tabIndex={0}
               role="button"
               aria-label="Flashcard. Press Space to flip"
+              aria-pressed={flipped}
               style={{ '--fc-accent': currentSubjectColor } as React.CSSProperties}
               className={`fc3 ${flipped ? 'fc3-flipped' : ''} ${
                 animPhase === 'in'
                   ? 'fc3-in'
+                  : animPhase === 'in-r'
+                  ? 'fc3-in-r'
+                  : animPhase === 'in-l'
+                  ? 'fc3-in-l'
                   : animPhase === 'out-l'
                   ? 'fc3-out-l'
                   : animPhase === 'out-r'
@@ -4186,6 +4229,9 @@ export function FlashcardsView({
               onClick={() => {
                 if (swipeLockRef.current) {
                   swipeLockRef.current = false;
+                  return;
+                }
+                if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
                   return;
                 }
                 flipCard();
@@ -4401,7 +4447,7 @@ export function FlashcardsView({
                   type="button"
                   disabled={busy}
                   onClick={() => rateCurrentCard(1)}
-                  className="sd-btn flex-col rounded-2xl border-[var(--bad)] py-2.5 text-xs"
+                  className="sd-btn sd-rate-btn flex-col rounded-2xl border-[var(--bad)] py-2.5 text-xs"
                 >
                   <span className="text-sm font-bold text-[var(--bad)]">1 · Again</span>
                   <span className="text-[11px] font-normal text-[var(--mute)]">
@@ -4412,7 +4458,7 @@ export function FlashcardsView({
                   type="button"
                   disabled={busy}
                   onClick={() => rateCurrentCard(2)}
-                  className="sd-btn flex-col rounded-2xl border-[var(--e2)] py-2.5 text-xs"
+                  className="sd-btn sd-rate-btn flex-col rounded-2xl border-[var(--e2)] py-2.5 text-xs"
                 >
                   <span className="text-sm font-bold text-[var(--e2)]">2 · Hard</span>
                   <span className="text-[11px] font-normal text-[var(--mute)]">
@@ -4423,7 +4469,7 @@ export function FlashcardsView({
                   type="button"
                   disabled={busy}
                   onClick={() => rateCurrentCard(3)}
-                  className="sd-btn flex-col rounded-2xl border-[var(--e3)] py-2.5 text-xs"
+                  className="sd-btn sd-rate-btn flex-col rounded-2xl border-[var(--e3)] py-2.5 text-xs"
                 >
                   <span className="text-sm font-bold text-[var(--e3)]">3 · Good</span>
                   <span className="text-[11px] font-normal text-[var(--mute)]">
@@ -4434,7 +4480,7 @@ export function FlashcardsView({
                   type="button"
                   disabled={busy}
                   onClick={() => rateCurrentCard(4)}
-                  className="sd-btn flex-col rounded-2xl border-[var(--ok)] py-2.5 text-xs"
+                  className="sd-btn sd-rate-btn flex-col rounded-2xl border-[var(--ok)] py-2.5 text-xs"
                 >
                   <span className="text-sm font-bold text-[var(--ok)]">4 · Easy</span>
                   <span className="text-[11px] font-normal text-[var(--mute)]">
@@ -4449,8 +4495,8 @@ export function FlashcardsView({
         {/* SESSION COMPLETE SUMMARY SCREEN */}
         {screen === 'summary' && (
           <div className="space-y-5">
-            <div className="sd-card p-7 text-center">
-              <CheckCircle2 className="mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
+            <div className="sd-card sd-complete-enter p-7 text-center">
+              <CheckCircle2 className="sd-check-pop mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
               <h2 className="font-display mt-3 text-2xl font-extrabold text-[var(--ink)]">
                 Session complete
               </h2>

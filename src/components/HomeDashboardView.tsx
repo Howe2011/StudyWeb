@@ -29,7 +29,6 @@ import {
   Pause,
   Play,
   Plus,
-  RefreshCw,
   RotateCcw,
   RotateCw,
   Search,
@@ -57,7 +56,6 @@ import {
 } from '../lib/workspaceStore';
 import {
   CalendarStudyBlock,
-  DailyStudyTaskItem,
   HomeWidgetId,
   HomeWidgetLayoutItem,
   LiveTimerState,
@@ -114,8 +112,8 @@ const WIDGET_CATALOG: WidgetMeta[] = [
   },
   {
     id: 'todayTasks',
-    label: "Today's Revision Tasks",
-    desc: 'Auto-picked weakest topics to recall + confidence rating buttons & past papers.',
+    label: "Today's Tasks",
+    desc: 'Pulls due & active tasks directly from Planner with quick-add and mass delete.',
     category: 'Home & Tasks',
     defaultCols: 8,
   },
@@ -384,62 +382,11 @@ function formatShortDate(dateStr: string): string {
   });
 }
 
-function buildSmartDailyTasks(ws: WorkspaceData, limit = 4): DailyStudyTaskItem[] {
-  const candidates: Array<{
-    subjectId: string;
-    topicId: string;
-    score: number;
-  }> = [];
-
-  for (const subj of ws.subjects) {
-    const subjDays = daysUntilDate(subj.examDate);
-    const urgency = subjDays !== null && subjDays >= 0 && subjDays <= 14 ? 1.5 : 1;
-    const topics = ws.topics.filter((t) => t.subjectId === subj.id && !t.noteOnly && !t.completed && (t.confidence ?? 0) < 3);
-    for (const tp of topics) {
-      const conf = tp.confidence ?? 0;
-      const sc = ((3 - conf) * 2 + (conf === 0 ? 1.5 : 0)) * (subj.weight || 2) * urgency;
-      candidates.push({ subjectId: subj.id, topicId: tp.id, score: sc });
-    }
-  }
-
-  candidates.sort((a, b) => b.score - a.score);
-
-  // Interleave across subjects
-  const picked: DailyStudyTaskItem[] = [];
-  const usedTopics = new Set<string>();
-  let lastSubjId = '';
-
-  while (picked.length < limit && candidates.length > usedTopics.size) {
-    let next = candidates.find(
-      (c) => !usedTopics.has(c.topicId) && c.subjectId !== lastSubjId
-    );
-    if (!next) {
-      next = candidates.find((c) => !usedTopics.has(c.topicId));
-    }
-    if (!next) break;
-    usedTopics.add(next.topicId);
-    lastSubjId = next.subjectId;
-    picked.push({
-      id: makeId('dt'),
-      subjectId: next.subjectId,
-      topicId: next.topicId,
-      kind: 'recall',
-      done: 0,
-    });
-  }
-
-  // Add 1 exam-paper practice task if user has subjects and >= 3 items
-  if (ws.subjects.length > 0 && picked.length >= 2) {
-    const targetSubj = ws.subjects[0];
-    picked.splice(Math.min(2, picked.length), 0, {
-      id: makeId('dt'),
-      subjectId: targetSubj.id,
-      kind: 'paper',
-      done: 0,
-    });
-  }
-
-  return picked;
+function formatShortDueLabel(iso: string, todayIso: string): string {
+  if (!iso) return 'No date';
+  if (iso === todayIso) return 'Today';
+  if (iso < todayIso) return `Overdue (${iso.slice(5)})`;
+  return iso.slice(5);
 }
 
 export function HomeDashboardView({
@@ -474,9 +421,18 @@ export function HomeDashboardView({
   const [logMins, setLogMins] = useState('25');
   const [logNote, setLogNote] = useState('');
 
-  const [dailyPaperMarks, setDailyPaperMarks] = useState<Record<string, { mark: string; total: string }>>({});
-  const [addDailySubjId, setAddDailySubjId] = useState('');
-  const [addDailyTopicId, setAddDailyTopicId] = useState('');
+  const [todayTaskTitle, setTodayTaskTitle] = useState('');
+  const [todayTaskSubjId, setTodayTaskSubjId] = useState('');
+  const [todayTaskPriority, setTodayTaskPriority] = useState<1 | 2 | 3>(2);
+  const [todayTaskSelectMode, setTodayTaskSelectMode] = useState(false);
+  const [selectedTodayTodoIds, setSelectedTodayTodoIds] = useState<Set<string>>(new Set());
+  const [pullPlannerOpen, setPullPlannerOpen] = useState(false);
+  const [todayTasksUndo, setTodayTasksUndo] = useState<{
+    label: string;
+    todos: TodoTaskItem[];
+    calendarBlocks: CalendarStudyBlock[];
+    dailyStudyTasks?: WorkspaceData['dailyStudyTasks'];
+  } | null>(null);
 
   const [shareCodeInput, setShareCodeInput] = useState('');
   const [widgetSearch, setWidgetSearch] = useState('');
@@ -509,9 +465,8 @@ export function HomeDashboardView({
   // Keep default selectors synced when subjects change
   useEffect(() => {
     if (!paperSubjId && workspace.subjects[0]) setPaperSubjId(workspace.subjects[0].id);
-    if (!addDailySubjId && workspace.subjects[0]) setAddDailySubjId(workspace.subjects[0].id);
     if (!checklistSubjId && workspace.subjects[0]) setChecklistSubjId(workspace.subjects[0].id);
-  }, [workspace.subjects, paperSubjId, addDailySubjId, checklistSubjId]);
+  }, [workspace.subjects, paperSubjId, checklistSubjId]);
 
   const layout: HomeWidgetLayoutItem[] = useMemo(
     () =>
@@ -766,16 +721,55 @@ export function HomeDashboardView({
       .sort((a, b) => a.readiness - b.readiness);
   }, [workspace.subjects, workspace.topics, workspace.flashcards]);
 
-  // Daily study tasks (auto-generate cleanly if none yet for today and user has subjects)
-  const dailyTaskItems: DailyStudyTaskItem[] = useMemo(() => {
-    if (
-      workspace.dailyStudyTasks &&
-      workspace.dailyStudyTasks.date === todayStr
-    ) {
-      return workspace.dailyStudyTasks.items.filter((it) => subjectMap.has(it.subjectId));
-    }
-    return buildSmartDailyTasks(workspace, 4);
-  }, [workspace, todayStr, subjectMap]);
+  // Today's tasks pulled directly from Planner (workspace.todos), not the spec
+  const plannerTodayTodos: TodoTaskItem[] = useMemo(() => {
+    return workspace.todos
+      .filter((t) => {
+        if (t.subjectOnly) return false;
+        if (t.done) {
+          return (
+            t.dueDate === todayStr ||
+            t.addedToday === todayStr ||
+            (t.doneAt || '').slice(0, 10) === todayStr
+          );
+        }
+        return (
+          t.dueDate === todayStr ||
+          t.addedToday === todayStr ||
+          (Boolean(t.dueDate) && t.dueDate < todayStr)
+        );
+      })
+      .sort((a, b) => {
+        if (a.done !== b.done) return a.done ? 1 : -1;
+        const aOver = Boolean(a.dueDate && a.dueDate < todayStr);
+        const bOver = Boolean(b.dueDate && b.dueDate < todayStr);
+        if (aOver !== bOver) return aOver ? -1 : 1;
+        if (a.priority !== b.priority) return b.priority - a.priority;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+  }, [workspace.todos, todayStr]);
+
+  const plannerBacklogForToday: TodoTaskItem[] = useMemo(() => {
+    const todayIds = new Set(plannerTodayTodos.map((t) => t.id));
+    return workspace.todos
+      .filter((t) => !t.subjectOnly && !t.done && !todayIds.has(t.id))
+      .sort(
+        (a, b) =>
+          b.priority - a.priority ||
+          (a.dueDate || '9999').localeCompare(b.dueDate || '9999')
+      );
+  }, [workspace.todos, plannerTodayTodos]);
+
+  const autoPlannedBlocks = useMemo(
+    () =>
+      workspace.calendarBlocks.filter(
+        (b) => !b.manual && !b.done && b.kind !== 'busy' && b.kind !== 'exam'
+      ),
+    [workspace.calendarBlocks]
+  );
+
+  const legacyAutoDailyCount = workspace.dailyStudyTasks?.items?.length || 0;
+  const autoPlannedTotalCount = autoPlannedBlocks.length + legacyAutoDailyCount;
 
   // Helper setters
   const setHomeLayout = (updater: (prev: HomeWidgetLayoutItem[]) => HomeWidgetLayoutItem[]) => {
@@ -956,132 +950,92 @@ export function HomeDashboardView({
     }));
   };
 
-  const handleRateDailyTask = (item: DailyStudyTaskItem, rating: 1 | 2 | 3) => {
-    onUpdateWorkspace((prev) => {
-      const currentItems =
-        prev.dailyStudyTasks?.date === todayStr
-          ? prev.dailyStudyTasks.items
-          : buildSmartDailyTasks(prev, 4);
-      const nextItems = currentItems.map((it) =>
-        it.id === item.id ? { ...it, done: rating } : it
-      );
-      const nextTopics = item.topicId
-        ? prev.topics.map((tp) =>
-            tp.id === item.topicId
-              ? { ...tp, confidence: rating, completed: rating === 3 }
-              : tp
-          )
-        : prev.topics;
-
-      const base = {
-        ...prev,
-        topics: nextTopics,
-        dailyStudyTasks: { date: todayStr, items: nextItems },
-      };
-      return addLoggedStudyMinutes(base, 15, {
-        subjectId: item.subjectId,
-        kind: 'recall',
-        note: item.topicId ? topicMap.get(item.topicId)?.name : 'Daily recall',
-      });
-    });
-  };
-
-  const handleCompleteDailyPaper = (item: DailyStudyTaskItem) => {
-    const entry = dailyPaperMarks[item.id];
-    const markNum = Number(entry?.mark);
-    const totalNum = Number(entry?.total);
-    onUpdateWorkspace((prev) => {
-      const currentItems =
-        prev.dailyStudyTasks?.date === todayStr
-          ? prev.dailyStudyTasks.items
-          : buildSmartDailyTasks(prev, 4);
-      const nextItems = currentItems.map((it) =>
-        it.id === item.id ? { ...it, done: 4 } : it
-      );
-      const nextScores = [...(prev.paperScores || [])];
-      if (totalNum > 0 && Number.isFinite(markNum) && markNum >= 0) {
-        nextScores.push({
-          id: makeId('ps'),
-          subjectId: item.subjectId,
-          paper: 'Timed exam questions',
-          mark: markNum,
-          total: totalNum,
-          date: todayStr,
-        });
-      }
-      const base = {
-        ...prev,
-        paperScores: nextScores,
-        dailyStudyTasks: { date: todayStr, items: nextItems },
-      };
-      return addLoggedStudyMinutes(base, 25, {
-        subjectId: item.subjectId,
-        kind: 'manual',
-        note: 'Past-paper questions',
-      });
-    });
-  };
-
-  const handleRemoveDailyTask = (itemId: string) => {
-    onUpdateWorkspace((prev) => {
-      const currentItems =
-        prev.dailyStudyTasks?.date === todayStr
-          ? prev.dailyStudyTasks.items
-          : buildSmartDailyTasks(prev, 4);
-      return {
-        ...prev,
-        dailyStudyTasks: {
-          date: todayStr,
-          items: currentItems.filter((it) => it.id !== itemId),
-        },
-      };
-    });
-  };
-
-  const handleRefreshDailyTasks = () => {
-    onUpdateWorkspace((prev) => {
-      const doneItems =
-        prev.dailyStudyTasks?.date === todayStr
-          ? prev.dailyStudyTasks.items.filter((it) => it.done > 0)
-          : [];
-      const doneTopics = new Set(doneItems.map((it) => it.topicId).filter(Boolean));
-      const fresh = buildSmartDailyTasks(prev, 4).filter(
-        (it) => !it.topicId || !doneTopics.has(it.topicId)
-      );
-      return {
-        ...prev,
-        dailyStudyTasks: {
-          date: todayStr,
-          items: [...doneItems, ...fresh],
-        },
-      };
-    });
-  };
-
-  const handleAddDailyTask = (e: FormEvent) => {
+  const handleAddTodayPlannerTask = (e: FormEvent) => {
     e.preventDefault();
-    if (!addDailySubjId) return;
-    onUpdateWorkspace((prev) => {
-      const currentItems =
-        prev.dailyStudyTasks?.date === todayStr
-          ? prev.dailyStudyTasks.items
-          : buildSmartDailyTasks(prev, 4);
-      const isPaper = addDailyTopicId === '__paper__';
-      const newItem: DailyStudyTaskItem = {
-        id: makeId('dt'),
-        subjectId: addDailySubjId,
-        topicId: !isPaper && addDailyTopicId ? addDailyTopicId : undefined,
-        kind: isPaper ? 'paper' : 'recall',
-        done: 0,
-      };
-      return {
-        ...prev,
-        dailyStudyTasks: {
-          date: todayStr,
-          items: [...currentItems, newItem],
-        },
-      };
+    const title = todayTaskTitle.trim();
+    if (!title) return;
+    const isExam = isExamOrTestTask({ title });
+    const newTodo: TodoTaskItem = {
+      id: makeId('todo'),
+      title,
+      subjectId: todayTaskSubjId || undefined,
+      dueDate: todayStr,
+      addedToday: todayStr,
+      priority: todayTaskPriority,
+      done: false,
+      category: isExam ? 'exam' : 'oth',
+      createdAt: new Date().toISOString(),
+    };
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: [newTodo, ...prev.todos],
+      updatedAt: new Date().toISOString(),
+    }));
+    setTodayTaskTitle('');
+  };
+
+  const handlePullPlannerTaskToToday = (todoId: string) => {
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: prev.todos.map((t) =>
+        t.id === todoId ? { ...t, dueDate: todayStr, addedToday: todayStr } : t
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
+  const handleDeleteTodayTodos = (ids: string[], label: string) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setTodayTasksUndo({
+      label,
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+      dailyStudyTasks: workspace.dailyStudyTasks,
     });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: prev.todos.filter((t) => !idSet.has(t.id)),
+      calendarBlocks: prev.calendarBlocks.filter((b) => !b.todoId || !idSet.has(b.todoId)),
+      updatedAt: new Date().toISOString(),
+    }));
+    setSelectedTodayTodoIds((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+    if (ids.length > 1) setTodayTaskSelectMode(false);
+  };
+
+  const handleClearAllAutoPlanned = () => {
+    if (autoPlannedTotalCount === 0) return;
+    setTodayTasksUndo({
+      label: `Cleared ${autoPlannedTotalCount} auto-planned item${autoPlannedTotalCount === 1 ? '' : 's'}`,
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+      dailyStudyTasks: workspace.dailyStudyTasks,
+    });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      calendarBlocks: prev.calendarBlocks.filter(
+        (b) => b.manual || b.done || b.kind === 'busy' || b.kind === 'exam'
+      ),
+      dailyStudyTasks: { date: todayStr, items: [] },
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
+  const handleUndoTodayTasks = () => {
+    if (!todayTasksUndo) return;
+    const snap = todayTasksUndo;
+    setTodayTasksUndo(null);
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: snap.todos,
+      calendarBlocks: snap.calendarBlocks,
+      dailyStudyTasks: snap.dailyStudyTasks,
+      updatedAt: new Date().toISOString(),
+    }));
   };
 
   const handleAddDeadline = (e: FormEvent) => {
@@ -1223,8 +1177,8 @@ export function HomeDashboardView({
   const renderWidgetBody = (id: HomeWidgetId) => {
     switch (id) {
       case 'todayOverview': {
-        const doneTasksCount = dailyTaskItems.filter((it) => it.done > 0).length;
-        const totalTasksCount = dailyTaskItems.length;
+        const doneTasksCount = plannerTodayTodos.filter((it) => it.done).length;
+        const totalTasksCount = plannerTodayTodos.length;
         const pctDone =
           totalTasksCount > 0 ? Math.round((doneTasksCount / totalTasksCount) * 100) : 0;
         const nextExam = allCountdowns[0];
@@ -1292,9 +1246,10 @@ export function HomeDashboardView({
       }
 
       case 'todayTasks': {
-        const subjTopicsForPicker = workspace.topics.filter(
-          (t) => t.subjectId === addDailySubjId && !t.noteOnly
-        );
+        const allTodayIds = plannerTodayTodos.map((t) => t.id);
+        const selectedVisibleCount = allTodayIds.filter((id) => selectedTodayTodoIds.has(id)).length;
+        const allTodaySelected =
+          allTodayIds.length > 0 && selectedVisibleCount === allTodayIds.length;
         return (
           <div className="flex h-full flex-col justify-between">
             <div>
@@ -1302,168 +1257,274 @@ export function HomeDashboardView({
                 <div>
                   <h2 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
                     <Flame className="h-4 w-4 text-[var(--e2)]" aria-hidden="true" />
-                    <span>Today&apos;s Revision Tasks</span>
+                    <span>Today&apos;s Tasks</span>
                   </h2>
                   <p className="text-xs text-[var(--mute)]">
-                    Prioritized weakest topics first — rate confidence after recalling to log 15m.
+                    Pulled from your Planner ({plannerTodayTodos.filter((t) => !t.done).length} open today).
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleRefreshDailyTasks}
-                  className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Suggest different list</span>
-                </button>
-              </div>
 
-              {workspace.subjects.length === 0 ? (
-                <div className="mt-4 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-center text-xs text-[var(--mute)]">
-                  No subjects added yet.{' '}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {todayTasksUndo && (
+                    <button
+                      type="button"
+                      onClick={handleUndoTodayTasks}
+                      className="sd-btn px-2.5 py-1.5 text-xs text-[var(--e3)] whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Undo</span>
+                    </button>
+                  )}
+                  {autoPlannedTotalCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAllAutoPlanned}
+                      title="Mass-delete auto-planned blocks & legacy auto daily tasks (keeps manual tasks and exams)"
+                      className="sd-btn px-2.5 py-1.5 text-xs text-[var(--bad)] whitespace-nowrap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Clear auto ({autoPlannedTotalCount})</span>
+                    </button>
+                  )}
+                  {plannerBacklogForToday.length > 0 && (
+                    <button
+                      type="button"
+                      aria-pressed={pullPlannerOpen}
+                      onClick={() => setPullPlannerOpen((v) => !v)}
+                      className={`sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap ${
+                        pullPlannerOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                      }`}
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>From Planner ({plannerBacklogForToday.length})</span>
+                    </button>
+                  )}
+                  {plannerTodayTodos.length > 0 && (
+                    <button
+                      type="button"
+                      aria-pressed={todayTaskSelectMode}
+                      onClick={() => {
+                        setTodayTaskSelectMode((v) => !v);
+                        setSelectedTodayTodoIds(new Set());
+                      }}
+                      className={`sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap ${
+                        todayTaskSelectMode ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                      }`}
+                    >
+                      <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{todayTaskSelectMode ? 'Done selecting' : 'Select'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onNavigate('subjects', { openQuickAdd: true })}
-                    className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                    onClick={() => onNavigate('planner', { plannerTab: 'todo' })}
+                    className="cursor-pointer px-1.5 py-1 text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
                   >
-                    Quick-Add GCSE subjects
-                  </button>{' '}
-                  to generate your daily recall checklist automatically.
+                    Planner →
+                  </button>
                 </div>
-              ) : dailyTaskItems.length === 0 ? (
+              </div>
+
+              {todayTaskSelectMode && plannerTodayTodos.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (allTodaySelected) {
+                          setSelectedTodayTodoIds(new Set());
+                        } else {
+                          setSelectedTodayTodoIds(new Set(allTodayIds));
+                        }
+                      }}
+                      className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                    >
+                      {allTodaySelected ? 'Deselect all' : `Select all (${allTodayIds.length})`}
+                    </button>
+                    <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                      · {selectedVisibleCount} selected
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={selectedVisibleCount === 0}
+                    onClick={() =>
+                      handleDeleteTodayTodos(
+                        allTodayIds.filter((id) => selectedTodayTodoIds.has(id)),
+                        `Deleted ${selectedVisibleCount} task${selectedVisibleCount === 1 ? '' : 's'}`
+                      )
+                    }
+                    className="sd-btn px-2.5 py-1 text-xs text-[var(--bad)] disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Delete selected ({selectedVisibleCount})</span>
+                  </button>
+                </div>
+              )}
+
+              {pullPlannerOpen && (
+                <div className="mt-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[var(--ink)]">
+                      Pull open tasks from Planner into Today
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPullPlannerOpen(false)}
+                      className="cursor-pointer text-xs text-[var(--mute)] hover:text-[var(--ink)]"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  {plannerBacklogForToday.length === 0 ? (
+                    <p className="text-xs text-[var(--mute)]">
+                      All open Planner tasks are already scheduled for Today.
+                    </p>
+                  ) : (
+                    <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                      {plannerBacklogForToday.slice(0, 14).map((td) => {
+                        const subj = td.subjectId ? subjectMap.get(td.subjectId) : undefined;
+                        return (
+                          <div
+                            key={td.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-semibold text-[var(--ink)]">{td.title}</div>
+                              <div className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
+                                {subj ? `${subj.name} · ` : ''}
+                                {formatShortDueLabel(td.dueDate, todayStr)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handlePullPlannerTaskToToday(td.id)}
+                              className="sd-btn-soft px-2.5 py-1 text-[11px] whitespace-nowrap"
+                            >
+                              + Today
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {plannerTodayTodos.length === 0 ? (
                 <div className="mt-4 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-center text-xs text-[var(--mute)]">
-                  All scheduled topics are mastered or cleared for today! Add a custom topic below or refresh.
+                  No Planner tasks due or added for today yet. Add one below
+                  {plannerBacklogForToday.length > 0
+                    ? ' or pull an existing task from Planner above.'
+                    : ' or open Planner to schedule tasks.'}
                 </div>
               ) : (
-                <div className="mt-3 space-y-2.5">
-                  {dailyTaskItems.map((it) => {
-                    const subj = subjectMap.get(it.subjectId);
-                    const topic = it.topicId ? topicMap.get(it.topicId) : undefined;
-                    const isDone = it.done > 0;
-                    const pm = dailyPaperMarks[it.id] || { mark: '', total: '' };
+                <div className="mt-3 space-y-2">
+                  {plannerTodayTodos.map((td) => {
+                    const subj = td.subjectId ? subjectMap.get(td.subjectId) : undefined;
+                    const isOverdue = !td.done && Boolean(td.dueDate && td.dueDate < todayStr);
+                    const isChecked = selectedTodayTodoIds.has(td.id);
                     return (
                       <div
-                        key={it.id}
-                        className={`rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs ${
-                          isDone ? 'opacity-65' : ''
+                        key={td.id}
+                        className={`flex items-center justify-between gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-xs transition-colors ${
+                          td.done ? 'opacity-60' : ''
                         }`}
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          {todayTaskSelectMode ? (
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${td.title}`}
+                              checked={isChecked}
+                              onChange={(e) => {
+                                setSelectedTodayTodoIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(td.id);
+                                  else next.delete(td.id);
+                                  return next;
+                                });
+                              }}
+                              className="h-4 w-4 shrink-0 accent-[var(--e3)] cursor-pointer"
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={td.done ? `Mark ${td.title} incomplete` : `Complete ${td.title}`}
+                              onClick={() => toggleTodoDone(td.id)}
+                              className={`flex h-4.5 w-4.5 shrink-0 cursor-pointer items-center justify-center rounded border transition-colors ${
+                                td.done
+                                  ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                                  : isOverdue
+                                  ? 'border-[var(--bad)] hover:bg-[var(--bad)]/10'
+                                  : 'border-[var(--mute)] hover:border-[var(--e3)]'
+                              }`}
+                            >
+                              {td.done && <Check className="h-3 w-3" aria-hidden="true" />}
+                            </button>
+                          )}
+
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               {subj && (
                                 <span
-                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  className="h-2 w-2 shrink-0 rounded-full"
                                   style={{ backgroundColor: subj.color }}
                                 />
                               )}
                               <span
-                                className={`font-semibold text-[var(--ink)] ${
-                                  isDone ? 'line-through' : ''
+                                className={`truncate font-semibold text-[var(--ink)] ${
+                                  td.done ? 'line-through' : ''
                                 }`}
                               >
-                                {it.kind === 'paper'
-                                  ? `Exam questions: ${subj?.name || 'Subject'}`
-                                  : `Recall: ${topic?.name || `${subj?.name || 'General'} revision`}`}
+                                {td.title}
                               </span>
                             </div>
-                            <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                              {subj?.name}
-                              {it.done > 0 &&
-                                ` · marked ${
-                                  ['', 'Touched on', 'Kinda alright', 'Mastered', 'Done'][it.done] ||
-                                  'Done'
-                                }`}
+                            <div className="font-mono-num mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mute)] tabular-nums">
+                              {subj && <span>{subj.name}</span>}
+                              {subj && <span aria-hidden="true">·</span>}
+                              <span className={isOverdue ? 'font-semibold text-[var(--bad)]' : ''}>
+                                {td.done
+                                  ? 'Done'
+                                  : isOverdue
+                                  ? `Overdue (${td.dueDate})`
+                                  : td.dueDate === todayStr
+                                  ? 'Due today'
+                                  : 'Added today'}
+                              </span>
+                              {td.priority === 3 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold text-[var(--bad)]">High</span>
+                                </>
+                              )}
                             </div>
                           </div>
+                        </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {!isDone && it.kind === 'recall' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRateDailyTask(it, 1)}
-                                  className="cursor-pointer rounded-lg border border-[var(--bad)] bg-[var(--card)] px-2 py-1 text-[11px] font-semibold text-[var(--bad)] hover:opacity-85 whitespace-nowrap"
-                                >
-                                  Touched on
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRateDailyTask(it, 2)}
-                                  className="cursor-pointer rounded-lg border border-[var(--e2)] bg-[var(--card)] px-2 py-1 text-[11px] font-semibold text-[var(--e2)] hover:opacity-85 whitespace-nowrap"
-                                >
-                                  Alright
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRateDailyTask(it, 3)}
-                                  className="cursor-pointer rounded-lg border border-[var(--ok)] bg-[var(--card)] px-2 py-1 text-[11px] font-semibold text-[var(--ok)] hover:opacity-85 whitespace-nowrap"
-                                >
-                                  Mastered
-                                </button>
-                              </>
-                            )}
-                            {!isDone && it.kind === 'paper' && (
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  placeholder="Mark"
-                                  value={pm.mark}
-                                  onChange={(e) =>
-                                    setDailyPaperMarks((prev) => ({
-                                      ...prev,
-                                      [it.id]: { ...pm, mark: e.target.value },
-                                    }))
-                                  }
-                                  className="sd-input w-14 py-1 text-center text-[11px]"
-                                />
-                                <input
-                                  type="number"
-                                  min={1}
-                                  placeholder="Out of"
-                                  value={pm.total}
-                                  onChange={(e) =>
-                                    setDailyPaperMarks((prev) => ({
-                                      ...prev,
-                                      [it.id]: { ...pm, total: e.target.value },
-                                    }))
-                                  }
-                                  className="sd-input w-14 py-1 text-center text-[11px]"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => handleCompleteDailyPaper(it)}
-                                  className="sd-btn-pri px-2.5 py-1 text-[11px] whitespace-nowrap"
-                                >
-                                  Done
-                                </button>
-                              </div>
-                            )}
-                            {topic && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onNavigate('notes', {
-                                    subjectId: it.subjectId,
-                                    topicId: topic.id,
-                                  })
-                                }
-                                className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
-                                title="Open notes"
-                              >
-                                Notes
-                              </button>
-                            )}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {td.topicId && td.subjectId && (
                             <button
                               type="button"
-                              onClick={() => handleRemoveDailyTask(it.id)}
-                              aria-label="Remove daily task"
-                              className="cursor-pointer rounded-lg p-1 text-[var(--mute)] hover:text-[var(--bad)]"
+                              onClick={() =>
+                                onNavigate('notes', {
+                                  subjectId: td.subjectId,
+                                  topicId: td.topicId,
+                                })
+                              }
+                              className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
                             >
-                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              Notes
                             </button>
-                          </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTodayTodos([td.id], `Removed "${td.title}"`)}
+                            aria-label={`Delete ${td.title}`}
+                            className="cursor-pointer rounded-lg p-1 text-[var(--mute)] hover:text-[var(--bad)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
                         </div>
                       </div>
                     );
@@ -1472,49 +1533,51 @@ export function HomeDashboardView({
               )}
             </div>
 
-            {workspace.subjects.length > 0 && (
-              <form
-                onSubmit={handleAddDailyTask}
-                className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3"
-              >
+            <form
+              onSubmit={handleAddTodayPlannerTask}
+              className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3"
+            >
+              <input
+                type="text"
+                value={todayTaskTitle}
+                onChange={(e) => setTodayTaskTitle(e.target.value)}
+                placeholder="Add task to Planner for today…"
+                className="sd-input min-w-0 w-full sm:w-auto sm:flex-1 py-1.5 text-xs"
+              />
+              {workspace.subjects.length > 0 && (
                 <select
                   aria-label="Pick subject for task"
-                  value={addDailySubjId}
-                  onChange={(e) => {
-                    setAddDailySubjId(e.target.value);
-                    setAddDailyTopicId('');
-                  }}
-                  className="sd-input w-auto max-w-[160px] py-1.5 text-xs"
+                  value={todayTaskSubjId}
+                  onChange={(e) => setTodayTaskSubjId(e.target.value)}
+                  className="sd-input w-auto max-w-[140px] py-1.5 text-xs"
                 >
+                  <option value="">General</option>
                   {workspace.subjects.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>
                   ))}
                 </select>
-                <select
-                  aria-label="Pick topic or exam questions"
-                  value={addDailyTopicId}
-                  onChange={(e) => setAddDailyTopicId(e.target.value)}
-                  className="sd-input min-w-0 flex-1 py-1.5 text-xs"
-                >
-                  <option value="">General revision session</option>
-                  <option value="__paper__">Exam paper questions</option>
-                  {subjTopicsForPicker.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} {t.confidence === 3 ? '(Mastered)' : ''}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="submit"
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Add task</span>
-                </button>
-              </form>
-            )}
+              )}
+              <select
+                aria-label="Task priority"
+                value={todayTaskPriority}
+                onChange={(e) => setTodayTaskPriority(Number(e.target.value) as 1 | 2 | 3)}
+                className="sd-input w-auto py-1.5 text-xs"
+              >
+                <option value={3}>High</option>
+                <option value={2}>Normal</option>
+                <option value={1}>Low</option>
+              </select>
+              <button
+                type="submit"
+                disabled={!todayTaskTitle.trim()}
+                className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap disabled:opacity-45"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add to Today</span>
+              </button>
+            </form>
           </div>
         );
       }
@@ -1595,13 +1658,25 @@ export function HomeDashboardView({
                   <CalendarDays className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
                   <span>Today&apos;s Schedule</span>
                 </h2>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('calendar')}
-                  className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
-                >
-                  Open Calendar →
-                </button>
+                <div className="flex items-center gap-2">
+                  {autoPlannedBlocks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAllAutoPlanned}
+                      title="Remove auto-planned sessions only (keeps manual blocks and exams)"
+                      className="cursor-pointer text-xs font-semibold text-[var(--bad)] hover:underline whitespace-nowrap"
+                    >
+                      Clear auto ({autoPlannedBlocks.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('calendar')}
+                    className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
+                  >
+                    Open Calendar →
+                  </button>
+                </div>
               </div>
 
               <div className="mt-4 space-y-2.5">

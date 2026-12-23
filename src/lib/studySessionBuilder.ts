@@ -700,3 +700,53 @@ export function pickRecoveryFormatForEntry(
   );
   return fallback || nonMonster[0] || entry.format;
 }
+
+export interface NextQueueStepInfo {
+  isRoundComplete: boolean;
+  nextFormat: StudyActivityFormat | null;
+  label: string;
+}
+
+/**
+ * Computes the exact next card / activity the player will display after pressing Continue,
+ * matching handleAdvanceNext + reinsertWithMicroSpacing 1:1.
+ */
+export function describeNextQueueStep(
+  queue: StudySessionEntry[],
+  nextAction: 'promote' | 'hold' | 'demote' | 'graduate',
+  style: StudySessionStyle
+): NextQueueStepInfo {
+  const currentEntry = queue[0];
+  if (!currentEntry) {
+    return { isRoundComplete: true, nextFormat: null, label: 'Round Complete' };
+  }
+
+  const nextEntry = queue[1];
+  if (nextEntry) {
+    return {
+      isRoundComplete: false,
+      nextFormat: nextEntry.format,
+      label: ACTIVITY_FORMAT_LABEL[nextEntry.format],
+    };
+  }
+
+  const needsReverifyAfterLapse =
+    nextAction === 'promote' &&
+    currentEntry.missedInSession &&
+    currentEntry.attemptsInSession < 4;
+
+  const staysInQueue =
+    nextAction === 'demote' || nextAction === 'hold' || needsReverifyAfterLapse;
+
+  if (!staysInQueue) {
+    return { isRoundComplete: true, nextFormat: null, label: 'Round Complete' };
+  }
+
+  const recoveryFormat = pickRecoveryFormatForEntry(currentEntry, null, style);
+  return {
+    isRoundComplete: false,
+    nextFormat: recoveryFormat,
+    label: ACTIVITY_FORMAT_LABEL[recoveryFormat],
+  };
+}
+

@@ -255,9 +255,13 @@ export function PlannerView({
   const [sortMode, setSortMode] = useState<TodoSortMode>('due');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [newStepText, setNewStepText] = useState('');
-  const [undoSnapshot, setUndoSnapshot] = useState<{ label: string; todos: TodoTaskItem[] } | null>(
-    null
-  );
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    label: string;
+    todos: TodoTaskItem[];
+    calendarBlocks?: CalendarStudyBlock[];
+  } | null>(null);
 
   // Groups & Colors modal state
   const [groupsModalOpen, setGroupsModalOpen] = useState(false);
@@ -472,8 +476,20 @@ export function PlannerView({
     });
   };
 
+  const autoPlannedCount = useMemo(
+    () =>
+      workspace.calendarBlocks.filter(
+        (b) => !b.manual && !b.done && b.kind !== 'busy' && b.kind !== 'exam'
+      ).length,
+    [workspace.calendarBlocks]
+  );
+
   const handleDeleteTask = (id: string) => {
-    setUndoSnapshot({ label: 'Task deleted', todos: workspace.todos });
+    setUndoSnapshot({
+      label: 'Task deleted',
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+    });
     onUpdateWorkspace((prev) => ({
       ...prev,
       todos: prev.todos.filter((t) => t.id !== id),
@@ -483,6 +499,63 @@ export function PlannerView({
     if (expandedId === id) setExpandedId(null);
   };
 
+  const handleDeleteSelectedTasks = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setUndoSnapshot({
+      label: `Deleted ${ids.length} task${ids.length === 1 ? '' : 's'}`,
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+    });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: prev.todos.filter((t) => !idSet.has(t.id)),
+      calendarBlocks: prev.calendarBlocks.filter((b) => !b.todoId || !idSet.has(b.todoId)),
+      updatedAt: new Date().toISOString(),
+    }));
+    if (expandedId && idSet.has(expandedId)) setExpandedId(null);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  };
+
+  const handleMarkSelectedDone = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setUndoSnapshot({
+      label: `Completed ${ids.length} task${ids.length === 1 ? '' : 's'}`,
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+    });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      todos: prev.todos.map((t) =>
+        idSet.has(t.id) ? { ...t, done: true, doneAt: todayStr } : t
+      ),
+      calendarBlocks: prev.calendarBlocks.map((b) =>
+        b.todoId && idSet.has(b.todoId) ? { ...b, done: true } : b
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  };
+
+  const handleClearAutoPlannedBlocks = () => {
+    if (autoPlannedCount === 0) return;
+    setUndoSnapshot({
+      label: `Cleared ${autoPlannedCount} auto-planned session${autoPlannedCount === 1 ? '' : 's'}`,
+      todos: workspace.todos,
+      calendarBlocks: workspace.calendarBlocks,
+    });
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      calendarBlocks: prev.calendarBlocks.filter(
+        (b) => b.manual || b.done || b.kind === 'busy' || b.kind === 'exam'
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
   const handleClearCompleted = () => {
     commitTodoChange('Completed tasks cleared', (todos) => todos.filter((t) => !t.done || t.subjectOnly));
   };
@@ -490,6 +563,7 @@ export function PlannerView({
   const handleUndo = () => {
     if (!undoSnapshot) return;
     const restored = undoSnapshot.todos;
+    const restoredBlocks = undoSnapshot.calendarBlocks;
     setUndoSnapshot(null);
     onUpdateWorkspace((prev) => {
       const subjectOnlyNow = prev.todos.filter((t) => t.subjectOnly);
@@ -497,6 +571,7 @@ export function PlannerView({
       return {
         ...prev,
         todos: [...restoredPlanner, ...subjectOnlyNow],
+        ...(restoredBlocks ? { calendarBlocks: restoredBlocks } : {}),
         updatedAt: new Date().toISOString(),
       };
     });
@@ -1188,24 +1263,102 @@ export function PlannerView({
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowFiltersPanel((v) => !v)}
-                  className={`sd-btn px-3 py-1.5 text-[13px] whitespace-nowrap ${
-                    showFiltersPanel || activeFilterCount > 0
-                      ? 'border-[var(--e3)] text-[var(--e3)]'
-                      : ''
-                  }`}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Filter &amp; Sort</span>
-                  {activeFilterCount > 0 && (
-                    <span className="font-mono-num rounded bg-[var(--e3)] px-1.5 text-[11px] font-bold text-white tabular-nums">
-                      {activeFilterCount}
-                    </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {autoPlannedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAutoPlannedBlocks}
+                      title="Mass-delete auto-planned calendar sessions (keeps manual tasks and exams)"
+                      className="sd-btn px-3 py-1.5 text-[13px] text-[var(--bad)] whitespace-nowrap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Clear auto ({autoPlannedCount})</span>
+                    </button>
                   )}
-                </button>
+                  {filteredTodos.length > 0 && (
+                    <button
+                      type="button"
+                      aria-pressed={selectMode}
+                      onClick={() => {
+                        setSelectMode((v) => !v);
+                        setSelectedIds(new Set());
+                      }}
+                      className={`sd-btn px-3 py-1.5 text-[13px] whitespace-nowrap ${
+                        selectMode ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                      }`}
+                    >
+                      <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{selectMode ? 'Done selecting' : 'Select'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowFiltersPanel((v) => !v)}
+                    className={`sd-btn px-3 py-1.5 text-[13px] whitespace-nowrap ${
+                      showFiltersPanel || activeFilterCount > 0
+                        ? 'border-[var(--e3)] text-[var(--e3)]'
+                        : ''
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Filter &amp; Sort</span>
+                    {activeFilterCount > 0 && (
+                      <span className="font-mono-num rounded bg-[var(--e3)] px-1.5 text-[11px] font-bold text-white tabular-nums">
+                        {activeFilterCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
               </div>
+
+              {selectMode && filteredTodos.length > 0 && (() => {
+                const shownIds = filteredTodos.map((t) => t.id);
+                const selectedShown = shownIds.filter((id) => selectedIds.has(id));
+                const allShownSelected =
+                  shownIds.length > 0 && selectedShown.length === shownIds.length;
+                return (
+                  <div className="sd-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedIds(
+                            allShownSelected ? new Set() : new Set(shownIds)
+                          )
+                        }
+                        className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
+                      >
+                        {allShownSelected
+                          ? 'Deselect all'
+                          : `Select all shown (${shownIds.length})`}
+                      </button>
+                      <span className="font-mono-num text-[var(--mute)] tabular-nums">
+                        · {selectedShown.length} selected
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={selectedShown.length === 0}
+                        onClick={() => handleMarkSelectedDone(selectedShown)}
+                        className="sd-btn px-2.5 py-1 text-xs disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Check className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
+                        <span>Mark done ({selectedShown.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedShown.length === 0}
+                        onClick={() => handleDeleteSelectedTasks(selectedShown)}
+                        className="sd-btn px-2.5 py-1 text-xs text-[var(--bad)] disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Delete selected ({selectedShown.length})</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {showFiltersPanel && (
                 <div className="sd-card flex flex-wrap items-center gap-2.5 p-3.5">
@@ -1344,24 +1497,41 @@ export function PlannerView({
                               }`}
                             >
                               <div className="flex items-start gap-3">
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleDone(td)}
-                                  aria-label="Complete task"
-                                  style={{
-                                    borderColor: td.done
-                                      ? 'var(--ok)'
-                                      : isExamItem
-                                      ? '#111827'
-                                      : groupInfo.color,
-                                    backgroundColor: !td.done && isExamItem ? '#FDE047' : undefined,
-                                  }}
-                                  className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
-                                    td.done ? 'bg-[var(--ok)] text-white' : 'bg-transparent text-transparent'
-                                  }`}
-                                >
-                                  {td.done && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
-                                </button>
+                                {selectMode ? (
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Select ${td.title}`}
+                                    checked={selectedIds.has(td.id)}
+                                    onChange={(e) => {
+                                      setSelectedIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (e.target.checked) next.add(td.id);
+                                        else next.delete(td.id);
+                                        return next;
+                                      });
+                                    }}
+                                    className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--e3)]"
+                                  />
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleDone(td)}
+                                    aria-label="Complete task"
+                                    style={{
+                                      borderColor: td.done
+                                        ? 'var(--ok)'
+                                        : isExamItem
+                                        ? '#111827'
+                                        : groupInfo.color,
+                                      backgroundColor: !td.done && isExamItem ? '#FDE047' : undefined,
+                                    }}
+                                    className={`mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 ${
+                                      td.done ? 'bg-[var(--ok)] text-white' : 'bg-transparent text-transparent'
+                                    }`}
+                                  >
+                                    {td.done && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                                  </button>
+                                )}
 
                                 <button
                                   type="button"
