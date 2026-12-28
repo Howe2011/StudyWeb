@@ -37,6 +37,7 @@ import {
   Highlighter,
   ImagePlus,
   Italic,
+  Keyboard,
   Layers,
   List,
   ListOrdered,
@@ -45,7 +46,6 @@ import {
   Minimize2,
   MoreHorizontal,
   Palette,
-  PanelLeft,
   PanelRight,
   Pencil,
   Play,
@@ -129,6 +129,7 @@ import {
   isLinkPoint,
   parseCollapsiblePoint,
   parseLinkPoint,
+  restoreTransformSnapshot,
   rollbackNoteMigration,
   rollbackNoteMigrationAsync,
   TABLE_CAPTION_PREFIX,
@@ -143,6 +144,8 @@ import { ContinuousNoteEditor, HonestSyncState } from './notes/ContinuousNoteEdi
 import { NotesCommandPalette } from './notes/NotesCommandPalette';
 import { NotesContextualPanel } from './notes/NotesContextualPanel';
 import { NotesWorkspaceSidebar, SidebarQuickFilter } from './notes/NotesWorkspaceSidebar';
+import { formatShortcut } from '../lib/platformShortcuts';
+import { NotesShortcutsModal } from './notes/NotesShortcutsModal';
 import { UnifiedNotesImportModal } from './notes/UnifiedNotesImportModal';
 
 interface NotesStudioViewProps {
@@ -164,6 +167,7 @@ interface NotesStudioViewProps {
   onNavigate: (tab: WorkspaceTab) => void;
   sidebarOpen?: boolean;
   onEnsureSidebarOpen?: () => void;
+  onToggleSidebar?: () => void;
   syncState?: HonestSyncState;
 }
 
@@ -291,6 +295,7 @@ export function NotesStudioView({
   onNavigate,
   sidebarOpen = true,
   onEnsureSidebarOpen,
+  onToggleSidebar,
   syncState = 'idle',
 }: NotesStudioViewProps) {
   const activeSubject = useMemo(
@@ -362,11 +367,11 @@ export function NotesStudioView({
   const [unifiedImportOpen, setUnifiedImportOpen] = useState(false);
   const [importAfterBlockId, setImportAfterBlockId] = useState<string | null>(null);
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>('all');
-  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [liveBlocks, setLiveBlocks] = useState<NoteBlockV2[]>([]);
   const [activeCursorBlockId, setActiveCursorBlockId] = useState<string | null>(null);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
@@ -497,14 +502,20 @@ export function NotesStudioView({
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((v) => !v);
+      } else if (mod && e.key === '/') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (e.key === 'Escape' && focusMode && !commandPaletteOpen && !shortcutsOpen && !unifiedImportOpen) {
+        setFocusMode(false);
       }
     };
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
-  }, []);
+  }, [focusMode, commandPaletteOpen, shortcutsOpen, unifiedImportOpen]);
 
   useEffect(() => {
     if (!colorMenuOpen && !moreActionsOpen && !docTextColorOpen && !docHighlightOpen) return;
@@ -2111,7 +2122,6 @@ export function NotesStudioView({
     setSelectedTopicId(newId);
     onSelectTopicId?.(newId);
     setViewMode("read");
-    setMobileNavOpen(false);
   };
 
   const handleMoveNoteAcrossWorkspace = (
@@ -2143,7 +2153,6 @@ export function NotesStudioView({
     selectTopic(topicId);
     onSelectTopicId?.(topicId);
     setViewMode("read");
-    setMobileNavOpen(false);
   };
 
   const handleJumpToHeading = (blockId: string) => {
@@ -2165,49 +2174,102 @@ export function NotesStudioView({
     return workspace.topics.find((t) => t.id === pid)?.name || null;
   }, [activeTopic, workspace.topics]);
 
-  const effectiveLeftOpen = leftPanelOpen && sidebarOpen;
+  const cmdKLabel = useMemo(() => formatShortcut('K'), []);
+  const shortcutsLabel = useMemo(() => formatShortcut('/'), []);
+
+  const handleCreateSubject = (rawName: string) => {
+    const clean = rawName.trim();
+    if (!clean) return;
+    const palette = ['#2563eb', '#0f766e', '#7c3aed', '#b45309', '#be123c', '#0369a1'];
+    const color = palette[workspace.subjects.length % palette.length];
+    const newId = `subj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      subjects: [
+        ...prev.subjects,
+        {
+          id: newId,
+          name: clean,
+          examBoard: 'General',
+          color,
+          examDate: '',
+          weight: 2,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }));
+    onSelectSubjectId(newId);
+    setPublishShareNotice({ ok: true, text: `Created subject "${clean}".` });
+    window.setTimeout(() => setPublishShareNotice(null), 3500);
+  };
+
+  const handleRevertSnapshot = (snapshotId: string) => {
+    if (!activeTopic) return;
+    const restored = restoreTransformSnapshot(activeTopic.notes, snapshotId);
+    if (!restored) return;
+    replaceActiveNote(restored);
+    setPublishShareNotice({ ok: true, text: 'Reverted note to selected snapshot.' });
+    window.setTimeout(() => setPublishShareNotice(null), 3500);
+  };
+
+  const showLeftPanel = sidebarOpen && !focusMode;
+  const showRightPanel = rightPanelOpen && !focusMode;
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)]">
-      {/* Compact Workspace Top Bar */}
+      {/* Compact Workspace Top Bar (left sidebar is controlled by TopBar's hamburger button) */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--card)]/90 px-3 backdrop-blur">
         <div className="flex min-w-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              if (window.innerWidth < 1024) {
-                setMobileNavOpen((v) => !v);
-              } else {
-                setLeftPanelOpen((v) => !v);
-                onEnsureSidebarOpen?.();
-              }
-            }}
-            title="Toggle navigation panel"
-            aria-label="Toggle navigation panel"
-            className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
-          >
-            <PanelLeft className="h-4 w-4" />
-          </button>
           <span className="truncate text-xs font-medium text-[var(--ink)]/80">
             {activeSubject?.name || "Notes"}
             {activeTopic ? ` / ${activeTopic.name || "Untitled"}` : ""}
           </span>
+          {focusMode && (
+            <span className="ml-1 text-[11px] font-medium text-[var(--e3)]">Focus</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/70 px-2.5 py-1 text-xs text-[var(--mute)] transition-colors hover:border-[var(--brand)]/50 hover:text-[var(--ink)]"
+            title={`Search & commands (${cmdKLabel})`}
+            className="flex cursor-pointer items-center gap-2 rounded-md border border-[var(--line)] bg-[var(--bg)]/70 px-2.5 py-1 text-xs text-[var(--mute)] transition-colors hover:border-[var(--e3)]/60 hover:text-[var(--ink)]"
           >
             <Search className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Search &amp; commands</span>
-            <kbd className="hidden font-mono text-[10px] sm:inline">⌘K</kbd>
+            <kbd className="hidden font-mono text-[10px] sm:inline">{cmdKLabel}</kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFocusMode((v) => !v)}
+            title={focusMode ? "Exit focus mode (Esc)" : "Enter focus mode"}
+            aria-label={focusMode ? "Exit focus mode" : "Enter focus mode"}
+            aria-pressed={focusMode}
+            className={`cursor-pointer rounded-md p-1.5 transition-colors ${
+              focusMode
+                ? "bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]"
+                : "text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            }`}
+          >
+            {focusMode ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            title={`Keyboard shortcuts (${shortcutsLabel})`}
+            aria-label="Keyboard shortcuts"
+            className="hidden cursor-pointer rounded-md p-1.5 text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--ink)] sm:inline-flex"
+          >
+            <Keyboard className="h-4 w-4" />
           </button>
 
           <button
             type="button"
             onClick={() => {
+              if (focusMode) setFocusMode(false);
               if (window.innerWidth < 1280) {
                 setMobileToolsOpen((v) => !v);
               } else {
@@ -2216,7 +2278,11 @@ export function NotesStudioView({
             }}
             title="Toggle outline & tools panel"
             aria-label="Toggle outline and tools panel"
-            className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            className={`cursor-pointer rounded-md p-1.5 transition-colors ${
+              showRightPanel
+                ? "text-[var(--ink)] hover:bg-[var(--bg)]"
+                : "text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            }`}
           >
             <PanelRight className="h-4 w-4" />
           </button>
@@ -2228,7 +2294,7 @@ export function NotesStudioView({
         <div
           className={`flex shrink-0 items-center justify-between border-b px-4 py-1.5 text-xs ${
             publishShareNotice.ok
-              ? "border-[var(--line)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))] text-[var(--ink)]"
+              ? "border-[var(--line)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] text-[var(--ink)]"
               : "border-[var(--bad)]/30 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] text-[var(--bad)]"
           }`}
         >
@@ -2245,13 +2311,16 @@ export function NotesStudioView({
 
       {/* Three-Panel Body */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Desktop Left Navigation Panel */}
-        <div
-          className={`hidden shrink-0 border-r border-[var(--line)] transition-[width,opacity] duration-200 lg:block ${
-            effectiveLeftOpen ? "w-[252px] opacity-100" : "w-0 overflow-hidden border-r-0 opacity-0"
+        {/* Left Navigation Panel (toggled solely by TopBar's top-of-page hamburger button) */}
+        <aside
+          aria-hidden={!showLeftPanel}
+          className={`grid shrink-0 border-[var(--line)] bg-[var(--bg)] transition-[grid-template-rows,width,opacity] duration-200 lg:block lg:border-r lg:overflow-hidden ${
+            showLeftPanel
+              ? "grid-rows-[1fr] max-h-[55vh] border-b opacity-100 lg:max-h-none lg:w-[252px] lg:border-b-0"
+              : "pointer-events-none grid-rows-[0fr] border-b-0 border-r-0 opacity-0 lg:w-0"
           }`}
         >
-          <div className="h-full w-[252px]">
+          <div className="min-h-0 overflow-hidden h-full lg:w-[252px]">
             <NotesWorkspaceSidebar
               subjects={workspace.subjects}
               topics={workspace.topics}
@@ -2263,6 +2332,7 @@ export function NotesStudioView({
               onQuickFilterChange={setQuickFilter}
               onSelectNote={handleSelectNoteFromWorkspace}
               onCreateNote={handleCreateNoteFromSidebar}
+              onCreateSubject={handleCreateSubject}
               onRenameNote={(topicId, nextName) =>
                 updateTopic(topicId, (t) => ({ ...t, name: nextName }))
               }
@@ -2278,51 +2348,7 @@ export function NotesStudioView({
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             />
           </div>
-        </div>
-
-        {/* Mobile/Tablet Slide-Over Left Navigation Drawer */}
-        {mobileNavOpen && (
-          <div
-            className="fixed inset-0 z-40 flex bg-black/40 lg:hidden"
-            onClick={() => setMobileNavOpen(false)}
-          >
-            <div
-              className="h-full w-[280px] max-w-[85vw] border-r border-[var(--line)] bg-[var(--bg)] shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <NotesWorkspaceSidebar
-                subjects={workspace.subjects}
-                topics={workspace.topics}
-                activeSubjectId={activeSubject?.id || ""}
-                activeTopicId={activeTopic?.id || null}
-                searchQuery={sidebarSearch}
-                quickFilter={quickFilter}
-                onSearchChange={setSidebarSearch}
-                onQuickFilterChange={setQuickFilter}
-                onSelectNote={handleSelectNoteFromWorkspace}
-                onCreateNote={handleCreateNoteFromSidebar}
-                onRenameNote={(topicId, nextName) =>
-                  updateTopic(topicId, (t) => ({ ...t, name: nextName }))
-                }
-                onToggleFavourite={(topicId) =>
-                  updateTopic(topicId, (t) => ({ ...t, favourite: !t.favourite }))
-                }
-                onMoveNote={handleMoveNoteAcrossWorkspace}
-                onDeleteNote={handleDeleteTopic}
-                onOpenImport={() => {
-                  setMobileNavOpen(false);
-                  setImportAfterBlockId(activeCursorBlockId);
-                  setUnifiedImportOpen(true);
-                }}
-                onOpenCommandPalette={() => {
-                  setMobileNavOpen(false);
-                  setCommandPaletteOpen(true);
-                }}
-                onCloseMobile={() => setMobileNavOpen(false)}
-              />
-            </div>
-          </div>
-        )}
+        </aside>
 
         {/* Centre Panel: Seamless Continuous Editor OR History Timeline */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]">
@@ -2354,7 +2380,7 @@ export function NotesStudioView({
                   }}
                   className="sd-btn px-4 py-2 text-xs font-semibold"
                 >
-                  <Upload className="h-3.5 w-3.5 text-[var(--brand)]" />
+                  <Upload className="h-3.5 w-3.5 text-[var(--e3)]" />
                   <span>Import Material</span>
                 </button>
               </div>
@@ -3197,6 +3223,9 @@ export function NotesStudioView({
               syncState={syncState}
               recallMode={readRecallMode}
               isHistorySubject={isHistorySubject}
+              focusMode={focusMode}
+              onToggleFocusMode={() => setFocusMode((v) => !v)}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
               onChangeTitle={(name) => updateTopic(activeTopic.id, (t) => ({ ...t, name }))}
               onChangeSubtitle={(subtitle) => updateTopic(activeTopic.id, (t) => ({ ...t, subtitle }))}
               onChangeNotes={replaceActiveNote}
@@ -3229,10 +3258,10 @@ export function NotesStudioView({
         {/* Desktop Right Contextual Panel (Outline / Info / Study) */}
         <div
           className={`hidden shrink-0 border-l border-[var(--line)] transition-[width,opacity] duration-200 xl:block ${
-            rightPanelOpen ? 'w-[260px] opacity-100' : 'w-0 overflow-hidden border-l-0 opacity-0'
+            showRightPanel ? 'w-[264px] opacity-100' : 'w-0 overflow-hidden border-l-0 opacity-0'
           }`}
         >
-          <div className="h-full w-[260px]">
+          <div className="h-full w-[264px]">
             <NotesContextualPanel
               subject={activeSubject}
               topic={activeTopic || null}
@@ -3244,7 +3273,10 @@ export function NotesStudioView({
               linkedDecksCount={linkedDecksCount + linkedFoldersCount}
               isHistorySubject={isHistorySubject}
               recallMode={readRecallMode}
+              focusMode={focusMode}
               onRecallModeChange={setReadRecallMode}
+              onToggleFocusMode={() => setFocusMode((v) => !v)}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
               onJumpToHeading={handleJumpToHeading}
               onChangeTags={(tags) =>
                 activeTopic && updateTopic(activeTopic.id, (t) => ({ ...t, tags }))
@@ -3252,6 +3284,7 @@ export function NotesStudioView({
               onMoveNote={(newParentId, newSubjId) =>
                 activeTopic && handleMoveNoteAcrossWorkspace(activeTopic.id, newParentId, newSubjId)
               }
+              onRevertSnapshot={handleRevertSnapshot}
               onRestoreBackup={() => {
                 if (!activeTopic) return;
                 void rollbackNoteMigrationAsync(activeTopic.notes).then((restored) => {
@@ -3303,7 +3336,16 @@ export function NotesStudioView({
                 linkedDecksCount={linkedDecksCount + linkedFoldersCount}
                 isHistorySubject={isHistorySubject}
                 recallMode={readRecallMode}
+                focusMode={focusMode}
                 onRecallModeChange={setReadRecallMode}
+                onToggleFocusMode={() => {
+                  setMobileToolsOpen(false);
+                  setFocusMode((v) => !v);
+                }}
+                onOpenShortcuts={() => {
+                  setMobileToolsOpen(false);
+                  setShortcutsOpen(true);
+                }}
                 onJumpToHeading={handleJumpToHeading}
                 onChangeTags={(tags) =>
                   activeTopic && updateTopic(activeTopic.id, (t) => ({ ...t, tags }))
@@ -3311,6 +3353,7 @@ export function NotesStudioView({
                 onMoveNote={(newParentId, newSubjId) =>
                   activeTopic && handleMoveNoteAcrossWorkspace(activeTopic.id, newParentId, newSubjId)
                 }
+                onRevertSnapshot={handleRevertSnapshot}
                 onRestoreBackup={() => {
                   if (!activeTopic) return;
                   void rollbackNoteMigrationAsync(activeTopic.notes).then((restored) => {
@@ -4254,7 +4297,10 @@ export function NotesStudioView({
           setImportAfterBlockId(activeCursorBlockId);
           setUnifiedImportOpen(true);
         }}
-        onToggleLeftPanel={() => setLeftPanelOpen((v) => !v)}
+        onToggleLeftPanel={() => {
+          if (onToggleSidebar) onToggleSidebar();
+          else onEnsureSidebarOpen?.();
+        }}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onOpenPresent={() => {
           if (activeTopic) {
@@ -4263,7 +4309,10 @@ export function NotesStudioView({
             setPresentMode(true);
           }
         }}
+        onToggleFocusMode={() => setFocusMode((v) => !v)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
+      <NotesShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 }

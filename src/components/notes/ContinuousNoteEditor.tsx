@@ -24,7 +24,6 @@ import {
   Code2,
   Copy,
   Eraser,
-  ExternalLink,
   FileCode2,
   GitBranch,
   GripVertical,
@@ -93,6 +92,8 @@ import {
   MathBlockView,
 } from './NoteRichBlockView';
 
+import { formatShortcut, isMacPlatform } from '../../lib/platformShortcuts';
+
 export type HonestSyncState = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
 
 interface ContinuousNoteEditorProps {
@@ -102,6 +103,9 @@ interface ContinuousNoteEditorProps {
   syncState?: HonestSyncState;
   recallMode: 'off' | 'answers' | 'terms';
   isHistorySubject?: boolean;
+  focusMode?: boolean;
+  onToggleFocusMode?: () => void;
+  onOpenShortcuts?: () => void;
   onChangeTitle: (title: string) => void;
   onChangeSubtitle: (subtitle: string) => void;
   onChangeNotes: (next: StructuredNoteData) => void;
@@ -132,7 +136,7 @@ const CALLOUT_TONES: NoteCalloutTone[] = [
 ];
 
 const ACCENT_OPTIONS: Array<{ id: NoteAccentColor; label: string; dot: string }> = [
-  { id: 'default', label: 'Default', dot: 'var(--brand)' },
+  { id: 'default', label: 'Default', dot: 'var(--e3)' },
   { id: 'blue', label: 'Blue', dot: '#2563eb' },
   { id: 'green', label: 'Green', dot: '#16a34a' },
   { id: 'purple', label: 'Purple', dot: '#7c3aed' },
@@ -226,7 +230,7 @@ function stripInlineFormatting(raw: string): string {
 }
 
 interface SlashOption {
-  category: 'Basic' | 'Callouts' | 'Rich & Media' | 'Structure';
+  category: 'Basic' | 'Study elements' | 'Advanced';
   label: string;
   desc: string;
   icon: typeof Type;
@@ -241,6 +245,9 @@ export function ContinuousNoteEditor({
   syncState = 'idle',
   recallMode,
   isHistorySubject = false,
+  focusMode = false,
+  onToggleFocusMode,
+  onOpenShortcuts,
   onChangeTitle,
   onChangeSubtitle,
   onChangeNotes,
@@ -434,7 +441,7 @@ export function ContinuousNoteEditor({
     });
   }, [blocks, commitBlocks]);
 
-  const focusBlockElement = useCallback((id: string) => {
+  const focusBlockElement = useCallback((id: string, placeAt: 'start' | 'end' = 'end') => {
     requestAnimationFrame(() => {
       const el = containerRef.current?.querySelector(`[data-block-id="${id}"]`) as
         | HTMLTextAreaElement
@@ -442,13 +449,36 @@ export function ContinuousNoteEditor({
         | null;
       if (el) {
         el.focus();
-        const len = el.value?.length ?? 0;
+        const pos = placeAt === 'start' ? 0 : el.value?.length ?? 0;
         if (typeof el.setSelectionRange === 'function') {
-          el.setSelectionRange(len, len);
+          el.setSelectionRange(pos, pos);
         }
       }
     });
   }, []);
+
+  const focusAdjacentBlock = useCallback(
+    (currentId: string, dir: -1 | 1) => {
+      const idx = blocks.findIndex((b) => b.id === currentId);
+      if (idx < 0) return false;
+      for (let i = idx + dir; i >= 0 && i < blocks.length; i += dir) {
+        const cand = blocks[i];
+        if (
+          cand.type === 'paragraph' ||
+          cand.type === 'heading' ||
+          cand.type === 'bullet' ||
+          cand.type === 'numbered' ||
+          cand.type === 'checklist'
+        ) {
+          setFocusedBlockId(cand.id);
+          focusBlockElement(cand.id, dir === -1 ? 'end' : 'start');
+          return true;
+        }
+      }
+      return false;
+    },
+    [blocks, focusBlockElement]
+  );
 
   const insertBlockAfter = useCallback(
     (afterId: string | null, newBlk: NoteBlockV2) => {
@@ -767,26 +797,76 @@ export function ContinuousNoteEditor({
 
   const slashOptions = useMemo<SlashOption[]>(
     () => [
-      { category: 'Basic', label: 'Paragraph', desc: 'Plain text', icon: Type, create: () => createBlock('paragraph') },
-      { category: 'Basic', label: 'Heading 1', desc: 'Title section', icon: Heading1, create: () => createBlock('heading', { level: 1 }) },
+      // Basic
+      { category: 'Basic', label: 'Text', desc: 'Plain paragraph', icon: Type, create: () => createBlock('paragraph') },
+      { category: 'Basic', label: 'Heading 1', desc: 'Major section', icon: Heading1, create: () => createBlock('heading', { level: 1 }) },
       { category: 'Basic', label: 'Heading 2', desc: 'Section heading', icon: Heading2, create: () => createBlock('heading', { level: 2 }) },
-      { category: 'Basic', label: 'Heading 3', desc: 'Subsection', icon: Heading3, create: () => createBlock('heading', { level: 3 }) },
-      { category: 'Basic', label: 'Bullet list', desc: 'Unordered point', icon: List, create: () => createBlock('bullet') },
+      { category: 'Basic', label: 'Heading 3', desc: 'Subheading', icon: Heading3, create: () => createBlock('heading', { level: 3 }) },
+      { category: 'Basic', label: 'Bulleted list', desc: 'Unordered item', icon: List, create: () => createBlock('bullet') },
       { category: 'Basic', label: 'Numbered list', desc: 'Ordered step', icon: ListOrdered, create: () => createBlock('numbered') },
-      { category: 'Basic', label: 'Checklist', desc: 'Task item', icon: CheckSquare, create: () => createBlock('checklist') },
-      { category: 'Callouts', label: 'Key Fact', desc: 'Core takeaway', icon: Sparkles, create: () => createBlock('callout', { tone: 'key-fact' }) },
-      { category: 'Callouts', label: 'Definition', desc: 'Key term box', icon: BookOpen, create: () => createBlock('callout', { tone: 'definition' }) },
-      { category: 'Callouts', label: 'Warning', desc: 'Common pitfall', icon: AlertTriangle, create: () => createBlock('callout', { tone: 'warning' }) },
-      { category: 'Callouts', label: 'Example', desc: 'Worked example', icon: Lightbulb, create: () => createBlock('callout', { tone: 'example' }) },
-      { category: 'Callouts', label: 'Quote', desc: 'Block quote', icon: Quote, create: () => createBlock('callout', { tone: 'quote' }) },
-      { category: 'Rich & Media', label: 'Table', desc: 'Comparison grid', icon: Table2, create: () => createBlock('table') },
-      { category: 'Rich & Media', label: 'Equation', desc: 'KaTeX math', icon: Sigma, create: () => createBlock('math') },
-      { category: 'Rich & Media', label: 'Code block', desc: 'Formatted code', icon: Code2, create: () => createBlock('code') },
-      { category: 'Rich & Media', label: 'Image', desc: 'Upload image', icon: ImagePlus, create: () => createBlock('paragraph'), isImageUpload: true },
-      { category: 'Rich & Media', label: 'Process flow', desc: 'Step → step', icon: GitBranch, create: () => createBlock('flow') },
-      { category: 'Rich & Media', label: 'Link card', desc: 'Web reference', icon: Link2, create: () => createBlock('link') },
-      { category: 'Structure', label: 'Collapsible', desc: 'Toggle section', icon: ChevronDown, create: () => createBlock('collapsible') },
-      { category: 'Structure', label: 'Divider', desc: 'Horizontal rule', icon: Minus, create: () => createBlock('divider') },
+      { category: 'Basic', label: 'Checklist', desc: 'Task checkbox', icon: CheckSquare, create: () => createBlock('checklist') },
+      // Study elements
+      {
+        category: 'Study elements',
+        label: 'Definition',
+        desc: 'Term & meaning',
+        icon: BookOpen,
+        create: () => ({ id: makeNoteId('blk'), type: 'callout', tone: 'definition', title: 'Definition', body: '' }),
+      },
+      {
+        category: 'Study elements',
+        label: 'Key information',
+        desc: 'Core takeaway',
+        icon: Sparkles,
+        create: () => ({ id: makeNoteId('blk'), type: 'callout', tone: 'key-fact', title: 'Key information', body: '' }),
+      },
+      {
+        category: 'Study elements',
+        label: 'Example',
+        desc: 'Worked example',
+        icon: Lightbulb,
+        create: () => ({ id: makeNoteId('blk'), type: 'callout', tone: 'example', title: 'Example', body: '' }),
+      },
+      {
+        category: 'Study elements',
+        label: 'Important concept',
+        desc: 'High-priority note',
+        icon: AlertTriangle,
+        create: () => ({ id: makeNoteId('blk'), type: 'callout', tone: 'important', title: 'Important concept', body: '' }),
+      },
+      {
+        category: 'Study elements',
+        label: 'Comparison',
+        desc: '2-column table',
+        icon: Table2,
+        create: () => ({
+          id: makeNoteId('blk'),
+          type: 'table',
+          headers: ['Concept A', 'Concept B'],
+          rows: [
+            ['', ''],
+            ['', ''],
+          ],
+          caption: 'Comparison',
+        }),
+      },
+      {
+        category: 'Study elements',
+        label: 'Summary',
+        desc: 'Wrap-up box',
+        icon: Quote,
+        create: () => ({ id: makeNoteId('blk'), type: 'callout', tone: 'note', title: 'Summary', body: '' }),
+      },
+      // Advanced
+      { category: 'Advanced', label: 'Table', desc: 'Structured grid', icon: Table2, create: () => createBlock('table') },
+      { category: 'Advanced', label: 'Equation', desc: 'KaTeX math', icon: Sigma, create: () => createBlock('math') },
+      { category: 'Advanced', label: 'Code', desc: 'Code snippet', icon: Code2, create: () => createBlock('code') },
+      { category: 'Advanced', label: 'Image', desc: 'Upload image', icon: ImagePlus, create: () => createBlock('paragraph'), isImageUpload: true },
+      { category: 'Advanced', label: 'Callout', desc: 'Custom callout', icon: Quote, create: () => createBlock('callout', { tone: 'quote' }) },
+      { category: 'Advanced', label: 'Collapsible section', desc: 'Expandable toggle', icon: ChevronRight, create: () => createBlock('collapsible') },
+      { category: 'Advanced', label: 'Divider', desc: 'Horizontal rule', icon: Minus, create: () => createBlock('divider') },
+      { category: 'Advanced', label: 'Flowchart', desc: 'Step → step', icon: GitBranch, create: () => createBlock('flow') },
+      { category: 'Advanced', label: 'Link', desc: 'Web reference', icon: Link2, create: () => createBlock('link') },
     ],
     []
   );
@@ -823,6 +903,16 @@ export function ContinuousNoteEditor({
     focusBlockElement(nextBlk.id);
   };
 
+  const shortcuts = useMemo(
+    () => ({
+      bold: formatShortcut('B'),
+      italic: formatShortcut('I'),
+      undo: formatShortcut('Z'),
+      redo: isMacPlatform() ? formatShortcut('Z', { shift: true }) : formatShortcut('Y'),
+    }),
+    []
+  );
+
   const handleGlobalKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -841,6 +931,11 @@ export function ContinuousNoteEditor({
     } else if (mod && e.key.toLowerCase() === 'i' && focusedBlockId) {
       e.preventDefault();
       wrapSelection('*', '*', focusedBlockId);
+    } else if (mod && e.key === '/' && onOpenShortcuts) {
+      e.preventDefault();
+      onOpenShortcuts();
+    } else if (e.key === 'Escape' && focusMode && !slashFilter && !linkPromptOpen && onToggleFocusMode) {
+      onToggleFocusMode();
     }
   };
 
@@ -867,6 +962,19 @@ export function ContinuousNoteEditor({
       : recallMode === 'terms'
         ? '[&_strong]:blur-sm hover:[&_strong]:blur-none'
         : '';
+
+  const wordCount = useMemo(() => {
+    const txt = extractPlainTextFromNote(blocksToStructuredNote(blocks, topic.notes));
+    return txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+  }, [blocks, topic.notes]);
+
+  const readMins = Math.max(1, Math.round(wordCount / 220));
+  const isNoteEmpty =
+    blocks.length === 1 &&
+    blocks[0].type === 'paragraph' &&
+    !blocks[0].text.trim() &&
+    !hasOriginalHtmlDoc &&
+    (!topic.notes.keyTerms || topic.notes.keyTerms.length === 0);
 
   return (
     <div
@@ -897,7 +1005,7 @@ export function ContinuousNoteEditor({
         >
           <button
             type="button"
-            title="Bold (Ctrl+B)"
+            title={`Bold (${shortcuts.bold})`}
             onClick={() => wrapSelection('**', '**', selectionBar.blockId, selectionBar)}
             className="cursor-pointer rounded p-1.5 text-[var(--ink)] hover:bg-[var(--bg)]"
           >
@@ -905,7 +1013,7 @@ export function ContinuousNoteEditor({
           </button>
           <button
             type="button"
-            title="Italic (Ctrl+I)"
+            title={`Italic (${shortcuts.italic})`}
             onClick={() => wrapSelection('*', '*', selectionBar.blockId, selectionBar)}
             className="cursor-pointer rounded p-1.5 text-[var(--ink)] hover:bg-[var(--bg)]"
           >
@@ -991,28 +1099,30 @@ export function ContinuousNoteEditor({
       )}
 
       {/* Centered generous reading/writing canvas */}
-      <article className="mx-auto w-full max-w-[820px] px-5 pb-28 pt-6 sm:px-10">
-        {/* Document meta row: Breadcrumb + quiet actions */}
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
+      <article
+        className={`mx-auto w-full px-5 pb-28 pt-7 sm:px-10 ${
+          focusMode ? 'max-w-[780px]' : 'max-w-[840px]'
+        }`}
+      >
+        {/* Quiet top action row */}
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
           <div className="flex min-w-0 items-center gap-1.5">
             {subject && (
               <>
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: subject.color || 'var(--brand)' }}
+                  style={{ backgroundColor: subject.color || 'var(--e3)' }}
                   aria-hidden="true"
                 />
                 <span className="truncate font-medium text-[var(--ink)]/75">{subject.name}</span>
-                <span aria-hidden="true">/</span>
               </>
             )}
             {parentTopicName && (
               <>
+                <span aria-hidden="true">·</span>
                 <span className="truncate">{parentTopicName}</span>
-                <span aria-hidden="true">/</span>
               </>
             )}
-            <span className="truncate text-[var(--mute)]">{topic.name || 'Untitled'}</span>
           </div>
 
           <div className="flex items-center gap-1">
@@ -1041,7 +1151,7 @@ export function ContinuousNoteEditor({
               <button
                 type="button"
                 onClick={handleUndo}
-                title="Undo (Ctrl+Z)"
+                title={`Undo (${shortcuts.undo})`}
                 aria-label="Undo"
                 className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
               >
@@ -1052,7 +1162,7 @@ export function ContinuousNoteEditor({
               <button
                 type="button"
                 onClick={handleRedo}
-                title="Redo (Ctrl+Shift+Z)"
+                title={`Redo (${shortcuts.redo})`}
                 aria-label="Redo"
                 className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
               >
@@ -1078,7 +1188,7 @@ export function ContinuousNoteEditor({
               title="Import or insert content at cursor"
               className="sd-btn px-2.5 py-1 text-xs font-medium"
             >
-              <Upload className="h-3.5 w-3.5 text-[var(--brand)]" />
+              <Upload className="h-3.5 w-3.5 text-[var(--e3)]" />
               <span className="hidden sm:inline">Import</span>
             </button>
 
@@ -1109,7 +1219,7 @@ export function ContinuousNoteEditor({
                     onClick={handleRunSmartClean}
                     className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--bg)]"
                   >
-                    <Wand2 className="h-3.5 w-3.5 text-[var(--brand)]" />
+                    <Wand2 className="h-3.5 w-3.5 text-[var(--e3)]" />
                     <span>Smart Clean</span>
                   </button>
                   <button
@@ -1186,7 +1296,7 @@ export function ContinuousNoteEditor({
                         setMoreMenuOpen(false);
                         onPublishShare();
                       }}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-[var(--brand)] hover:bg-[var(--bg)]"
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-[var(--e3)] hover:bg-[var(--bg)]"
                     >
                       <Share2 className="h-3.5 w-3.5" />
                       <span>Publish share update</span>
@@ -1224,7 +1334,7 @@ export function ContinuousNoteEditor({
                       onClick={() => void handleRestoreOriginalBackup()}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--bg)]"
                     >
-                      <RotateCcw className="h-3.5 w-3.5 text-[var(--brand)]" />
+                      <RotateCcw className="h-3.5 w-3.5 text-[var(--e3)]" />
                       <span>Restore original backup</span>
                     </button>
                   )}
@@ -1267,24 +1377,37 @@ export function ContinuousNoteEditor({
           </div>
         )}
 
-        {/* Document Title & Optional Subtitle */}
-        <header className="mb-6 space-y-1">
+        {/* Document Title, Subtitle & Quiet Metadata */}
+        <header className="mb-7 space-y-1.5">
           <input
             type="text"
             value={topic.name}
             onChange={(e) => onChangeTitle(e.target.value)}
             placeholder="Untitled note"
             aria-label="Note title"
-            className="w-full bg-transparent font-display text-3xl font-extrabold tracking-tight text-[var(--ink)] outline-none placeholder:text-[var(--mute)]/60 sm:text-4xl"
+            className="w-full bg-transparent font-display text-[clamp(1.75rem,3vw,2.35rem)] font-bold leading-[1.18] tracking-tight text-[var(--ink)] outline-none placeholder:text-[var(--mute)]/55 [text-wrap:balance]"
           />
           <input
             type="text"
             value={topic.subtitle || ''}
             onChange={(e) => onChangeSubtitle(e.target.value)}
-            placeholder="Add an optional subtitle…"
+            placeholder="Add a brief subtitle…"
             aria-label="Note subtitle"
-            className="w-full bg-transparent text-sm text-[var(--mute)] outline-none placeholder:text-[var(--mute)]/50"
+            className="w-full bg-transparent text-[15px] leading-snug text-[var(--mute)] outline-none placeholder:text-[var(--mute)]/45"
           />
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-1 text-[11.5px] text-[var(--mute)]">
+            <span className="font-mono-num">{wordCount.toLocaleString()} words</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-num">{blocks.length} {blocks.length === 1 ? 'block' : 'blocks'}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-num">{readMins} min read</span>
+            {(topic.tags || []).slice(0, 4).map((tg) => (
+              <span key={tg} className="inline-flex items-center gap-2">
+                <span aria-hidden="true">·</span>
+                <span>#{tg}</span>
+              </span>
+            ))}
+          </div>
         </header>
 
         {/* Verbatim original HTML view (optional toggle when legacy HTML exists) */}
@@ -1295,7 +1418,7 @@ export function ContinuousNoteEditor({
               <button
                 type="button"
                 onClick={() => setShowOriginalHtml(false)}
-                className="cursor-pointer font-semibold text-[var(--brand)] hover:underline"
+                className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
               >
                 Return to continuous editor
               </button>
@@ -1314,7 +1437,7 @@ export function ContinuousNoteEditor({
                 <button
                   type="button"
                   onClick={() => setShowOriginalHtml(true)}
-                  className="cursor-pointer font-semibold text-[var(--brand)] hover:underline"
+                  className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
                 >
                   View original document
                 </button>
@@ -1347,7 +1470,7 @@ export function ContinuousNoteEditor({
                       if (src) reorderBlockByDrag(src, blk.id);
                     }}
                     className={`group relative rounded-lg transition-colors ${
-                      isDropTarget ? 'border-t-2 border-[var(--brand)]' : ''
+                      isDropTarget ? 'border-t-2 border-[var(--e3)]' : ''
                     }`}
                   >
                     {/* Hover left-margin block controls */}
@@ -1509,15 +1632,21 @@ export function ContinuousNoteEditor({
                             } else if (e.key === 'Backspace' && !blk.text && blocks.length > 1) {
                               e.preventDefault();
                               deleteBlock(blk.id);
+                            } else if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              focusAdjacentBlock(blk.id, -1);
+                            } else if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              focusAdjacentBlock(blk.id, 1);
                             }
                           }}
                           placeholder={`Heading ${blk.level}`}
                           className={`w-full bg-transparent font-display font-bold outline-none placeholder:text-[var(--mute)]/50 ${
                             blk.level === 1
-                              ? 'text-2xl text-[var(--ink)]'
+                              ? 'text-2xl tracking-tight text-[var(--ink)]'
                               : blk.level === 2
-                                ? 'border-b border-[var(--line)]/70 pb-1 text-xl text-[var(--ink)]'
-                                : 'text-base text-[var(--note-accent,var(--brand))]'
+                                ? 'border-b border-[var(--line)]/70 pb-1 text-xl tracking-tight text-[var(--ink)]'
+                                : 'text-base text-[var(--note-accent,var(--e3))]'
                           }`}
                         />
                       </div>
@@ -1536,8 +1665,8 @@ export function ContinuousNoteEditor({
                           <span
                             className={`mt-[10px] shrink-0 rounded-full ${
                               (blk.indent || 0) > 0
-                                ? 'h-1.5 w-1.5 border border-[var(--brand)]'
-                                : 'h-1.5 w-1.5 bg-[var(--brand)]'
+                                ? 'h-1.5 w-1.5 border border-[var(--e3)]'
+                                : 'h-1.5 w-1.5 bg-[var(--e3)]'
                             }`}
                             aria-hidden="true"
                           />
@@ -1562,7 +1691,7 @@ export function ContinuousNoteEditor({
                                 { immediate: true }
                               )
                             }
-                            className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--brand)]"
+                            className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--e3)]"
                           />
                         )}
 
@@ -1645,6 +1774,18 @@ export function ContinuousNoteEditor({
                                 } else if (e.key === 'Backspace' && !blk.text && blocks.length > 1) {
                                   e.preventDefault();
                                   deleteBlock(blk.id);
+                                } else if (e.key === 'ArrowUp' && !e.shiftKey) {
+                                  const ta = e.currentTarget;
+                                  const beforeCursor = ta.value.slice(0, ta.selectionStart ?? 0);
+                                  if (!beforeCursor.includes('\n')) {
+                                    if (focusAdjacentBlock(blk.id, -1)) e.preventDefault();
+                                  }
+                                } else if (e.key === 'ArrowDown' && !e.shiftKey) {
+                                  const ta = e.currentTarget;
+                                  const afterCursor = ta.value.slice(ta.selectionEnd ?? ta.value.length);
+                                  if (!afterCursor.includes('\n')) {
+                                    if (focusAdjacentBlock(blk.id, 1)) e.preventDefault();
+                                  }
                                 }
                               }}
                               className={`w-full resize-none bg-transparent text-[15.5px] leading-[1.7] text-[var(--ink)] outline-none placeholder:text-[var(--mute)]/55 ${
@@ -1687,11 +1828,11 @@ export function ContinuousNoteEditor({
                                       }}
                                       className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs ${
                                         optIdx === slashSelectedIdx
-                                          ? 'bg-[color-mix(in_srgb,var(--brand)_10%,var(--bg))] text-[var(--ink)]'
+                                          ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--ink)]'
                                           : 'text-[var(--ink)]/85'
                                       }`}
                                     >
-                                      <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--brand)]" />
+                                      <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" />
                                       <span className="font-medium">{opt.label}</span>
                                       <span className="ml-auto text-[10.5px] text-[var(--mute)]">{opt.desc}</span>
                                     </button>
@@ -2169,7 +2310,7 @@ export function ContinuousNoteEditor({
                                   {s}
                                 </span>
                                 {si < blk.steps.length - 1 && (
-                                  <span className="text-[var(--brand)]">→</span>
+                                  <span className="text-[var(--e3)]">→</span>
                                 )}
                               </div>
                             ))}
@@ -2242,15 +2383,39 @@ export function ContinuousNoteEditor({
               })}
             </div>
 
-            {/* Subtle add-line affordance at end of document */}
-            <button
-              type="button"
-              onClick={() => insertBlockAfter(blocks[blocks.length - 1]?.id || null, createBlock('paragraph'))}
-              className="mt-4 flex w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-2 text-left text-xs text-[var(--mute)]/75 transition-colors hover:bg-[var(--card)] hover:text-[var(--ink)]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Add a block, or type / anywhere inside the document</span>
-            </button>
+            {/* Empty-note gentle guidance OR subtle add-line affordance */}
+            {isNoteEmpty ? (
+              <div className="mt-6 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-5 text-xs text-[var(--mute)]">
+                <button
+                  type="button"
+                  onClick={() => focusBlockElement(blocks[0].id)}
+                  className="sd-btn px-3 py-1.5 text-xs font-medium"
+                >
+                  <Type className="h-3.5 w-3.5 text-[var(--e3)]" />
+                  <span>Start writing</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenImportAtCursor(null)}
+                  className="sd-btn px-3 py-1.5 text-xs font-medium"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--e3)]" />
+                  <span>Import material</span>
+                </button>
+                <span className="ml-1 text-[11.5px]">
+                  or press <kbd className="rounded border border-[var(--line)] px-1 py-0.5 font-mono text-[10px]">/</kbd> for headings, callouts &amp; tables
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => insertBlockAfter(blocks[blocks.length - 1]?.id || null, createBlock('paragraph'))}
+                className="mt-5 flex w-full cursor-pointer items-center gap-2 rounded-lg px-1 py-2 text-left text-xs text-[var(--mute)]/75 transition-colors hover:bg-[var(--card)] hover:text-[var(--ink)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add a block, or type / anywhere inside the document</span>
+              </button>
+            )}
 
             {/* Quick external link hint when key terms exist */}
             {Array.isArray(topic.notes.keyTerms) && topic.notes.keyTerms.length > 0 && (

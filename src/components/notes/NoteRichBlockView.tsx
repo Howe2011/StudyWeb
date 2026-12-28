@@ -24,21 +24,21 @@ export function getCalloutToneMeta(tone: NoteCalloutTone): {
 } {
   switch (tone) {
     case 'definition':
-      return { label: 'Definition', accentVar: 'var(--brand)', icon: BookOpen };
+      return { label: 'Definition', accentVar: 'var(--e3)', icon: BookOpen };
     case 'key-fact':
-      return { label: 'Key Fact', accentVar: 'var(--e3)', icon: Sparkles };
+      return { label: 'Key Information', accentVar: 'var(--e3)', icon: Sparkles };
     case 'warning':
-      return { label: 'Warning', accentVar: 'var(--bad)', icon: AlertTriangle };
+      return { label: 'Watch Out', accentVar: 'var(--bad)', icon: AlertTriangle };
     case 'example':
-      return { label: 'Example', accentVar: 'var(--ok, #16a34a)', icon: BookOpen };
+      return { label: 'Example', accentVar: 'var(--ok)', icon: BookOpen };
     case 'tip':
       return { label: 'Exam Tip', accentVar: 'var(--e2)', icon: Lightbulb };
     case 'formula':
-      return { label: 'Formula', accentVar: 'var(--e4)', icon: Sigma };
+      return { label: 'Formula', accentVar: 'var(--e3)', icon: Sigma };
     case 'quote':
       return { label: 'Quote', accentVar: 'var(--mute)', icon: Quote };
     case 'important':
-      return { label: 'Important', accentVar: 'var(--e2)', icon: AlertTriangle };
+      return { label: 'Important Concept', accentVar: 'var(--e2)', icon: AlertTriangle };
     case 'note':
     default:
       return { label: 'Note', accentVar: 'var(--mute)', icon: BookOpen };
@@ -56,19 +56,31 @@ export function CalloutBlockView({
 }) {
   const meta = getCalloutToneMeta(tone);
   const Icon = meta.icon;
+
+  // Quotes render as quiet editorial blockquotes with no box or heavy left stripe
+  if (tone === 'quote') {
+    return (
+      <blockquote className="my-4 px-5 py-2 text-[16px] leading-[1.7] text-[var(--ink)]/90 italic">
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold not-italic text-[var(--mute)]">
+          <Quote className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+          <span>{title?.trim() || 'Quote'}</span>
+        </div>
+        <div className="whitespace-pre-line">{renderRichInline(body)}</div>
+      </blockquote>
+    );
+  }
+
+  // All study callouts use delicate hairline borders and subtle surface differentiation (no thick left bars)
   return (
     <div
-      className="my-3 rounded-xl border-l-4 px-4 py-3 text-[15px] leading-[1.65]"
+      className="my-3.5 rounded-xl border px-4 py-3.5 text-[15px] leading-[1.68]"
       style={{
-        borderLeftColor: meta.accentVar,
-        backgroundColor: `color-mix(in srgb, ${meta.accentVar} 7%, var(--card))`,
-        borderTop: '1px solid var(--line)',
-        borderRight: '1px solid var(--line)',
-        borderBottom: '1px solid var(--line)',
+        borderColor: `color-mix(in srgb, ${meta.accentVar} 22%, var(--line))`,
+        backgroundColor: `color-mix(in srgb, ${meta.accentVar} 4.5%, var(--card))`,
       }}
     >
       <div
-        className="mb-1 flex items-center gap-1.5 text-xs font-bold tracking-wide"
+        className="mb-1 flex items-center gap-1.5 text-[11.5px] font-semibold"
         style={{ color: meta.accentVar }}
       >
         <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -90,22 +102,22 @@ export function CollapsibleBlockView({
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)]">
+    <div className="my-3 overflow-hidden rounded-xl border border-[color-mix(in_srgb,var(--line)_78%,transparent)] bg-[var(--card)]">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left text-sm font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+        className="flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)]"
       >
         {open ? (
           <ChevronDown className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
         ) : (
           <ChevronRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
         )}
-        <span>{title}</span>
+        <span className="truncate">{title}</span>
       </button>
       {open && (
-        <div className="border-t border-[var(--line)] px-4 py-3 text-[15px] leading-[1.65] text-[var(--ink)] whitespace-pre-line">
+        <div className="border-t border-[color-mix(in_srgb,var(--line)_68%,transparent)] px-4 py-3 text-[15px] leading-[1.68] text-[var(--ink)] whitespace-pre-line">
           {renderRichInline(body)}
         </div>
       )}
@@ -129,9 +141,9 @@ export function LinkReferenceBlockView({
       href={safe}
       target="_blank"
       rel="noopener noreferrer"
-      className="my-2 flex items-start gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2.5 text-sm transition-colors hover:border-[var(--brand)]"
+      className="my-2.5 flex items-start gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--line)_78%,transparent)] bg-[var(--card)] px-3.5 py-2.5 text-sm transition-colors hover:border-[var(--e3)]"
     >
-      <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand)]" aria-hidden="true" />
+      <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <div className="truncate font-semibold text-[var(--ink)]">{label}</div>
         {note && <div className="mt-0.5 text-xs text-[var(--mute)]">{note}</div>}
@@ -150,19 +162,19 @@ export function CodeBlockView({ code, language }: { code: string; language?: str
     });
   };
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-[var(--line)] bg-[color-mix(in_srgb,var(--ink)_4%,var(--bg))]">
-      <div className="flex items-center justify-between border-b border-[var(--line)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mute)]">
-        <span>{language || 'code'}</span>
+    <div className="my-3.5 overflow-hidden rounded-xl border border-[color-mix(in_srgb,var(--line)_78%,transparent)] bg-[color-mix(in_srgb,var(--ink)_3.5%,var(--bg))]">
+      <div className="flex items-center justify-between border-b border-[color-mix(in_srgb,var(--line)_68%,transparent)] px-3.5 py-1.5 text-[11px] font-medium text-[var(--mute)]">
+        <span className="font-mono">{language || 'code'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--card)] hover:text-[var(--ink)]"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-[var(--card)] hover:text-[var(--ink)]"
         >
-          {copied ? <Check className="h-3 w-3 text-[var(--ok,#16a34a)]" /> : <Copy className="h-3 w-3" />}
+          {copied ? <Check className="h-3 w-3 text-[var(--ok)]" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed text-[var(--ink)]">
+      <pre className="overflow-x-auto p-4 font-mono text-[13px] leading-[1.6] text-[var(--ink)]">
         <code>{code}</code>
       </pre>
     </div>
@@ -172,8 +184,8 @@ export function CodeBlockView({ code, language }: { code: string; language?: str
 export function MathBlockView({ latex, label }: { latex: string; label?: string }) {
   const html = renderKatexToHtml(latex, true);
   return (
-    <div className="my-3 rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-3 text-center">
-      {label && <div className="mb-1.5 text-left text-xs font-semibold text-[var(--mute)]">{label}</div>}
+    <div className="my-3.5 rounded-xl border border-[color-mix(in_srgb,var(--line)_78%,transparent)] bg-[var(--card)] px-5 py-4 text-center">
+      {label && <div className="mb-2 text-left text-[11.5px] font-medium text-[var(--mute)]">{label}</div>}
       <div className="overflow-x-auto text-[16px]" dangerouslySetInnerHTML={{ __html: html }} />
     </div>
   );

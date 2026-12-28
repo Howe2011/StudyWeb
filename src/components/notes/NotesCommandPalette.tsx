@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   FilePlus2,
   FileText,
-  PanelLeft,
+  Keyboard,
+  Maximize2,
+  Menu,
   PanelRight,
   Presentation,
   Search,
@@ -10,6 +12,7 @@ import {
 } from 'lucide-react';
 import { StudySubject, StudyTopic } from '../../types';
 import { extractPlainTextFromNote } from '../../lib/noteSchema';
+import { formatShortcut } from '../../lib/platformShortcuts';
 
 interface NotesCommandPaletteProps {
   open: boolean;
@@ -22,6 +25,8 @@ interface NotesCommandPaletteProps {
   onToggleLeftPanel: () => void;
   onToggleRightPanel: () => void;
   onOpenPresent: () => void;
+  onToggleFocusMode?: () => void;
+  onOpenShortcuts?: () => void;
 }
 
 interface PaletteItem {
@@ -29,6 +34,7 @@ interface PaletteItem {
   group: string;
   label: string;
   snippet?: string;
+  shortcut?: string;
   icon: typeof FileText;
   action: () => void;
 }
@@ -40,7 +46,7 @@ function HighlightMatch({ text, query }: { text: string; query: string }) {
   return (
     <>
       {text.slice(0, idx)}
-      <mark className="rounded bg-[color-mix(in_srgb,var(--brand)_22%,transparent)] px-0.5 text-inherit">
+      <mark className="rounded bg-[color-mix(in_srgb,var(--e3)_22%,transparent)] px-0.5 text-inherit">
         {text.slice(idx, idx + query.trim().length)}
       </mark>
       {text.slice(idx + query.trim().length)}
@@ -59,6 +65,8 @@ export function NotesCommandPalette({
   onToggleLeftPanel,
   onToggleRightPanel,
   onOpenPresent,
+  onToggleFocusMode,
+  onOpenShortcuts,
 }: NotesCommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -76,10 +84,57 @@ export function NotesCommandPalette({
 
     const actions: PaletteItem[] = [
       { id: 'act_new', group: 'Actions', label: 'Create new note', icon: FilePlus2, action: onCreateNote },
-      { id: 'act_import', group: 'Actions', label: 'Import material (PDF, DOCX, paste, URL)', icon: Upload, action: onOpenImport },
-      { id: 'act_left', group: 'Actions', label: 'Toggle navigation panel', icon: PanelLeft, action: onToggleLeftPanel },
-      { id: 'act_right', group: 'Actions', label: 'Toggle outline & tools panel', icon: PanelRight, action: onToggleRightPanel },
-      { id: 'act_present', group: 'Actions', label: 'Present current note', icon: Presentation, action: onOpenPresent },
+      {
+        id: 'act_import',
+        group: 'Actions',
+        label: 'Import material (PDF, DOCX, paste, URL)',
+        icon: Upload,
+        action: onOpenImport,
+      },
+      ...(onToggleFocusMode
+        ? [
+            {
+              id: 'act_focus',
+              group: 'Actions',
+              label: 'Toggle focus mode',
+              icon: Maximize2,
+              action: onToggleFocusMode,
+            },
+          ]
+        : []),
+      {
+        id: 'act_left',
+        group: 'Actions',
+        label: 'Toggle navigation panel',
+        icon: Menu,
+        action: onToggleLeftPanel,
+      },
+      {
+        id: 'act_right',
+        group: 'Actions',
+        label: 'Toggle outline & tools panel',
+        icon: PanelRight,
+        action: onToggleRightPanel,
+      },
+      {
+        id: 'act_present',
+        group: 'Actions',
+        label: 'Present current note',
+        icon: Presentation,
+        action: onOpenPresent,
+      },
+      ...(onOpenShortcuts
+        ? [
+            {
+              id: 'act_shortcuts',
+              group: 'Actions',
+              label: 'Keyboard shortcuts',
+              shortcut: formatShortcut('/'),
+              icon: Keyboard,
+              action: onOpenShortcuts,
+            },
+          ]
+        : []),
     ].filter((a) => !q || a.label.toLowerCase().includes(q));
 
     const noteMatches: PaletteItem[] = [];
@@ -110,7 +165,19 @@ export function NotesCommandPalette({
     }
 
     return [...noteMatches, ...actions];
-  }, [query, subjects, topics, onCreateNote, onOpenImport, onToggleLeftPanel, onToggleRightPanel, onOpenPresent, onSelectNote]);
+  }, [
+    query,
+    subjects,
+    topics,
+    onCreateNote,
+    onOpenImport,
+    onToggleLeftPanel,
+    onToggleRightPanel,
+    onOpenPresent,
+    onToggleFocusMode,
+    onOpenShortcuts,
+    onSelectNote,
+  ]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -162,7 +229,9 @@ export function NotesCommandPalette({
 
         <div className="max-h-[55vh] overflow-y-auto p-2">
           {items.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-[var(--mute)]">No matching notes or commands.</p>
+            <p className="px-3 py-6 text-center text-xs text-[var(--mute)]">
+              No matching notes or commands.
+            </p>
           ) : (
             items.map((item, idx) => {
               const Icon = item.icon;
@@ -181,13 +250,13 @@ export function NotesCommandPalette({
                       item.action();
                       onClose();
                     }}
-                    className={`flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                    className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
                       idx === selectedIdx
-                        ? 'bg-[color-mix(in_srgb,var(--brand)_10%,var(--bg))] text-[var(--ink)]'
+                        ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] text-[var(--ink)]'
                         : 'text-[var(--ink)]/85'
                     }`}
                   >
-                    <Icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]" />
+                    <Icon className="h-4 w-4 shrink-0 text-[var(--mute)]" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-sm font-medium">
                         <HighlightMatch text={item.label} query={query} />
@@ -198,6 +267,11 @@ export function NotesCommandPalette({
                         </div>
                       )}
                     </div>
+                    {item.shortcut && (
+                      <kbd className="shrink-0 rounded border border-[var(--line)] bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--mute)]">
+                        {item.shortcut}
+                      </kbd>
+                    )}
                   </button>
                 </div>
               );

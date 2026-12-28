@@ -3373,6 +3373,7 @@ export default function App() {
               onSelectTopicId={handleNotesTopicChange}
               sidebarOpen={!pageSidebarsCollapsed.notes}
               onEnsureSidebarOpen={handleEnsureNotesSidebarOpen}
+              onToggleSidebar={handleTogglePageSidebar}
               onUpdateWorkspace={updateWorkspace}
               onOpenImport={handleOpenImportModal}
               onOpenNotebookLm={() => setNotebookLmModalOpen(true)}

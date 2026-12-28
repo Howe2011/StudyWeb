@@ -127,9 +127,9 @@ function groupBlocksIntoSections(blocks: NoteBlockV2[]): ReviewSection[] {
 }
 
 const STAGE_META: Array<{ id: Stage; label: string }> = [
-  { id: 1, label: 'Add source' },
-  { id: 2, label: 'Review content' },
-  { id: 3, label: 'Processing' },
+  { id: 1, label: 'Add content' },
+  { id: 2, label: 'Review' },
+  { id: 3, label: 'Organise' },
   { id: 4, label: 'Insert or save' },
 ];
 
@@ -173,6 +173,7 @@ export function UnifiedNotesImportModal({
   const [aiBusy, setAiBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [showCompare, setShowCompare] = useState(false);
   const [aiOverrideNote, setAiOverrideNote] = useState<StructuredNoteData | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -581,7 +582,7 @@ export function UnifiedNotesImportModal({
         <div className="border-b border-[var(--line)] px-5 py-3.5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <Upload className="h-4 w-4 text-[var(--brand)]" />
+              <Upload className="h-4 w-4 text-[var(--e3)]" />
               <div>
                 <h2 className="font-display text-base font-bold text-[var(--ink)]">Import Centre</h2>
                 <p className="text-xs text-[var(--mute)]">
@@ -615,7 +616,7 @@ export function UnifiedNotesImportModal({
                     onClick={() => setStage(s.id)}
                     className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                       isCurrent
-                        ? 'bg-[color-mix(in_srgb,var(--brand)_12%,var(--card))] text-[var(--brand)]'
+                        ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)]'
                         : isDone
                           ? 'text-[var(--ink)] hover:bg-[var(--bg)]'
                           : 'text-[var(--mute)] hover:bg-[var(--bg)]'
@@ -666,7 +667,7 @@ export function UnifiedNotesImportModal({
                       onClick={() => setSourceTab(t.id)}
                       className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                         sourceTab === t.id
-                          ? 'bg-[var(--brand)] text-white'
+                          ? 'bg-[var(--e3)] text-[var(--pri-ink)]'
                           : 'text-[var(--ink)]/75 hover:bg-[var(--bg)]'
                       }`}
                     >
@@ -704,7 +705,7 @@ export function UnifiedNotesImportModal({
                     }}
                     className={`rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
                       dragActive
-                        ? 'border-[var(--brand)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))]'
+                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
                         : 'border-[var(--line)] bg-[var(--bg)]/50'
                     }`}
                   >
@@ -715,9 +716,9 @@ export function UnifiedNotesImportModal({
                       className="inline-flex cursor-pointer flex-col items-center gap-2 text-sm font-semibold text-[var(--ink)]"
                     >
                       {busy ? (
-                        <Loader2 className="h-6 w-6 animate-spin text-[var(--brand)]" />
+                        <Loader2 className="h-6 w-6 animate-spin text-[var(--e3)]" />
                       ) : (
-                        <Upload className="h-6 w-6 text-[var(--brand)]" />
+                        <Upload className="h-6 w-6 text-[var(--e3)]" />
                       )}
                       <span>{busy ? 'Reading file…' : 'Drop PDF, DOCX, Markdown, TXT, HTML, or image'}</span>
                       <span className="text-xs font-normal text-[var(--mute)]">
@@ -811,7 +812,7 @@ export function UnifiedNotesImportModal({
                         onClose();
                         onOpenNotebookLm();
                       }}
-                      className="flex cursor-pointer flex-col items-start gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-left transition-colors hover:border-[var(--brand)]"
+                      className="flex cursor-pointer flex-col items-start gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-left transition-colors hover:border-[var(--e3)]"
                     >
                       <span className="font-semibold text-sm text-[var(--ink)]">NotebookLM Importer</span>
                       <span className="text-xs text-[var(--mute)]">
@@ -826,7 +827,7 @@ export function UnifiedNotesImportModal({
                         onClose();
                         onOpenLegacyUniversalImport();
                       }}
-                      className="flex cursor-pointer flex-col items-start gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-left transition-colors hover:border-[var(--brand)]"
+                      className="flex cursor-pointer flex-col items-start gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-left transition-colors hover:border-[var(--e3)]"
                     >
                       <span className="font-semibold text-sm text-[var(--ink)]">
                         Google Docs · Quizlet · MCQs · Backup
@@ -869,7 +870,7 @@ export function UnifiedNotesImportModal({
                   <button
                     type="button"
                     onClick={() => setExcludedSectionIds(new Set())}
-                    className="cursor-pointer font-medium text-[var(--brand)] hover:underline"
+                    className="cursor-pointer font-medium text-[var(--e3)] hover:underline"
                   >
                     Include all
                   </button>
@@ -913,7 +914,7 @@ export function UnifiedNotesImportModal({
                               return next;
                             });
                           }}
-                          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--brand)]"
+                          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--e3)]"
                         />
                         <button
                           type="button"
@@ -1046,11 +1047,11 @@ export function UnifiedNotesImportModal({
                       }}
                       className={`flex cursor-pointer flex-col items-start gap-2 rounded-xl border p-4 text-left transition-colors ${
                         active
-                          ? 'border-[var(--brand)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))]'
-                          : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--brand)]/50'
+                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
+                          : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--e3)]/50'
                       }`}
                     >
-                      <Icon className={`h-4 w-4 ${active ? 'text-[var(--brand)]' : 'text-[var(--mute)]'}`} />
+                      <Icon className={`h-4 w-4 ${active ? 'text-[var(--e3)]' : 'text-[var(--mute)]'}`} />
                       <div className="text-sm font-semibold text-[var(--ink)]">{opt.title}</div>
                       <p className="text-xs leading-relaxed text-[var(--mute)]">{opt.desc}</p>
                     </button>
@@ -1064,7 +1065,82 @@ export function UnifiedNotesImportModal({
                 </div>
               )}
 
-              {/* Separate optional AI Improve action */}
+              {/* Compare Original vs Processed toggle */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[var(--ink)]">
+                    Output preview ({finalBlocks.length} blocks)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowCompare((v) => !v)}
+                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      showCompare
+                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] text-[var(--e3)]'
+                        : 'border-[var(--line)] text-[var(--mute)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {showCompare ? 'Hide comparison' : 'Compare: Original vs. Processed'}
+                  </button>
+                </div>
+
+                {showCompare && (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 p-3">
+                      <div className="mb-1.5 text-[10.5px] font-semibold tracking-wide text-[var(--mute)]">
+                        Original source text
+                      </div>
+                      <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-[var(--ink)]/85">
+                        {rawText.slice(0, 2800)}
+                        {rawText.length > 2800 ? '\n… (truncated in preview)' : ''}
+                      </pre>
+                    </div>
+                    <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--card)] p-3">
+                      <div className="mb-1.5 text-[10.5px] font-semibold tracking-wide text-[var(--e3)]">
+                        Processed ({aiOverrideNote ? 'AI Improve' : processingLevel})
+                      </div>
+                      <div className="space-y-1.5 text-xs leading-relaxed text-[var(--ink)]">
+                        {finalBlocks.slice(0, 25).map((b) => {
+                          if (b.type === 'heading') {
+                            return (
+                              <div key={b.id} className="font-display font-bold text-[var(--ink)]">
+                                {b.text}
+                              </div>
+                            );
+                          }
+                          if (b.type === 'callout') {
+                            return <CalloutBlockView key={b.id} tone={b.tone} title={b.title} body={b.body} />;
+                          }
+                          if (b.type === 'table') {
+                            return (
+                              <div key={b.id} className="text-[11px] text-[var(--mute)]">
+                                Table ({b.headers.length} columns × {b.rows.length} rows)
+                              </div>
+                            );
+                          }
+                          if (b.type === 'math') {
+                            return <MathBlockView key={b.id} latex={b.latex} label={b.label} />;
+                          }
+                          if (b.type === 'code') {
+                            return <CodeBlockView key={b.id} code={b.code} language={b.language} />;
+                          }
+                          if ('text' in b) {
+                            return (
+                              <p key={b.id}>
+                                {b.type === 'bullet' ? '• ' : ''}
+                                {b.text}
+                              </p>
+                            );
+                          }
+                          return null;
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Separate optional AI Improve action with explicit notice */}
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-3">
                 <div>
                   <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--ink)]">
@@ -1072,7 +1148,7 @@ export function UnifiedNotesImportModal({
                     <span>Optional AI Improve</span>
                   </div>
                   <p className="mt-0.5 text-xs text-[var(--mute)]">
-                    Uses AI to reorganize and polish wording. Original wording is always kept reversible.
+                    Rewrites and restructures content using AI. Only runs if you click below — original wording stays recoverable.
                   </p>
                 </div>
                 <button
@@ -1099,26 +1175,7 @@ export function UnifiedNotesImportModal({
           {/* ---------- STAGE 4: INSERT OR SAVE ---------- */}
           {stage === 4 && preview && (
             <div className="space-y-4">
-              <div className="grid gap-2.5 sm:grid-cols-3">
-                {activeTopic && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDestination('insert');
-                      setConfirmReplace(false);
-                    }}
-                    className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
-                      destination === 'insert'
-                        ? 'border-[var(--brand)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)]'
-                    }`}
-                  >
-                    <div className="text-sm font-semibold text-[var(--ink)]">Insert into current note</div>
-                    <div className="mt-0.5 text-xs text-[var(--mute)] truncate">
-                      {activeTopic.name}
-                    </div>
-                  </button>
-                )}
+              <div className={`grid gap-2.5 ${activeTopic ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-1'}`}>
                 <button
                   type="button"
                   onClick={() => {
@@ -1127,8 +1184,8 @@ export function UnifiedNotesImportModal({
                   }}
                   className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
                     destination === 'new'
-                      ? 'border-[var(--brand)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))]'
-                      : 'border-[var(--line)] bg-[var(--card)]'
+                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
+                      : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--e3)]/50'
                   }`}
                 >
                   <div className="text-sm font-semibold text-[var(--ink)]">Create new note</div>
@@ -1139,11 +1196,51 @@ export function UnifiedNotesImportModal({
                 {activeTopic && (
                   <button
                     type="button"
+                    onClick={() => {
+                      setDestination('insert');
+                      setInsertPos(insertAfterBlockId ? 'cursor' : 'beginning');
+                      setConfirmReplace(false);
+                    }}
+                    className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+                      destination === 'insert' && insertPos !== 'end'
+                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
+                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--e3)]/50'
+                    }`}
+                  >
+                    <div className="text-sm font-semibold text-[var(--ink)]">Insert into current note</div>
+                    <div className="mt-0.5 truncate text-xs text-[var(--mute)]">
+                      {insertAfterBlockId ? 'At cursor or beginning' : 'At beginning'}
+                    </div>
+                  </button>
+                )}
+                {activeTopic && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDestination('insert');
+                      setInsertPos('end');
+                      setConfirmReplace(false);
+                    }}
+                    className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+                      destination === 'insert' && insertPos === 'end'
+                        ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))]'
+                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--e3)]/50'
+                    }`}
+                  >
+                    <div className="text-sm font-semibold text-[var(--ink)]">Append to current note</div>
+                    <div className="mt-0.5 truncate text-xs text-[var(--mute)]">
+                      Add cleanly at the end
+                    </div>
+                  </button>
+                )}
+                {activeTopic && (
+                  <button
+                    type="button"
                     onClick={() => setDestination('replace')}
                     className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
                       destination === 'replace'
                         ? 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))]'
-                        : 'border-[var(--line)] bg-[var(--card)]'
+                        : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--bad)]/50'
                     }`}
                   >
                     <div className="text-sm font-semibold text-[var(--ink)]">Replace current note</div>
@@ -1154,15 +1251,14 @@ export function UnifiedNotesImportModal({
                 )}
               </div>
 
-              {destination === 'insert' && activeTopic && (
+              {destination === 'insert' && insertPos !== 'end' && activeTopic && (
                 <div className="space-y-1.5">
-                  <div className="text-xs font-semibold text-[var(--ink)]">Insert position</div>
+                  <div className="text-xs font-semibold text-[var(--ink)]">Insert position in "{activeTopic.name}"</div>
                   <div className="flex flex-wrap gap-2">
                     {(
                       [
                         { id: 'cursor' as const, label: 'At cursor', disabled: !insertAfterBlockId },
                         { id: 'beginning' as const, label: 'Beginning', disabled: false },
-                        { id: 'end' as const, label: 'End', disabled: false },
                       ] as const
                     ).map((p) => (
                       <button
@@ -1172,7 +1268,7 @@ export function UnifiedNotesImportModal({
                         onClick={() => setInsertPos(p.id)}
                         className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
                           insertPos === p.id
-                            ? 'border-[var(--brand)] bg-[color-mix(in_srgb,var(--brand)_10%,var(--card))] text-[var(--brand)]'
+                            ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] text-[var(--e3)]'
                             : 'border-[var(--line)] text-[var(--ink)]'
                         }`}
                       >
@@ -1250,9 +1346,9 @@ export function UnifiedNotesImportModal({
                     type="checkbox"
                     checked={alsoSaveFlashcards}
                     onChange={(e) => setAlsoSaveFlashcards(e.target.checked)}
-                    className="accent-[var(--brand)]"
+                    className="accent-[var(--e3)]"
                   />
-                  <Layers className="h-3.5 w-3.5 text-[var(--brand)]" />
+                  <Layers className="h-3.5 w-3.5 text-[var(--e3)]" />
                   <span>Also create {preview.detectedOutputs.flashcards.length} detected flashcards</span>
                 </label>
               )}
@@ -1317,7 +1413,9 @@ export function UnifiedNotesImportModal({
                   {destination === 'new'
                     ? 'Create Note'
                     : destination === 'insert'
-                      ? 'Insert into Note'
+                      ? insertPos === 'end'
+                        ? 'Append to Note'
+                        : 'Insert into Note'
                       : 'Replace Note'}
                 </span>
               </button>

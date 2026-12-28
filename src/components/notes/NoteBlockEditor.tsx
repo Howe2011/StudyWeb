@@ -539,7 +539,7 @@ export function NoteBlockEditor({
               onClick={() => setInsertMenuOpen((v) => !v)}
               className="sd-btn px-2.5 py-1 text-xs font-semibold"
             >
-              <Plus className="h-3.5 w-3.5 text-[var(--brand)]" />
+              <Plus className="h-3.5 w-3.5 text-[var(--e3)]" />
               <span>Insert</span>
             </button>
             {insertMenuOpen && (
@@ -553,7 +553,7 @@ export function NoteBlockEditor({
                       onClick={() => insertBlockAfter(activeBlockId, opt.create())}
                       className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--bg)]"
                     >
-                      <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--brand)]" />
+                      <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" />
                       <div className="min-w-0">
                         <div className="truncate font-semibold text-[var(--ink)]">{opt.label}</div>
                       </div>
@@ -583,7 +583,7 @@ export function NoteBlockEditor({
             title="Safe, reversible cleanup of wraps, spacing, and extraction noise"
             className="sd-btn px-2.5 py-1 text-xs"
           >
-            <Wand2 className="h-3 w-3 text-[var(--brand)]" />
+            <Wand2 className="h-3 w-3 text-[var(--e3)]" />
             <span>Smart Clean</span>
           </button>
           <button
@@ -660,7 +660,7 @@ export function NoteBlockEditor({
                 onFocus={() => setActiveBlockId(blk.id)}
                 onClick={() => setActiveBlockId(blk.id)}
                 className={`group relative rounded-lg px-2 py-1 transition-colors ${
-                  isActive ? 'bg-[color-mix(in_srgb,var(--brand)_3%,transparent)]' : ''
+                  isActive ? 'bg-[color-mix(in_srgb,var(--e3)_3%,transparent)]' : ''
                 }`}
               >
                 {/* Hover block controls */}
@@ -717,7 +717,7 @@ export function NoteBlockEditor({
                     className={`w-full bg-transparent pr-24 font-display font-bold text-[var(--ink)] outline-none placeholder:text-[var(--mute)] ${
                       blk.level <= 2
                         ? 'mt-3 border-b border-[var(--line)] pb-1 text-xl'
-                        : 'mt-1 text-base text-[var(--note-accent,var(--brand))]'
+                        : 'mt-1 text-base text-[var(--note-accent,var(--e3))]'
                     }`}
                   />
                 )}
@@ -732,7 +732,7 @@ export function NoteBlockEditor({
                     }`}
                   >
                     {blk.type === 'bullet' && (
-                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--brand)]" />
+                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--e3)]" />
                     )}
                     {blk.type === 'numbered' && (
                       <span className="mt-1 shrink-0 font-mono-num text-xs font-bold text-[var(--mute)]">
@@ -754,7 +754,7 @@ export function NoteBlockEditor({
                             { immediate: true }
                           )
                         }
-                        className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--brand)]"
+                        className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--e3)]"
                       />
                     )}
                     <div className="relative min-w-0 flex-1">
@@ -818,7 +818,7 @@ export function NoteBlockEditor({
                                 }}
                                 className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--bg)]"
                               >
-                                <Icon className="h-3.5 w-3.5 text-[var(--brand)]" />
+                                <Icon className="h-3.5 w-3.5 text-[var(--e3)]" />
                                 <span className="font-semibold text-[var(--ink)]">{opt.label}</span>
                                 <span className="ml-auto text-[11px] text-[var(--mute)]">{opt.desc}</span>
                               </button>
@@ -1132,7 +1132,7 @@ export function NoteBlockEditor({
                         onClick={() => imageInputRef.current?.click()}
                         className="sd-btn w-full justify-center py-6 text-xs"
                       >
-                        <ImagePlus className="h-4 w-4 text-[var(--brand)]" />
+                        <ImagePlus className="h-4 w-4 text-[var(--e3)]" />
                         <span>Upload image or diagram</span>
                       </button>
                     )}
