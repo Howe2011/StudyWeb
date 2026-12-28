@@ -6,6 +6,7 @@ import {
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -39,12 +40,14 @@ import {
 
 import {
   ADAPTIVE_V1_CHUNK_KEY,
+  decideManifestPublish,
   MAX_CHUNK_UTF8_BYTES,
   MAX_CHUNKS_PER_ENTRY,
   resolveSyncedDocsFromGroups,
   splitTextByUtf8Bytes,
   SyncChunkGroup,
   SyncChunkItem,
+  SyncConflictError,
   WORKSPACE_MANIFEST_CHUNK_KEY,
   WORKSPACE_REV_CHUNK_PREFIX,
   WORKSPACE_V2_CHUNK_KEY,
@@ -54,6 +57,7 @@ import {
 export {
   ADAPTIVE_V1_CHUNK_KEY,
   resolveSyncedDocsFromGroups,
+  SyncConflictError,
   WORKSPACE_MANIFEST_CHUNK_KEY,
   WORKSPACE_REV_CHUNK_PREFIX,
   WORKSPACE_V2_CHUNK_KEY,
@@ -543,7 +547,7 @@ export async function syncWorkspaceToCloud(params: {
     const revChunkKey = `${WORKSPACE_REV_CHUNK_PREFIX}${revId}`;
 
     // Phase 1: Upload all immutable payload chunks for this revision
-    await writeImmutableChunkGroup({
+    const writtenRevDocIds = await writeImmutableChunkGroup({
       uid,
       dek,
       keyVersion,
@@ -554,11 +558,12 @@ export async function syncWorkspaceToCloud(params: {
       device,
     });
 
-    // Phase 2: Atomically swap manifest pointer once all chunks exist
+    // Phase 2: Atomic compare-and-swap on the manifest pointer inside a Firestore transaction
+    const expectedBaseRevId = activeCommittedRevIdByUid.get(uid) || null;
     const manifest: WorkspaceSyncManifest = {
       v: 1,
       revId,
-      baseRevId: activeCommittedRevIdByUid.get(uid) || null,
+      baseRevId: expectedBaseRevId,
       chunkKey: revChunkKey,
       checksum,
       totalChunks: slices.length,
@@ -567,16 +572,83 @@ export async function syncWorkspaceToCloud(params: {
       deviceId: device.deviceId,
     };
 
-    pushedChecksums.delete(`revision::${WORKSPACE_MANIFEST_CHUNK_KEY}`);
-    await pushEncryptedSyncEntry({
-      uid,
-      dek,
-      keyVersion,
-      app: 'revision',
-      chunkKey: WORKSPACE_MANIFEST_CHUNK_KEY,
-      value: JSON.stringify(manifest),
-    });
+    const manifestJson = JSON.stringify(manifest);
+    const manifestChecksum = await sha256Hex(manifestJson);
+    const { ciphertext: manifestCiphertext, iv: manifestIv } = await encryptText(manifestJson, dek);
+    const manifestDocId = await makeSyncDocId('revision', WORKSPACE_MANIFEST_CHUNK_KEY, 0);
+    const manifestRef = doc(db, 'users', uid, 'syncDocs', manifestDocId);
 
+    try {
+      await runTransaction(db, async (tx) => {
+        const liveSnap = await tx.get(manifestRef);
+        let remoteManifest: Pick<WorkspaceSyncManifest, 'revId' | 'deviceId'> | null = null;
+        if (liveSnap.exists()) {
+          const liveData = liveSnap.data() as EncryptedSyncDocRecord;
+          try {
+            const livePlain = await decryptText(liveData.ciphertext, liveData.iv, dek);
+            const parsed = JSON.parse(livePlain) as WorkspaceSyncManifest;
+            if (parsed && parsed.v === 1 && parsed.revId) {
+              remoteManifest = { revId: parsed.revId, deviceId: parsed.deviceId };
+            }
+          } catch {
+            // Unreadable legacy manifest will be replaced safely only if it originated from this device
+          }
+        }
+        const decision = decideManifestPublish({
+          remoteManifest,
+          expectedBaseRevId,
+          localDeviceId: device.deviceId,
+        });
+        if (!decision.allowed) {
+          throw new SyncConflictError(expectedBaseRevId, decision.remoteRevId);
+        }
+        if (liveSnap.exists()) {
+          tx.update(manifestRef, {
+            chunkIndex: 0,
+            totalChunks: 1,
+            ciphertext: manifestCiphertext,
+            iv: manifestIv,
+            alg: 'AES-GCM-256',
+            checksum: manifestChecksum,
+            deviceId: device.deviceId,
+            deviceName: device.deviceName,
+            keyVersion,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(manifestRef, {
+            ownerId: uid,
+            app: 'revision',
+            chunkKey: WORKSPACE_MANIFEST_CHUNK_KEY,
+            chunkIndex: 0,
+            totalChunks: 1,
+            ciphertext: manifestCiphertext,
+            iv: manifestIv,
+            alg: 'AES-GCM-256',
+            checksum: manifestChecksum,
+            deviceId: device.deviceId,
+            deviceName: device.deviceName,
+            keyVersion,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+    } catch (err) {
+      // Clean up uncommitted orphan chunks if manifest CAS aborted
+      if (writtenRevDocIds.size > 0) {
+        await batchDeleteSyncDocIds(uid, Array.from(writtenRevDocIds)).catch(() => undefined);
+      }
+      if (err instanceof SyncConflictError) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/syncDocs/${manifestDocId}`);
+    }
+
+    knownSyncDocIds.add(manifestDocId);
+    knownChunkCounts.set(`revision::${WORKSPACE_MANIFEST_CHUNK_KEY}`, 1);
+    knownSyncDocIdsByKey.set(`revision::${WORKSPACE_MANIFEST_CHUNK_KEY}`, new Set([manifestDocId]));
+    pushedChecksums.set(`revision::${WORKSPACE_MANIFEST_CHUNK_KEY}`, manifestChecksum);
     activeCommittedRevIdByUid.set(uid, revId);
     lastCommittedWorkspaceChecksum.set(uid, checksum);
     pushedChecksums.set(`revision::${revChunkKey}`, checksum);

@@ -127,8 +127,8 @@ test('preserves originalHtml / legacyHtml documents verbatim without destructive
 test('handles malformed/partial notes gracefully and never crashes', () => {
   const bad = migrateNoteToV2(null);
   assert.equal(bad.status, 'failed');
-  assert.equal(bad.note.schemaVersion, NOTE_SCHEMA_VERSION);
-  assert.equal(validateStructuredNote(bad.note).valid, true);
+  assert.equal(bad.changed, false);
+  assert.equal(bad.note, null);
 
   const dupIds = migrateNoteToV2({
     summary: 'Partial',

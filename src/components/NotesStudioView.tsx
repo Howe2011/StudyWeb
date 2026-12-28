@@ -45,6 +45,8 @@ import {
   Minimize2,
   MoreHorizontal,
   Palette,
+  PanelLeft,
+  PanelRight,
   Pencil,
   Play,
   Plus,
@@ -112,6 +114,7 @@ import {
 } from '../lib/workspaceStore';
 import {
   NoteAccentColor,
+  NoteBlockV2,
   SharedStudyItem,
   StructuredNoteData,
   StudyFlashcard,
@@ -127,6 +130,7 @@ import {
   parseCollapsiblePoint,
   parseLinkPoint,
   rollbackNoteMigration,
+  rollbackNoteMigrationAsync,
   TABLE_CAPTION_PREFIX,
 } from '../lib/noteSchema';
 import { NoteBlockEditor } from './notes/NoteBlockEditor';
@@ -135,6 +139,10 @@ import {
   CollapsibleBlockView,
   LinkReferenceBlockView,
 } from './notes/NoteRichBlockView';
+import { ContinuousNoteEditor, HonestSyncState } from './notes/ContinuousNoteEditor';
+import { NotesCommandPalette } from './notes/NotesCommandPalette';
+import { NotesContextualPanel } from './notes/NotesContextualPanel';
+import { NotesWorkspaceSidebar, SidebarQuickFilter } from './notes/NotesWorkspaceSidebar';
 import { UnifiedNotesImportModal } from './notes/UnifiedNotesImportModal';
 
 interface NotesStudioViewProps {
@@ -156,6 +164,7 @@ interface NotesStudioViewProps {
   onNavigate: (tab: WorkspaceTab) => void;
   sidebarOpen?: boolean;
   onEnsureSidebarOpen?: () => void;
+  syncState?: HonestSyncState;
 }
 
 const MONTH_MAP: Record<string, number> = {
@@ -282,6 +291,7 @@ export function NotesStudioView({
   onNavigate,
   sidebarOpen = true,
   onEnsureSidebarOpen,
+  syncState = 'idle',
 }: NotesStudioViewProps) {
   const activeSubject = useMemo(
     () =>
@@ -350,6 +360,16 @@ export function NotesStudioView({
   }, []);
   const [viewMode, setViewMode] = useState<'read' | 'edit' | 'timeline'>('read');
   const [unifiedImportOpen, setUnifiedImportOpen] = useState(false);
+  const [importAfterBlockId, setImportAfterBlockId] = useState<string | null>(null);
+  const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>('all');
+  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [liveBlocks, setLiveBlocks] = useState<NoteBlockV2[]>([]);
+  const [activeCursorBlockId, setActiveCursorBlockId] = useState<string | null>(null);
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const [docZoom, setDocZoom] = useState<number>(100);
   const [editingDocHtml, setEditingDocHtml] = useState(false);
   const docEditorRef = useRef<HTMLDivElement | null>(null);
@@ -474,6 +494,17 @@ export function NotesStudioView({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxImage]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
 
   useEffect(() => {
     if (!colorMenuOpen && !moreActionsOpen && !docTextColorOpen && !docHighlightOpen) return;
@@ -2057,2809 +2088,296 @@ export function NotesStudioView({
     );
   }
 
+  const handleCreateNoteFromSidebar = (subjectId: string, parentTopicId?: string | null) => {
+    const newId = makeId("topic");
+    const created: StudyTopic = {
+      id: newId,
+      subjectId,
+      ...(parentTopicId ? { parentTopicId, noteParentTopicId: parentTopicId } : {}),
+      name: "Untitled note",
+      noteOnly: true,
+      completed: false,
+      notes: createEmptyStructuredNote(),
+      createdAt: new Date().toISOString(),
+    };
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      topics: [...prev.topics, created],
+      updatedAt: new Date().toISOString(),
+    }));
+    if (subjectId !== activeSubject?.id) {
+      onSelectSubjectId(subjectId);
+    }
+    setSelectedTopicId(newId);
+    onSelectTopicId?.(newId);
+    setViewMode("read");
+    setMobileNavOpen(false);
+  };
+
+  const handleMoveNoteAcrossWorkspace = (
+    topicId: string,
+    newParentTopicId: string | null,
+    newSubjectId?: string
+  ) => {
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      topics: prev.topics.map((t) => {
+        if (t.id !== topicId) return t;
+        const targetSubj = newSubjectId || t.subjectId;
+        const safeParent = newParentTopicId === topicId ? null : newParentTopicId;
+        return {
+          ...t,
+          subjectId: targetSubj,
+          parentTopicId: safeParent || undefined,
+          noteParentTopicId: safeParent || "",
+        };
+      }),
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
+  const handleSelectNoteFromWorkspace = (subjectId: string, topicId: string) => {
+    if (subjectId !== activeSubject?.id) {
+      onSelectSubjectId(subjectId);
+    }
+    selectTopic(topicId);
+    onSelectTopicId?.(topicId);
+    setViewMode("read");
+    setMobileNavOpen(false);
+  };
+
+  const handleJumpToHeading = (blockId: string) => {
+    const target = document.querySelector(`[data-note-heading-id="${blockId}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      setActiveHeadingId(blockId);
+      setMobileToolsOpen(false);
+    }
+  };
+
+  const parentTopicName = useMemo(() => {
+    if (!activeTopic) return null;
+    const pid =
+      activeTopic.noteParentTopicId !== undefined
+        ? activeTopic.noteParentTopicId
+        : activeTopic.parentTopicId || "";
+    if (!pid) return null;
+    return workspace.topics.find((t) => t.id === pid)?.name || null;
+  }, [activeTopic, workspace.topics]);
+
+  const effectiveLeftOpen = leftPanelOpen && sidebarOpen;
+
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg)] lg:flex-row">
-      {/* Smooth Drop-In Subject & Topic Navigator (toggled by TopBar three-line button) */}
-      <aside
-        aria-hidden={!sidebarOpen}
-        className={`sd-notes-sidebar grid shrink-0 bg-[var(--card)] transition-[grid-template-rows,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-y-auto ${
-          sidebarOpen
-            ? 'grid-rows-[1fr] border-b border-[var(--line)] opacity-100 translate-y-0 lg:w-[272px] lg:border-b-0 lg:border-r lg:translate-x-0 lg:translate-y-0'
-            : 'pointer-events-none grid-rows-[0fr] border-b-0 border-r-0 opacity-0 -translate-y-1.5 lg:w-0 lg:-translate-x-2 lg:translate-y-0'
-        }`}
-      >
-        <div className="min-h-0 overflow-hidden lg:w-[272px]">
-          <div className="space-y-3 p-4">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Subject
-                <select
-                  value={activeSubject?.id || ''}
-                  onChange={(e) => onSelectSubjectId(e.target.value)}
-                  className="sd-input mt-1 py-1.5 text-sm font-semibold"
-                >
-                  {workspace.subjects.map((s) => {
-                    const noteCount = workspace.topics.filter(
-                      (t) => t.subjectId === s.id && !t.taskOnly && (t.noteOnly || hasTopicNotes(t))
-                    ).length;
-                    return (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({noteCount})
-                      </option>
-                    );
-                  })}
-                </select>
-              </label>
-            </div>
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)]">
+      {/* Compact Workspace Top Bar */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--card)]/90 px-3 backdrop-blur">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              if (window.innerWidth < 1024) {
+                setMobileNavOpen((v) => !v);
+              } else {
+                setLeftPanelOpen((v) => !v);
+                onEnsureSidebarOpen?.();
+              }
+            }}
+            title="Toggle navigation panel"
+            aria-label="Toggle navigation panel"
+            className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+          <span className="truncate text-xs font-medium text-[var(--ink)]/80">
+            {activeSubject?.name || "Notes"}
+            {activeTopic ? ` / ${activeTopic.name || "Untitled"}` : ""}
+          </span>
+        </div>
 
-            <div className="flex items-center justify-between pt-1">
-              <span className="font-mono-num text-xs font-semibold text-[var(--mute)] tabular-nums">
-                Notes ({subjectTopics.length})
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setUnifiedImportOpen(true)}
-                  title="Import PDF, DOCX, Markdown, URL, or pasted notes"
-                  className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
-                >
-                  <Upload className="h-3 w-3" aria-hidden="true" />
-                  <span>Import</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (addingTopic && !addingParentTopicId) {
-                      setAddingTopic(false);
-                    } else {
-                      startAddingTopic(null);
-                    }
-                  }}
-                  className="sd-btn-pri px-2 py-1 text-[11px] whitespace-nowrap"
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>Note</span>
-                </button>
-              </div>
-            </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/70 px-2.5 py-1 text-xs text-[var(--mute)] transition-colors hover:border-[var(--brand)]/50 hover:text-[var(--ink)]"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Search &amp; commands</span>
+            <kbd className="hidden font-mono text-[10px] sm:inline">⌘K</kbd>
+          </button>
 
-            {addingTopic && (
-              <form
-                onSubmit={handleAddTopic}
-                className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5"
-              >
-                {topicTreeNodes.length > 0 && (
-                  <label className="block text-[11px] font-semibold text-[var(--mute)]">
-                    Parent note
-                    <select
-                      value={addingParentTopicId || ''}
-                      onChange={(e) => setAddingParentTopicId(e.target.value || null)}
-                      className="sd-input mt-1 py-1 text-xs font-medium"
-                    >
-                      <option value="">Top-level note</option>
-                      {topicTreeNodes.map((n) => (
-                        <option key={n.topic.id} value={n.topic.id}>
-                          {'\u00A0\u00A0'.repeat(n.depth)}
-                          {n.depth > 0 ? '↳ ' : ''}
-                          {n.topic.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <input
-                  type="text"
-                  autoFocus
-                  value={newTopicName}
-                  onChange={(e) => setNewTopicName(e.target.value)}
-                  placeholder={addingParentTopicId ? 'Sub-topic title…' : 'New note title…'}
-                  className="sd-input py-1.5 text-xs"
-                />
-                <div className="flex justify-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingTopic(false);
-                      setAddingParentTopicId(null);
-                    }}
-                    className="sd-btn px-2 py-1 text-[11px]"
-                  >
-                    Cancel
-                  </button>
-                  <button type="submit" className="sd-btn-pri px-2.5 py-1 text-[11px]">
-                    {addingParentTopicId ? 'Add Sub-topic' : 'Create'}
-                  </button>
-                </div>
-              </form>
-            )}
+          <button
+            type="button"
+            onClick={() => {
+              if (window.innerWidth < 1280) {
+                setMobileToolsOpen((v) => !v);
+              } else {
+                setRightPanelOpen((v) => !v);
+              }
+            }}
+            title="Toggle outline & tools panel"
+            aria-label="Toggle outline and tools panel"
+            className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+          >
+            <PanelRight className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
 
-            {subjectTopics.length > 4 && (
-              <div className="relative">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={sidebarSearch}
-                  onChange={(e) => setSidebarSearch(e.target.value)}
-                  placeholder="Filter notes…"
-                  className="sd-input py-1 pl-8 pr-6 text-xs"
-                />
-                {sidebarSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setSidebarSearch('')}
-                    aria-label="Clear note filter"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            )}
+      {/* Transient workspace-level feedback */}
+      {publishShareNotice && (
+        <div
+          className={`flex shrink-0 items-center justify-between border-b px-4 py-1.5 text-xs ${
+            publishShareNotice.ok
+              ? "border-[var(--line)] bg-[color-mix(in_srgb,var(--brand)_8%,var(--card))] text-[var(--ink)]"
+              : "border-[var(--bad)]/30 bg-[color-mix(in_srgb,var(--bad)_8%,var(--card))] text-[var(--bad)]"
+          }`}
+        >
+          <span>{publishShareNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setPublishShareNotice(null)}
+            className="ml-2 cursor-pointer text-[var(--mute)] hover:text-[var(--ink)]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
-            {/* Hierarchical Note & Folder Tree List (Drag & Drop to reorder or nest) */}
-            <div className="flex max-h-[38vh] flex-col gap-1 overflow-y-auto pb-1 lg:max-h-none lg:overflow-y-visible lg:pb-0">
-              {visibleSidebarNodes.map((node) => {
-                  const tp = node.topic;
-                  const selected = tp.id === activeTopic?.id;
-                  const isCollapsed = collapsedTopicIds.has(tp.id);
-                  const isDraggingThis = draggedTopicId === tp.id;
-                  const isDropTarget = topicDropTarget?.targetId === tp.id;
-                  const dropPos = isDropTarget ? topicDropTarget?.position : null;
-                  const isFolderLike = node.childCount > 0 || (tp.noteOnly && !hasTopicNotes(tp));
-                  const visualDepth = Math.min(node.depth, 4);
-
-                  return (
-                    <div
-                      key={tp.id}
-                      draggable
-                      onDragStart={(e) => {
-                        e.stopPropagation();
-                        draggedTopicIdRef.current = tp.id;
-                        setDraggedTopicId(tp.id);
-                        e.dataTransfer.effectAllowed = 'move';
-                        e.dataTransfer.setData('text/plain', tp.id);
-                      }}
-                      onDragEnd={() => {
-                        draggedTopicIdRef.current = null;
-                        setDraggedTopicId(null);
-                        setTopicDropTarget(null);
-                      }}
-                      onDragOver={(e) => {
-                        const activeDrag = draggedTopicIdRef.current || draggedTopicId;
-                        if (!activeDrag || !canDropTopicOn(activeDrag, tp.id)) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        e.dataTransfer.dropEffect = 'move';
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
-                        const nextPos: TopicDropPosition =
-                          relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'inside';
-                        setTopicDropTarget((cur) =>
-                          cur?.targetId === tp.id && cur.position === nextPos
-                            ? cur
-                            : { targetId: tp.id, position: nextPos }
-                        );
-                      }}
-                      onDragLeave={(e) => {
-                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                          setTopicDropTarget((cur) =>
-                            cur?.targetId === tp.id ? null : cur
-                          );
-                        }
-                      }}
-                      onDrop={(e) => {
-                        const activeDrag =
-                          draggedTopicIdRef.current ||
-                          draggedTopicId ||
-                          e.dataTransfer.getData('text/plain');
-                        if (!activeDrag || !canDropTopicOn(activeDrag, tp.id)) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const pos =
-                          topicDropTarget?.targetId === tp.id
-                            ? topicDropTarget.position
-                            : 'inside';
-                        handleDropTopic(tp.id, pos, activeDrag);
-                      }}
-                      style={visualDepth > 0 ? { paddingLeft: `${visualDepth * 14}px` } : undefined}
-                      className={`group flex w-full shrink-0 items-center gap-1 rounded-xl border pr-1 transition-colors ${
-                        isDraggingThis ? 'opacity-45' : ''
-                      } ${
-                        dropPos === 'inside'
-                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_14%,var(--bg))] ring-1 ring-[var(--e3)]'
-                          : selected
-                          ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))]'
-                          : 'border-transparent hover:bg-[var(--bg)]'
-                      } ${
-                        dropPos === 'before'
-                          ? 'border-t-2 border-t-[var(--e3)]'
-                          : dropPos === 'after'
-                          ? 'border-b-2 border-b-[var(--e3)]'
-                          : ''
-                      }`}
-                    >
-                      <span
-                        title="Drag to reorder or drop onto a note to nest inside"
-                        className="ml-0.5 hidden h-5 w-3.5 shrink-0 cursor-grab items-center justify-center text-[var(--mute)]/45 group-hover:text-[var(--mute)] active:cursor-grabbing lg:inline-flex"
-                        aria-hidden="true"
-                      >
-                        <GripVertical className="h-3 w-3" />
-                      </span>
-
-                      {node.childCount > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleTopicCollapsed(tp.id)}
-                          aria-label={
-                            isCollapsed
-                              ? `Expand sub-notes of ${tp.name}`
-                              : `Collapse sub-notes of ${tp.name}`
-                          }
-                          className="flex h-6 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:text-[var(--ink)]"
-                        >
-                          {isCollapsed ? (
-                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      ) : node.depth > 0 ? (
-                        <CornerDownRight
-                          className="ml-0.5 h-3 w-3 shrink-0 text-[var(--mute)]/60"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <span className="w-1 shrink-0" aria-hidden="true" />
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => selectTopic(tp.id)}
-                        className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 py-2 pr-1 text-left text-xs ${
-                          selected
-                            ? 'font-bold text-[var(--ink)]'
-                            : 'font-semibold text-[var(--mute)] hover:text-[var(--ink)]'
-                        }`}
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          {isFolderLike && (
-                            isCollapsed || node.childCount === 0 ? (
-                              <Folder
-                                className={`h-3.5 w-3.5 shrink-0 ${
-                                  selected ? 'text-[var(--e3)]' : 'text-[var(--mute)]/75'
-                                }`}
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <FolderOpen
-                                className={`h-3.5 w-3.5 shrink-0 ${
-                                  selected ? 'text-[var(--e3)]' : 'text-[var(--mute)]/85'
-                                }`}
-                                aria-hidden="true"
-                              />
-                            )
-                          )}
-                          <span className="truncate">{tp.name}</span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1">
-                          {dropPos === 'inside' && (
-                            <span className="text-[10px] font-bold text-[var(--e3)] whitespace-nowrap">
-                              Nest
-                            </span>
-                          )}
-                          {node.childCount > 0 && dropPos !== 'inside' && (
-                            <span
-                              title={`${node.childCount} nested note${node.childCount === 1 ? '' : 's'}`}
-                              className="font-mono-num text-[10px] font-semibold text-[var(--mute)] tabular-nums"
-                            >
-                              {node.childCount}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => startAddingTopic(tp.id)}
-                        title={`Add sub-note under ${tp.name}`}
-                        aria-label={`Add sub-note under ${tp.name}`}
-                        className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--mute)] transition-opacity hover:bg-[var(--card)] hover:text-[var(--e3)] ${
-                          selected ? 'opacity-100' : 'opacity-65 lg:opacity-0 lg:group-hover:opacity-100'
-                        }`}
-                      >
-                        <Plus className="h-3 w-3" aria-hidden="true" />
-                      </button>
-                    </div>
-                  );
-                })}
-              {draggedTopicId && (
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = 'move';
-                    setTopicDropTarget({ targetId: 'root-end', position: 'root-end' });
-                  }}
-                  onDragLeave={() => {
-                    setTopicDropTarget((cur) =>
-                      cur?.targetId === 'root-end' ? null : cur
-                    );
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const activeDrag =
-                      draggedTopicIdRef.current ||
-                      draggedTopicId ||
-                      e.dataTransfer.getData('text/plain');
-                    handleDropTopic(null, 'root-end', activeDrag);
-                  }}
-                  className={`mt-1 rounded-xl border border-dashed px-3 py-2 text-center text-[11px] font-semibold transition-colors ${
-                    topicDropTarget?.targetId === 'root-end'
-                      ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
-                      : 'border-[var(--line)] text-[var(--mute)]'
-                  }`}
-                >
-                  Drop here to move to top level
-                </div>
-              )}
-              {subjectTopics.length === 0 && (
-                <div className="rounded-xl border border-dashed border-[var(--line)] p-3 text-xs text-[var(--mute)]">
-                  No study notes in {activeSubject?.name} yet. Click &ldquo;+ Note&rdquo; to create one.
-                </div>
-              )}
-              {subjectTopics.length > 0 && visibleSidebarNodes.length === 0 && (
-                <div className="rounded-xl border border-dashed border-[var(--line)] p-3 text-xs text-[var(--mute)]">
-                  No notes match &ldquo;{sidebarSearch}&rdquo;.
-                </div>
-              )}
-            </div>
-
-            {onBrowseCommunityNotes && (
-              <button
-                type="button"
-                onClick={onBrowseCommunityNotes}
-                className="sd-btn mt-2 w-full py-2 text-xs whitespace-nowrap"
-              >
-                <Globe className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                <span>Browse Others&apos; Notes</span>
-              </button>
-            )}
+      {/* Three-Panel Body */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Left Navigation Panel */}
+        <div
+          className={`hidden shrink-0 border-r border-[var(--line)] transition-[width,opacity] duration-200 lg:block ${
+            effectiveLeftOpen ? "w-[252px] opacity-100" : "w-0 overflow-hidden border-r-0 opacity-0"
+          }`}
+        >
+          <div className="h-full w-[252px]">
+            <NotesWorkspaceSidebar
+              subjects={workspace.subjects}
+              topics={workspace.topics}
+              activeSubjectId={activeSubject?.id || ""}
+              activeTopicId={activeTopic?.id || null}
+              searchQuery={sidebarSearch}
+              quickFilter={quickFilter}
+              onSearchChange={setSidebarSearch}
+              onQuickFilterChange={setQuickFilter}
+              onSelectNote={handleSelectNoteFromWorkspace}
+              onCreateNote={handleCreateNoteFromSidebar}
+              onRenameNote={(topicId, nextName) =>
+                updateTopic(topicId, (t) => ({ ...t, name: nextName }))
+              }
+              onToggleFavourite={(topicId) =>
+                updateTopic(topicId, (t) => ({ ...t, favourite: !t.favourite }))
+              }
+              onMoveNote={handleMoveNoteAcrossWorkspace}
+              onDeleteNote={handleDeleteTopic}
+              onOpenImport={() => {
+                setImportAfterBlockId(activeCursorBlockId);
+                setUnifiedImportOpen(true);
+              }}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            />
           </div>
         </div>
-      </aside>
 
-      {/* Main Reader / Notion Editor / History Timeline Canvas */}
-      <div className="min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7">
-        {!activeTopic ? (
-          <div className="mx-auto max-w-xl sd-card space-y-4 p-7 text-center">
-            <div>
-              <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                No study notes in {activeSubject?.name || 'this subject'} yet
-              </h2>
-              <p className="mt-1 text-xs text-[var(--mute)]">
-                Create a new note or import a document to get started.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => startAddingTopic(null)}
-                className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
-              >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Create First Note</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenImport}
-                className="sd-btn px-3.5 py-2 text-xs whitespace-nowrap"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Import Doc / PDF</span>
-              </button>
+        {/* Mobile/Tablet Slide-Over Left Navigation Drawer */}
+        {mobileNavOpen && (
+          <div
+            className="fixed inset-0 z-40 flex bg-black/40 lg:hidden"
+            onClick={() => setMobileNavOpen(false)}
+          >
+            <div
+              className="h-full w-[280px] max-w-[85vw] border-r border-[var(--line)] bg-[var(--bg)] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <NotesWorkspaceSidebar
+                subjects={workspace.subjects}
+                topics={workspace.topics}
+                activeSubjectId={activeSubject?.id || ""}
+                activeTopicId={activeTopic?.id || null}
+                searchQuery={sidebarSearch}
+                quickFilter={quickFilter}
+                onSearchChange={setSidebarSearch}
+                onQuickFilterChange={setQuickFilter}
+                onSelectNote={handleSelectNoteFromWorkspace}
+                onCreateNote={handleCreateNoteFromSidebar}
+                onRenameNote={(topicId, nextName) =>
+                  updateTopic(topicId, (t) => ({ ...t, name: nextName }))
+                }
+                onToggleFavourite={(topicId) =>
+                  updateTopic(topicId, (t) => ({ ...t, favourite: !t.favourite }))
+                }
+                onMoveNote={handleMoveNoteAcrossWorkspace}
+                onDeleteNote={handleDeleteTopic}
+                onOpenImport={() => {
+                  setMobileNavOpen(false);
+                  setImportAfterBlockId(activeCursorBlockId);
+                  setUnifiedImportOpen(true);
+                }}
+                onOpenCommandPalette={() => {
+                  setMobileNavOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                onCloseMobile={() => setMobileNavOpen(false)}
+              />
             </div>
           </div>
-        ) : (() => {
-          const activeNoteColor: NoteAccentColor = normalizeNoteColor(
-            activeTopic.notes.accentColor
-          );
-          const hasMultiPartColors = activeTopic.notes.sections.some(
-            (s) => Boolean(s.accentColor && s.accentColor !== 'default')
-          );
-          const activeColorOpt =
-            NOTE_COLOR_OPTIONS.find((c) => c.id === activeNoteColor) ||
-            NOTE_COLOR_OPTIONS[0];
-          const isPreferringDocView =
-            hasDocHtml && activeTopic.notes.preferOriginalFormat !== false;
-          const isDocViewActive = isPreferringDocView && !isPdfPageDoc;
-          const isEditingAnything =
-            viewMode === 'edit' || (viewMode === 'read' && isDocViewActive && editingDocHtml);
+        )}
 
-          return (
-          <div
-            className="sd-note-scope mx-auto space-y-6"
-            data-note-color={activeNoteColor}
-            style={{ maxWidth: 'var(--mw, 1200px)' }}
-          >
-            {/* Top Breadcrumb & Action Toolbar */}
-            <div
-              className={`flex flex-wrap items-center justify-between gap-3 ${
-                viewMode === 'edit' ? 'border-b border-[var(--line)] pb-4' : ''
-              }`}
-            >
-              <div className="min-w-[min(100%,220px)] flex-1">
-                <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--mute)]">
-                  {!sidebarOpen && onEnsureSidebarOpen && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={onEnsureSidebarOpen}
-                        className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
-                      >
-                        Notes ({subjectTopics.length})
-                      </button>
-                      <span aria-hidden="true">·</span>
-                    </>
-                  )}
-                  <span className="font-semibold text-[var(--note-accent)]">
-                    {activeSubject?.name}
-                  </span>
-                  {activeTreeNode?.ancestors.map((anc) => (
-                    <span key={anc.id} className="inline-flex items-center gap-1.5">
-                      <ChevronRight className="h-3 w-3 opacity-70" aria-hidden="true" />
-                      <button
-                        type="button"
-                        onClick={() => setSelectedTopicId(anc.id)}
-                        className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline"
-                      >
-                        {anc.name}
-                      </button>
-                    </span>
-                  ))}
-                  {activeTopic.tags && activeTopic.tags.length > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{activeTopic.tags.join(' · ')}</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 font-mono-num whitespace-nowrap">
-                    <Clock className="h-3 w-3" aria-hidden="true" />
-                    {estimateNoteReadingMinutes(activeTopic.notes)} min read
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-
-                {isHistorySubject && (
-                  <div className="sd-seg" role="tablist" aria-label="Note mode">
-                    <button
-                      type="button"
-                      aria-pressed={viewMode !== 'timeline'}
-                      onClick={() => {
-                        if (editingDocHtml) commitDocumentHtmlEdit(true);
-                        setViewMode('read');
-                      }}
-                      className="sd-seg-btn"
-                    >
-                      Read
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={viewMode === 'timeline'}
-                      onClick={() => {
-                        if (editingDocHtml) commitDocumentHtmlEdit(true);
-                        setViewMode('timeline');
-                      }}
-                      className="sd-seg-btn"
-                    >
-                      Timeline ({activeTopic.timelineEvents?.length || 0})
-                    </button>
-                  </div>
+        {/* Centre Panel: Seamless Continuous Editor OR History Timeline */}
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]">
+          {!activeTopic ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <FileText className="mb-3 h-8 w-8 text-[var(--mute)]" />
+              <h2 className="font-display text-lg font-bold text-[var(--ink)]">
+                Select or create a note
+              </h2>
+              <p className="mt-1 max-w-sm text-xs text-[var(--mute)]">
+                Open any note from the navigation tree, import a PDF/DOCX/URL, or start writing fresh.
+              </p>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {activeSubject && (
+                  <button
+                    type="button"
+                    onClick={() => handleCreateNoteFromSidebar(activeSubject.id, null)}
+                    className="sd-btn-pri px-4 py-2 text-xs font-semibold"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>New Note</span>
+                  </button>
                 )}
-
-                {/* Present Slides Button */}
                 <button
                   type="button"
                   onClick={() => {
-                    if (editingDocHtml) commitDocumentHtmlEdit(true);
-                    setPresentSlideIdx(0);
-                    setPresentMode(true);
+                    setImportAfterBlockId(null);
+                    setUnifiedImportOpen(true);
                   }}
-                  title="Open clean slide-by-slide Present Mode (arrow keys + R recall blur)"
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  className="sd-btn px-4 py-2 text-xs font-semibold"
                 >
-                  <Presentation className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                  <span>Present</span>
+                  <Upload className="h-3.5 w-3.5 text-[var(--brand)]" />
+                  <span>Import Material</span>
                 </button>
-
-                {/* Edit Toggle Button */}
-                <button
-                  type="button"
-                  aria-pressed={isEditingAnything}
-                  onClick={() => {
-                    if (viewMode === 'timeline') {
-                      setViewMode('edit');
-                      return;
-                    }
-                    if (isDocViewActive) {
-                      if (editingDocHtml) {
-                        commitDocumentHtmlEdit(true);
-                      } else {
-                        setEditingDocHtml(true);
-                      }
-                      return;
-                    }
-                    setViewMode((cur) => (cur === 'edit' ? 'read' : 'edit'));
-                  }}
-                  className={
-                    isEditingAnything
-                      ? 'sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0'
-                      : 'sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0'
-                  }
-                >
-                  {isEditingAnything ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Done Editing</span>
-                    </>
-                  ) : (
-                    <>
-                      <Edit3 className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                      <span>Edit</span>
-                    </>
-                  )}
-                </button>
-
-                {/* Unified Import into Current / New Note */}
-                <button
-                  type="button"
-                  onClick={() => setUnifiedImportOpen(true)}
-                  title="Import PDF, DOCX, Markdown, webpage, or pasted notes"
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                >
-                  <Upload className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                  <span>Import</span>
-                </button>
-
-                {/* One-click Zero-AI Smart Clean in Read View */}
-                {viewMode === 'read' && !isDocViewActive && (
-                  <button
-                    type="button"
-                    onClick={handleAutoformatActiveNote}
-                    title="Safe Smart Clean for wraps, PDF hyphens, spacing, and formatting (no AI required)"
-                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                    <span>Smart Clean</span>
-                  </button>
-                )}
-
-                {activeTopicLinkedCards.length > 0 && activeSubject && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onStudyTopicFlashcards
-                        ? onStudyTopicFlashcards(activeSubject.id, activeTopic.id)
-                        : onNavigate('flashcards')
-                    }
-                    title={`Study ${activeTopicLinkedCards.length} linked flashcard${activeTopicLinkedCards.length === 1 ? '' : 's'} for ${activeTopic.name}`}
-                    className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
-                  >
-                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Flashcards ({activeTopicLinkedCards.length})</span>
-                  </button>
-                )}
-
-                {/* Note Colour Picker */}
-                <div className="relative" ref={colorMenuRef}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setColorMenuOpen((v) => !v);
-                      setMoreActionsOpen(false);
-                    }}
-                    aria-expanded={colorMenuOpen}
-                    aria-label="Note colour"
-                    className="sd-btn px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0"
-                  >
-                    {hasMultiPartColors ? (
-                      <span
-                        className="h-3 w-3 shrink-0 rounded-full border border-black/15"
-                        style={{
-                          background:
-                            'conic-gradient(#2563EB 0 25%, #16A34A 25% 50%, #7C3AED 50% 75%, #E11D48 75% 100%)',
-                        }}
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <span
-                        className="h-3 w-3 shrink-0 rounded-full border border-black/15"
-                        style={{ backgroundColor: activeColorOpt.swatch }}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <Palette className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                  </button>
-
-                  {colorMenuOpen && (
-                    <div
-                      role="menu"
-                      aria-label="Choose note colour"
-                      className="sd-card absolute right-0 z-30 mt-2 w-56 p-2"
-                    >
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={hasMultiPartColors}
-                        onClick={() => {
-                          replaceActiveNote({
-                            ...activeTopic.notes,
-                            accentColor: 'default',
-                            sections: applyVerifiedPartColors(activeTopic.notes.sections, true),
-                          });
-                          setColorMenuOpen(false);
-                        }}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold transition-colors ${
-                          hasMultiPartColors
-                            ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--ink)]'
-                            : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <span
-                            className="h-3.5 w-3.5 shrink-0 rounded-full border border-black/15"
-                            style={{
-                              background:
-                                'conic-gradient(#2563EB 0 25%, #16A34A 25% 50%, #7C3AED 50% 75%, #E11D48 75% 100%)',
-                            }}
-                            aria-hidden="true"
-                          />
-                          <span>Colour-Code by Part</span>
-                        </span>
-                        {hasMultiPartColors && (
-                          <Check className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                        )}
-                      </button>
-
-                      <div className="my-1.5 border-t border-[var(--line)]" />
-
-                      <div className="px-2 py-0.5 text-[11px] font-bold text-[var(--mute)]">
-                        Single Note Colour
-                      </div>
-                      <div className="mt-1 space-y-0.5">
-                        {NOTE_COLOR_OPTIONS.map((opt) => {
-                          const selected = !hasMultiPartColors && activeNoteColor === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={selected}
-                              onClick={() => {
-                                replaceActiveNote({
-                                  ...activeTopic.notes,
-                                  accentColor: opt.id,
-                                  sections: stripSectionPartColors(activeTopic.notes.sections),
-                                });
-                                setColorMenuOpen(false);
-                              }}
-                              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold transition-colors ${
-                                selected
-                                  ? 'bg-[color-mix(in_srgb,var(--note-accent)_12%,var(--bg))] text-[var(--ink)]'
-                                  : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2.5">
-                                <span
-                                  className="h-3.5 w-3.5 shrink-0 rounded-full border border-black/15"
-                                  style={{ backgroundColor: opt.swatch }}
-                                  aria-hidden="true"
-                                />
-                                <span>{opt.label}</span>
-                              </span>
-                              {selected && (
-                                <Check
-                                  className="h-3.5 w-3.5 text-[var(--note-accent)]"
-                                  aria-hidden="true"
-                                />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {activeTopicShare && onPublishTopicChanges && hasUnpublishedNoteChanges && (
-                  <button
-                    type="button"
-                    disabled={publishingShare}
-                    onClick={() => void handlePublishChangesClick()}
-                    title={`Update shared link #${activeTopicShare.shareCode} with the newest changes`}
-                    className="sd-btn border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] px-3 py-1.5 text-xs font-bold text-[var(--e3)] whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${publishingShare ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    <span>{publishingShare ? 'Publishing…' : 'Publish'}</span>
-                  </button>
-                )}
-
-                {/* Consolidated More Actions Menu */}
-                <div className="relative" ref={moreActionsRef}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreActionsOpen((v) => !v);
-                      setColorMenuOpen(false);
-                    }}
-                    aria-expanded={moreActionsOpen}
-                    aria-label="More note actions"
-                    title="More actions"
-                    className="sd-btn h-8 w-8 p-0 shrink-0"
-                  >
-                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-                  </button>
-
-                  {moreActionsOpen && (
-                    <div
-                      role="menu"
-                      aria-label="Topic actions"
-                      className="sd-card absolute right-0 z-30 mt-2 w-60 p-1.5 shadow-lg"
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreActionsOpen(false);
-                          setLinkDecksModalOpen(true);
-                        }}
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                      >
-                        <span className="flex items-center gap-2">
-                          <Layers className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                          <span>Link Flashcard Decks</span>
-                        </span>
-                        {linkedDecksCount + linkedFoldersCount > 0 && (
-                          <span className="font-mono-num text-[11px] text-[var(--e3)]">
-                            {linkedDecksCount + linkedFoldersCount}
-                          </span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreActionsOpen(false);
-                          startAddingTopic(activeTopic.id);
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                      >
-                        <FolderPlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                        <span>Add Sub-note</span>
-                      </button>
-
-                      {parentTopicOptionsForEditor.length > 0 && (
-                        <label className="block rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-[var(--mute)]">
-                          <span className="flex items-center gap-2 text-xs text-[var(--ink)]">
-                            <FolderInput className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                            <span>Move under</span>
-                          </span>
-                          <select
-                            value={activeTopic.parentTopicId || ''}
-                            onChange={(e) => {
-                              handleMoveNoteToParent(activeTopic.id, e.target.value || null);
-                              setMoreActionsOpen(false);
-                            }}
-                            aria-label="Move note under parent"
-                            className="sd-input mt-1.5 py-1 text-xs font-medium"
-                          >
-                            <option value="">Top level</option>
-                            {parentTopicOptionsForEditor.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
-
-                      {viewMode === 'read' && !isPdfPageDoc && (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMoreActionsOpen(false);
-                              noteImageInputRef.current?.click();
-                            }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                          >
-                            <ImagePlus className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                            <span>Insert Image</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMoreActionsOpen(false);
-                              notePdfInputRef.current?.click();
-                            }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                          >
-                            <FileText className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                            <span>Insert PDF Pages</span>
-                          </button>
-                        </>
-                      )}
-
-                      <div className="my-1 border-t border-[var(--line)]" />
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreActionsOpen(false);
-                          updateTopic(activeTopic.id, (t) => ({ ...t, completed: !t.completed }));
-                        }}
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                      >
-                        <span className="flex items-center gap-2">
-                          <CheckCircle2
-                            className={`h-3.5 w-3.5 ${
-                              activeTopic.completed ? 'text-[var(--ok)]' : 'text-[var(--mute)]'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span>{activeTopic.completed ? 'Marked Studied' : 'Mark as Studied'}</span>
-                        </span>
-                        {activeTopic.completed && (
-                          <Check className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
-                        )}
-                      </button>
-
-                      {activeTopicShare && onPublishTopicChanges && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={publishingShare}
-                          onClick={() => {
-                            setMoreActionsOpen(false);
-                            void handlePublishChangesClick();
-                          }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)] disabled:opacity-50"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Publish Changes (#{activeTopicShare.shareCode})</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreActionsOpen(false);
-                          if (activeSubject) onShareTopic(activeSubject.id, activeTopic.id);
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                      >
-                        <Share2 className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                        <span>
-                          {activeTopicShare ? `Share Settings (#${activeTopicShare.shareCode})` : 'Share Topic'}
-                        </span>
-                      </button>
-
-                      {activeTopic.notes.originalBackup && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setMoreActionsOpen(false);
-                            const restored = rollbackNoteMigration(activeTopic.notes);
-                            if (restored) {
-                              replaceActiveNote(restored);
-                              setPublishShareNotice({ ok: true, text: 'Restored original pre-migration/import backup.' });
-                              window.setTimeout(() => setPublishShareNotice(null), 4000);
-                            }
-                          }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
-                        >
-                          <Undo2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                          <span>Restore Original Backup</span>
-                        </button>
-                      )}
-
-                      <div className="my-1 border-t border-[var(--line)]" />
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreActionsOpen(false);
-                          setConfirmDeleteTopicId((cur) =>
-                            cur === activeTopic.id ? null : activeTopic.id
-                          );
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,var(--bg))]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Delete Topic</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
               </div>
             </div>
-
-            {viewMode !== 'edit' && (
-              <div className="w-full border-b border-[var(--line)] pb-4">
-                <div
-                  className="mb-2.5 h-1 w-14 rounded-full bg-[var(--note-accent)]"
-                  aria-hidden="true"
-                />
-                <h1 className="w-full font-display text-3xl font-extrabold tracking-tight text-[var(--ink)] sm:text-[2.4rem] sm:leading-[1.14]">
-                  {activeTopic.name}
-                </h1>
-              </div>
-            )}
-
-            {/* Persistent Notes View / Document Default View Switcher after importing */}
-            {hasDocHtml && viewMode !== 'timeline' && (
-              <div className="sd-card flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="sd-seg" role="group" aria-label="Topic format view">
-                    <button
-                      type="button"
-                      aria-pressed={!isPreferringDocView}
-                      onClick={() => switchTopicDefaultView('notes')}
-                      className="sd-seg-btn inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Notes View</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={isPreferringDocView}
-                      onClick={() => switchTopicDefaultView('document')}
-                      className="sd-seg-btn inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Document Default</span>
-                    </button>
-                  </div>
-                  <span className="hidden text-[11px] text-[var(--mute)] sm:inline">
-                    {isPreferringDocView
-                      ? 'Showing original imported document'
-                      : 'Showing structured revision notes'}
+          ) : viewMode === "timeline" && isHistorySubject ? (
+            <div className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
+              <div className="mx-auto max-w-4xl space-y-4">
+                <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("read")}
+                    className="sd-btn px-3 py-1.5 text-xs"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Back to note</span>
+                  </button>
+                  <span className="font-display text-sm font-bold text-[var(--ink)]">
+                    {activeTopic.name} — History Timeline
                   </span>
                 </div>
-
-                {isPreferringDocView && viewMode === 'read' && (
-                  <div className="sd-seg" role="group" aria-label="Document zoom">
-                    {[85, 100, 115].map((pct) => (
-                      <button
-                        key={pct}
-                        type="button"
-                        aria-pressed={docZoom === pct}
-                        onClick={() => setDocZoom(pct)}
-                        className="sd-seg-btn font-mono-num"
-                      >
-                        {pct}%
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {confirmDeleteTopicId === activeTopic.id && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--bad)]/40 bg-[color-mix(in_srgb,var(--bad)_7%,var(--card))] px-4 py-2.5 text-xs">
-                <span className="font-semibold text-[var(--ink)]">
-                  Delete &ldquo;{activeTopic.name}&rdquo;?
-                  {directChildTopics.length > 0
-                    ? ` Its ${directChildTopics.length} sub-topic${
-                        directChildTopics.length === 1 ? '' : 's'
-                      } will move up one level and stay safe.`
-                    : ' Notes in this topic will be removed. Any flashcards linked to it will stay in Flashcards as standalone cards.'}
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteTopicId(null)}
-                    className="sd-btn px-2.5 py-1 text-xs"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteTopic(activeTopic.id)}
-                    className="cursor-pointer rounded-lg bg-[var(--bad)] px-3 py-1 text-xs font-bold text-white hover:opacity-90"
-                  >
-                    Delete Topic
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {publishShareNotice && (
-              <div
-                role="status"
-                className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-semibold ${
-                  publishShareNotice.ok
-                    ? 'border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))] text-[var(--ink)]'
-                    : 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_9%,var(--card))] text-[var(--bad)]'
-                }`}
-              >
-                <span>{publishShareNotice.text}</span>
-                <button
-                  type="button"
-                  onClick={() => setPublishShareNotice(null)}
-                  aria-label="Dismiss publish notice"
-                  className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            )}
-
-            {busyMediaNotice && (
-              <div
-                role="status"
-                className="rounded-xl border border-[var(--e3)]/40 bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-4 py-2 text-xs font-semibold text-[var(--ink)]"
-              >
-                {busyMediaNotice}
-              </div>
-            )}
-
-            {cardsFeedback && (
-              <div
-                role="status"
-                className="rounded-xl border border-[var(--ok)] bg-[color-mix(in_srgb,var(--ok)_9%,var(--card))] px-4 py-2.5 text-xs font-semibold text-[var(--ink)]"
-              >
-                {cardsFeedback}
-              </div>
-            )}
-
-            {noteUndoSnapshot && noteUndoSnapshot.topicId === activeTopic.id && (
-              <div
-                role="status"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--ok)_40%,var(--line))] bg-[color-mix(in_srgb,var(--ok)_7%,var(--card))] px-4 py-2 text-xs"
-              >
-                <span className="font-semibold text-[var(--ink)]">
-                  Cleaned line wraps, citations, headings, and formatting.
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleUndoAutoformat}
-                    className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                  >
-                    <Undo2 className="h-3 w-3" aria-hidden="true" />
-                    <span>Undo Autoformat</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setNoteUndoSnapshot(null)}
-                    aria-label="Dismiss autoformat banner"
-                    className="cursor-pointer p-0.5 text-[var(--mute)] hover:text-[var(--ink)]"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* MODE 1: UNIFIED READ / DOCUMENT VIEWER */}
-            {viewMode === 'read' && (() => {
-              const populatedSections = activeTopic.notes.sections.filter(
-                (s) => s.points.length > 0 || s.heading.trim()
-              );
-              const showDocumentInRead =
-                hasDocHtml && activeTopic.notes.preferOriginalFormat !== false;
-
-              if (showDocumentInRead) {
-                return (
-                  <div className="space-y-4">
-
-                    {/* Enhanced Word/Docs Formatting & One-Click Study Ribbon */}
-                    {editingDocHtml && !isPdfPageDoc && (
-                      <div className="sd-card sticky top-2 z-20 space-y-2 px-3 py-2 text-xs backdrop-blur">
-                        {/* Row 1: Undo/Redo, Formatting, Text/Highlight Colour, Headings, Lists, Alignment */}
-                        <div className="flex flex-wrap items-center gap-1">
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('undo');
-                            }}
-                            title="Undo"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('redo');
-                            }}
-                            title="Redo"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('bold');
-                            }}
-                            title="Bold"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <Bold className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('italic');
-                            }}
-                            title="Italic"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <Italic className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('underline');
-                            }}
-                            title="Underline"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <Underline className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-
-                          {/* Text Colour Picker */}
-                          <div className="relative" ref={docTextColorRef}>
-                            <button
-                              type="button"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => {
-                                setDocTextColorOpen((v) => !v);
-                                setDocHighlightOpen(false);
-                              }}
-                              title="Text Colour"
-                              className="sd-btn h-7 px-2 text-xs font-bold"
-                            >
-                              <span className="border-b-2 border-[var(--note-accent,var(--e3))] leading-none">
-                                A
-                              </span>
-                              <Palette className="h-3 w-3 text-[var(--mute)]" aria-hidden="true" />
-                            </button>
-                            {docTextColorOpen && (
-                              <div className="sd-card absolute left-0 top-8 z-40 w-52 p-2.5">
-                                <div className="mb-1.5 text-[11px] font-bold text-[var(--mute)]">
-                                  Text Colour
-                                </div>
-                                <div className="grid grid-cols-5 gap-1.5">
-                                  {NOTE_TEXT_COLORS.map((c) => (
-                                    <button
-                                      key={c.id}
-                                      type="button"
-                                      title={c.label}
-                                      onMouseDown={(e) => {
-                                        e.preventDefault();
-                                        if (!c.value) {
-                                          execDocCommand('removeFormat');
-                                        } else {
-                                          execDocCommand('foreColor', c.value);
-                                        }
-                                        setDocTextColorOpen(false);
-                                      }}
-                                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--line)] text-xs font-bold transition-transform hover:scale-110"
-                                      style={{
-                                        backgroundColor: c.value ? c.preview : 'var(--card)',
-                                        color: c.value ? '#FFFFFF' : 'var(--ink)',
-                                      }}
-                                    >
-                                      {!c.value ? 'A' : ''}
-                                    </button>
-                                  ))}
-                                </div>
-                                <label className="mt-2 flex cursor-pointer items-center justify-between border-t border-[var(--line)] pt-2 text-[11px] font-semibold text-[var(--mute)]">
-                                  <span>Custom Hex</span>
-                                  <input
-                                    type="color"
-                                    defaultValue="#2563EB"
-                                    onChange={(e) => {
-                                      execDocCommand('foreColor', e.target.value);
-                                    }}
-                                    className="h-6 w-8 cursor-pointer rounded border border-[var(--line)] bg-transparent p-0"
-                                  />
-                                </label>
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Highlight Picker */}
-                          <div className="relative" ref={docHighlightRef}>
-                            <button
-                              type="button"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => {
-                                setDocHighlightOpen((v) => !v);
-                                setDocTextColorOpen(false);
-                              }}
-                              title="Highlight Colour"
-                              className="sd-btn h-7 w-7 p-0"
-                            >
-                              <Highlighter className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                            </button>
-                            {docHighlightOpen && (
-                              <div className="sd-card absolute left-0 top-8 z-40 w-48 p-2.5">
-                                <div className="mb-1.5 text-[11px] font-bold text-[var(--mute)]">
-                                  Highlight Colour
-                                </div>
-                                <div className="grid grid-cols-4 gap-1.5">
-                                  {NOTE_HIGHLIGHT_COLORS.map((c) => (
-                                    <button
-                                      key={c.id}
-                                      type="button"
-                                      title={c.label}
-                                      onMouseDown={(e) => {
-                                        e.preventDefault();
-                                        execDocCommand('hiliteColor', c.value || 'transparent');
-                                        setDocHighlightOpen(false);
-                                      }}
-                                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--line)] text-[11px] font-bold transition-transform hover:scale-110"
-                                      style={{
-                                        backgroundColor: c.value ? c.preview : 'var(--card)',
-                                        color: '#17202E',
-                                      }}
-                                    >
-                                      {!c.value ? (
-                                        <Eraser className="h-3.5 w-3.5 text-[var(--mute)]" />
-                                      ) : (
-                                        ''
-                                      )}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-
-                          <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('formatBlock', '<h2>');
-                            }}
-                            title="Section Heading (H2)"
-                            className="sd-btn h-7 px-2 font-bold"
-                          >
-                            <Heading2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('formatBlock', '<h3>');
-                            }}
-                            title="Subheading (H3)"
-                            className="sd-btn h-7 px-2 font-bold"
-                          >
-                            <Heading3 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('formatBlock', '<p>');
-                            }}
-                            title="Body Paragraph"
-                            className="sd-btn h-7 px-2 text-[11px] font-semibold"
-                          >
-                            Text
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('insertUnorderedList');
-                            }}
-                            title="Bullet List"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <List className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('insertOrderedList');
-                            }}
-                            title="Numbered List"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('justifyLeft');
-                            }}
-                            title="Align Left"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <AlignLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('justifyCenter');
-                            }}
-                            title="Align Center"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <AlignCenter className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              execDocCommand('justifyRight');
-                            }}
-                            title="Align Right"
-                            className="sd-btn h-7 w-7 p-0"
-                          >
-                            <AlignRight className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </div>
-
-                        {/* Row 2: One-Click Study Inserts + Table Colour Controls */}
-                        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)] pt-2">
-                          <span className="mr-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                            Insert:
-                          </span>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              insertDocSnippet(
-                                '<table><thead><tr><th>Term / Date</th><th>Key Detail</th></tr></thead><tbody><tr><td>Point 1</td><td>Explanation…</td></tr><tr><td>Point 2</td><td>Explanation…</td></tr></tbody></table><p><br></p>',
-                                true
-                              );
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <Table2 className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-                            <span>+ Table</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              insertDocSnippet(
-                                '<blockquote style="border-color: color-mix(in srgb, var(--e2) 45%, var(--line)); background-color: color-mix(in srgb, var(--e2) 8%, var(--card))"><strong style="color: var(--e2)">Examiner Tip:</strong> Write advice examiners look for…</blockquote><p><br></p>'
-                              );
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <AlertCircle className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                            <span>+ Examiner Tip</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              insertDocSnippet(
-                                '<blockquote style="border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); background-color: color-mix(in srgb, var(--ok) 8%, var(--card))"><strong style="color: var(--ok)">Worked Example:</strong> Step-by-step model answer…</blockquote><p><br></p>'
-                              );
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok)]" aria-hidden="true" />
-                            <span>+ Worked Example</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              insertDocSnippet(
-                                '<blockquote><strong>Key Fact:</strong> High-yield fact, rule, or formula…</blockquote><p><br></p>'
-                              );
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <Quote className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-                            <span>+ Fact Box</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              insertDocSnippet(
-                                '<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0"><div style="border: 1px solid var(--line); background: var(--bg); padding: 8px 12px; border-radius: 8px"><strong>1.</strong> Step one</div><span>→</span><div style="border: 1px solid var(--line); background: var(--bg); padding: 8px 12px; border-radius: 8px"><strong>2.</strong> Step two</div><span>→</span><div style="border: 1px solid var(--line); background: var(--bg); padding: 8px 12px; border-radius: 8px"><strong>3.</strong> Outcome</div></div><p><br></p>'
-                              );
-                            }}
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <GitBranch className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-                            <span>+ Flow Steps</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              docImageInputRef.current?.click();
-                            }}
-                            title="Insert image from file (or Ctrl+V in editor)"
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <ImagePlus className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-                            <span>+ Image</span>
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              docPdfInputRef.current?.click();
-                            }}
-                            title="Insert PDF pages"
-                            className="sd-btn px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <FileText className="h-3.5 w-3.5 text-[var(--note-accent,var(--e3))]" aria-hidden="true" />
-                            <span>+ PDF</span>
-                          </button>
-                          <input
-                            ref={docImageInputRef}
-                            type="file"
-                            accept="image/*"
-                            multiple
-                            className="hidden"
-                            onChange={(e) => {
-                              const picked = Array.from(e.target.files || []);
-                              e.target.value = '';
-                              if (picked.length > 0) void insertImageFilesIntoDoc(picked);
-                            }}
-                          />
-                          <input
-                            ref={docPdfInputRef}
-                            type="file"
-                            accept=".pdf,application/pdf"
-                            className="hidden"
-                            onChange={(e) => {
-                              const picked = e.target.files?.[0];
-                              e.target.value = '';
-                              if (picked) void handleInsertNotePdf(picked);
-                            }}
-                          />
-
-                          <span className="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true" />
-                          <span className="text-[11px] font-bold text-[var(--mute)]">
-                            Table Colour:
-                          </span>
-                          <div className="flex items-center gap-1">
-                            {NOTE_SURFACE_COLORS.slice(0, 7).map((c) => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                title={`Set active table colour to ${c.label}`}
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  applyDocTableColor(c.id);
-                                }}
-                                className="h-4 w-4 cursor-pointer rounded-full border border-black/20 transition-transform hover:scale-110"
-                                style={{ background: c.swatch }}
-                              />
-                            ))}
-                            <input
-                              type="color"
-                              title="Custom table colour"
-                              defaultValue="#2563EB"
-                              onChange={(e) => applyDocTableColor(e.target.value)}
-                              className="h-5 w-5 cursor-pointer rounded border border-[var(--line)] bg-transparent p-0"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              addDocTableRow();
-                            }}
-                            className="sd-btn px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap"
-                          >
-                            + Row
-                          </button>
-                          <button
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              addDocTableCol();
-                            }}
-                            className="sd-btn px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap"
-                          >
-                            + Col
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Theme-Matched Document Canvas */}
-                    <div className="sd-doc-canvas">
-                      <div
-                        className="mx-auto transition-[max-width] duration-150"
-                        style={{
-                          maxWidth:
-                            docZoom === 85 ? '860px' : docZoom === 115 ? '100%' : '1160px',
-                          fontSize:
-                            docZoom === 85 ? '0.9em' : docZoom === 115 ? '1.12em' : undefined,
-                        }}
-                      >
-                        {editingDocHtml && !isPdfPageDoc ? (
-                          <div
-                            ref={docEditorRef}
-                            contentEditable
-                            suppressContentEditableWarning
-                            onClick={trackActiveDocTable}
-                            onKeyUp={trackActiveDocTable}
-                            onPaste={(e: ClipboardEvent<HTMLDivElement>) => {
-                              const clipFiles = extractClipboardImageFiles(e.clipboardData);
-                              if (clipFiles.length > 0) {
-                                e.preventDefault();
-                                void insertImageFilesIntoDoc(clipFiles);
-                              }
-                            }}
-                            onBlur={() => commitDocumentHtmlEdit(false)}
-                            className="sd-doc-sheet ring-2 ring-[var(--e3)] outline-none"
-                          />
-                        ) : (
-                          <div
-                            className="sd-doc-sheet"
-                            onClick={(e) => {
-                              const target = e.target as HTMLElement | null;
-                              if (target && target.tagName === 'IMG') {
-                                const img = target as HTMLImageElement;
-                                if (img.src) {
-                                  setLightboxImage({
-                                    src: img.src,
-                                    caption: img.alt || undefined,
-                                  });
-                                }
-                              }
-                            }}
-                            dangerouslySetInnerHTML={{
-                              __html: renderedDocHtmlMemo,
-                            }}
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Sub-topics Index below Document if present */}
-                    {directChildTopics.length > 0 && (
-                      <section className="sd-card overflow-hidden">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-5 py-3">
-                          <div className="flex items-center gap-2">
-                            <CornerDownRight className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                            <h2 className="font-display text-sm font-bold text-[var(--ink)] sm:text-base">
-                              Sub-topics ({directChildTopics.length})
-                            </h2>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => startAddingTopic(activeTopic.id)}
-                            className="sd-btn-pri px-2.5 py-1 text-xs whitespace-nowrap"
-                          >
-                            <Plus className="h-3 w-3" aria-hidden="true" />
-                            <span>Add Sub-topic</span>
-                          </button>
-                        </div>
-                        <div className="grid gap-px bg-[var(--line)] sm:grid-cols-2">
-                          {directChildTopics.map((child) => (
-                            <button
-                              key={child.id}
-                              type="button"
-                              onClick={() => setSelectedTopicId(child.id)}
-                              className="flex cursor-pointer items-center justify-between gap-3 bg-[var(--card)] px-4 py-3 text-left transition-colors hover:bg-[var(--bg)]"
-                            >
-                              <span className="truncate text-sm font-bold text-[var(--ink)]">
-                                {child.name}
-                              </span>
-                              <ArrowRight className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-                  </div>
-                );
-              }
-
-              const filteredTerms = activeTopic.notes.keyTerms.filter((kt) => {
-                if (!glossaryFilter.trim()) return true;
-                const q = glossaryFilter.trim().toLowerCase();
-                return (kt.term + ' ' + kt.definition).toLowerCase().includes(q);
-              });
-
-              return (
-                <div
-                  ref={readRootRef}
-                  onClick={(e) => handleRecallRevealClick(readRecallMode, e)}
-                  onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                    if (
-                      e.dataTransfer?.types?.includes('Files') &&
-                      !draggedTopicId
-                    ) {
-                      e.preventDefault();
-                      setReadDragActive(true);
-                    }
-                  }}
-                  onDragLeave={() => setReadDragActive(false)}
-                  onDrop={(e: DragEvent<HTMLDivElement>) => {
-                    if (!e.dataTransfer?.files?.length || draggedTopicId) return;
-                    e.preventDefault();
-                    setReadDragActive(false);
-                    const dropped = Array.from(e.dataTransfer.files);
-                    const images = dropped.filter((f) => f.type.startsWith('image/'));
-                    const pdf = dropped.find(
-                      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
-                    );
-                    if (images.length > 0) void handleInsertNoteImages(images);
-                    if (pdf) void handleInsertNotePdf(pdf);
-                  }}
-                  className={`mx-auto max-w-4xl space-y-9 text-[16.5px] leading-[1.75] text-[var(--ink)] transition-colors ${
-                    readRecallMode === 'answers'
-                      ? 'sd-blur-answers'
-                      : readRecallMode === 'terms'
-                      ? 'sd-blur-terms'
-                      : ''
-                  } ${
-                    readDragActive
-                      ? 'rounded-2xl ring-2 ring-[var(--e3)] ring-offset-4 ring-offset-[var(--bg)]'
-                      : ''
-                  }`}
-                >
-
-                  {/* Quick Section Jump Index (TOC) + Two-Way Reveal & Collapse Controls */}
-                  {(populatedSections.length >= 1 || activeTopic.notes.keyTerms.length > 0) && (
-                    <nav
-                      aria-label="Topic section contents and reveal controls"
-                      className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3.5 text-sm"
-                    >
-                      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-                        {populatedSections.length >= 2 && (
-                          <>
-                            <span className="font-bold text-[var(--mute)]">Contents</span>
-                            {populatedSections.map((sec) => {
-                              const meta = cleanSectionTitle(sec.heading);
-                              const secAccent = normalizeNoteColor(sec.accentColor);
-                              return (
-                                <a
-                                  key={sec.id}
-                                  href={`#note-sec-${sec.id}`}
-                                  onClick={() => {
-                                    if (collapsedSectionIds.has(sec.id)) {
-                                      toggleSectionCollapsed(sec.id);
-                                    }
-                                  }}
-                                  data-note-color={secAccent !== 'default' ? secAccent : undefined}
-                                  className="inline-flex items-baseline gap-1.5 font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
-                                >
-                                  <span className="max-w-[260px] truncate">{meta.title}</span>
-                                </a>
-                              );
-                            })}
-                          </>
-                        )}
-                        {activeTopic.notes.keyTerms.length > 0 && (
-                          <a
-                            href="#note-key-terms"
-                            className="font-semibold text-[var(--mute)] hover:text-[var(--note-accent)] hover:underline whitespace-nowrap"
-                          >
-                            Key Terms ({activeTopic.notes.keyTerms.length})
-                          </a>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div
-                          className="sd-seg"
-                          role="group"
-                          aria-label="Two-way active recall reveal mode"
-                        >
-                          {(
-                            [
-                              ['off', 'Show All'],
-                              ['answers', 'Hide Answers'],
-                              ['terms', 'Hide Terms'],
-                            ] as const
-                          ).map(([mode, label]) => (
-                            <button
-                              key={mode}
-                              type="button"
-                              aria-pressed={readRecallMode === mode}
-                              onClick={() => setReadRecallMode(mode)}
-                              className="sd-seg-btn px-2.5 py-1 text-xs whitespace-nowrap"
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {populatedSections.length >= 2 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (collapsedSectionIds.size >= populatedSections.length) {
-                                setCollapsedSectionIds(new Set());
-                              } else {
-                                setCollapsedSectionIds(new Set(populatedSections.map((s) => s.id)));
-                              }
-                            }}
-                            className="cursor-pointer text-xs font-semibold text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
-                          >
-                            {collapsedSectionIds.size >= populatedSections.length
-                              ? 'Expand all'
-                              : 'Collapse all'}
-                          </button>
-                        )}
-                      </div>
-                    </nav>
-                  )}
-
-                  {readRecallMode !== 'off' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
-                      <span>
-                        {readRecallMode === 'answers'
-                          ? 'Answers & key highlights hidden — click any blurred phrase to reveal.'
-                          : 'Key terms hidden — read the explanations and click any blurred term to reveal.'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          readRootRef.current
-                            ?.querySelectorAll('.sd-revealed')
-                            .forEach((el) => el.classList.remove('sd-revealed'))
-                        }
-                        className="cursor-pointer font-semibold text-[var(--note-accent)] hover:underline whitespace-nowrap"
-                      >
-                        Hide all again
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Summary Lead-In (Open Tinted Callout) */}
-                  {activeTopic.notes.summary.trim() ? (
-                    <section className="rounded-2xl border border-[color-mix(in_srgb,var(--note-accent)_28%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_7%,var(--card))] px-6 py-5 sm:px-7 sm:py-6">
-                      <div className="text-sm font-bold text-[var(--note-accent)]">
-                        Topic Overview
-                      </div>
-                      <p className="mt-2 whitespace-pre-line text-[17px] leading-[1.76] text-[var(--ink)]">
-                        {renderRichInline(activeTopic.notes.summary)}
-                      </p>
-                    </section>
-                  ) : null}
-
-                  {/* Nested Sub-topics Index (Clean Hairline Directory) */}
-                  {directChildTopics.length > 0 && (
-                    <section className="space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
-                        <div className="flex items-center gap-2">
-                          <CornerDownRight
-                            className="h-4 w-4 text-[var(--note-accent)]"
-                            aria-hidden="true"
-                          />
-                          <h2 className="font-display text-lg font-bold text-[var(--ink)] sm:text-xl">
-                            Sub-topics ({directChildTopics.length})
-                          </h2>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {populatedSections.length === 0 && !activeTopic.notes.summary.trim() && (
-                            <button
-                              type="button"
-                              onClick={() => setViewMode('edit')}
-                              className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                            >
-                              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Write Overview</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => startAddingTopic(activeTopic.id)}
-                            className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
-                          >
-                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Add Sub-topic</span>
-                          </button>
-                        </div>
-                      </div>
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        {directChildTopics.map((child) => {
-                          const childSubCount = subjectTopics.filter(
-                            (t) => t.parentTopicId === child.id
-                          ).length;
-                          const secCount = child.notes.sections.filter(
-                            (s) => s.points.length > 0
-                          ).length;
-                          const isCardDragging = draggedTopicId === child.id;
-                          const isCardDrop = topicDropTarget?.targetId === child.id;
-                          return (
-                            <button
-                              key={child.id}
-                              type="button"
-                              draggable
-                              onDragStart={(e) => {
-                                e.stopPropagation();
-                                draggedTopicIdRef.current = child.id;
-                                setDraggedTopicId(child.id);
-                                e.dataTransfer.effectAllowed = 'move';
-                                e.dataTransfer.setData('text/plain', child.id);
-                              }}
-                              onDragEnd={() => {
-                                draggedTopicIdRef.current = null;
-                                setDraggedTopicId(null);
-                                setTopicDropTarget(null);
-                              }}
-                              onDragOver={(e) => {
-                                const activeDrag = draggedTopicIdRef.current || draggedTopicId;
-                                if (!activeDrag || !canDropTopicOn(activeDrag, child.id)) return;
-                                e.preventDefault();
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                const pos: TopicDropPosition =
-                                  e.clientX - rect.left < rect.width * 0.5 ? 'before' : 'after';
-                                setTopicDropTarget((cur) =>
-                                  cur?.targetId === child.id && cur.position === pos
-                                    ? cur
-                                    : { targetId: child.id, position: pos }
-                                );
-                              }}
-                              onDrop={(e) => {
-                                const activeDrag =
-                                  draggedTopicIdRef.current ||
-                                  draggedTopicId ||
-                                  e.dataTransfer.getData('text/plain');
-                                if (!activeDrag || !canDropTopicOn(activeDrag, child.id)) return;
-                                e.preventDefault();
-                                const pos =
-                                  topicDropTarget?.targetId === child.id
-                                    ? topicDropTarget.position
-                                    : 'after';
-                                handleDropTopic(child.id, pos, activeDrag);
-                              }}
-                              onClick={() => selectTopic(child.id)}
-                              className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border bg-[var(--card)] px-4 py-3.5 text-left transition-colors hover:border-[var(--note-accent)] ${
-                                isCardDragging ? 'opacity-45' : ''
-                              } ${
-                                isCardDrop
-                                  ? 'border-[var(--e3)] ring-1 ring-[var(--e3)]'
-                                  : 'border-[var(--line)]'
-                              }`}
-                            >
-                              <div className="min-w-0 flex items-center gap-2">
-                                <GripVertical
-                                  className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--mute)]/50"
-                                  aria-hidden="true"
-                                />
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span className="truncate text-[15.5px] font-bold text-[var(--ink)]">
-                                      {child.name}
-                                    </span>
-                                    {child.completed && (
-                                      <CheckCircle2
-                                        className="h-4 w-4 shrink-0 text-[var(--ok)]"
-                                        aria-label="Studied"
-                                      />
-                                    )}
-                                  </div>
-                                  <div className="mt-0.5 truncate text-[13px] text-[var(--mute)]">
-                                    {child.notes.summary.trim()
-                                      ? child.notes.summary.trim()
-                                      : `${secCount} section${secCount === 1 ? '' : 's'} · ${estimateNoteReadingMinutes(child.notes)} min read${
-                                          childSubCount > 0 ? ` · ${childSubCount} sub-topic${childSubCount === 1 ? '' : 's'}` : ''
-                                        }`}
-                                  </div>
-                                </div>
-                              </div>
-                              <ArrowRight
-                                className="h-4 w-4 shrink-0 text-[var(--note-accent)]"
-                                aria-hidden="true"
-                              />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* Specification Sections (Open Editorial Flowing Layout — Big Bold Titles, Clear Typography, Collapsible) */}
-                  {populatedSections.length > 0 ? (
-                    <div className="space-y-10 pt-1">
-                      {populatedSections.map((sec) => {
-                        const meta = cleanSectionTitle(sec.heading);
-                        const blocks = groupSectionPoints(sec.points);
-                        const secAccent = normalizeNoteColor(sec.accentColor);
-                        const roleInfo = sec.partRole ? NOTE_PART_ROLE_MAP[sec.partRole] : undefined;
-                        const hasCustomAccent = secAccent !== 'default';
-                        const isCollapsed = collapsedSectionIds.has(sec.id);
-
-                        return (
-                          <section
-                            id={`note-sec-${sec.id}`}
-                            key={sec.id}
-                            data-note-color={hasCustomAccent ? secAccent : undefined}
-                            className={`scroll-mt-6 ${
-                              meta.isCaseStudy
-                                ? hasCustomAccent
-                                  ? 'rounded-2xl border border-[color-mix(in_srgb,var(--note-accent)_32%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_6%,var(--card))] px-6 py-6 sm:px-8 sm:py-7'
-                                  : 'rounded-2xl border border-[color-mix(in_srgb,var(--e2)_35%,var(--line))] bg-[color-mix(in_srgb,var(--e2)_5%,var(--card))] px-6 py-6 sm:px-8 sm:py-7'
-                                : ''
-                            }`}
-                          >
-                            <div
-                              className={`flex flex-wrap items-center justify-between gap-3 border-b pb-3 ${
-                                meta.isCaseStudy && !hasCustomAccent
-                                  ? 'border-[color-mix(in_srgb,var(--e2)_40%,var(--line))]'
-                                  : 'border-[color-mix(in_srgb,var(--note-accent)_30%,var(--line))]'
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => toggleSectionCollapsed(sec.id)}
-                                aria-expanded={!isCollapsed}
-                                className="flex min-w-[min(100%,240px)] flex-1 cursor-pointer items-baseline gap-2.5 text-left"
-                              >
-                                {isCollapsed ? (
-                                  <ChevronRight
-                                    className="mt-1 h-4 w-4 shrink-0 text-[var(--mute)]"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <ChevronDown
-                                    className="mt-1 h-4 w-4 shrink-0 text-[var(--note-accent)]"
-                                    aria-hidden="true"
-                                  />
-                                )}
-                                {meta.isCaseStudy && (
-                                  <span
-                                    className={`shrink-0 text-sm font-bold whitespace-nowrap ${
-                                      hasCustomAccent ? 'text-[var(--note-accent)]' : 'text-[var(--e2)]'
-                                    }`}
-                                  >
-                                    Case Study
-                                  </span>
-                                )}
-                                <h2 className="min-w-0 flex-1 font-display text-2xl font-extrabold tracking-tight text-[var(--ink)] sm:text-[1.7rem] sm:leading-[1.24]">
-                                  {renderRichInline(meta.title)}
-                                </h2>
-                              </button>
-                              <div className="flex shrink-0 items-baseline gap-2.5 text-sm">
-                                {isCollapsed && (
-                                  <span className="font-mono-num text-xs text-[var(--mute)]">
-                                    {sec.points.length} {sec.points.length === 1 ? 'item' : 'items'}
-                                  </span>
-                                )}
-                                {(roleInfo || meta.contextTag) && (
-                                  <span className="flex items-baseline gap-2.5 whitespace-nowrap font-semibold text-[var(--note-accent)]">
-                                    {roleInfo && <span>{roleInfo.label}</span>}
-                                    {meta.contextTag && (
-                                      <span className="font-mono-num opacity-90">{meta.contextTag}</span>
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            {!isCollapsed && blocks.length > 0 && (
-                              <div className="mt-5 space-y-4 text-[var(--ink)]">
-                                {blocks.map((blk, i) => {
-                                  if (blk.kind === 'subheading') {
-                                    return (
-                                      <h3
-                                        key={i}
-                                        className={`font-display text-lg font-bold leading-snug text-[var(--note-accent)] sm:text-[1.3rem] ${
-                                          i > 0 ? 'mt-7 border-t border-[var(--line)]/70 pt-5' : ''
-                                        }`}
-                                      >
-                                        {renderRichInline(normalizeNumberedHeadingPrefix(blk.text))}
-                                      </h3>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'factbox') {
-                                    const boxStyles = getTableSurfaceStyles(blk.color);
-                                    return (
-                                      <div
-                                        key={i}
-                                        style={boxStyles.boxStyle}
-                                        className="my-5 rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_30%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_7%,var(--card))] px-5 py-4 sm:px-6 sm:py-4.5"
-                                      >
-                                        <div
-                                          style={boxStyles.boxTitleStyle}
-                                          className="text-sm font-bold text-[var(--note-accent)]"
-                                        >
-                                          {blk.title || 'Key Fact'}
-                                        </div>
-                                        <div className="mt-1.5 text-[16px] leading-[1.72] text-[var(--ink)]">
-                                          {renderRichInline(blk.text)}
-                                        </div>
-                                      </div>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'flow') {
-                                    return (
-                                      <FlowchartBlock
-                                        key={i}
-                                        label={blk.label}
-                                        steps={blk.steps}
-                                      />
-                                    );
-                                  }
-
-                                  if (blk.kind === 'table') {
-                                    const tblStyles = getTableSurfaceStyles(blk.color);
-                                    return (
-                                      <div
-                                        key={i}
-                                        style={tblStyles.wrapperStyle}
-                                        className="my-5 overflow-x-auto rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_26%,var(--line))] bg-[var(--card)]"
-                                      >
-                                        <table className="w-full border-collapse text-left text-[15px] sm:text-[16px]">
-                                          <thead
-                                            style={tblStyles.theadStyle}
-                                            className="border-b-2 border-[color-mix(in_srgb,var(--note-accent)_38%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_12%,var(--card))]"
-                                          >
-                                            <tr>
-                                              {blk.headers.map((h, hi) => (
-                                                <th
-                                                  key={hi}
-                                                  className="px-5 py-3.5 text-[15px] font-bold text-[var(--ink)] sm:text-[16px]"
-                                                >
-                                                  {renderRichInline(h)}
-                                                </th>
-                                              ))}
-                                            </tr>
-                                          </thead>
-                                          <tbody className="divide-y divide-[var(--line)]">
-                                            {blk.rows.map((row, ri) => (
-                                              <tr
-                                                key={ri}
-                                                style={ri % 2 === 1 ? tblStyles.zebraStyle : undefined}
-                                                className={
-                                                  ri % 2 === 1 && !tblStyles.zebraStyle
-                                                    ? 'bg-[color-mix(in_srgb,var(--note-accent)_4%,var(--card))]'
-                                                    : ''
-                                                }
-                                              >
-                                                {row.map((cell, ci) => (
-                                                  <td
-                                                    key={ci}
-                                                    style={ci === 0 ? tblStyles.firstColStyle : undefined}
-                                                    className={`px-5 py-3.5 align-top leading-[1.65] text-[var(--ink)] ${
-                                                      ci === 0 && !tblStyles.firstColStyle
-                                                        ? 'font-semibold text-[color-mix(in_srgb,var(--note-accent)_45%,var(--ink))]'
-                                                        : ci === 0
-                                                        ? 'font-semibold'
-                                                        : ''
-                                                    }`}
-                                                  >
-                                                    {row.length >= 2 ? (
-                                                        <span className={ci === 0 ? 'sd-recall-term' : 'sd-recall-answer'}>
-                                                          {renderRichInline(cell)}
-                                                        </span>
-                                                      ) : (
-                                                        renderRichInline(cell)
-                                                      )}
-                                                  </td>
-                                                ))}
-                                              </tr>
-                                            ))}
-                                          </tbody>
-                                        </table>
-                                      </div>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'image') {
-                                    const widthClass =
-                                      blk.width === 'compact'
-                                        ? 'max-w-[340px]'
-                                        : blk.width === 'medium'
-                                        ? 'max-w-[540px]'
-                                        : blk.width === 'full'
-                                        ? 'w-full'
-                                        : 'max-w-[760px]';
-                                    return (
-                                      <figure key={i} className={`my-5 ${widthClass}`}>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setLightboxImage({
-                                              src: blk.src,
-                                              caption: blk.caption,
-                                            })
-                                          }
-                                          title="Click to zoom"
-                                          className="group relative block w-full cursor-zoom-in overflow-hidden rounded-xl border border-[var(--line)] bg-[color-mix(in_srgb,var(--card)_88%,var(--bg))] text-left shadow-xs transition-colors hover:border-[var(--note-accent)]"
-                                        >
-                                          <img
-                                            src={blk.src}
-                                            alt={blk.caption || 'Study note visual'}
-                                            loading="lazy"
-                                            className="block h-auto max-h-[680px] w-full object-contain"
-                                          />
-                                          <span
-                                            aria-hidden="true"
-                                            className="pointer-events-none absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--card)]/90 px-2 py-1 text-[11px] font-semibold text-[var(--ink)] opacity-0 shadow-xs backdrop-blur transition-opacity group-hover:opacity-100"
-                                          >
-                                            <ZoomIn className="h-3 w-3" />
-                                            <span>Zoom</span>
-                                          </span>
-                                        </button>
-                                        {blk.caption && (
-                                          <figcaption className="mt-2 px-0.5 text-[13px] italic leading-snug text-[var(--mute)]">
-                                            {blk.caption}
-                                          </figcaption>
-                                        )}
-                                      </figure>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'paragraph') {
-                                    return (
-                                      <p
-                                        key={i}
-                                        className="whitespace-pre-line text-[16.5px] leading-[1.78] text-[var(--ink)] sm:text-[17px]"
-                                      >
-                                        {renderRichInline(blk.text)}
-                                      </p>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'math') {
-                                    return (
-                                      <div key={i} className="sd-math-card my-4">
-                                        {blk.label && (
-                                          <div className="mb-1.5 text-xs font-bold uppercase tracking-wider text-[var(--mute)]">
-                                            {blk.label}
-                                          </div>
-                                        )}
-                                        <div
-                                          className="overflow-x-auto text-center"
-                                          dangerouslySetInnerHTML={{
-                                            __html: renderKatexToHtml(blk.latex, true),
-                                          }}
-                                        />
-                                      </div>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'code') {
-                                    return (
-                                      <div key={i} className="sd-code-card my-4">
-                                        {blk.lang && blk.lang !== 'text' && (
-                                          <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                                            {blk.lang}
-                                          </div>
-                                        )}
-                                        <pre className="overflow-x-auto font-mono text-[13.5px] leading-relaxed text-[var(--ink)]">
-                                          <code>{blk.code}</code>
-                                        </pre>
-                                      </div>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'callout') {
-                                    const inferredTone =
-                                      blk.type === 'important' && /^definition\b/i.test(blk.title || '')
-                                        ? 'definition'
-                                        : blk.type === 'important' && /^(key\s*fact|remember|summary)\b/i.test(blk.title || '')
-                                          ? 'key-fact'
-                                          : blk.type;
-                                    return (
-                                      <CalloutBlockView
-                                        key={i}
-                                        tone={inferredTone}
-                                        title={blk.title}
-                                        body={blk.text}
-                                      />
-                                    );
-                                  }
-
-                                  if (blk.kind === 'divider') {
-                                    return (
-                                      <hr
-                                        key={i}
-                                        className="my-5 border-t border-[var(--line)]"
-                                      />
-                                    );
-                                  }
-
-                                  if (blk.kind === 'ordered') {
-                                    return (
-                                      <ol key={i} className="space-y-2 pl-1">
-                                        {blk.items.map((it, oi) => (
-                                          <li
-                                            key={oi}
-                                            className="flex items-start gap-3 text-[16px] leading-[1.72] sm:text-[16.5px]"
-                                          >
-                                            <span className="font-mono-num min-w-[22px] shrink-0 font-bold text-[var(--note-accent)]">
-                                              {it.num}.
-                                            </span>
-                                            <span className="min-w-0 flex-1 text-[var(--ink)]">
-                                              {renderRichInline(it.text)}
-                                            </span>
-                                          </li>
-                                        ))}
-                                      </ol>
-                                    );
-                                  }
-
-                                  if (blk.kind === 'checklist') {
-                                    return (
-                                      <ul key={i} className="space-y-2 pl-1">
-                                        {blk.items.map((it, ci) => (
-                                          <li
-                                            key={ci}
-                                            className="flex items-start gap-3 text-[16px] leading-[1.72] sm:text-[16.5px]"
-                                          >
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                if (it.rawPointIndex === undefined) return;
-                                                const nextPts = sec.points.map((pt, pIdx) => {
-                                                  if (pIdx !== it.rawPointIndex) return pt;
-                                                  const toggled = !it.checked;
-                                                  return `@check:${toggled ? '1' : '0'}|${it.text}`;
-                                                });
-                                                replaceActiveNote({
-                                                  ...activeTopic.notes,
-                                                  sections: activeTopic.notes.sections.map((s) =>
-                                                    s.id === sec.id ? { ...s, points: nextPts } : s
-                                                  ),
-                                                });
-                                              }}
-                                              aria-label={
-                                                it.checked ? 'Uncheck item' : 'Check item'
-                                              }
-                                              className="mt-1 shrink-0 cursor-pointer text-[var(--note-accent)]"
-                                            >
-                                              {it.checked ? (
-                                                <CheckSquare
-                                                  className="h-4.5 w-4.5 text-[var(--ok)]"
-                                                  aria-hidden="true"
-                                                />
-                                              ) : (
-                                                <Square
-                                                  className="h-4.5 w-4.5 text-[var(--mute)]"
-                                                  aria-hidden="true"
-                                                />
-                                              )}
-                                            </button>
-                                            <span
-                                              className={`min-w-0 flex-1 ${
-                                                it.checked
-                                                  ? 'text-[var(--mute)] line-through'
-                                                  : 'text-[var(--ink)]'
-                                              }`}
-                                            >
-                                              {renderRichInline(it.text)}
-                                            </span>
-                                          </li>
-                                        ))}
-                                      </ul>
-                                    );
-                                  }
-
-                                  if (blk.kind !== 'bullet') return null;
-
-                                  const isSubBullet = Boolean(blk.indent && blk.indent > 0);
-                                  const kv = splitTermBullet(blk.text);
-                                  if (kv) {
-                                    return (
-                                      <div
-                                        key={i}
-                                        className={`flex items-start gap-3 text-[16px] leading-[1.72] sm:text-[16.5px] ${
-                                          isSubBullet ? 'pl-7' : 'pl-1'
-                                        }`}
-                                      >
-                                        <span
-                                          className={`mt-[11px] h-2 w-2 shrink-0 rounded-full ${
-                                            isSubBullet
-                                              ? 'border-[1.5px] border-[var(--note-accent)] bg-transparent'
-                                              : 'bg-[var(--note-accent)]'
-                                          }`}
-                                          aria-hidden="true"
-                                        />
-                                        <div className="min-w-0 flex-1">
-                                          <span className="font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
-                                            <span className="sd-recall-term">{renderRichInline(kv.term)}</span>:{' '}
-                                          </span>
-                                          <span className="sd-recall-answer text-[var(--ink)]/92">
-                                            {renderRichInline(kv.body)}
-                                          </span>
-                                        </div>
-                                      </div>
-                                    );
-                                  }
-
-                                  const rawBulletTrim = blk.text.trim();
-                                  if (
-                                    rawBulletTrim.startsWith(TABLE_CAPTION_PREFIX) ||
-                                    rawBulletTrim.startsWith(FLOW_CAPTION_PREFIX)
-                                  ) {
-                                    return (
-                                      <div
-                                        key={i}
-                                        className="pl-1 text-xs italic text-[var(--mute)]"
-                                      >
-                                        {rawBulletTrim
-                                          .replace(TABLE_CAPTION_PREFIX, '')
-                                          .replace(FLOW_CAPTION_PREFIX, '')
-                                          .trim()}
-                                      </div>
-                                    );
-                                  }
-                                  if (isCollapsiblePoint(rawBulletTrim)) {
-                                    const col = parseCollapsiblePoint(rawBulletTrim);
-                                    if (col) {
-                                      return (
-                                        <CollapsibleBlockView
-                                          key={i}
-                                          title={col.title}
-                                          body={col.body}
-                                          defaultOpen={col.defaultOpen}
-                                        />
-                                      );
-                                    }
-                                  }
-                                  if (isLinkPoint(rawBulletTrim)) {
-                                    const lnk = parseLinkPoint(rawBulletTrim);
-                                    if (lnk) {
-                                      return (
-                                        <LinkReferenceBlockView
-                                          key={i}
-                                          label={lnk.label}
-                                          url={lnk.url}
-                                          note={lnk.note}
-                                        />
-                                      );
-                                    }
-                                  }
-
-                                  return (
-                                    <div
-                                      key={i}
-                                      className={`flex items-start gap-3 text-[16px] leading-[1.72] sm:text-[16.5px] ${
-                                        isSubBullet ? 'pl-7' : 'pl-1'
-                                      }`}
-                                    >
-                                      <span
-                                        className={`mt-[11px] h-2 w-2 shrink-0 rounded-full ${
-                                          isSubBullet
-                                            ? 'border-[1.5px] border-[var(--note-accent)] bg-transparent'
-                                            : 'bg-[var(--note-accent)]'
-                                        }`}
-                                        aria-hidden="true"
-                                      />
-                                      <span className="min-w-0 flex-1">
-                                        {renderRichInline(blk.text)}
-                                      </span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </section>
-                        );
-                      })}
-                    </div>
-                  ) : !activeTopic.notes.summary.trim() &&
-                    !activeTopic.notes.keyTerms.length &&
-                    directChildTopics.length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--card)] p-10 text-center">
-                      <p className="text-base text-[var(--mute)]">
-                        This topic doesn&apos;t have structured notes yet.
-                      </p>
-                      <div className="mt-5 flex flex-wrap justify-center gap-2.5">
-                        {hasDocHtml && (
-                          <button
-                            type="button"
-                            onClick={handleExtractStructuredFromDoc}
-                            className="sd-btn-pri px-4 py-2 text-xs whitespace-nowrap"
-                          >
-                            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Extract Notes from Document</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setViewMode('edit')}
-                          className={
-                            hasDocHtml
-                              ? 'sd-btn px-4 py-2 text-xs whitespace-nowrap'
-                              : 'sd-btn-pri px-4 py-2 text-xs whitespace-nowrap'
-                          }
-                        >
-                          <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Write Notes</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => noteImageInputRef.current?.click()}
-                          className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
-                        >
-                          <ImagePlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Insert Image (or Ctrl+V)</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => notePdfInputRef.current?.click()}
-                          className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
-                        >
-                          <FileText className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                          <span>Insert PDF</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setUnifiedImportOpen(true)}
-                          className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
-                        >
-                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Paste / Import Notes</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {/* Worked Example & Examiner Tip */}
-                  {(activeTopic.notes.workedExample.trim() ||
-                    activeTopic.notes.examTip.trim()) && (
-                    <div
-                      className={`grid gap-5 pt-2 ${
-                        activeTopic.notes.workedExample.trim() &&
-                        activeTopic.notes.examTip.trim()
-                          ? 'lg:grid-cols-2'
-                          : ''
-                      }`}
-                    >
-                      {activeTopic.notes.workedExample.trim() && (
-                        <section className="rounded-2xl border border-[color-mix(in_srgb,var(--ok)_34%,var(--line))] bg-[color-mix(in_srgb,var(--ok)_7%,var(--card))] p-6">
-                          <div className="text-base font-bold text-[var(--ok)]">
-                            Worked Example
-                          </div>
-                          <p className="mt-2.5 whitespace-pre-line text-[16px] leading-[1.72] text-[var(--ink)]">
-                            {renderRichInline(activeTopic.notes.workedExample)}
-                          </p>
-                        </section>
-                      )}
-
-                      {activeTopic.notes.examTip.trim() && (
-                        <section className="rounded-2xl border border-[color-mix(in_srgb,var(--e2)_40%,var(--line))] bg-[color-mix(in_srgb,var(--e2)_7%,var(--card))] p-6">
-                          <div className="text-base font-bold text-[var(--e2)]">
-                            Examiner Tip
-                          </div>
-                          <p className="mt-2.5 whitespace-pre-line text-[16px] leading-[1.72] text-[var(--ink)]">
-                            {renderRichInline(activeTopic.notes.examTip)}
-                          </p>
-                        </section>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Key Terms & Definitions Table + Explicit Make Flashcards */}
-                  {activeTopic.notes.keyTerms.length > 0 && (
-                    <section id="note-key-terms" className="scroll-mt-6 space-y-4 pt-2">
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-[color-mix(in_srgb,var(--note-accent)_32%,var(--line))] pb-3">
-                        <button
-                          type="button"
-                          onClick={() => setGlossaryExpanded((v) => !v)}
-                          className="flex cursor-pointer items-center gap-2.5 text-left"
-                        >
-                          {glossaryExpanded ? (
-                            <ChevronDown className="h-5 w-5 text-[var(--note-accent)]" aria-hidden="true" />
-                          ) : (
-                            <ChevronRight className="h-5 w-5 text-[var(--note-accent)]" aria-hidden="true" />
-                          )}
-                          <div>
-                            <h2 className="font-display text-xl font-extrabold text-[var(--ink)] sm:text-2xl">
-                              Key Terms &amp; Definitions ({activeTopic.notes.keyTerms.length})
-                            </h2>
-                            <p className="text-sm text-[var(--mute)]">
-                              Click Make Flashcards whenever you want spaced-repetition cards from these terms.
-                            </p>
-                          </div>
-                        </button>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setGlossaryExpanded((v) => !v)}
-                            className="sd-btn px-3.5 py-1.5 text-xs whitespace-nowrap"
-                          >
-                            {glossaryExpanded ? 'Collapse' : 'Show Glossary'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleMakeFlashcardsFromTerms}
-                            className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap shrink-0"
-                          >
-                            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Make Flashcards ({activeTopic.notes.keyTerms.length})</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      {glossaryExpanded && (
-                        <div className="overflow-hidden rounded-xl border border-[color-mix(in_srgb,var(--note-accent)_26%,var(--line))] bg-[var(--card)]">
-                          {activeTopic.notes.keyTerms.length > 6 && (
-                            <div className="border-b border-[var(--line)] bg-[var(--bg)] px-5 py-3">
-                              <div className="relative max-w-sm">
-                                <Search
-                                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--mute)]"
-                                  aria-hidden="true"
-                                />
-                                <input
-                                  type="text"
-                                  value={glossaryFilter}
-                                  onChange={(e) => setGlossaryFilter(e.target.value)}
-                                  placeholder="Filter glossary terms…"
-                                  className="sd-input py-1.5 pl-9 text-sm"
-                                />
-                              </div>
-                            </div>
-                          )}
-                          <table className="w-full border-collapse text-left text-[15.5px] sm:text-[16px]">
-                            <thead className="border-b-2 border-[color-mix(in_srgb,var(--note-accent)_35%,var(--line))] bg-[color-mix(in_srgb,var(--note-accent)_11%,var(--card))]">
-                              <tr>
-                                <th className="w-1/3 px-5 py-3 font-bold text-[var(--ink)]">Term</th>
-                                <th className="px-5 py-3 font-bold text-[var(--ink)]">Definition</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[var(--line)]">
-                              {filteredTerms.map((kt, idx) => (
-                                <tr
-                                  key={kt.id}
-                                  className={
-                                    idx % 2 === 1
-                                      ? 'bg-[color-mix(in_srgb,var(--note-accent)_4%,var(--card))]'
-                                      : ''
-                                  }
-                                >
-                                  <td className="px-5 py-3.5 align-top font-bold text-[color-mix(in_srgb,var(--note-accent)_55%,var(--ink))]">
-                                    <span className="sd-recall-term">{kt.term}</span>
-                                  </td>
-                                  <td className="px-5 py-3.5 align-top leading-[1.65] text-[var(--ink)]/92">
-                                    <span className="sd-recall-answer">{kt.definition}</span>
-                                  </td>
-                                </tr>
-                              ))}
-                              {filteredTerms.length === 0 && (
-                                <tr>
-                                  <td colSpan={2} className="px-5 py-5 text-sm text-[var(--mute)]">
-                                    No key terms match &ldquo;{glossaryFilter}&rdquo;.
-                                  </td>
-                                </tr>
-                              )}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </section>
-                  )}
-
-                  {/* Linked Flashcards & Folders Section */}
-                  {activeTopic && (
-                    <section className="sd-card space-y-4 p-6">
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
-                        <div className="flex items-center gap-2.5">
-                          <Layers className="h-5 w-5 text-[var(--note-accent)]" aria-hidden="true" />
-                          <h2 className="font-display text-lg font-bold text-[var(--ink)]">
-                            Linked Flashcards ({activeTopicLinkedCards.length})
-                          </h2>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {activeTopicLinkedCards.length > 0 && activeSubject && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onStudyTopicFlashcards
-                                  ? onStudyTopicFlashcards(activeSubject.id, activeTopic.id)
-                                  : onNavigate('flashcards')
-                              }
-                              className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap shrink-0"
-                            >
-                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Do Flashcards ({activeTopicLinkedCards.length})</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setLinkDecksModalOpen(true)}
-                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap shrink-0"
-                          >
-                            <FolderOpen className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                            <span>Link Folders / Decks</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setLinkedCardsExpanded((v) => !v)}
-                            className="sd-btn px-3 py-1 text-xs whitespace-nowrap shrink-0"
-                          >
-                            {linkedCardsExpanded ? 'Hide' : 'Show Cards'}
-                          </button>
-                        </div>
-                      </div>
-
-                      {linkedFoldersCount > 0 && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] font-semibold text-[var(--mute)]">
-                            Linked folders:
-                          </span>
-                          {subjectFolderSummaries
-                            .filter((f) => f.isLinked)
-                            .map(({ folder, deckCount, totalCards }) => (
-                              <span
-                                key={folder.id}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_8%,var(--card))] px-2.5 py-1 text-xs font-semibold text-[var(--ink)]"
-                              >
-                                <Folder className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-                                <span>{folder.name}</span>
-                                <span className="font-mono-num text-[11px] text-[var(--mute)]">
-                                  ({deckCount} decks · {totalCards} cards)
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleFolderLink(folder.id, false)}
-                                  title={`Unlink folder ${folder.name}`}
-                                  aria-label={`Unlink folder ${folder.name}`}
-                                  className="ml-0.5 cursor-pointer text-[var(--bad)] hover:underline"
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            ))}
-                        </div>
-                      )}
-
-                      {linkedCardsExpanded && (
-                        <div className="space-y-4">
-                          <form onSubmit={handleAddLinkedCardToTopic} className="grid gap-2.5 sm:grid-cols-2">
-                            <input
-                              type="text"
-                              required
-                              value={newLinkedCardQ}
-                              onChange={(e) => setNewLinkedCardQ(e.target.value)}
-                              placeholder="Flashcard question / front…"
-                              className="sd-input text-xs"
-                            />
-                            <div className="flex gap-2">
-                              <input
-                                type="text"
-                                required
-                                value={newLinkedCardA}
-                                onChange={(e) => setNewLinkedCardA(e.target.value)}
-                                placeholder="Flashcard answer / back…"
-                                className="sd-input flex-1 text-xs"
-                              />
-                              <button type="submit" className="sd-btn-pri px-3 py-1 text-xs whitespace-nowrap">
-                                Add Card
-                              </button>
-                            </div>
-                          </form>
-
-                          <div className="divide-y divide-[var(--line)]">
-                            {activeTopicLinkedCards.length === 0 ? (
-                              <p className="py-3 text-center text-xs text-[var(--mute)]">
-                                No flashcards linked to this note yet. Add one above or link a folder/deck.
-                              </p>
-                            ) : (
-                              activeTopicLinkedCards.map((card) => (
-                                <div key={card.id} className="flex items-start justify-between gap-3 py-2.5 text-xs">
-                                  <div>
-                                    <div className="font-semibold text-[var(--ink)]">{card.q}</div>
-                                    <div className="text-[var(--mute)]">{card.a}</div>
-                                  </div>
-                                  {card.topicId === activeTopic.id && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUnlinkCardFromTopic(card.id)}
-                                      className="sd-btn px-2 py-1 text-[11px] text-[var(--bad)] whitespace-nowrap"
-                                    >
-                                      Unlink
-                                    </button>
-                                  )}
-                                </div>
-                              ))
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </section>
-                  )}
-
-                  {/* Parent / Sibling Navigation Strip for Sub-topics */}
-                  {(activeTreeNode?.parentTopic || siblingTopics.length > 1) && (() => {
-                    const sibIdx = siblingTopics.findIndex((t) => t.id === activeTopic.id);
-                    const prevSib = sibIdx > 0 ? siblingTopics[sibIdx - 1] : null;
-                    const nextSib =
-                      sibIdx >= 0 && sibIdx < siblingTopics.length - 1
-                        ? siblingTopics[sibIdx + 1]
-                        : null;
-                    return (
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-5 text-xs">
-                        <div>
-                          {activeTreeNode?.parentTopic && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTopicId(activeTreeNode.parentTopic!.id)}
-                              className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                            >
-                              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Back to {activeTreeNode.parentTopic.name}</span>
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {prevSib && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTopicId(prevSib.id)}
-                              className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                            >
-                              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span className="max-w-[160px] truncate">{prevSib.name}</span>
-                            </button>
-                          )}
-                          {nextSib && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTopicId(nextSib.id)}
-                              className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
-                            >
-                              <span className="max-w-[160px] truncate">{nextSib.name}</span>
-                              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </div>
-              );
-            })()}
-
-            {/* MODE 2: UNIFIED V2 NOTE BLOCK EDITOR */}
-            {viewMode === 'edit' && (
-              <NoteBlockEditor
-                topicId={activeTopic.id}
-                topicName={activeTopic.name}
-                notes={activeTopic.notes}
-                onChangeTopicName={(name) =>
-                  updateTopic(activeTopic.id, (t) => ({ ...t, name }))
-                }
-                onChangeNotes={replaceActiveNote}
-                onMakeFlashcards={handleMakeFlashcardsFromTerms}
-              />
-            )}
+          {(() => {
+            return (
+              <div>
 
             {/* MODE 3: HISTORY-ONLY STRUCTURED TIMELINE */}
             {viewMode === 'timeline' && isHistorySubject && (
@@ -5666,9 +3184,175 @@ export function NotesStudioView({
                 )}
               </div>
             )}
+              </div>
+            );
+          })()}
+              </div>
+            </div>
+          ) : (
+            <ContinuousNoteEditor
+              subject={activeSubject}
+              topic={activeTopic}
+              parentTopicName={parentTopicName}
+              syncState={syncState}
+              recallMode={readRecallMode}
+              isHistorySubject={isHistorySubject}
+              onChangeTitle={(name) => updateTopic(activeTopic.id, (t) => ({ ...t, name }))}
+              onChangeSubtitle={(subtitle) => updateTopic(activeTopic.id, (t) => ({ ...t, subtitle }))}
+              onChangeNotes={replaceActiveNote}
+              onToggleFavourite={() =>
+                updateTopic(activeTopic.id, (t) => ({ ...t, favourite: !t.favourite }))
+              }
+              onDeleteTopic={() => handleDeleteTopic(activeTopic.id)}
+              onShareTopic={
+                activeSubject ? () => onShareTopic(activeSubject.id, activeTopic.id) : undefined
+              }
+              hasUnpublishedShare={Boolean(activeTopicShare && onPublishTopicChanges && hasUnpublishedNoteChanges)}
+              onPublishShare={() => void handlePublishChangesClick()}
+              onOpenImportAtCursor={(afterId) => {
+                setImportAfterBlockId(afterId);
+                setUnifiedImportOpen(true);
+              }}
+              onOpenTimeline={isHistorySubject ? () => setViewMode('timeline') : undefined}
+              onOpenLightbox={(img) => setLightboxImage(img)}
+              onBlocksChange={setLiveBlocks}
+              onActiveBlockChange={setActiveCursorBlockId}
+              onActiveHeadingChange={setActiveHeadingId}
+              onNotify={(text, ok = true) => {
+                setPublishShareNotice({ ok, text });
+                window.setTimeout(() => setPublishShareNotice(null), 4000);
+              }}
+            />
+          )}
+        </main>
+
+        {/* Desktop Right Contextual Panel (Outline / Info / Study) */}
+        <div
+          className={`hidden shrink-0 border-l border-[var(--line)] transition-[width,opacity] duration-200 xl:block ${
+            rightPanelOpen ? 'w-[260px] opacity-100' : 'w-0 overflow-hidden border-l-0 opacity-0'
+          }`}
+        >
+          <div className="h-full w-[260px]">
+            <NotesContextualPanel
+              subject={activeSubject}
+              topic={activeTopic || null}
+              subjects={workspace.subjects}
+              allTopics={workspace.topics}
+              blocks={liveBlocks}
+              activeHeadingId={activeHeadingId}
+              linkedCardsCount={activeTopicLinkedCards.length}
+              linkedDecksCount={linkedDecksCount + linkedFoldersCount}
+              isHistorySubject={isHistorySubject}
+              recallMode={readRecallMode}
+              onRecallModeChange={setReadRecallMode}
+              onJumpToHeading={handleJumpToHeading}
+              onChangeTags={(tags) =>
+                activeTopic && updateTopic(activeTopic.id, (t) => ({ ...t, tags }))
+              }
+              onMoveNote={(newParentId, newSubjId) =>
+                activeTopic && handleMoveNoteAcrossWorkspace(activeTopic.id, newParentId, newSubjId)
+              }
+              onRestoreBackup={() => {
+                if (!activeTopic) return;
+                void rollbackNoteMigrationAsync(activeTopic.notes).then((restored) => {
+                  if (restored) {
+                    replaceActiveNote(restored);
+                    setPublishShareNotice({ ok: true, text: 'Restored original note content from recovery backup.' });
+                  } else {
+                    setPublishShareNotice({ ok: false, text: 'Full backup could not be loaded on this device.' });
+                  }
+                  window.setTimeout(() => setPublishShareNotice(null), 4000);
+                });
+              }}
+              onStudyFlashcards={() => {
+                if (activeSubject && activeTopic && onStudyTopicFlashcards) {
+                  onStudyTopicFlashcards(activeSubject.id, activeTopic.id);
+                }
+              }}
+              onOpenLinkDecks={() => setLinkDecksModalOpen(true)}
+              onMakeFlashcardsFromTerms={handleMakeFlashcardsFromTerms}
+              onOpenPresentMode={() => {
+                setPresentSlideIdx(0);
+                setPresentRecallMode('off');
+                setPresentMode(true);
+              }}
+              onOpenTimeline={isHistorySubject ? () => setViewMode('timeline') : undefined}
+              onClose={() => setRightPanelOpen(false)}
+            />
           </div>
-          );
-        })()}
+        </div>
+
+        {/* Mobile/Tablet Slide-Over Right Contextual Panel */}
+        {mobileToolsOpen && (
+          <div
+            className="fixed inset-0 z-40 flex justify-end bg-black/40 xl:hidden"
+            onClick={() => setMobileToolsOpen(false)}
+          >
+            <div
+              className="h-full w-[280px] max-w-[85vw] border-l border-[var(--line)] bg-[var(--bg)] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <NotesContextualPanel
+                subject={activeSubject}
+                topic={activeTopic || null}
+                subjects={workspace.subjects}
+                allTopics={workspace.topics}
+                blocks={liveBlocks}
+                activeHeadingId={activeHeadingId}
+                linkedCardsCount={activeTopicLinkedCards.length}
+                linkedDecksCount={linkedDecksCount + linkedFoldersCount}
+                isHistorySubject={isHistorySubject}
+                recallMode={readRecallMode}
+                onRecallModeChange={setReadRecallMode}
+                onJumpToHeading={handleJumpToHeading}
+                onChangeTags={(tags) =>
+                  activeTopic && updateTopic(activeTopic.id, (t) => ({ ...t, tags }))
+                }
+                onMoveNote={(newParentId, newSubjId) =>
+                  activeTopic && handleMoveNoteAcrossWorkspace(activeTopic.id, newParentId, newSubjId)
+                }
+                onRestoreBackup={() => {
+                  if (!activeTopic) return;
+                  void rollbackNoteMigrationAsync(activeTopic.notes).then((restored) => {
+                    if (restored) {
+                      replaceActiveNote(restored);
+                      setPublishShareNotice({ ok: true, text: 'Restored original note content from recovery backup.' });
+                    } else {
+                      setPublishShareNotice({ ok: false, text: 'Full backup could not be loaded on this device.' });
+                    }
+                    window.setTimeout(() => setPublishShareNotice(null), 4000);
+                  });
+                }}
+                onStudyFlashcards={() => {
+                  setMobileToolsOpen(false);
+                  if (activeSubject && activeTopic && onStudyTopicFlashcards) {
+                    onStudyTopicFlashcards(activeSubject.id, activeTopic.id);
+                  }
+                }}
+                onOpenLinkDecks={() => {
+                  setMobileToolsOpen(false);
+                  setLinkDecksModalOpen(true);
+                }}
+                onMakeFlashcardsFromTerms={handleMakeFlashcardsFromTerms}
+                onOpenPresentMode={() => {
+                  setMobileToolsOpen(false);
+                  setPresentSlideIdx(0);
+                  setPresentRecallMode('off');
+                  setPresentMode(true);
+                }}
+                onOpenTimeline={
+                  isHistorySubject
+                    ? () => {
+                        setMobileToolsOpen(false);
+                        setViewMode('timeline');
+                      }
+                    : undefined
+                }
+                onClose={() => setMobileToolsOpen(false)}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Link Decks to Note Modal */}
@@ -6543,6 +4227,7 @@ export function NotesStudioView({
         workspace={workspace}
         activeSubjectId={activeSubject?.id || ''}
         activeTopic={activeTopic || null}
+        insertAfterBlockId={importAfterBlockId}
         onApply={(updater, message, targetTopicId) => {
           onUpdateWorkspace(updater);
           if (targetTopicId) {
@@ -6554,6 +4239,30 @@ export function NotesStudioView({
         }}
         onOpenLegacyUniversalImport={onOpenImport}
         onOpenNotebookLm={onOpenNotebookLm}
+      />
+      <NotesCommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        subjects={workspace.subjects}
+        topics={workspace.topics}
+        onSelectNote={handleSelectNoteFromWorkspace}
+        onCreateNote={() => {
+          const sid = activeSubject?.id || workspace.subjects[0]?.id;
+          if (sid) handleCreateNoteFromSidebar(sid, null);
+        }}
+        onOpenImport={() => {
+          setImportAfterBlockId(activeCursorBlockId);
+          setUnifiedImportOpen(true);
+        }}
+        onToggleLeftPanel={() => setLeftPanelOpen((v) => !v)}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        onOpenPresent={() => {
+          if (activeTopic) {
+            setPresentSlideIdx(0);
+            setPresentRecallMode('off');
+            setPresentMode(true);
+          }
+        }}
       />
     </div>
   );

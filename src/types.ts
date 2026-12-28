@@ -280,9 +280,17 @@ export interface NoteOriginalBackup {
   examTip: string;
   workedExample: string;
   accentColor?: NoteAccentColor;
+  legacyHtml?: string;
+  originalHtml?: string;
   hasLegacyHtml?: boolean;
   hasOriginalHtml?: boolean;
   preferOriginalFormat?: boolean;
+  /** Non-empty when full backup is persisted externally (e.g. IndexedDB / chunked store) to keep cloud sync docs compact. */
+  externalBackupId?: string;
+  /** Approximate UTF-8 byte length of full backup payload. */
+  fullByteLength?: number;
+  /** Lightweight integrity hash of full serialized backup. */
+  checksum?: string;
 }
 
 export interface NoteTransformSnapshot {
@@ -335,6 +343,8 @@ export interface StudyTopic {
   noteParentTopicId?: string; // Independent parent in Study Notes ('' = explicitly top-level, undefined = inherit parentTopicId)
   noteOrder?: number; // Independent display order inside Study Notes
   name: string;
+  subtitle?: string;
+  favourite?: boolean;
   specCode?: string;
   tags?: string[];
   taskOnly?: boolean; // When true, lives only in Subjects specification (not in Study Notes)

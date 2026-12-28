@@ -756,6 +756,10 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
     subjects: normalizedSubjects,
     topics: sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []).map((t) => {
       const mig = migrateNoteToV2(t.notes, { preserveUpdatedAt: true });
+      if (mig.status === 'failed') {
+        console.warn(`Note migration skipped for "${t.name}" (${t.id}):`, mig.warnings.join('; '));
+        return t;
+      }
       return mig.changed ? { ...t, notes: mig.note } : t;
     }),
     flashcards: Array.isArray(r.flashcards)

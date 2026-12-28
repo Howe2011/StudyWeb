@@ -20,6 +20,47 @@ export interface WorkspaceSyncManifest {
   deviceId: string;
 }
 
+export class SyncConflictError extends Error {
+  readonly expectedBaseRevId: string | null;
+  readonly remoteRevId: string | null;
+
+  constructor(expectedBaseRevId: string | null, remoteRevId: string | null) {
+    super(
+      `Cloud sync conflict: another device published revision ${remoteRevId || 'unknown'} (expected ${expectedBaseRevId || 'none'}).`
+    );
+    this.name = 'SyncConflictError';
+    this.expectedBaseRevId = expectedBaseRevId;
+    this.remoteRevId = remoteRevId;
+  }
+}
+
+/**
+ * Pure compare-and-swap guard evaluated inside a Firestore transaction before publishing a manifest pointer.
+ * Rejects publishing if another device has committed a newer revision since this device last synced.
+ */
+export function decideManifestPublish(params: {
+  remoteManifest: Pick<WorkspaceSyncManifest, 'revId' | 'deviceId'> | null;
+  expectedBaseRevId: string | null;
+  localDeviceId: string;
+}): { allowed: true } | { allowed: false; reason: 'remote-advanced'; remoteRevId: string | null } {
+  const { remoteManifest, expectedBaseRevId, localDeviceId } = params;
+  if (!remoteManifest || !remoteManifest.revId) {
+    return { allowed: true };
+  }
+  if (expectedBaseRevId === remoteManifest.revId) {
+    return { allowed: true };
+  }
+  // If we have no recorded baseRevId (e.g. fresh session before initial snapshot finished), never blindly clobber another device's manifest!
+  if (remoteManifest.deviceId !== localDeviceId || expectedBaseRevId !== null) {
+    return {
+      allowed: false,
+      reason: 'remote-advanced',
+      remoteRevId: remoteManifest.revId,
+    };
+  }
+  return { allowed: true };
+}
+
 export interface SyncChunkItem {
   ciphertext: string;
   iv: string;

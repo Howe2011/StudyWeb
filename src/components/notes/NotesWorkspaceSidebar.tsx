@@ -1,0 +1,619 @@
+import { DragEvent, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FilePlus2,
+  FileText,
+  FolderPlus,
+  MoreHorizontal,
+  Search,
+  Star,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { StudySubject, StudyTopic } from '../../types';
+
+export type SidebarQuickFilter = 'all' | 'recent' | 'favourites';
+
+interface NotesWorkspaceSidebarProps {
+  subjects: StudySubject[];
+  topics: StudyTopic[];
+  activeSubjectId: string;
+  activeTopicId: string | null;
+  searchQuery: string;
+  quickFilter: SidebarQuickFilter;
+  onSearchChange: (q: string) => void;
+  onQuickFilterChange: (f: SidebarQuickFilter) => void;
+  onSelectNote: (subjectId: string, topicId: string) => void;
+  onCreateNote: (subjectId: string, parentTopicId?: string | null) => void;
+  onRenameNote: (topicId: string, nextName: string) => void;
+  onToggleFavourite: (topicId: string) => void;
+  onMoveNote: (topicId: string, newParentTopicId: string | null, newSubjectId?: string) => void;
+  onDeleteNote: (topicId: string) => void;
+  onOpenImport: () => void;
+  onOpenCommandPalette: () => void;
+  onCloseMobile?: () => void;
+}
+
+export function NotesWorkspaceSidebar({
+  subjects,
+  topics,
+  activeSubjectId,
+  activeTopicId,
+  searchQuery,
+  quickFilter,
+  onSearchChange,
+  onQuickFilterChange,
+  onSelectNote,
+  onCreateNote,
+  onRenameNote,
+  onToggleFavourite,
+  onMoveNote,
+  onDeleteNote,
+  onOpenImport,
+  onOpenCommandPalette,
+  onCloseMobile,
+}: NotesWorkspaceSidebarProps) {
+  const [expandedSubjects, setExpandedSubjects] = useState<Set<string>>(
+    () => new Set(activeSubjectId && activeSubjectId !== 'ALL' ? [activeSubjectId] : subjects.slice(0, 2).map((s) => s.id))
+  );
+  const [expandedTopics, setExpandedTopics] = useState<Set<string>>(() => new Set());
+  const [menuTopicId, setMenuTopicId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [dragTopicId, setDragTopicId] = useState<string | null>(null);
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+
+  // Filter out spec-only tasks unless they already have notes
+  const visibleNotes = useMemo(() => {
+    return topics.filter((t) => {
+      if (!t.taskOnly) return true;
+      return Boolean(
+        t.notes?.summary?.trim() ||
+          t.notes?.sections?.some((s) => s.points.length > 0) ||
+          t.notes?.originalHtml ||
+          t.notes?.legacyHtml
+      );
+    });
+  }, [topics]);
+
+  const favouriteCount = useMemo(
+    () => visibleNotes.filter((t) => Boolean(t.favourite)).length,
+    [visibleNotes]
+  );
+
+  const recentNotes = useMemo(() => {
+    return [...visibleNotes]
+      .sort((a, b) => {
+        const am = Date.parse(a.notes?.updatedAt || a.createdAt || '') || 0;
+        const bm = Date.parse(b.notes?.updatedAt || b.createdAt || '') || 0;
+        return bm - am;
+      })
+      .slice(0, 20);
+  }, [visibleNotes]);
+
+  const searchLower = searchQuery.trim().toLowerCase();
+  const filteredFlatList = useMemo(() => {
+    if (searchLower) {
+      const subjName = new Map(subjects.map((s) => [s.id, s.name.toLowerCase()]));
+      return visibleNotes.filter((t) => {
+        if (t.name.toLowerCase().includes(searchLower)) return true;
+        if ((t.subtitle || '').toLowerCase().includes(searchLower)) return true;
+        if ((t.tags || []).some((tg) => tg.toLowerCase().includes(searchLower))) return true;
+        if ((subjName.get(t.subjectId) || '').includes(searchLower)) return true;
+        if ((t.notes?.summary || '').toLowerCase().includes(searchLower)) return true;
+        return (t.notes?.sections || []).some(
+          (s) =>
+            s.heading.toLowerCase().includes(searchLower) ||
+            s.points.some((p) => p.toLowerCase().includes(searchLower))
+        );
+      });
+    }
+    if (quickFilter === 'recent') return recentNotes;
+    if (quickFilter === 'favourites') return visibleNotes.filter((t) => Boolean(t.favourite));
+    return null; // Show expandable subject tree
+  }, [searchLower, quickFilter, visibleNotes, recentNotes, subjects]);
+
+  const toggleSubject = (id: string) => {
+    setExpandedSubjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleTopic = (id: string) => {
+    setExpandedTopics((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const getParentId = (t: StudyTopic): string => {
+    if (t.noteParentTopicId !== undefined) return t.noteParentTopicId;
+    return t.parentTopicId || '';
+  };
+
+  const renderNoteRow = (note: StudyTopic, depth = 0, showSubjectLabel = false) => {
+    const isActive = note.id === activeTopicId;
+    const isMenuOpen = menuTopicId === note.id;
+    const isRenaming = renamingId === note.id;
+    const isConfirmingDel = confirmDeleteId === note.id;
+    const subj = subjects.find((s) => s.id === note.subjectId);
+    const children = visibleNotes.filter(
+      (c) => c.subjectId === note.subjectId && getParentId(c) === note.id
+    );
+    const isExpanded = expandedTopics.has(note.id);
+    const dropKey = `topic:${note.id}`;
+
+    return (
+      <div key={note.id}>
+        <div
+          draggable={!isRenaming}
+          onDragStart={(e: DragEvent<HTMLDivElement>) => {
+            setDragTopicId(note.id);
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', note.id);
+          }}
+          onDragEnd={() => {
+            setDragTopicId(null);
+            setDropTargetKey(null);
+          }}
+          onDragOver={(e: DragEvent<HTMLDivElement>) => {
+            if (!dragTopicId || dragTopicId === note.id) return;
+            e.preventDefault();
+            setDropTargetKey(dropKey);
+          }}
+          onDragLeave={() => {
+            if (dropTargetKey === dropKey) setDropTargetKey(null);
+          }}
+          onDrop={(e: DragEvent<HTMLDivElement>) => {
+            e.preventDefault();
+            const movedId = dragTopicId || e.dataTransfer.getData('text/plain');
+            setDragTopicId(null);
+            setDropTargetKey(null);
+            if (movedId && movedId !== note.id) {
+              onMoveNote(movedId, note.id, note.subjectId);
+              setExpandedTopics((prev) => new Set(prev).add(note.id));
+            }
+          }}
+          className={`group relative flex items-center gap-1 rounded-lg py-1.5 pr-1.5 text-[13px] transition-colors ${
+            isActive
+              ? 'bg-[color-mix(in_srgb,var(--brand)_10%,var(--card))] font-semibold text-[var(--ink)]'
+              : 'text-[var(--ink)]/85 hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]'
+          } ${dropTargetKey === dropKey ? 'ring-1 ring-[var(--brand)]' : ''}`}
+          style={{ paddingLeft: `${8 + depth * 14}px` }}
+        >
+          {isActive && (
+            <span
+              className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-full bg-[var(--brand)]"
+              aria-hidden="true"
+            />
+          )}
+
+          {!showSubjectLabel && children.length > 0 ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleTopic(note.id);
+              }}
+              aria-label={isExpanded ? 'Collapse sub-notes' : 'Expand sub-notes'}
+              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:bg-[var(--line)]/50 hover:text-[var(--ink)]"
+            >
+              {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+          ) : (
+            <FileText
+              className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-[var(--brand)]' : 'text-[var(--mute)]'}`}
+              aria-hidden="true"
+            />
+          )}
+
+          {isRenaming ? (
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => {
+                if (renameDraft.trim()) onRenameNote(note.id, renameDraft.trim());
+                setRenamingId(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (renameDraft.trim()) onRenameNote(note.id, renameDraft.trim());
+                  setRenamingId(null);
+                } else if (e.key === 'Escape') {
+                  setRenamingId(null);
+                }
+              }}
+              className="sd-input min-w-0 flex-1 py-0.5 text-xs"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectNote(note.subjectId, note.id);
+                onCloseMobile?.();
+              }}
+              className="min-w-0 flex-1 cursor-pointer truncate text-left"
+              title={note.name}
+            >
+              <span className="truncate">{note.name}</span>
+              {showSubjectLabel && subj && (
+                <span className="ml-1.5 text-[11px] font-normal text-[var(--mute)]">{subj.name}</span>
+              )}
+            </button>
+          )}
+
+          {note.favourite && !isMenuOpen && (
+            <Star
+              className="h-3 w-3 shrink-0 fill-amber-400 text-amber-500"
+              aria-label="Favourite"
+            />
+          )}
+
+          <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setConfirmDeleteId(null);
+                setMenuTopicId(isMenuOpen ? null : note.id);
+              }}
+              aria-label="Note options"
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-[var(--mute)] hover:bg-[var(--line)]/60 hover:text-[var(--ink)]"
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {isMenuOpen && (
+            <div
+              className="absolute right-1 top-full z-40 mt-1 w-44 rounded-lg border border-[var(--line)] bg-[var(--card)] p-1 shadow-md"
+              onMouseLeave={() => {
+                setMenuTopicId(null);
+                setConfirmDeleteId(null);
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuTopicId(null);
+                  onCreateNote(note.subjectId, note.id);
+                  setExpandedTopics((prev) => new Set(prev).add(note.id));
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-[var(--mute)]" />
+                <span>Add sub-note</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuTopicId(null);
+                  onToggleFavourite(note.id);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg)]"
+              >
+                <Star className={`h-3.5 w-3.5 ${note.favourite ? 'fill-amber-400 text-amber-500' : 'text-[var(--mute)]'}`} />
+                <span>{note.favourite ? 'Unfavourite' : 'Favourite'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuTopicId(null);
+                  setRenameDraft(note.name);
+                  setRenamingId(note.id);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg)]"
+              >
+                <FileText className="h-3.5 w-3.5 text-[var(--mute)]" />
+                <span>Rename</span>
+              </button>
+              <div className="my-1 border-t border-[var(--line)]" />
+              {isConfirmingDel ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuTopicId(null);
+                    setConfirmDeleteId(null);
+                    onDeleteNote(note.id);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded bg-[color-mix(in_srgb,var(--bad)_12%,transparent)] px-2 py-1.5 text-left text-xs font-semibold text-[var(--bad)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Confirm delete</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteId(note.id)}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--bad)] hover:bg-[color-mix(in_srgb,var(--bad)_8%,transparent)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {!showSubjectLabel && isExpanded && children.length > 0 && (
+          <div className="mt-0.5 space-y-0.5">
+            {children.map((ch) => renderNoteRow(ch, depth + 1, false))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const defaultCreateSubjectId =
+    activeSubjectId && activeSubjectId !== 'ALL' ? activeSubjectId : subjects[0]?.id || '';
+
+  return (
+    <nav
+      aria-label="Notes navigation"
+      className="flex h-full w-full flex-col bg-[color-mix(in_srgb,var(--ink)_2%,var(--bg))] text-[var(--ink)]"
+    >
+      {/* Top branding + primary actions */}
+      <div className="space-y-2.5 border-b border-[var(--line)] p-3">
+        <div className="flex items-center justify-between px-1">
+          <span className="font-display text-sm font-bold tracking-tight text-[var(--ink)]">
+            StudyWeb Notes
+          </span>
+          {onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="Close navigation"
+              className="rounded p-1 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)] lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!defaultCreateSubjectId}
+            onClick={() => defaultCreateSubjectId && onCreateNote(defaultCreateSubjectId, null)}
+            className="sd-btn-pri flex-1 justify-center px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+            <span>New Note</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenImport}
+            title="Import PDF, DOCX, paste, or URL"
+            className="sd-btn px-2.5 py-1.5 text-xs font-medium"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Import</span>
+          </button>
+        </div>
+
+        {/* Inline search + command palette hint */}
+        <div className="relative">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
+            aria-hidden="true"
+          />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="Search notes…"
+            aria-label="Search notes"
+            className="w-full rounded-lg border border-[var(--line)] bg-[var(--card)] py-1.5 pl-8 pr-12 text-xs text-[var(--ink)] outline-none placeholder:text-[var(--mute)] focus:border-[var(--brand)]"
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              onClick={() => onSearchChange('')}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--mute)] hover:text-[var(--ink)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              title="Open command palette (Ctrl+K)"
+              className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer font-mono text-[10px] text-[var(--mute)] hover:text-[var(--ink)]"
+            >
+              ⌘K
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Quick Access + Subject Tree */}
+      <div className="flex-1 overflow-y-auto p-2.5 space-y-4">
+        {/* Quick Access */}
+        <div className="space-y-0.5">
+          <div className="px-2 pb-1 text-[11px] font-semibold tracking-wide text-[var(--mute)]">
+            Quick access
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onSearchChange('');
+              onQuickFilterChange('all');
+            }}
+            className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-[13px] transition-colors ${
+              quickFilter === 'all' && !searchLower
+                ? 'bg-[color-mix(in_srgb,var(--brand)_9%,var(--card))] font-semibold text-[var(--ink)]'
+                : 'text-[var(--ink)]/80 hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <FileText className="h-3.5 w-3.5 text-[var(--mute)]" />
+              <span>All Notes</span>
+            </span>
+            <span className="font-mono-num text-[11px] text-[var(--mute)]">{visibleNotes.length}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onSearchChange('');
+              onQuickFilterChange('recent');
+            }}
+            className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-[13px] transition-colors ${
+              quickFilter === 'recent' && !searchLower
+                ? 'bg-[color-mix(in_srgb,var(--brand)_9%,var(--card))] font-semibold text-[var(--ink)]'
+                : 'text-[var(--ink)]/80 hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Clock className="h-3.5 w-3.5 text-[var(--mute)]" />
+              <span>Recent</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onSearchChange('');
+              onQuickFilterChange('favourites');
+            }}
+            className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-[13px] transition-colors ${
+              quickFilter === 'favourites' && !searchLower
+                ? 'bg-[color-mix(in_srgb,var(--brand)_9%,var(--card))] font-semibold text-[var(--ink)]'
+                : 'text-[var(--ink)]/80 hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Star className="h-3.5 w-3.5 text-[var(--mute)]" />
+              <span>Favourites</span>
+            </span>
+            {favouriteCount > 0 && (
+              <span className="font-mono-num text-[11px] text-[var(--mute)]">{favouriteCount}</span>
+            )}
+          </button>
+        </div>
+
+        {/* Filtered flat results OR expandable subject tree */}
+        {filteredFlatList ? (
+          <div className="space-y-0.5">
+            <div className="px-2 pb-1 text-[11px] font-semibold tracking-wide text-[var(--mute)]">
+              {searchLower
+                ? `Matches (${filteredFlatList.length})`
+                : quickFilter === 'recent'
+                  ? 'Recently edited'
+                  : 'Favourites'}
+            </div>
+            {filteredFlatList.length === 0 ? (
+              <p className="px-2 py-3 text-xs text-[var(--mute)]">
+                {searchLower
+                  ? 'No notes match your search.'
+                  : quickFilter === 'favourites'
+                    ? 'Star any note to keep it here.'
+                    : 'No notes yet.'}
+              </p>
+            ) : (
+              filteredFlatList.map((n) => renderNoteRow(n, 0, true))
+            )}
+          </div>
+        ) : (
+          <div className="space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-semibold tracking-wide text-[var(--mute)]">
+              Subjects
+            </div>
+            {subjects.map((subj) => {
+              const subjNotes = visibleNotes.filter((t) => t.subjectId === subj.id);
+              const rootNotes = subjNotes.filter((t) => !getParentId(t) || !subjNotes.some((p) => p.id === getParentId(t)));
+              const isOpen = expandedSubjects.has(subj.id) || subj.id === activeSubjectId;
+              const dropKey = `subj:${subj.id}`;
+
+              return (
+                <div key={subj.id} className="space-y-0.5">
+                  <div
+                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                      if (!dragTopicId) return;
+                      e.preventDefault();
+                      setDropTargetKey(dropKey);
+                    }}
+                    onDragLeave={() => {
+                      if (dropTargetKey === dropKey) setDropTargetKey(null);
+                    }}
+                    onDrop={(e: DragEvent<HTMLDivElement>) => {
+                      e.preventDefault();
+                      const movedId = dragTopicId || e.dataTransfer.getData('text/plain');
+                      setDragTopicId(null);
+                      setDropTargetKey(null);
+                      if (movedId) onMoveNote(movedId, null, subj.id);
+                    }}
+                    className={`group flex items-center justify-between rounded-lg px-1.5 py-1 text-[13px] transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] ${
+                      dropTargetKey === dropKey ? 'ring-1 ring-[var(--brand)]' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSubject(subj.id)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left font-semibold text-[var(--ink)]"
+                    >
+                      {isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
+                      )}
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: subj.color || 'var(--brand)' }}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{subj.name}</span>
+                    </button>
+                    <div className="flex items-center gap-1">
+                      <span className="font-mono-num text-[11px] text-[var(--mute)]">
+                        {subjNotes.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpandedSubjects((prev) => new Set(prev).add(subj.id));
+                          onCreateNote(subj.id, null);
+                        }}
+                        title={`New note in ${subj.name}`}
+                        aria-label={`New note in ${subj.name}`}
+                        className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-0 hover:bg-[var(--line)]/60 hover:text-[var(--ink)] group-hover:opacity-100"
+                      >
+                        <FilePlus2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="space-y-0.5 pl-1">
+                      {rootNotes.length === 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => onCreateNote(subj.id, null)}
+                          className="w-full cursor-pointer rounded-lg px-6 py-1.5 text-left text-xs text-[var(--mute)] hover:text-[var(--ink)]"
+                        >
+                          + Add first note
+                        </button>
+                      ) : (
+                        rootNotes.map((n) => renderNoteRow(n, 1, false))
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </nav>
+  );
+}

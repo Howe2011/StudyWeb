@@ -30,6 +30,12 @@ import {
   parseCodePoint,
   parseMathPoint,
 } from './noteFormat';
+import {
+  computeQuickChecksum,
+  getFullNoteBackupSync,
+  loadFullNoteBackup,
+  saveFullNoteBackupSync,
+} from './noteBackupStore';
 
 export const NOTE_SCHEMA_VERSION = 2;
 
@@ -748,26 +754,8 @@ function createBackupCopy(
   reason: NoteOriginalBackup['reason']
 ): NoteOriginalBackup | undefined {
   try {
-    const approxSize = JSON.stringify(note.sections || []).length;
-    if (approxSize > MAX_BACKUP_SECTIONS_CHARS) {
-      // Too huge to duplicate full sections inside cloud chunk safely; keep metadata flag only
-      return {
-        savedAt: new Date().toISOString(),
-        reason,
-        summary: note.summary || '',
-        sections: [],
-        keyTerms: Array.isArray(note.keyTerms) ? note.keyTerms : [],
-        examTip: note.examTip || '',
-        workedExample: note.workedExample || '',
-        ...(note.accentColor ? { accentColor: note.accentColor } : {}),
-        hasLegacyHtml: Boolean(note.legacyHtml),
-        hasOriginalHtml: Boolean(note.originalHtml),
-        preferOriginalFormat: note.preferOriginalFormat,
-      };
-    }
-    return {
-      savedAt: new Date().toISOString(),
-      reason,
+    const savedAt = new Date().toISOString();
+    const fullSnapshot = {
       summary: note.summary || '',
       sections: (note.sections || []).map((s) => ({
         ...s,
@@ -777,9 +765,50 @@ function createBackupCopy(
       examTip: note.examTip || '',
       workedExample: note.workedExample || '',
       ...(note.accentColor ? { accentColor: note.accentColor } : {}),
+      ...(note.legacyHtml ? { legacyHtml: note.legacyHtml } : {}),
+      ...(note.originalHtml ? { originalHtml: note.originalHtml } : {}),
+      preferOriginalFormat: note.preferOriginalFormat,
+    };
+    const serialized = JSON.stringify(fullSnapshot);
+    const checksum = computeQuickChecksum(serialized);
+    const byteLength = serialized.length;
+
+    if (byteLength > MAX_BACKUP_SECTIONS_CHARS) {
+      // Persist the COMPLETE backup verbatim in IndexedDB (+ in-memory session cache) so zero content is ever truncated
+      const externalBackupId = makeNoteId('nbak');
+      saveFullNoteBackupSync({
+        backupId: externalBackupId,
+        savedAt,
+        payloadJson: serialized,
+        checksum,
+        byteLength,
+      });
+      return {
+        savedAt,
+        reason,
+        summary: note.summary || '',
+        sections: fullSnapshot.sections.slice(0, 1).map((s) => ({ ...s, points: s.points.slice(0, 5) })),
+        keyTerms: fullSnapshot.keyTerms,
+        examTip: note.examTip || '',
+        workedExample: note.workedExample || '',
+        ...(note.accentColor ? { accentColor: note.accentColor } : {}),
+        hasLegacyHtml: Boolean(note.legacyHtml),
+        hasOriginalHtml: Boolean(note.originalHtml),
+        preferOriginalFormat: note.preferOriginalFormat,
+        externalBackupId,
+        fullByteLength: byteLength,
+        checksum,
+      };
+    }
+
+    return {
+      savedAt,
+      reason,
+      ...fullSnapshot,
       hasLegacyHtml: Boolean(note.legacyHtml),
       hasOriginalHtml: Boolean(note.originalHtml),
-      preferOriginalFormat: note.preferOriginalFormat,
+      fullByteLength: byteLength,
+      checksum,
     };
   } catch {
     return undefined;
@@ -945,26 +974,10 @@ export function migrateNoteToV2(
 
   if (!rawNote || typeof rawNote !== 'object') {
     return {
-      note: {
-        summary: '',
-        sections: [],
-        keyTerms: [],
-        examTip: '',
-        workedExample: '',
-        updatedAt: new Date(0).toISOString(),
-        schemaVersion: NOTE_SCHEMA_VERSION,
-        blocks: [],
-        migrationMeta: {
-          schemaVersion: NOTE_SCHEMA_VERSION,
-          status: 'failed',
-          migratedAt: new Date().toISOString(),
-          warnings: ['Original note payload was missing or invalid; initialized safe empty note.'],
-          preservedOriginal: false,
-        },
-      },
+      note: rawNote as StructuredNoteData,
       status: 'failed',
-      warnings: ['Original note payload was missing or invalid.'],
-      changed: true,
+      warnings: ['Original note payload was missing or not an object; left untouched without overwriting.'],
+      changed: false,
     };
   }
 
@@ -1054,6 +1067,17 @@ export function migrateNoteToV2(
     warnings.push('Preserved original HTML document verbatim for full visual fidelity.');
   }
 
+  // Validate migrated result before accepting; if invalid, leave original untouched!
+  const postValidation = validateStructuredNote(migrated);
+  if (!postValidation.valid) {
+    return {
+      note: rawNote as StructuredNoteData,
+      status: 'failed',
+      warnings: [...warnings, ...postValidation.errors],
+      changed: false,
+    };
+  }
+
   return {
     note: migrated,
     status,
@@ -1062,37 +1086,79 @@ export function migrateNoteToV2(
   };
 }
 
-export function rollbackNoteMigration(note: StructuredNoteData): StructuredNoteData | null {
-  const backup = note.originalBackup;
-  if (!backup) return null;
-  // Don't discard content if backup was size-capped and empty while note has sections
-  if (
-    backup.sections.length === 0 &&
-    !backup.summary &&
-    note.sections.length > 0 &&
-    (backup.hasOriginalHtml || backup.hasLegacyHtml)
-  ) {
-    return {
-      ...note,
-      preferOriginalFormat: true,
-      updatedAt: new Date().toISOString(),
-    };
+function hydrateRestoredNote(
+  note: StructuredNoteData,
+  snapshot: {
+    summary: string;
+    sections: NoteSectionBlock[];
+    keyTerms: KeyTermPair[];
+    examTip: string;
+    workedExample: string;
+    accentColor?: NoteAccentColor;
+    legacyHtml?: string;
+    originalHtml?: string;
+    preferOriginalFormat?: boolean;
   }
+): StructuredNoteData {
   const restored: StructuredNoteData = {
     ...note,
-    summary: backup.summary,
-    sections: backup.sections.map((s) => ({ ...s, points: [...s.points] })),
-    keyTerms: backup.keyTerms.map((k) => ({ ...k })),
-    examTip: backup.examTip,
-    workedExample: backup.workedExample,
-    ...(backup.accentColor ? { accentColor: backup.accentColor } : {}),
-    ...(backup.preferOriginalFormat !== undefined
-      ? { preferOriginalFormat: backup.preferOriginalFormat }
+    summary: snapshot.summary,
+    sections: snapshot.sections.map((s) => ({ ...s, points: [...s.points] })),
+    keyTerms: snapshot.keyTerms.map((k) => ({ ...k })),
+    examTip: snapshot.examTip,
+    workedExample: snapshot.workedExample,
+    ...(snapshot.accentColor ? { accentColor: snapshot.accentColor } : {}),
+    ...(snapshot.legacyHtml !== undefined ? { legacyHtml: snapshot.legacyHtml } : {}),
+    ...(snapshot.originalHtml !== undefined ? { originalHtml: snapshot.originalHtml } : {}),
+    ...(snapshot.preferOriginalFormat !== undefined
+      ? { preferOriginalFormat: snapshot.preferOriginalFormat }
       : {}),
     updatedAt: new Date().toISOString(),
   };
   restored.blocks = structuredNoteToBlocks(restored);
   return restored;
+}
+
+export function rollbackNoteMigration(note: StructuredNoteData): StructuredNoteData | null {
+  const backup = note.originalBackup;
+  if (!backup) return null;
+
+  // Prefer complete external backup (available synchronously in-session via cache)
+  if (backup.externalBackupId) {
+    const ext = getFullNoteBackupSync(backup.externalBackupId);
+    if (ext && computeQuickChecksum(ext.payloadJson) === ext.checksum) {
+      try {
+        const parsed = JSON.parse(ext.payloadJson) as Parameters<typeof hydrateRestoredNote>[1];
+        return hydrateRestoredNote(note, parsed);
+      } catch {
+        // Fall through to inline backup fields
+      }
+    }
+    // If external backup isn't in memory cache yet, do NOT overwrite with partial preview!
+    return null;
+  }
+
+  return hydrateRestoredNote(note, backup);
+}
+
+export async function rollbackNoteMigrationAsync(
+  note: StructuredNoteData
+): Promise<StructuredNoteData | null> {
+  const backup = note.originalBackup;
+  if (!backup) return null;
+  if (backup.externalBackupId) {
+    const ext = await loadFullNoteBackup(backup.externalBackupId);
+    if (!ext || computeQuickChecksum(ext.payloadJson) !== ext.checksum) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(ext.payloadJson) as Parameters<typeof hydrateRestoredNote>[1];
+      return hydrateRestoredNote(note, parsed);
+    } catch {
+      return null;
+    }
+  }
+  return hydrateRestoredNote(note, backup);
 }
 
 export function migrateWorkspaceNotes(workspace: WorkspaceData): {
@@ -1120,7 +1186,7 @@ export function migrateWorkspaceNotes(workspace: WorkspaceData): {
       report.warnings.push({ topicId: topic.id, topicName: topic.name, warning: w });
     });
 
-    if (res.changed) {
+    if (res.changed && res.status !== 'failed') {
       anyChanged = true;
       return { ...topic, notes: res.note };
     }
@@ -1183,3 +1249,37 @@ export function extractPlainTextFromNote(note: Partial<StructuredNoteData> | nul
   if (note.workedExample?.trim()) parts.push(note.workedExample.trim());
   return parts.join('\n').trim();
 }
+
+export type BlockInsertPosition = 'cursor' | 'beginning' | 'end';
+
+export function insertBlocksIntoList(
+  existing: NoteBlockV2[],
+  incoming: NoteBlockV2[],
+  position: BlockInsertPosition,
+  afterBlockId?: string | null
+): NoteBlockV2[] {
+  if (incoming.length === 0) return existing;
+  // Clone with fresh IDs if any collide with existing block IDs
+  const usedIds = new Set(existing.map((b) => b.id));
+  const safeIncoming = incoming.map((blk) => {
+    if (!usedIds.has(blk.id)) {
+      usedIds.add(blk.id);
+      return blk;
+    }
+    const freshId = makeNoteId('blk');
+    usedIds.add(freshId);
+    return { ...blk, id: freshId };
+  });
+
+  if (position === 'beginning') {
+    return [...safeIncoming, ...existing];
+  }
+  if (position === 'cursor' && afterBlockId) {
+    const idx = existing.findIndex((b) => b.id === afterBlockId);
+    if (idx >= 0) {
+      return [...existing.slice(0, idx + 1), ...safeIncoming, ...existing.slice(idx + 1)];
+    }
+  }
+  return [...existing, ...safeIncoming];
+}
+

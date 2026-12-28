@@ -53,6 +53,7 @@ import {
   subscribeDevices,
   subscribeEncryptedSyncDocs,
   syncAdaptiveToCloud,
+  SyncConflictError,
   syncWorkspaceToCloud,
   unlockVaultWithPassphrase,
   unlockVaultWithRecoveryCode,
@@ -888,6 +889,13 @@ export default function App() {
             setSyncErrorMessage(null);
           })
           .catch((err) => {
+            if (err instanceof SyncConflictError) {
+              localDirtyRef.current = true;
+              setPendingLocalSync(uid, true);
+              setSyncState('syncing');
+              setSyncErrorMessage('Another device updated this workspace. Merging changes safely…');
+              return;
+            }
             console.error(err);
             setSyncState('error');
           });
@@ -1031,9 +1039,14 @@ export default function App() {
           setSyncErrorMessage(null);
         })
         .catch((err) => {
-          console.error(err);
           setPendingLocalSync(uid, true);
           localDirtyRef.current = true;
+          if (err instanceof SyncConflictError) {
+            setSyncState('syncing');
+            setSyncErrorMessage('Another device updated this workspace. Merging changes safely…');
+            return;
+          }
+          console.error(err);
           setSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
           setSyncErrorMessage(extractReadableFirestoreError(err));
         });
@@ -3369,6 +3382,7 @@ export default function App() {
               onBrowseCommunityNotes={handleBrowseCommunityNotes}
               onStudyTopicFlashcards={handleOpenTopicCards}
               onNavigate={handleNavigate}
+              syncState={syncState}
             />
           )}
 
