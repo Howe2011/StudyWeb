@@ -7,21 +7,24 @@ import {
   CheckCircle2,
   Eye,
   Gamepad2,
-  Keyboard,
   Layers,
   Lightbulb,
   RotateCcw,
+  Shuffle,
   SkipForward,
   Sparkles,
   Swords,
   XCircle,
 } from 'lucide-react';
 import {
+  ADAPTIVE_STAGE_META,
+  ADAPTIVE_UPDATED_EVENT,
   AdaptiveMemoryRecord,
   AdaptiveStage,
+  computeMasteryScore,
   containsNumericToken,
   formatWordCountUnderscores,
-  gradeFreeRecallLocal,
+  getAdaptiveAccountScope,
   gradeKeyPhraseAttempt,
   loadAdaptiveMemoryMap,
   PracticeItemInput,
@@ -45,6 +48,68 @@ import {
   StudySessionStyle,
 } from '../lib/studySessionBuilder';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
+
+const ACTIVE_SESSION_STORAGE_PREFIX = 'studydeck_active_practice_session_v2_';
+const LEGACY_ACTIVE_SESSION_STORAGE_KEY = 'studydeck_active_practice_session_v1';
+
+function getActiveSessionStorageKey(): string {
+  return `${ACTIVE_SESSION_STORAGE_PREFIX}${getAdaptiveAccountScope()}`;
+}
+
+interface SavedPracticeSessionSnapshot {
+  sig: string;
+  accountScope?: string;
+  style: StudySessionStyle;
+  filterMode: 'adaptive' | 'cram';
+  queue: StudySessionEntry[];
+  waveTotalItems: number;
+  completedStepCount: number;
+  graduatedKeys: string[];
+  leveledUpKeys: string[];
+  remainingAfterWave: number;
+  completedFormats: Record<StudyActivityFormat, number>;
+  totalAttempts: number;
+  correctAttempts: number;
+  skippedCount: number;
+  latenciesMs: number[];
+  lapsedIds: string[];
+  seenKeys: string[];
+  missedKeysAfterFeedback: string[];
+  savedAt: number;
+}
+
+function loadSavedPracticeSnapshot(): SavedPracticeSessionSnapshot | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const scopeNow = getAdaptiveAccountScope();
+    const raw = window.localStorage.getItem(getActiveSessionStorageKey());
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedPracticeSessionSnapshot;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.queue)) return null;
+    if (parsed.accountScope && parsed.accountScope !== scopeNow) return null;
+    // Expire snapshots older than 12 hours so stale sessions naturally start fresh
+    if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt > 12 * 60 * 60 * 1000) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function savePracticeSnapshot(snapshot: SavedPracticeSessionSnapshot | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LEGACY_ACTIVE_SESSION_STORAGE_KEY);
+    if (!snapshot || snapshot.queue.length === 0) {
+      window.localStorage.removeItem(getActiveSessionStorageKey());
+    } else {
+      window.localStorage.setItem(getActiveSessionStorageKey(), JSON.stringify(snapshot));
+    }
+  } catch {
+    // ignore storage quota failures
+  }
+}
 
 interface ProgressivePracticePlayerProps {
   title: string;
@@ -92,15 +157,15 @@ interface AnswerFeedbackState {
 
 function getEffectiveInputMode(
   entry: StudySessionEntry | null
-): 'flashcard' | 'mcq' | 'blank' | 'typed' {
+): 'flashcard' | 'mcq' | 'blank' {
   if (!entry) return 'mcq';
   if (entry.format === 'monster') {
-    return entry.monsterAttackFormat || 'mcq';
+    return entry.monsterAttackFormat === 'blank' ? 'blank' : 'mcq';
   }
-  return entry.format;
+  return entry.format === 'flashcard' || entry.format === 'blank' ? entry.format : 'mcq';
 }
 
-function buildTypedRecallHint(answerRaw: string, hintLevel: number): string {
+function buildFlashcardHint(answerRaw: string, hintLevel: number): string {
   const plain = stripInlineRichTags(answerRaw).replace(/\s+/g, ' ').trim();
   if (!plain) return '';
   const words = plain.split(/\s+/).filter(Boolean);
@@ -118,7 +183,6 @@ function buildTypedRecallHint(answerRaw: string, hintLevel: number): string {
 
 function renderFormatIcon(format: StudyActivityFormat) {
   if (format === 'flashcard') return <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />;
-  if (format === 'typed') return <Keyboard className="h-4 w-4 shrink-0" aria-hidden="true" />;
   if (format === 'monster') return <Swords className="h-4 w-4 shrink-0" aria-hidden="true" />;
   return <Brain className="h-4 w-4 shrink-0" aria-hidden="true" />;
 }
@@ -153,7 +217,6 @@ export function ProgressivePracticePlayer({
     flashcard: 0,
     mcq: 0,
     blank: 0,
-    typed: 0,
     monster: 0,
   });
 
@@ -167,7 +230,6 @@ export function ProgressivePracticePlayer({
   // Active interaction state
   const [mcqPicked, setMcqPicked] = useState<string | null>(null);
   const [phraseInputs, setPhraseInputs] = useState<string[]>([]);
-  const [typedInput, setTypedInput] = useState<string>('');
   const [flashcardFlipped, setFlashcardFlipped] = useState<boolean>(false);
   const [hintRevealedCount, setHintRevealedCount] = useState<number>(0);
   const [feedback, setFeedback] = useState<AnswerFeedbackState | null>(null);
@@ -181,11 +243,14 @@ export function ProgressivePracticePlayer({
 
   const cardStartTimeRef = useRef<number>(Date.now());
   const phraseInputRefs = useRef<Array<HTMLInputElement | null>>([]);
-  const typedInputRef = useRef<HTMLInputElement | null>(null);
   const prevDeckSigRef = useRef<string>('');
   const prevFormatRef = useRef<StudyActivityFormat | null>(null);
   const transitionTimerRef = useRef<number | null>(null);
   const isTransitioningRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const seenKeysInSessionRef = useRef<Set<string>>(new Set());
+  const missedKeysAfterFeedbackRef = useRef<Set<string>>(new Set());
+  const [accountScope, setAccountScope] = useState<string>(() => getAdaptiveAccountScope());
 
   useEffect(() => {
     return () => {
@@ -194,6 +259,21 @@ export function ProgressivePracticePlayer({
       }
     };
   }, []);
+
+  useEffect(() => {
+    const onAdaptiveUpdated = () => {
+      const nextScope = getAdaptiveAccountScope();
+      setMemoryMap(loadAdaptiveMemoryMap());
+      setAccountScope((prev) => (prev === nextScope ? prev : nextScope));
+    };
+    window.addEventListener(ADAPTIVE_UPDATED_EVENT, onAdaptiveUpdated);
+    return () => window.removeEventListener(ADAPTIVE_UPDATED_EVENT, onAdaptiveUpdated);
+  }, []);
+
+  const deckSignature = useMemo(() => {
+    const idSummary = items.map((i) => i.id).sort().join(',');
+    return `${accountScope}::${subjectId || items[0]?.subjectId || 'subj'}::${title}::${idSummary}`;
+  }, [accountScope, title, subjectId, items]);
 
   const startNewWave = useCallback(
     (
@@ -206,6 +286,7 @@ export function ProgressivePracticePlayer({
       const resolvedMode = modeOverride || filterMode;
       const latestMap = loadAdaptiveMemoryMap();
       setMemoryMap(latestMap);
+      savePracticeSnapshot(null);
 
       const plan = buildVariedStudySession(sourceItems, {
         style: resolvedStyle,
@@ -219,7 +300,11 @@ export function ProgressivePracticePlayer({
         transitionTimerRef.current = null;
       }
       isTransitioningRef.current = false;
+      submittingRef.current = false;
       prevFormatRef.current = null;
+      seenKeysInSessionRef.current = new Set();
+      missedKeysAfterFeedbackRef.current = new Set();
+
       setQueue(plan.queue);
       setWaveTotalItems(plan.queue.length);
       setCompletedStepCount(0);
@@ -231,7 +316,6 @@ export function ProgressivePracticePlayer({
         flashcard: 0,
         mcq: 0,
         blank: 0,
-        typed: 0,
         monster: 0,
       });
       setTotalAttempts(0);
@@ -241,7 +325,6 @@ export function ProgressivePracticePlayer({
       setLapsedItemsMap(new Map());
       setMcqPicked(null);
       setPhraseInputs([]);
-      setTypedInput('');
       setFlashcardFlipped(false);
       setHintRevealedCount(0);
       setFeedback(null);
@@ -258,14 +341,122 @@ export function ProgressivePracticePlayer({
     setSessionStyle(initialStyle);
   }, [initialStyle]);
 
-  // Initialize wave when deck items change
+  // Initialize wave when deck items change — restore in-progress snapshot if same deck/session (never reshuffle mid-session),
+  // otherwise generate a fresh Fisher-Yates prioritized wave.
   useEffect(() => {
-    const sig = `${title}::${items.map((i) => i.id).join(',')}`;
-    if (sig !== prevDeckSigRef.current) {
-      prevDeckSigRef.current = sig;
+    if (deckSignature !== prevDeckSigRef.current) {
+      prevDeckSigRef.current = deckSignature;
+      const saved = loadSavedPracticeSnapshot();
+      const itemById = new Map(items.map((it) => [it.id, it]));
+      if (
+        saved &&
+        saved.sig === deckSignature &&
+        saved.queue.length > 0 &&
+        saved.queue.some((q) => itemById.has(q.item.id))
+      ) {
+        const restoredQueue: StudySessionEntry[] = [];
+        for (const q of saved.queue) {
+          const freshItem = itemById.get(q.item.id);
+          if (!freshItem) continue;
+          // Normalize legacy saved entries safely
+          const safeFormat: StudyActivityFormat =
+            (q.format as string) === 'typed' ? 'blank' : q.format;
+          const safeAttack =
+            (q.monsterAttackFormat as string) === 'typed' ? 'mcq' : q.monsterAttackFormat;
+          restoredQueue.push({
+            ...q,
+            item: freshItem,
+            format: safeFormat,
+            ...(safeAttack ? { monsterAttackFormat: safeAttack } : {}),
+            supportedFormats: q.supportedFormats.filter(
+              (f): f is StudyActivityFormat => (f as string) !== 'typed'
+            ),
+          });
+        }
+        if (restoredQueue.length > 0) {
+          const lapsed = new Map<string, PracticeItemInput>();
+          for (const id of saved.lapsedIds || []) {
+            const it = itemById.get(id);
+            if (it) lapsed.set(id, it);
+          }
+          seenKeysInSessionRef.current = new Set(saved.seenKeys || []);
+          missedKeysAfterFeedbackRef.current = new Set(saved.missedKeysAfterFeedback || []);
+          setSessionStyle(saved.style);
+          setFilterMode(saved.filterMode);
+          setMemoryMap(loadAdaptiveMemoryMap());
+          setQueue(restoredQueue);
+          setWaveTotalItems(saved.waveTotalItems || restoredQueue.length);
+          setCompletedStepCount(saved.completedStepCount || 0);
+          setGraduatedKeys(new Set(saved.graduatedKeys || []));
+          setLeveledUpKeys(new Set(saved.leveledUpKeys || []));
+          setRemainingAfterWave(saved.remainingAfterWave || 0);
+          setWaveComplete(false);
+          setCompletedFormats({
+            flashcard: saved.completedFormats?.flashcard || 0,
+            mcq: saved.completedFormats?.mcq || 0,
+            blank: saved.completedFormats?.blank || 0,
+            monster: saved.completedFormats?.monster || 0,
+          });
+          setTotalAttempts(saved.totalAttempts || 0);
+          setCorrectAttempts(saved.correctAttempts || 0);
+          setSkippedCount(saved.skippedCount || 0);
+          setLatenciesMs(saved.latenciesMs || []);
+          setLapsedItemsMap(lapsed);
+          setStageAnim('enter-activity');
+          setCardRenderNonce((n) => n + 1);
+          return;
+        }
+      }
       startNewWave(initialStyle, filterMode, items);
     }
-  }, [title, items, initialStyle, filterMode, startNewWave]);
+  }, [deckSignature, items, initialStyle, filterMode, startNewWave]);
+
+  // Persist active wave state so reloads or tab switches never reset or reshuffle mid-session
+  useEffect(() => {
+    if (!deckSignature || prevDeckSigRef.current !== deckSignature) return;
+    if (waveComplete || queue.length === 0) {
+      savePracticeSnapshot(null);
+      return;
+    }
+    savePracticeSnapshot({
+      sig: deckSignature,
+      accountScope: getAdaptiveAccountScope(),
+      style: sessionStyle,
+      filterMode,
+      queue,
+      waveTotalItems,
+      completedStepCount,
+      graduatedKeys: Array.from(graduatedKeys),
+      leveledUpKeys: Array.from(leveledUpKeys),
+      remainingAfterWave,
+      completedFormats,
+      totalAttempts,
+      correctAttempts,
+      skippedCount,
+      latenciesMs,
+      lapsedIds: Array.from(lapsedItemsMap.values()).map((it) => it.id),
+      seenKeys: Array.from(seenKeysInSessionRef.current),
+      missedKeysAfterFeedback: Array.from(missedKeysAfterFeedbackRef.current),
+      savedAt: Date.now(),
+    });
+  }, [
+    deckSignature,
+    sessionStyle,
+    filterMode,
+    queue,
+    waveTotalItems,
+    completedStepCount,
+    graduatedKeys,
+    leveledUpKeys,
+    remainingAfterWave,
+    completedFormats,
+    totalAttempts,
+    correctAttempts,
+    skippedCount,
+    latenciesMs,
+    lapsedItemsMap,
+    waveComplete,
+  ]);
 
   const currentEntry = queue[0] || null;
   const activeInputMode = getEffectiveInputMode(currentEntry);
@@ -288,9 +479,9 @@ export function ProgressivePracticePlayer({
   // Reset per-card inputs, focus, and smooth transition note whenever top card changes
   useEffect(() => {
     if (!currentEntry) return;
+    submittingRef.current = false;
     cardStartTimeRef.current = Date.now();
     setMcqPicked(null);
-    setTypedInput('');
     setFlashcardFlipped(false);
     setHintRevealedCount(0);
     setFeedback(null);
@@ -317,8 +508,6 @@ export function ProgressivePracticePlayer({
       const modeNow = getEffectiveInputMode(currentEntry);
       if (modeNow === 'blank') {
         phraseInputRefs.current[0]?.focus();
-      } else if (modeNow === 'typed') {
-        typedInputRef.current?.focus();
       }
     }, 40);
     return () => window.clearTimeout(timer);
@@ -376,13 +565,24 @@ export function ProgressivePracticePlayer({
       canOverride?: boolean;
       flashcardRating?: 1 | 2 | 3 | 4;
     }) => {
-      if (!currentEntry) return;
+      if (!currentEntry || submittingRef.current) return;
+      submittingRef.current = true;
       const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
       setTotalAttempts((n) => n + 1);
       if (params.correct) setCorrectAttempts((n) => n + 1);
       setLatenciesMs((prev) => [...prev, elapsed]);
 
+      const alreadySeenInSession =
+        seenKeysInSessionRef.current.has(currentEntry.key) ||
+        currentEntry.attemptsInSession > 0 ||
+        Boolean(currentEntry.isFollowUpVerification);
+      const afterFeedback =
+        missedKeysAfterFeedbackRef.current.has(currentEntry.key) ||
+        currentEntry.missedInSession;
+
+      seenKeysInSessionRef.current.add(currentEntry.key);
       if (!params.correct) {
+        missedKeysAfterFeedbackRef.current.add(currentEntry.key);
         setLapsedItemsMap((prev) => {
           const next = new Map(prev);
           next.set(currentEntry.key, currentEntry.item);
@@ -390,12 +590,7 @@ export function ProgressivePracticePlayer({
         });
       }
 
-      const stageTested: AdaptiveStage =
-        activeInputMode === 'typed'
-          ? 3
-          : activeInputMode === 'blank'
-          ? 2
-          : 1;
+      const stageTested: AdaptiveStage = activeInputMode === 'blank' ? 2 : 1;
 
       const prevRec = memoryMap[currentEntry.key];
       const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
@@ -404,6 +599,10 @@ export function ProgressivePracticePlayer({
         stageTested,
         latencyMs: elapsed,
         flashcardBox: currentEntry.item.flashcardBox,
+        flashcardReps: currentEntry.item.flashcardReps,
+        flashcardIntervalDays: currentEntry.item.flashcardIntervalDays,
+        sameSessionRepeat: alreadySeenInSession,
+        afterFeedback,
         source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
         twoStep: sessionStyle === 'varied' && stageTested <= 2,
         subjectName: currentEntry.item.subjectName,
@@ -417,7 +616,7 @@ export function ProgressivePracticePlayer({
 
       const nextAction: AnswerFeedbackState['nextAction'] = !params.correct
         ? 'demote'
-        : params.usedHint || params.flashcardRating === 2
+        : params.usedHint || params.flashcardRating === 2 || afterFeedback
         ? 'hold'
         : nextRec.stage >= 4
         ? 'graduate'
@@ -584,8 +783,7 @@ export function ProgressivePracticePlayer({
         prevNeighbourFormat,
         sessionStyle
       );
-      const nextStage: AdaptiveStage =
-        recoveryFormat === 'typed' ? 3 : recoveryFormat === 'blank' ? 2 : 1;
+      const nextStage: AdaptiveStage = recoveryFormat === 'blank' ? 2 : 1;
 
       const updatedItem: StudySessionEntry = {
         ...currentEntry,
@@ -604,19 +802,23 @@ export function ProgressivePracticePlayer({
     });
   }, [currentEntry, feedback, queue, sessionStyle, studyTracker, runStageTransition]);
 
-  // Override false negative on Blank / Typed / Monster recall
+  // Override false negative on Blank / Monster recall
   const handleOverrideAsCorrect = () => {
     if (!currentEntry || !feedback || feedback.wasOverrideApplied) return;
     const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
-    const stageTested: AdaptiveStage =
-      activeInputMode === 'typed' ? 3 : activeInputMode === 'blank' ? 2 : 1;
+    const stageTested: AdaptiveStage = activeInputMode === 'blank' ? 2 : 1;
     const prevRec = memoryMap[currentEntry.key];
+    const alreadySeenInSession =
+      currentEntry.attemptsInSession > 0 || Boolean(currentEntry.isFollowUpVerification);
     const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
       correct: true,
       usedHint: feedback.usedHint,
       stageTested,
       latencyMs: elapsed,
       flashcardBox: currentEntry.item.flashcardBox,
+      flashcardReps: currentEntry.item.flashcardReps,
+      flashcardIntervalDays: currentEntry.item.flashcardIntervalDays,
+      sameSessionRepeat: alreadySeenInSession,
       source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
       twoStep: sessionStyle === 'varied' && stageTested <= 2,
       subjectName: currentEntry.item.subjectName,
@@ -626,6 +828,7 @@ export function ProgressivePracticePlayer({
     const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
     setMemoryMap(nextMap);
     saveAdaptiveMemoryMap(nextMap);
+    missedKeysAfterFeedbackRef.current.delete(currentEntry.key);
     setCorrectAttempts((n) => n + 1);
     setLapsedItemsMap((prev) => {
       const next = new Map(prev);
@@ -708,23 +911,7 @@ export function ProgressivePracticePlayer({
     });
   };
 
-  // Submit Typed Free Recall
-  const handleSubmitTypedRecall = (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!currentEntry || activeInputMode !== 'typed' || feedback) return;
-    studyTracker.pingActivity();
-    const clean = typedInput.trim();
-    if (!clean) return;
-    const passed = gradeFreeRecallLocal(clean, currentEntry.item.answer);
-    recordOutcomeAndShowFeedback({
-      correct: passed,
-      usedHint: hintRevealedCount > 0,
-      typedTexts: [clean],
-      canOverride: !passed,
-    });
-  };
-
-  // Show hint helper across Flashcard, Blank, and Typed Recall
+  // Show hint helper across Flashcard and Fill in the Blank
   const handleTriggerHint = () => {
     if (!currentEntry || feedback) return;
     studyTracker.pingActivity();
@@ -745,8 +932,6 @@ export function ProgressivePracticePlayer({
         })
       );
       phraseInputRefs.current[0]?.focus();
-    } else if (activeInputMode === 'typed') {
-      typedInputRef.current?.focus();
     }
   };
 
@@ -757,7 +942,7 @@ export function ProgressivePracticePlayer({
     recordOutcomeAndShowFeedback({
       correct: false,
       usedHint: false,
-      typedTexts: activeInputMode === 'typed' ? [typedInput] : phraseInputs,
+      typedTexts: phraseInputs,
       canOverride: false,
     });
   };
@@ -773,7 +958,6 @@ export function ProgressivePracticePlayer({
     runStageTransition(isActivitySwitch, () => {
       setSkippedCount((n) => n + 1);
       setMcqPicked(null);
-      setTypedInput('');
       setFlashcardFlipped(false);
       setHintRevealedCount(0);
       setFeedback(null);
@@ -848,7 +1032,7 @@ export function ProgressivePracticePlayer({
       : '0.0';
 
   const completedFormatParts = (
-    ['flashcard', 'mcq', 'blank', 'typed', 'monster'] as StudyActivityFormat[]
+    ['flashcard', 'mcq', 'blank', 'monster'] as StudyActivityFormat[]
   )
     .filter((fmt) => completedFormats[fmt] > 0)
     .map((fmt) => `${completedFormats[fmt]} ${ACTIVITY_FORMAT_LABEL[fmt]}`);
@@ -858,6 +1042,12 @@ export function ProgressivePracticePlayer({
       ? MONSTER_ARCHETYPES[currentEntry.monsterArchetypeId || 'slime']
       : null;
 
+  const activeCardRecord = currentEntry ? memoryMap[currentEntry.key] : undefined;
+  const activeCardStage = currentEntry ? resolveCurrentStage(currentEntry.item, memoryMap) : 1;
+  const activeCardScore = currentEntry
+    ? computeMasteryScore(activeCardRecord, currentEntry.item.flashcardBox)
+    : 0;
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg)] px-4 py-5 sm:px-6">
       <div className="mx-auto max-w-3xl space-y-4">
@@ -866,7 +1056,12 @@ export function ProgressivePracticePlayer({
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                if (totalAttempts === 0 && skippedCount === 0) {
+                  savePracticeSnapshot(null);
+                }
+                onClose();
+              }}
               className="sd-btn h-9 px-3 text-xs whitespace-nowrap"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -959,14 +1154,24 @@ export function ProgressivePracticePlayer({
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmReset(true)}
-                title="Reset mastery levels for this deck"
-                className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => startNewWave(sessionStyle, filterMode)}
+                  title="Start a freshly shuffled session order"
+                  className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                >
+                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(true)}
+                  title="Reset mastery levels for this deck"
+                  className="sd-btn h-8 w-8 p-0 text-[var(--mute)] hover:text-[var(--ink)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1254,6 +1459,10 @@ export function ProgressivePracticePlayer({
                 </div>
                 <div className="font-mono-num flex items-center gap-2 text-[var(--mute)] tabular-nums">
                   <span>{renderRichInline(currentEntry.item.section, { hideHighlights: true })}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className={activeCardStage >= 4 ? 'font-bold text-[var(--ok)]' : ''}>
+                    {ADAPTIVE_STAGE_META[activeCardStage].short} {activeCardScore}%
+                  </span>
                   {currentEntry.attemptsInSession > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -1351,7 +1560,7 @@ export function ProgressivePracticePlayer({
                         </div>
                         {hintRevealedCount > 0 && (
                           <p className="mt-3 font-mono-num text-xs text-[var(--mute)]">
-                            Hint: {buildTypedRecallHint(currentEntry.item.answer, hintRevealedCount)}
+                            Hint: {buildFlashcardHint(currentEntry.item.answer, hintRevealedCount)}
                           </p>
                         )}
                       </div>
@@ -1664,82 +1873,6 @@ export function ProgressivePracticePlayer({
               </form>
             )}
 
-            {/* FORMAT D: TYPED FREE RECALL (No choices, unprompted retrieval) */}
-            {activeInputMode === 'typed' && (
-              <form onSubmit={handleSubmitTypedRecall} className="space-y-4">
-                <div className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
-                    <span>Type your answer from memory (no word choices)</span>
-                    {hintRevealedCount > 0 && (
-                      <span className="font-mono-num font-semibold text-[var(--e2)]">
-                        Hint: {buildTypedRecallHint(currentEntry.item.answer, hintRevealedCount)}
-                      </span>
-                    )}
-                  </div>
-                  <input
-                    ref={typedInputRef}
-                    type="text"
-                    disabled={Boolean(feedback)}
-                    value={typedInput}
-                    onChange={(e) => {
-                      studyTracker.pingActivity();
-                      setTypedInput(e.target.value);
-                    }}
-                    placeholder="Recall and type the key concept or answer…"
-                    className={`sd-input text-sm font-semibold ${
-                      feedback
-                        ? feedback.correct
-                          ? 'border-[var(--ok)] text-[var(--ok)]'
-                          : 'border-[var(--bad)] text-[var(--bad)]'
-                        : ''
-                    }`}
-                  />
-                </div>
-
-                {!feedback && (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleTriggerHint}
-                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs"
-                      >
-                        <Lightbulb className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                        <span>Hint</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRevealGiveUp}
-                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)]"
-                      >
-                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Show Answer</span>
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleSkipQuestion}
-                        title="Skip this question without affecting your mastery"
-                        className="sd-btn min-h-[42px] sm:min-h-0 px-3 py-2 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
-                      >
-                        <span>Skip</span>
-                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={!typedInput.trim()}
-                        className="sd-btn-pri min-h-[42px] sm:min-h-0 px-5 py-2 text-xs disabled:opacity-45"
-                      >
-                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Check Recall</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </form>
-            )}
-
             {/* Answer Feedback Banner + Continue */}
             {feedback && (
               <div
@@ -1791,7 +1924,7 @@ export function ProgressivePracticePlayer({
                   </div>
                 </div>
 
-                {(!feedback.correct || activeInputMode === 'blank' || activeInputMode === 'typed') && (
+                {(!feedback.correct || activeInputMode === 'blank') && (
                   <div className="border-t border-[var(--line)]/60 pt-2.5 text-xs">
                     <span className="font-semibold text-[var(--mute)]">Official Answer: </span>
                     <span className="font-bold text-[var(--ink)]">

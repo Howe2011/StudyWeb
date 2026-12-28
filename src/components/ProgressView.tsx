@@ -197,7 +197,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
   useEffect(() => {
     const refreshMemory = () => setMemoryMap(loadAdaptiveMemoryMap());
     const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === 'studydeck_adaptive_v1') refreshMemory();
+      if (e.key === null || e.key.startsWith('studydeck_adaptive_')) refreshMemory();
     };
     window.addEventListener(ADAPTIVE_UPDATED_EVENT, refreshMemory);
     window.addEventListener('storage', onStorage);
@@ -1098,7 +1098,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
             </div>
             <div
               className="px-4 py-3"
-              title="Box 1: Multiple Choice · Box 2: Fill in the Blank · Box 3: Type Answer · Box 4: Mastered"
+              title="Box 1: Multiple Choice · Box 2: Fill in the Blank · Box 3: Active Recall · Box 4: Mastered"
             >
               <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
                 Memory Boxes

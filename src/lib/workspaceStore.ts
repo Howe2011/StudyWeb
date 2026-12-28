@@ -5,7 +5,13 @@ import {
   makeNoteId,
 } from './noteFormat';
 import {
+  migrateNoteToV2,
+  NOTE_SCHEMA_VERSION,
+  structuredNoteToBlocks,
+} from './noteSchema';
+import {
   DEFAULT_PLANNER_GROUPS,
+  isPracticeTitle,
   normalizePlannerGroups,
 } from './plannerGroups';
 import {
@@ -23,6 +29,7 @@ import {
   HomeWidgetPrefs,
   McqFolderGroup,
   PastPaperScore,
+  PlannerGroupItem,
   PlannerSchedulePrefs,
   SharedFlashcardLink,
   StudyFlashcard,
@@ -32,6 +39,7 @@ import {
   TimelineEventItem,
   TodoStepItem,
   TodoTaskItem,
+  WorkspaceConflictRecord,
   WorkspaceData,
 } from '../types';
 
@@ -746,7 +754,10 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
   return {
     version: 2,
     subjects: normalizedSubjects,
-    topics: sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []),
+    topics: sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []).map((t) => {
+      const mig = migrateNoteToV2(t.notes, { preserveUpdatedAt: true });
+      return mig.changed ? { ...t, notes: mig.note } : t;
+    }),
     flashcards: Array.isArray(r.flashcards)
       ? r.flashcards.map((fc) => {
           const cleanTopicId =
@@ -822,6 +833,7 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
       ? homeWidgetsFromLayout(homeLayout)
       : mergedLegacyWidgets,
     homeLayout,
+    ...(normalizeTombstoneMap(r.deletedIds) ? { deletedIds: normalizeTombstoneMap(r.deletedIds) } : {}),
     updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString(),
   };
 }
@@ -1826,6 +1838,798 @@ export function detectHasGuestWorkspaceData(): boolean {
   return false;
 }
 
+const MAX_TOMBSTONES = 1500;
+const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+function normalizeTombstoneMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const now = Date.now();
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(
+      (kv): kv is [string, string] =>
+        typeof kv[0] === 'string' &&
+        kv[0].includes(':') &&
+        typeof kv[1] === 'string' &&
+        kv[1].length >= 10 &&
+        Number.isFinite(Date.parse(kv[1])) &&
+        Date.parse(kv[1]) >= cutoff
+    )
+    .sort((a, b) => Date.parse(b[1]) - Date.parse(a[1]))
+    .slice(0, MAX_TOMBSTONES);
+  if (entries.length === 0) return undefined;
+  return Object.fromEntries(entries);
+}
+
+function collectEntityKeys(ws: WorkspaceData): Set<string> {
+  const keys = new Set<string>();
+  for (const s of ws.subjects) keys.add(`subj:${s.id}`);
+  for (const t of ws.topics) keys.add(`top:${t.id}`);
+  for (const c of ws.flashcards) keys.add(`fc:${c.id}`);
+  for (const td of ws.todos) keys.add(`todo:${td.id}`);
+  for (const b of ws.calendarBlocks) keys.add(`blk:${b.id}`);
+  for (const dg of ws.deckGroups || []) keys.add(`dg:${dg.id}`);
+  for (const mf of ws.mcqFolders || []) keys.add(`mcqf:${mf.id}`);
+  for (const pg of ws.plannerGroups || []) keys.add(`pgrp:${pg.id}`);
+  for (const sr of ws.sharedFlashcardRefs || []) keys.add(`sref:${sr.shareId || sr.scopeKey}`);
+  for (const l of ws.studyLog || []) keys.add(`log:${l.id}`);
+  for (const sc of ws.paperScores || []) keys.add(`score:${sc.id}`);
+  for (const cd of ws.customCountdowns || []) keys.add(`cd:${cd.id}`);
+  for (const ms of ws.mcqSubjects || []) {
+    const clean = String(ms || '').trim().toLowerCase();
+    if (clean) keys.add(`mcqs:${clean}`);
+  }
+  return keys;
+}
+
+/**
+ * Diffs entity IDs before and after a workspace mutation and updates `deletedIds` tombstones
+ * so deletions made locally propagate cleanly across devices instead of being resurrected by sync.
+ */
+export function recordDeletedTombstones(
+  prev: WorkspaceData,
+  next: WorkspaceData,
+  deletedAtIso = new Date().toISOString()
+): WorkspaceData {
+  const prevKeys = collectEntityKeys(prev);
+  const nextKeys = collectEntityKeys(next);
+  const merged = { ...(prev.deletedIds || {}), ...(next.deletedIds || {}) };
+  let changed = false;
+
+  for (const k of prevKeys) {
+    if (!nextKeys.has(k)) {
+      merged[k] = deletedAtIso;
+      changed = true;
+    }
+  }
+  for (const k of nextKeys) {
+    if (merged[k]) {
+      delete merged[k];
+      changed = true;
+    }
+  }
+
+  if (!changed && next.deletedIds === prev.deletedIds) return next;
+  const bounded = normalizeTombstoneMap(merged);
+  if (!bounded) {
+    const { deletedIds: _drop, ...rest } = next;
+    return rest;
+  }
+  return { ...next, deletedIds: bounded };
+}
+
+function stableEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (typeof a !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!stableEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false;
+    if (!stableEqual(objA[k], objB[k])) return false;
+  }
+  return true;
+}
+
+export function areWorkspacesContentEqual(a: WorkspaceData, b: WorkspaceData): boolean {
+  const { updatedAt: _ua, ...restA } = normalizeWorkspace(a);
+  const { updatedAt: _ub, ...restB } = normalizeWorkspace(b);
+  return stableEqual(restA, restB);
+}
+
+export interface ThreeWayMergeResult {
+  merged: WorkspaceData;
+  hadConflict: boolean;
+  conflictSummary: string[];
+  localChangedFromBase: boolean;
+  remoteChangedFromBase: boolean;
+}
+
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function mergeTwoTopicsOnConflict(
+  localTopic: StudyTopic,
+  remoteTopic: StudyTopic,
+  preferRemoteScalar: boolean
+): { topic: StudyTopic; conflictLabel?: string } {
+  const localNotesMs = parseIsoMs(localTopic.notes?.updatedAt);
+  const remoteNotesMs = parseIsoMs(remoteTopic.notes?.updatedAt);
+  const remoteNewerNotes = remoteNotesMs !== localNotesMs ? remoteNotesMs > localNotesMs : preferRemoteScalar;
+
+  const noteFieldsOverlapConflict =
+    localTopic.notes?.summary !== remoteTopic.notes?.summary &&
+    Boolean(localTopic.notes?.summary?.trim()) &&
+    Boolean(remoteTopic.notes?.summary?.trim());
+
+  const mergedSections = [...(remoteNewerNotes ? remoteTopic.notes.sections : localTopic.notes.sections)];
+  const secHeadings = new Set(mergedSections.map((s) => s.heading.trim().toLowerCase()));
+  for (const s of remoteNewerNotes ? localTopic.notes.sections : remoteTopic.notes.sections) {
+    if (s.points.length > 0 && !secHeadings.has(s.heading.trim().toLowerCase())) {
+      secHeadings.add(s.heading.trim().toLowerCase());
+      mergedSections.push(s);
+    }
+  }
+
+  const mergedTerms = [...(remoteNewerNotes ? remoteTopic.notes.keyTerms : localTopic.notes.keyTerms)];
+  const termNames = new Set(mergedTerms.map((k) => k.term.trim().toLowerCase()));
+  for (const kt of remoteNewerNotes ? localTopic.notes.keyTerms : remoteTopic.notes.keyTerms) {
+    if (!termNames.has(kt.term.trim().toLowerCase())) {
+      termNames.add(kt.term.trim().toLowerCase());
+      mergedTerms.push(kt);
+    }
+  }
+
+  const primary = preferRemoteScalar ? remoteTopic : localTopic;
+  const secondary = preferRemoteScalar ? localTopic : remoteTopic;
+  const notesPrimary = remoteNewerNotes ? remoteTopic.notes : localTopic.notes;
+  const notesSecondary = remoteNewerNotes ? localTopic.notes : remoteTopic.notes;
+
+  return {
+    topic: {
+      ...primary,
+      completed: primary.completed ?? secondary.completed,
+      confidence: primary.confidence ?? secondary.confidence,
+      notes: (() => {
+        const mergedNote = {
+          ...notesPrimary,
+          summary: notesPrimary.summary || notesSecondary.summary,
+          examTip: notesPrimary.examTip || notesSecondary.examTip,
+          workedExample: notesPrimary.workedExample || notesSecondary.workedExample,
+          sections: mergedSections,
+          keyTerms: mergedTerms,
+          schemaVersion: NOTE_SCHEMA_VERSION,
+          ...(notesPrimary.sourceMeta || notesSecondary.sourceMeta
+            ? { sourceMeta: notesPrimary.sourceMeta || notesSecondary.sourceMeta }
+            : {}),
+          ...(notesPrimary.processingLevel || notesSecondary.processingLevel
+            ? { processingLevel: notesPrimary.processingLevel || notesSecondary.processingLevel }
+            : {}),
+          ...(notesPrimary.originalBackup || notesSecondary.originalBackup
+            ? { originalBackup: notesPrimary.originalBackup || notesSecondary.originalBackup }
+            : {}),
+          ...(notesPrimary.migrationMeta || notesSecondary.migrationMeta
+            ? { migrationMeta: notesPrimary.migrationMeta || notesSecondary.migrationMeta }
+            : {}),
+          ...(notesPrimary.transformSnapshots?.length || notesSecondary.transformSnapshots?.length
+            ? {
+                transformSnapshots:
+                  notesPrimary.transformSnapshots?.length
+                    ? notesPrimary.transformSnapshots
+                    : notesSecondary.transformSnapshots,
+              }
+            : {}),
+          updatedAt: new Date(Math.max(localNotesMs, remoteNotesMs, Date.now())).toISOString(),
+        };
+        mergedNote.blocks = structuredNoteToBlocks(mergedNote);
+        return mergedNote;
+      })(),
+    },
+    ...(noteFieldsOverlapConflict ? { conflictLabel: `Topic notes "${localTopic.name}"` } : {}),
+  };
+}
+
+function mergeTwoFlashcardsOnConflict(
+  baseCard: StudyFlashcard | undefined,
+  localCard: StudyFlashcard,
+  remoteCard: StudyFlashcard,
+  preferRemoteScalar: boolean
+): { card: StudyFlashcard; conflictLabel?: string } {
+  const localContentChanged = !baseCard || localCard.q !== baseCard.q || localCard.a !== baseCard.a || localCard.sectionName !== baseCard.sectionName;
+  const remoteContentChanged = !baseCard || remoteCard.q !== baseCard.q || remoteCard.a !== baseCard.a || remoteCard.sectionName !== baseCard.sectionName;
+  const localTextDiffers = localCard.q !== remoteCard.q || localCard.a !== remoteCard.a;
+
+  // If one device edited question/answer text and the other device reviewed SRS progress, combine cleanly!
+  const textWinner =
+    remoteContentChanged && !localContentChanged
+      ? remoteCard
+      : localContentChanged && !remoteContentChanged
+      ? localCard
+      : preferRemoteScalar
+      ? remoteCard
+      : localCard;
+
+  const srsWinner =
+    (remoteCard.lastReviewedAt || 0) >= (localCard.lastReviewedAt || 0) ? remoteCard : localCard;
+
+  return {
+    card: {
+      ...srsWinner,
+      q: textWinner.q,
+      a: textWinner.a,
+      sectionName: textWinner.sectionName,
+      topicId: textWinner.topicId,
+      subjectId: textWinner.subjectId,
+      flagged: Boolean(localCard.flagged || remoteCard.flagged),
+    },
+    ...(localTextDiffers && localContentChanged && remoteContentChanged
+      ? { conflictLabel: `Flashcard "${localCard.q.slice(0, 42)}"` }
+      : {}),
+  };
+}
+
+/**
+ * ID-preserving 3-way workspace reconciliation built for multi-device encrypted sync & offline reconnects.
+ * - Preserves deletions using the common ancestor `base` plus `deletedIds` tombstones.
+ * - Preserves entity IDs across devices (never remapping unrelated IDs).
+ * - Combines non-conflicting concurrent edits seamlessly and surfaces true overlapping conflicts
+ *   so callers can preserve recoverable conflict backups.
+ */
+export function mergeWorkspacesThreeWay(
+  rawBase: WorkspaceData | null,
+  rawLocal: WorkspaceData,
+  rawRemote: WorkspaceData
+): ThreeWayMergeResult {
+  const base = rawBase ? normalizeWorkspace(rawBase) : null;
+  const local = normalizeWorkspace(rawLocal);
+  const remote = normalizeWorkspace(rawRemote);
+
+  const localChangedFromBase = base ? !areWorkspacesContentEqual(local, base) : true;
+  const remoteChangedFromBase = base ? !areWorkspacesContentEqual(remote, base) : true;
+
+  if (base && !localChangedFromBase) {
+    return {
+      merged: remote,
+      hadConflict: false,
+      conflictSummary: [],
+      localChangedFromBase: false,
+      remoteChangedFromBase,
+    };
+  }
+  if (base && !remoteChangedFromBase) {
+    return {
+      merged: local,
+      hadConflict: false,
+      conflictSummary: [],
+      localChangedFromBase,
+      remoteChangedFromBase: false,
+    };
+  }
+  if (areWorkspacesContentEqual(local, remote)) {
+    const newerTs =
+      parseIsoMs(remote.updatedAt) >= parseIsoMs(local.updatedAt) ? remote : local;
+    return {
+      merged: newerTs,
+      hadConflict: false,
+      conflictSummary: [],
+      localChangedFromBase,
+      remoteChangedFromBase,
+    };
+  }
+
+  const preferRemote = parseIsoMs(remote.updatedAt) >= parseIsoMs(local.updatedAt);
+  const conflictSummary: string[] = [];
+
+  // Combine tombstone maps keeping newest deletion timestamp per entity
+  const mergedTombstonesRaw: Record<string, string> = {};
+  for (const [k, v] of Object.entries(local.deletedIds || {})) {
+    mergedTombstonesRaw[k] = v;
+  }
+  for (const [k, v] of Object.entries(remote.deletedIds || {})) {
+    if (!mergedTombstonesRaw[k] || parseIsoMs(v) > parseIsoMs(mergedTombstonesRaw[k])) {
+      mergedTombstonesRaw[k] = v;
+    }
+  }
+
+  const reconcileCollection = <T>(
+    prefix: string,
+    getId: (item: T) => string,
+    getLabel: (item: T) => string,
+    getTouchMs: (item: T, wsUpdatedIso: string) => number,
+    baseArr: T[],
+    localArr: T[],
+    remoteArr: T[],
+    onBothModified: (baseItem: T | undefined, lItem: T, rItem: T) => T
+  ): T[] => {
+    const baseMap = new Map(baseArr.map((x) => [getId(x), x]));
+    const localMap = new Map(localArr.map((x) => [getId(x), x]));
+    const remoteMap = new Map(remoteArr.map((x) => [getId(x), x]));
+
+    // Keep ordering deterministic: local order first, then newly appearing remote items
+    const orderedIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const item of localArr) {
+      const id = getId(item);
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        orderedIds.push(id);
+      }
+    }
+    for (const item of remoteArr) {
+      const id = getId(item);
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        orderedIds.push(id);
+      }
+    }
+
+    const out: T[] = [];
+    for (const id of orderedIds) {
+      const tKey = `${prefix}:${id}`;
+      const bItem = baseMap.get(id);
+      const lItem = localMap.get(id);
+      const rItem = remoteMap.get(id);
+      const lDelMs = parseIsoMs(local.deletedIds?.[tKey]);
+      const rDelMs = parseIsoMs(remote.deletedIds?.[tKey]);
+
+      if (lItem && rItem) {
+        delete mergedTombstonesRaw[tKey];
+        if (stableEqual(lItem, rItem)) {
+          out.push(lItem);
+        } else if (bItem && stableEqual(lItem, bItem)) {
+          out.push(rItem);
+        } else if (bItem && stableEqual(rItem, bItem)) {
+          out.push(lItem);
+        } else {
+          out.push(onBothModified(bItem, lItem, rItem));
+        }
+        continue;
+      }
+
+      if (lItem && !rItem) {
+        const deletedOnRemote = Boolean(bItem || rDelMs > 0);
+        if (!deletedOnRemote) {
+          delete mergedTombstonesRaw[tKey];
+          out.push(lItem);
+        } else if (bItem && stableEqual(lItem, bItem)) {
+          // Unchanged locally, deleted remotely -> deletion wins
+          if (!mergedTombstonesRaw[tKey]) {
+            mergedTombstonesRaw[tKey] = remote.updatedAt || new Date().toISOString();
+          }
+        } else if (!bItem && rDelMs > getTouchMs(lItem, local.updatedAt)) {
+          // No base, remote explicitly deleted more recently than item was touched
+          mergedTombstonesRaw[tKey] = remote.deletedIds![tKey];
+        } else {
+          // Edited locally vs deleted remotely -> preserve local edit & flag conflict for backup
+          delete mergedTombstonesRaw[tKey];
+          conflictSummary.push(`Kept locally edited ${prefix} "${getLabel(lItem)}" (deleted on another device)`);
+          out.push(lItem);
+        }
+        continue;
+      }
+
+      if (!lItem && rItem) {
+        const deletedLocally = Boolean(bItem || lDelMs > 0);
+        if (!deletedLocally) {
+          delete mergedTombstonesRaw[tKey];
+          out.push(rItem);
+        } else if (bItem && stableEqual(rItem, bItem)) {
+          // Unchanged remotely, deleted locally -> deletion wins
+          if (!mergedTombstonesRaw[tKey]) {
+            mergedTombstonesRaw[tKey] = local.updatedAt || new Date().toISOString();
+          }
+        } else if (!bItem && lDelMs > getTouchMs(rItem, remote.updatedAt)) {
+          mergedTombstonesRaw[tKey] = local.deletedIds![tKey];
+        } else {
+          delete mergedTombstonesRaw[tKey];
+          conflictSummary.push(`Kept remotely edited ${prefix} "${getLabel(rItem)}" (deleted locally)`);
+          out.push(rItem);
+        }
+      }
+    }
+    return out;
+  };
+
+  const subjects = reconcileCollection<StudySubject>(
+    'subj',
+    (s) => s.id,
+    (s) => s.name,
+    (s, fallback) => parseIsoMs(s.createdAt) || parseIsoMs(fallback),
+    base?.subjects || [],
+    local.subjects,
+    remote.subjects,
+    (_b, l, r) => {
+      if (l.name !== r.name || l.examDate !== r.examDate) {
+        conflictSummary.push(`Subject "${l.name}" updated on multiple devices`);
+      }
+      const primary = preferRemote ? r : l;
+      const secondary = preferRemote ? l : r;
+      return {
+        ...primary,
+        examDate: primary.examDate || secondary.examDate,
+        hasTimeline: Boolean(l.hasTimeline || r.hasTimeline),
+      };
+    }
+  );
+
+  const topics = sanitizeTopicParents(
+    reconcileCollection<StudyTopic>(
+      'top',
+      (t) => t.id,
+      (t) => t.name,
+      (t, fallback) => Math.max(parseIsoMs(t.notes?.updatedAt), parseIsoMs(t.createdAt)) || parseIsoMs(fallback),
+      base?.topics || [],
+      local.topics,
+      remote.topics,
+      (_b, l, r) => {
+        const res = mergeTwoTopicsOnConflict(l, r, preferRemote);
+        if (res.conflictLabel) conflictSummary.push(res.conflictLabel);
+        return res.topic;
+      }
+    )
+  );
+
+  const flashcards = reconcileCollection<StudyFlashcard>(
+    'fc',
+    (c) => c.id,
+    (c) => c.q.slice(0, 40),
+    (c, fallback) => Math.max(c.lastReviewedAt || 0, parseIsoMs(c.createdAt)) || parseIsoMs(fallback),
+    base?.flashcards || [],
+    local.flashcards,
+    remote.flashcards,
+    (b, l, r) => {
+      const res = mergeTwoFlashcardsOnConflict(b, l, r, preferRemote);
+      if (res.conflictLabel) conflictSummary.push(res.conflictLabel);
+      return res.card;
+    }
+  );
+
+  const todos = reconcileCollection<TodoTaskItem>(
+    'todo',
+    (td) => td.id,
+    (td) => td.title,
+    (td, fallback) => Math.max(parseIsoMs(td.doneAt), parseIsoMs(td.createdAt)) || parseIsoMs(fallback),
+    base?.todos || [],
+    local.todos,
+    remote.todos,
+    (_b, l, r) => {
+      if (l.title !== r.title || l.done !== r.done) {
+        conflictSummary.push(`Task "${l.title.slice(0, 36)}" changed on both devices`);
+      }
+      return preferRemote ? r : l;
+    }
+  );
+
+  const calendarBlocks = reconcileCollection<CalendarStudyBlock>(
+    'blk',
+    (b) => b.id,
+    (b) => b.title,
+    (_b, fallback) => parseIsoMs(fallback),
+    base?.calendarBlocks || [],
+    local.calendarBlocks,
+    remote.calendarBlocks,
+    (_b, l, r) => {
+      if (l.title !== r.title || l.date !== r.date || l.startTime !== r.startTime) {
+        conflictSummary.push(`Calendar block "${l.title}" edited on both devices`);
+      }
+      return preferRemote ? r : l;
+    }
+  );
+
+  const deckGroups = reconcileCollection<DeckGroup>(
+    'dg',
+    (g) => g.id,
+    (g) => g.name,
+    (g, fallback) => parseIsoMs(g.createdAt) || parseIsoMs(fallback),
+    base?.deckGroups || [],
+    local.deckGroups || [],
+    remote.deckGroups || [],
+    (_b, l, r) => {
+      const primary = preferRemote ? r : l;
+      return {
+        ...primary,
+        sectionNames: Array.from(new Set([...l.sectionNames, ...r.sectionNames])),
+        linkedTopicIds: Array.from(new Set([...(l.linkedTopicIds || []), ...(r.linkedTopicIds || [])])),
+      };
+    }
+  );
+
+  const mcqFolders = reconcileCollection<McqFolderGroup>(
+    'mcqf',
+    (f) => f.id,
+    (f) => f.name,
+    (f, fallback) => parseIsoMs(f.createdAt) || parseIsoMs(fallback),
+    base?.mcqFolders || [],
+    local.mcqFolders || [],
+    remote.mcqFolders || [],
+    (_b, l, r) => {
+      const primary = preferRemote ? r : l;
+      const titles = Array.from(new Set([...(l.deckTitles || []), ...(r.deckTitles || [])]));
+      return {
+        ...primary,
+        deckIds: Array.from(new Set([...l.deckIds, ...r.deckIds])),
+        ...(titles.length > 0 ? { deckTitles: titles } : {}),
+      };
+    }
+  );
+
+  const plannerGroups = reconcileCollection<PlannerGroupItem>(
+    'pgrp',
+    (g) => g.id,
+    (g) => g.name,
+    (_g, fallback) => parseIsoMs(fallback),
+    base?.plannerGroups || [],
+    local.plannerGroups || [],
+    remote.plannerGroups || [],
+    (_b, l, r) => (preferRemote ? r : l)
+  );
+
+  const sharedFlashcardRefs = reconcileCollection<SharedFlashcardLink>(
+    'sref',
+    (sr) => sr.shareId || sr.scopeKey,
+    (sr) => sr.title,
+    (sr, fallback) => parseIsoMs(sr.lastPublishedAt) || parseIsoMs(fallback),
+    base?.sharedFlashcardRefs || [],
+    local.sharedFlashcardRefs || [],
+    remote.sharedFlashcardRefs || [],
+    (_b, l, r) => (parseIsoMs(r.lastPublishedAt) >= parseIsoMs(l.lastPublishedAt) ? r : l)
+  );
+
+  const studyLog = reconcileCollection<StudyLogEntry>(
+    'log',
+    (l) => l.id,
+    (l) => l.note || l.date,
+    (l, fallback) => parseIsoMs(l.date) || parseIsoMs(fallback),
+    base?.studyLog || [],
+    local.studyLog || [],
+    remote.studyLog || [],
+    (_b, l, r) => ((Number(r.mins) || 0) >= (Number(l.mins) || 0) ? r : l)
+  );
+
+  const paperScores = reconcileCollection<PastPaperScore>(
+    'score',
+    (s) => s.id,
+    (s) => s.paper,
+    (s, fallback) => parseIsoMs(s.date) || parseIsoMs(fallback),
+    base?.paperScores || [],
+    local.paperScores || [],
+    remote.paperScores || [],
+    (_b, l, r) => (preferRemote ? r : l)
+  );
+
+  const customCountdowns = reconcileCollection<CustomCountdownItem>(
+    'cd',
+    (c) => c.id,
+    (c) => c.title,
+    (c, fallback) => parseIsoMs(c.date) || parseIsoMs(fallback),
+    base?.customCountdowns || [],
+    local.customCountdowns || [],
+    remote.customCountdowns || [],
+    (_b, l, r) => (preferRemote ? r : l)
+  );
+
+  // Merge mcqSubjects string list respecting mcqs:* tombstones
+  const baseMcqSet = new Set((base?.mcqSubjects || []).map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const localMcqMap = new Map((local.mcqSubjects || []).map((s) => [s.trim().toLowerCase(), s.trim()]));
+  const remoteMcqMap = new Map((remote.mcqSubjects || []).map((s) => [s.trim().toLowerCase(), s.trim()]));
+  const mcqSubjects: string[] = [];
+  for (const key of new Set([...localMcqMap.keys(), ...remoteMcqMap.keys()])) {
+    if (!key) continue;
+    const inL = localMcqMap.has(key);
+    const inR = remoteMcqMap.has(key);
+    if (inL && inR) {
+      delete mergedTombstonesRaw[`mcqs:${key}`];
+      mcqSubjects.push((preferRemote ? remoteMcqMap.get(key) : localMcqMap.get(key))!);
+    } else if (inL && !inR) {
+      if (!baseMcqSet.has(key) && !remote.deletedIds?.[`mcqs:${key}`]) {
+        mcqSubjects.push(localMcqMap.get(key)!);
+      }
+    } else if (!inL && inR) {
+      if (!baseMcqSet.has(key) && !local.deletedIds?.[`mcqs:${key}`]) {
+        mcqSubjects.push(remoteMcqMap.get(key)!);
+      }
+    }
+  }
+
+  const pickScalar = <V>(bVal: V | undefined, lVal: V, rVal: V, conflictMsg?: string): V => {
+    if (stableEqual(lVal, rVal)) return lVal;
+    if (base && stableEqual(lVal, bVal)) return rVal;
+    if (base && stableEqual(rVal, bVal)) return lVal;
+    if (conflictMsg) conflictSummary.push(conflictMsg);
+    return preferRemote ? rVal : lVal;
+  };
+
+  const plannerPrefs = pickScalar(
+    base?.plannerPrefs,
+    local.plannerPrefs,
+    remote.plannerPrefs,
+    'Planner schedule preferences changed on multiple devices'
+  );
+  const dailyGoalMinutes = pickScalar(
+    base?.dailyGoalMinutes,
+    local.dailyGoalMinutes,
+    remote.dailyGoalMinutes
+  );
+  const scratchpad = pickScalar(
+    base?.scratchpad,
+    local.scratchpad,
+    remote.scratchpad,
+    local.scratchpad?.trim() && remote.scratchpad?.trim()
+      ? 'Dashboard scratchpad edited on multiple devices'
+      : undefined
+  );
+  const dailyStudyTasks = pickScalar(
+    base?.dailyStudyTasks,
+    local.dailyStudyTasks,
+    remote.dailyStudyTasks
+  );
+  const homeLayout = pickScalar(base?.homeLayout, local.homeLayout, remote.homeLayout);
+  const homeWidgets = pickScalar(base?.homeWidgets, local.homeWidgets, remote.homeWidgets);
+
+  const lastStudyDate =
+    remote.lastStudyDate && (!local.lastStudyDate || remote.lastStudyDate > local.lastStudyDate)
+      ? remote.lastStudyDate
+      : local.lastStudyDate;
+
+  const normalizedDeleted = normalizeTombstoneMap(mergedTombstonesRaw);
+
+  const merged = normalizeWorkspace({
+    version: 2,
+    subjects,
+    topics,
+    flashcards,
+    deckGroups,
+    mcqSubjects,
+    mcqFolders,
+    mcqFoldersInitialized: true,
+    sharedFlashcardRefs,
+    todos,
+    plannerGroups,
+    calendarBlocks,
+    plannerPrefs,
+    studyMinutesLogged: Math.max(local.studyMinutesLogged || 0, remote.studyMinutesLogged || 0),
+    studyStreakDays: Math.max(local.studyStreakDays || 0, remote.studyStreakDays || 0),
+    lastStudyDate,
+    dailyGoalMinutes,
+    scratchpad,
+    studyLog,
+    paperScores,
+    customCountdowns,
+    dailyStudyTasks,
+    homeWidgets,
+    homeLayout,
+    ...(normalizedDeleted ? { deletedIds: normalizedDeleted } : {}),
+    updatedAt: new Date().toISOString(),
+  });
+
+  return {
+    merged,
+    hadConflict: conflictSummary.length > 0,
+    conflictSummary,
+    localChangedFromBase,
+    remoteChangedFromBase,
+  };
+}
+
+const SYNC_BASE_PREFIX = 'studydeck_sync_base_v1_';
+const SYNC_PENDING_PREFIX = 'studydeck_sync_pending_v1_';
+const SYNC_CONFLICTS_PREFIX = 'studydeck_sync_conflicts_v1_';
+
+export function loadSyncBaseWorkspace(uid: string): WorkspaceData | null {
+  if (typeof localStorage === 'undefined' || !uid) return null;
+  try {
+    const raw = localStorage.getItem(`${SYNC_BASE_PREFIX}${uid}`);
+    if (!raw) return null;
+    return normalizeWorkspace(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function saveSyncBaseWorkspace(uid: string, ws: WorkspaceData): void {
+  if (typeof localStorage === 'undefined' || !uid) return;
+  try {
+    localStorage.setItem(`${SYNC_BASE_PREFIX}${uid}`, JSON.stringify(ws));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearSyncBaseWorkspace(uid: string): void {
+  if (typeof localStorage === 'undefined' || !uid) return;
+  try {
+    localStorage.removeItem(`${SYNC_BASE_PREFIX}${uid}`);
+  } catch {
+    // ignore
+  }
+}
+
+export function hasPendingLocalSync(uid: string): boolean {
+  if (typeof localStorage === 'undefined' || !uid) return false;
+  try {
+    return localStorage.getItem(`${SYNC_PENDING_PREFIX}${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPendingLocalSync(uid: string, pending: boolean): void {
+  if (typeof localStorage === 'undefined' || !uid) return;
+  try {
+    if (pending) localStorage.setItem(`${SYNC_PENDING_PREFIX}${uid}`, '1');
+    else localStorage.removeItem(`${SYNC_PENDING_PREFIX}${uid}`);
+  } catch {
+    // ignore
+  }
+}
+
+function slimSnapshotForBackup(ws: WorkspaceData): WorkspaceData {
+  return {
+    ...ws,
+    topics: ws.topics.map((t) =>
+      t.notes.originalHtml || t.notes.legacyHtml
+        ? { ...t, notes: { ...t.notes, originalHtml: undefined, legacyHtml: undefined } }
+        : t
+    ),
+  };
+}
+
+export function loadLocalConflictBackups(uid: string): WorkspaceConflictRecord[] {
+  if (typeof localStorage === 'undefined' || !uid) return [];
+  try {
+    const raw = localStorage.getItem(`${SYNC_CONFLICTS_PREFIX}${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as WorkspaceConflictRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalConflictBackup(uid: string, record: WorkspaceConflictRecord): void {
+  if (typeof localStorage === 'undefined' || !uid) return;
+  const existing = loadLocalConflictBackups(uid).filter((r) => r.id !== record.id);
+  const next = [record, ...existing].slice(0, 5);
+  try {
+    localStorage.setItem(`${SYNC_CONFLICTS_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    try {
+      const slimmed = next.map((r) => ({
+        ...r,
+        localSnapshot: slimSnapshotForBackup(r.localSnapshot),
+        remoteSnapshot: slimSnapshotForBackup(r.remoteSnapshot),
+      }));
+      localStorage.setItem(`${SYNC_CONFLICTS_PREFIX}${uid}`, JSON.stringify(slimmed));
+    } catch {
+      // ignore if still over quota
+    }
+  }
+}
+
+export function dismissLocalConflictBackup(uid: string, conflictId: string): void {
+  if (typeof localStorage === 'undefined' || !uid) return;
+  const next = loadLocalConflictBackups(uid).filter((r) => r.id !== conflictId);
+  try {
+    if (next.length === 0) localStorage.removeItem(`${SYNC_CONFLICTS_PREFIX}${uid}`);
+    else localStorage.setItem(`${SYNC_CONFLICTS_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
 export function mergeWorkspaces(base: WorkspaceData, incoming: WorkspaceData): WorkspaceData {
   const next = normalizeWorkspace(base);
   const subjIdRemap = new Map<string, string>();
@@ -2265,7 +3069,7 @@ export function buildDeckSnapshot(ws: WorkspaceData): DeckSnapshot {
 }
 
 /**
- * Adaptive FSRS / SM-2 hybrid spaced repetition updater.
+ * Custom spaced repetition (SM-2 style ease & overdue-bonus adaptive updater).
  * Rating: 1=Again, 2=Hard, 3=Good, 4=Easy
  */
 export function applyFlashcardReview(
@@ -2730,7 +3534,7 @@ export function getUnifiedExamsForWorkspace(
   };
 
   for (const b of calendarBlocks) {
-    if (b.kind !== 'exam' || !b.date || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) continue;
+    if (b.kind !== 'exam' || isPracticeTitle(b.title) || !b.date || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) continue;
     if (b.todoId) {
       if (seenTodoIds.has(b.todoId)) continue;
       seenTodoIds.add(b.todoId);

@@ -18,6 +18,7 @@ import {
 import {
   EXAM_GROUP_STYLE,
   isExamOrTestTask,
+  isExamTitle,
   normalizePlannerGroups,
   PLANNER_GROUP_SWATCHES,
   resolveTaskGroupInfo,
@@ -166,22 +167,7 @@ function parseSmartTodo(
   const lower = raw.toLowerCase();
   const words: string[] = lower.match(/[a-z0-9]+/g) || [];
   let category = 'oth';
-  if (
-    words.some((w) =>
-      [
-        'test',
-        'tests',
-        'exam',
-        'exams',
-        'mock',
-        'mocks',
-        'quiz',
-        'quizzes',
-        'assessment',
-        'finals',
-      ].includes(w)
-    )
-  ) {
+  if (isExamTitle(raw)) {
     category = 'exam';
   } else if (
     words.some((w) =>

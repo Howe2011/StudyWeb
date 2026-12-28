@@ -15,6 +15,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { buildApiHeaders } from './apiAuthHeaders';
 import {
   buildSafeBlankPrompt,
   decodeQuizSubmission,
@@ -169,7 +170,7 @@ export async function gradeAnswerViaVercelOrLocal(
   try {
     const res = await fetch('/api/quiz/grade', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         question,
         officialAnswer,

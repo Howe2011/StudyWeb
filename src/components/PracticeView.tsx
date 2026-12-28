@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, FormEvent, memo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, lazy, memo, ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   BookOpen,
@@ -39,14 +39,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  ADAPTIVE_UPDATED_EVENT,
+  AdaptiveMemoryRecord,
   AdaptiveStage,
+  findAdaptiveRecordByText,
   loadAdaptiveMemoryMap,
   makeAdaptiveItemKey,
   PracticeItemInput,
   resetAdaptiveDeckProgress,
 } from '../lib/adaptivePractice';
 import { useByokConfig } from '../lib/byokStore';
-import { readCachedCloudDecks } from '../lib/liveQuizCloud';
+import { getCachedCloudDeckCards, readCachedCloudDecks } from '../lib/liveQuizCloud';
 import {
   deleteMcqDeckApi,
   fetchMcqDecksApi,
@@ -110,12 +113,33 @@ import {
   WorkspaceTab,
 } from '../types';
 import { ByokQuickModal } from './ByokQuickModal';
-import { FlashcardsView } from './FlashcardsView';
-import { LiveQuizView } from './LiveQuizView';
-import { ProgressivePracticePlayer } from './ProgressivePracticePlayer';
 import type { QuizLaunchRequest } from './QuizView';
 
-const MemoFlashcardsView = memo(FlashcardsView);
+const LazyFlashcardsView = lazy(() =>
+  import('./FlashcardsView').then((m) => ({ default: m.FlashcardsView }))
+);
+const LazyLiveQuizView = lazy(() =>
+  import('./LiveQuizView').then((m) => ({ default: m.LiveQuizView }))
+);
+const LazyProgressivePracticePlayer = lazy(() =>
+  import('./ProgressivePracticePlayer').then((m) => ({ default: m.ProgressivePracticePlayer }))
+);
+const MemoFlashcardsView = memo(LazyFlashcardsView);
+
+function PracticePlayerFallback({ label }: { label: string }) {
+  return (
+    <div
+      className="flex h-full min-h-[240px] w-full items-center justify-center p-8 text-xs font-medium text-[var(--muted)]"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex items-center gap-2.5">
+        <span className="h-4 w-4 animate-spin rounded-full border-2 border-[var(--line)] border-t-[var(--brand)]" />
+        <span>{label}</span>
+      </div>
+    </div>
+  );
+}
 
 const PRACTICE_DRAG_MIME = 'application/x-studyweb-practice-drag';
 
@@ -357,6 +381,81 @@ function PracticeViewInner({
     return loadAdaptiveMemoryMap();
   }, [adaptiveMemoryTick]);
 
+  // Immediately refresh deck mastery & progress bars when Flashcards, Live Quiz, Monster Brawl,
+  // or Practice updates global adaptive records (no page refresh needed).
+  useEffect(() => {
+    const bump = () => setAdaptiveMemoryTick((n) => n + 1);
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key.startsWith('studydeck_adaptive_')) bump();
+    };
+    window.addEventListener(ADAPTIVE_UPDATED_EVENT, bump);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(ADAPTIVE_UPDATED_EVENT, bump);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const countMasteredForEntry = useCallback(
+    (entry: UnifiedDeckEntry, map: Record<string, AdaptiveMemoryRecord>): number => {
+      const total = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
+      if (total === 0) return 0;
+      const seenQ = new Set<string>();
+      const normQ = (q: string) =>
+        stripInlineRichTags(q).replace(/\s+/g, ' ').trim().toLowerCase();
+      let mastered = 0;
+
+      for (const fc of entry.flashcards) {
+        const key = normQ(fc.q);
+        if (key) seenQ.add(key);
+        const rec =
+          map[makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q)] ||
+          findAdaptiveRecordByText(map, {
+            subjectName: entry.subjectName,
+            section: entry.title,
+            question: fc.q,
+          }).rec;
+        if (rec ? rec.stage >= 4 : fc.box >= 4) mastered += 1;
+      }
+
+      if (entry.mcqDeck) {
+        const cachedCards = getCachedCloudDeckCards(entry.mcqDeck.id);
+        if (cachedCards && cachedCards.length > 0) {
+          for (const mc of cachedCards) {
+            const key = normQ(mc.question);
+            if (!key || seenQ.has(key)) continue;
+            seenQ.add(key);
+            const rec =
+              map[makeAdaptiveItemKey(entry.subjectName, entry.title, mc.question)] ||
+              findAdaptiveRecordByText(map, {
+                subjectName: entry.subjectName,
+                section: mc.section || entry.title,
+                question: mc.question,
+              }).rec;
+            if (rec && rec.stage >= 4) mastered += 1;
+          }
+        } else if (entry.flashcards.length === 0) {
+          const subjLower = entry.subjectName.trim().toLowerCase();
+          const secLower = entry.title.trim().toLowerCase();
+          let fallbackMastered = 0;
+          for (const rec of Object.values(map)) {
+            if (
+              rec.stage >= 4 &&
+              (rec.subjectName || '').trim().toLowerCase() === subjLower &&
+              (rec.section || '').trim().toLowerCase() === secLower
+            ) {
+              fallbackMastered += 1;
+            }
+          }
+          mastered = Math.min(total, fallbackMastered);
+        }
+      }
+
+      return Math.min(total, mastered);
+    },
+    []
+  );
+
   useEffect(() => {
     onLibrarySidebarActiveChange?.(mode === 'library' && !progressiveSession);
   }, [mode, progressiveSession, onLibrarySidebarActiveChange]);
@@ -508,13 +607,7 @@ function PracticeViewInner({
     const computeMasteryRatio = (entry: UnifiedDeckEntry): number => {
       const count = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
       if (count === 0) return 0;
-      let mastered = 0;
-      for (const fc of entry.flashcards) {
-        const k = makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q);
-        const rec = adaptiveMapSnapshot[k];
-        if (rec ? rec.stage >= 4 : fc.box >= 4) mastered += 1;
-      }
-      return mastered / count;
+      return countMasteredForEntry(entry, adaptiveMapSnapshot) / count;
     };
 
     list.sort((a, b) => {
@@ -531,7 +624,15 @@ function PracticeViewInner({
       return a.title.localeCompare(b.title);
     });
     return list;
-  }, [activeSubject, workspace.flashcards, mcqDecks, searchQuery, deckSortMode, adaptiveMapSnapshot]);
+  }, [
+    activeSubject,
+    workspace.flashcards,
+    mcqDecks,
+    searchQuery,
+    deckSortMode,
+    adaptiveMapSnapshot,
+    countMasteredForEntry,
+  ]);
 
   // MCQ / Practice folders for active subject (strictly isolated from Flashcards deckGroups)
   const subjectFolderBundles = useMemo(() => {
@@ -3763,12 +3864,7 @@ function PracticeViewInner({
       const count = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
       totalItems += count;
       totalDue += entry.dueCount;
-      let m = 0;
-      for (const fc of entry.flashcards) {
-        const k = makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q);
-        const rec = adaptiveMapSnapshot[k];
-        if (rec ? rec.stage >= 4 : fc.box >= 4) m += 1;
-      }
+      const m = countMasteredForEntry(entry, adaptiveMapSnapshot);
       totalMastered += m;
       if (entry.dueCount > 0 || m < count) {
         dueOrWeakEntries.push(entry);
@@ -3782,7 +3878,7 @@ function PracticeViewInner({
       pct,
       dueOrWeakEntries: dueOrWeakEntries.length > 0 ? dueOrWeakEntries : unifiedSubjectDecks,
     };
-  }, [unifiedSubjectDecks, adaptiveMapSnapshot]);
+  }, [unifiedSubjectDecks, adaptiveMapSnapshot, countMasteredForEntry]);
 
   // Render Unified Deck Card (clean, simple, integrated MCQ + Flashcards + Live)
   const renderDeckCard = (entry: UnifiedDeckEntry, currentFolderId: string | null) => {
@@ -3791,14 +3887,7 @@ function PracticeViewInner({
     const isSelected = selectedDeckKeys.has(entry.key);
 
     const itemCount = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
-    let adaptiveMastered = 0;
-    if (entry.flashcards.length > 0) {
-      for (const fc of entry.flashcards) {
-        const k = makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q);
-        const rec = adaptiveMapSnapshot[k];
-        if (rec ? rec.stage >= 4 : fc.box >= 4) adaptiveMastered += 1;
-      }
-    }
+    const adaptiveMastered = countMasteredForEntry(entry, adaptiveMapSnapshot);
     const pct = itemCount > 0 ? Math.round((adaptiveMastered / itemCount) * 100) : 0;
 
     if (renamingEntryKey === entry.key) {
@@ -4310,7 +4399,8 @@ function PracticeViewInner({
 
       {/* Mode 1: Progressive Practice Player OR Unified Decks Library */}
       {mode === 'library' && progressiveSession ? (
-        <ProgressivePracticePlayer
+        <Suspense fallback={<PracticePlayerFallback label="Loading practice session…" />}>
+        <LazyProgressivePracticePlayer
           title={progressiveSession.title}
           items={progressiveSession.items}
           isActive={Boolean(isActiveTab && mode === 'library' && progressiveSession)}
@@ -4337,6 +4427,7 @@ function PracticeViewInner({
           }
           onSyncItemMastery={handleSyncAdaptiveItemMastery}
         />
+        </Suspense>
       ) : mode === 'library' && (
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
           <div className="mx-auto max-w-7xl space-y-4">
@@ -5533,6 +5624,7 @@ function PracticeViewInner({
       {/* Mode 2: Flashcards Studio (Synced with Decks & Live Arena) */}
       {mode === 'flashcards' && (
         <div className="min-h-0 flex-1 overflow-hidden">
+          <Suspense fallback={<PracticePlayerFallback label="Loading flashcards…" />}>
           <MemoFlashcardsView
             workspace={workspace}
             selectedSubjectId={selectedSubjectId}
@@ -5573,13 +5665,15 @@ function PracticeViewInner({
             isActiveTab={Boolean(isActiveTab && mode === 'flashcards')}
             onNavigate={handleNavigateFromFlashcards}
           />
+          </Suspense>
         </div>
       )}
 
       {/* Mode 3: Live Arena (Synced with Decks & Flashcards) */}
       {liveMounted && (
         <div className={mode === 'live' ? 'min-h-0 flex-1 overflow-hidden' : 'hidden'}>
-          <LiveQuizView
+          <Suspense fallback={<PracticePlayerFallback label="Loading live arena…" />}>
+          <LazyLiveQuizView
             isActiveTab={Boolean(isActiveTab && mode === 'live')}
             embedded
             externalRefreshNonce={mcqRefreshNonce}
@@ -5597,6 +5691,7 @@ function PracticeViewInner({
             onConsumeLaunchRequest={consumeLiveLaunch}
             onReturnToLastNotes={onReturnToLastNotes}
           />
+          </Suspense>
         </div>
       )}
 

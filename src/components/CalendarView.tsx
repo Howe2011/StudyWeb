@@ -15,7 +15,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  isExamCalendarBlock,
   isExamOrTestTask,
+  isExamTitle,
   normalizePlannerGroups,
   resolveCalendarBlockColor,
   resolveTaskGroupInfo,
@@ -236,7 +238,7 @@ export function CalendarView({
     const map = new Map<string, CalendarStudyBlock[]>();
     const seenTodoIds = new Set<string>();
     for (const b of workspace.calendarBlocks) {
-      if (b.kind === 'exam') continue;
+      if (isExamCalendarBlock(b)) continue;
       if (b.todoId) {
         if (seenTodoIds.has(b.todoId)) continue;
         seenTodoIds.add(b.todoId);
@@ -712,7 +714,7 @@ export function CalendarView({
       const target = prev.calendarBlocks.find((b) => b.id === id);
       const nextBlocks = prev.calendarBlocks.map((b) => {
         if (b.id !== id) return b;
-        const safeKind = b.kind === 'exam' ? 'exam' : patch.kind ?? b.kind;
+        const safeKind = isExamCalendarBlock(b) ? 'exam' : patch.kind ?? b.kind;
         const next: CalendarStudyBlock = {
           ...b,
           ...patch,
@@ -845,7 +847,7 @@ export function CalendarView({
     e.preventDefault();
     const clean = sidebarQuickTitle.trim();
     if (!clean) return;
-    const isExam = /\b(exam|test|quiz|mock|finals)\b/i.test(clean);
+    const isExam = isExamTitle(clean);
     const matchedSubj = workspace.subjects.find(
       (s) => s.name && clean.toLowerCase().includes(s.name.toLowerCase())
     );

@@ -4,6 +4,18 @@ import type { Express, Request, Response } from 'express';
 import { applyVerifiedPartColors, normalizeNotePartRole } from '../src/lib/noteColors.ts';
 import { normalizeStudySymbols } from '../src/lib/noteSymbols.ts';
 import type { NoteAccentColor, NotePartRole } from '../src/types.ts';
+import {
+  HttpSecurityError,
+  MAX_API_KEY_LEN,
+  MAX_AUTOFORMAT_CHARS,
+  MAX_FETCH_JSON_BYTES,
+  assertSafeAiBaseUrl,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from './security.ts';
 
 export type UserAiProvider = 'gemini' | 'grok' | 'openai-compatible';
 
@@ -136,7 +148,7 @@ export function parseUserAiConfig(raw: unknown, reqHeaders?: Request['headers'])
 
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const apiKey = (typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '') || hdrKey;
-  if (!apiKey || apiKey.length < 10) return null;
+  if (!apiKey || apiKey.length < 10 || apiKey.length > MAX_API_KEY_LEN) return null;
 
   const rawProv = (typeof obj.provider === 'string' ? obj.provider.trim() : '') || hdrProvider;
   const provider: UserAiProvider =
@@ -222,9 +234,12 @@ export async function discoverOpenAiModels(
   alreadyTried: Set<string>
 ): Promise<string[]> {
   try {
-    const res = await fetch(`${baseUrl}/models`, {
+    const res = await safeExternalFetch(`${baseUrl}/models`, {
       method: 'GET',
-      signal: AbortSignal.timeout(4000),
+      timeoutMs: 4000,
+      maxBytes: MAX_FETCH_JSON_BYTES,
+      maxRedirects: 2,
+      requireHttps: true,
       headers: {
         Authorization: `Bearer ${apiKey.trim()}`,
       },
@@ -1402,7 +1417,7 @@ async function runSingleChunkByokAutoformat(params: {
   const isGrok = params.config.provider === 'grok';
   const baseUrl = isGrok
     ? DEFAULT_GROK_BASE_URL
-    : normalizeOpenAiBaseUrl(params.config.baseUrl);
+    : await assertSafeAiBaseUrl(params.config.baseUrl);
   const candidates = buildOpenAiCandidateList(params.config);
   const triedSet = new Set(candidates);
   let discoveredExtra = false;
@@ -1438,12 +1453,13 @@ async function runSingleChunkByokAutoformat(params: {
       if (opts.stream) {
         bodyObj.stream_options = { include_usage: true };
       }
-      const openAiSignal = params.abortSignal
-        ? AbortSignal.any([params.abortSignal, AbortSignal.timeout(45000)])
-        : AbortSignal.timeout(45000);
-      return fetch(`${baseUrl}/chat/completions`, {
+      return safeExternalFetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
-        signal: openAiSignal,
+        timeoutMs: 45_000,
+        maxBytes: MAX_FETCH_JSON_BYTES * 2,
+        maxRedirects: 2,
+        requireHttps: true,
+        signal: params.abortSignal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${params.config.apiKey}`,
@@ -1824,7 +1840,9 @@ export async function testUserApiKey(config: UserAiConfig): Promise<{ model: str
   }
 
   const isGrok = config.provider === 'grok';
-  const baseUrl = isGrok ? DEFAULT_GROK_BASE_URL : normalizeOpenAiBaseUrl(config.baseUrl);
+  const baseUrl = isGrok
+    ? DEFAULT_GROK_BASE_URL
+    : await assertSafeAiBaseUrl(config.baseUrl);
   const candidates = buildOpenAiCandidateList(config);
   const triedSet = new Set(candidates);
   let discoveredExtra = false;
@@ -1833,9 +1851,12 @@ export async function testUserApiKey(config: UserAiConfig): Promise<{ model: str
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
     try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
+      const res = await safeExternalFetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
-        signal: AbortSignal.timeout(12000),
+        timeoutMs: 12_000,
+        maxBytes: MAX_FETCH_JSON_BYTES,
+        maxRedirects: 2,
+        requireHttps: true,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiKey}`,
@@ -1877,16 +1898,28 @@ export function registerAiRoutes(app: Express): void {
   // Strictly requires user's own BYOK API key — NEVER uses site GEMINI_API_KEY
   app.post('/api/ai/test-key', async (req: Request, res: Response) => {
     try {
+      const verifiedUser = await authenticateRequest(req, { required: false });
+      const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+      const rate = checkRateLimit('ai-test-key', rateKey, verifiedUser ? 20 : 10, 60_000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          ok: false,
+          error: `Too many key verification attempts. Wait ${rate.retryAfterSec}s and try again.`,
+        });
+        return;
+      }
+
       const config = parseUserAiConfig(req.body?.byok ?? req.body, req.headers);
       if (!config) {
-        res.status(400).json({ error: 'Please paste a valid API key to test.' });
+        res.status(400).json({ ok: false, error: 'Please paste a valid API key to test.' });
         return;
       }
       const result = await testUserApiKey(config);
       res.json({ ok: true, provider: config.provider, model: result.model });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'API key verification failed.';
-      res.status(400).json({ ok: false, error: msg });
+      const status = err instanceof HttpSecurityError ? err.status : 400;
+      res.status(status).json({ ok: false, error: sanitizeErrorMessage(err, 'API key verification failed.') });
     }
   });
 
@@ -1909,6 +1942,17 @@ export function registerAiRoutes(app: Express): void {
       Boolean(body.stream) || String(req.headers.accept || '').includes('text/event-stream');
 
     try {
+      const verifiedUser = await authenticateRequest(req, { required: false });
+      const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+      const rate = checkRateLimit('ai-autoformat', rateKey, verifiedUser ? 20 : 8, 60_000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `Too many AI formatting requests. Wait ${rate.retryAfterSec}s and try again.`,
+        });
+        return;
+      }
+
       const config = parseUserAiConfig(body.byok, req.headers);
       if (!config) {
         res.status(401).json({
@@ -1921,6 +1965,12 @@ export function registerAiRoutes(app: Express): void {
       const rawText = String(body.rawText || '').trim();
       if (!rawText) {
         res.status(400).json({ error: 'Provide study text or fetch a page before running AI Autoformat.' });
+        return;
+      }
+      if (rawText.length > MAX_AUTOFORMAT_CHARS) {
+        res.status(413).json({
+          error: `Study text is too large (${rawText.length.toLocaleString()} chars; max ${MAX_AUTOFORMAT_CHARS.toLocaleString()}). Split it into smaller parts.`,
+        });
         return;
       }
 
@@ -2012,7 +2062,8 @@ export function registerAiRoutes(app: Express): void {
 
       res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI Autoformatting failed.';
+      const status = err instanceof HttpSecurityError ? err.status : 502;
+      const msg = sanitizeErrorMessage(err, 'AI Autoformatting failed.');
       if (wantsStream) {
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify({ type: 'error', error: msg })}\n\n`);
@@ -2020,7 +2071,7 @@ export function registerAiRoutes(app: Express): void {
         }
         return;
       }
-      res.status(502).json({ error: msg });
+      res.status(status).json({ error: msg });
     }
   });
 }

@@ -37,63 +37,69 @@ import {
   WorkspaceData,
 } from '../types';
 
-const MAX_CHUNK_UTF8_BYTES = 220_000;
-const MAX_CHUNKS_PER_ENTRY = 500;
-export const WORKSPACE_V2_CHUNK_KEY = 'workspace-v2';
+import {
+  ADAPTIVE_V1_CHUNK_KEY,
+  MAX_CHUNK_UTF8_BYTES,
+  MAX_CHUNKS_PER_ENTRY,
+  resolveSyncedDocsFromGroups,
+  splitTextByUtf8Bytes,
+  SyncChunkGroup,
+  SyncChunkItem,
+  WORKSPACE_MANIFEST_CHUNK_KEY,
+  WORKSPACE_REV_CHUNK_PREFIX,
+  WORKSPACE_V2_CHUNK_KEY,
+  WorkspaceSyncManifest,
+} from './syncProtocol';
+
+export {
+  ADAPTIVE_V1_CHUNK_KEY,
+  resolveSyncedDocsFromGroups,
+  WORKSPACE_MANIFEST_CHUNK_KEY,
+  WORKSPACE_REV_CHUNK_PREFIX,
+  WORKSPACE_V2_CHUNK_KEY,
+};
+export type { SyncChunkGroup, SyncChunkItem, WorkspaceSyncManifest };
+
 export const BOOTSTRAP_ADMIN_EMAIL = 'howezhou2011@gmail.com';
 
 const pushedChecksums = new Map<string, string>();
 const knownSyncDocIds = new Set<string>();
 const knownChunkCounts = new Map<string, number>();
 const knownSyncDocIdsByKey = new Map<string, Set<string>>();
+const lastCommittedWorkspaceChecksum = new Map<string, string>();
+const activeCommittedRevIdByUid = new Map<string, string>();
+const uidWriteQueues = new Map<string, Promise<unknown>>();
 
 export function resetSyncMemoryCache() {
   pushedChecksums.clear();
   knownSyncDocIds.clear();
   knownChunkCounts.clear();
   knownSyncDocIdsByKey.clear();
+  lastCommittedWorkspaceChecksum.clear();
+  activeCommittedRevIdByUid.clear();
+  uidWriteQueues.clear();
 }
 
-function splitTextByUtf8Bytes(text: string, maxBytes = MAX_CHUNK_UTF8_BYTES): string[] {
-  if (!text) return [''];
-  const encoder = new TextEncoder();
-  if (encoder.encode(text).length <= maxBytes) {
-    return [text];
-  }
-  const chunks: string[] = [];
-  let start = 0;
-  const len = text.length;
-
-  while (start < len) {
-    let end = Math.min(len, start + maxBytes);
-    if (end < len && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
-      end--;
+function enqueueUidWrite<T>(uid: string, task: () => Promise<T>): Promise<T> {
+  const prev = uidWriteQueues.get(uid) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  uidWriteQueues.set(uid, next);
+  void next.finally(() => {
+    if (uidWriteQueues.get(uid) === next) {
+      uidWriteQueues.delete(uid);
     }
-    let slice = text.slice(start, end);
-    let byteLen = encoder.encode(slice).length;
-
-    while (byteLen > maxBytes && end > start + 1) {
-      const ratio = maxBytes / byteLen;
-      let nextEnd = start + Math.max(1, Math.floor((end - start) * ratio * 0.95));
-      if (nextEnd >= end) nextEnd = end - 1;
-      if (
-        nextEnd > start + 1 &&
-        text.charCodeAt(nextEnd - 1) >= 0xd800 &&
-        text.charCodeAt(nextEnd - 1) <= 0xdbff
-      ) {
-        nextEnd--;
-      }
-      end = nextEnd;
-      slice = text.slice(start, end);
-      byteLen = encoder.encode(slice).length;
-    }
-
-    chunks.push(slice);
-    start = end;
-  }
-
-  return chunks;
+  });
+  return next;
 }
+
+function makeRevisionId(): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const rand = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${Date.now().toString(36)}_${rand}`;
+}
+
+
 
 async function makeSyncDocId(app: AppModule, chunkKey: string, chunkIndex: number): Promise<string> {
   const prefix = app === 'revision' ? 'rev' : 'pln';
@@ -431,33 +437,194 @@ export async function pushEncryptedSyncEntry(params: {
 
   if (staleDocIds.size > 0) {
     try {
-      const batch = writeBatch(db);
-      for (const staleId of staleDocIds) {
-        knownSyncDocIds.delete(staleId);
-        batch.delete(doc(db, 'users', uid, 'syncDocs', staleId));
+      const ids = Array.from(staleDocIds);
+      for (let offset = 0; offset < ids.length; offset += 400) {
+        const batch = writeBatch(db);
+        for (const staleId of ids.slice(offset, offset + 400)) {
+          knownSyncDocIds.delete(staleId);
+          batch.delete(doc(db, 'users', uid, 'syncDocs', staleId));
+        }
+        await batch.commit();
       }
-      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `users/${uid}/syncDocs`);
     }
   }
 }
 
+async function batchDeleteSyncDocIds(uid: string, docIds: string[]): Promise<void> {
+  if (docIds.length === 0) return;
+  for (let offset = 0; offset < docIds.length; offset += 400) {
+    const batch = writeBatch(db);
+    for (const id of docIds.slice(offset, offset + 400)) {
+      knownSyncDocIds.delete(id);
+      batch.delete(doc(db, 'users', uid, 'syncDocs', id));
+    }
+    await batch.commit();
+  }
+}
+
+async function writeImmutableChunkGroup(params: {
+  uid: string;
+  dek: CryptoKey;
+  keyVersion: number;
+  app: AppModule;
+  chunkKey: string;
+  slices: string[];
+  checksum: string;
+  device: { deviceId: string; deviceName: string };
+}): Promise<Set<string>> {
+  const { uid, dek, keyVersion, app, chunkKey, slices, checksum, device } = params;
+  const totalChunks = slices.length;
+  const writtenDocIds = new Set<string>();
+
+  for (let i = 0; i < totalChunks; i++) {
+    const { ciphertext, iv } = await encryptText(slices[i], dek);
+    const docId = await makeSyncDocId(app, chunkKey, i);
+    writtenDocIds.add(docId);
+    const ref = doc(db, 'users', uid, 'syncDocs', docId);
+    const path = `users/${uid}/syncDocs/${docId}`;
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        app,
+        chunkKey,
+        chunkIndex: i,
+        totalChunks,
+        ciphertext,
+        iv,
+        alg: 'AES-GCM-256',
+        checksum,
+        deviceId: device.deviceId,
+        deviceName: device.deviceName,
+        keyVersion,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      knownSyncDocIds.add(docId);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  }
+  knownSyncDocIdsByKey.set(`${app}::${chunkKey}`, writtenDocIds);
+  knownChunkCounts.set(`${app}::${chunkKey}`, totalChunks);
+  return writtenDocIds;
+}
+
+/**
+ * Atomically publishes a workspace snapshot using immutable revision chunks + a single-doc manifest pointer:
+ * 1. Writes all `ws_rev_<revId>` chunks cleanly without touching the live committed revision.
+ * 2. Commits `ws_manifest_v1` pointing to the new revision ONLY after every chunk succeeds.
+ * 3. Cleans up superseded older revision chunks / legacy `workspace-v2` after the manifest commit.
+ */
 export async function syncWorkspaceToCloud(params: {
   uid: string;
   dek: CryptoKey;
   keyVersion: number;
   workspace: WorkspaceData;
 }): Promise<void> {
-  await pushEncryptedSyncEntry({
-    uid: params.uid,
-    dek: params.dek,
-    keyVersion: params.keyVersion,
-    app: 'revision',
-    chunkKey: WORKSPACE_V2_CHUNK_KEY,
-    value: JSON.stringify(params.workspace),
+  const { uid, dek, keyVersion, workspace } = params;
+  return enqueueUidWrite(uid, async () => {
+    const serialized = JSON.stringify(workspace);
+    const checksum = await sha256Hex(serialized);
+    if (lastCommittedWorkspaceChecksum.get(uid) === checksum) {
+      return;
+    }
+
+    const slices = splitTextByUtf8Bytes(serialized, MAX_CHUNK_UTF8_BYTES);
+    if (slices.length > MAX_CHUNKS_PER_ENTRY) {
+      throw new Error(
+        'Workspace data exceeds the cloud sync chunk limit. Export a JSON backup or remove large embedded attachments.'
+      );
+    }
+
+    const device = getDeviceInfo();
+    const revId = makeRevisionId();
+    const revChunkKey = `${WORKSPACE_REV_CHUNK_PREFIX}${revId}`;
+
+    // Phase 1: Upload all immutable payload chunks for this revision
+    await writeImmutableChunkGroup({
+      uid,
+      dek,
+      keyVersion,
+      app: 'revision',
+      chunkKey: revChunkKey,
+      slices,
+      checksum,
+      device,
+    });
+
+    // Phase 2: Atomically swap manifest pointer once all chunks exist
+    const manifest: WorkspaceSyncManifest = {
+      v: 1,
+      revId,
+      baseRevId: activeCommittedRevIdByUid.get(uid) || null,
+      chunkKey: revChunkKey,
+      checksum,
+      totalChunks: slices.length,
+      byteLength: new TextEncoder().encode(serialized).length,
+      updatedAt: new Date().toISOString(),
+      deviceId: device.deviceId,
+    };
+
+    pushedChecksums.delete(`revision::${WORKSPACE_MANIFEST_CHUNK_KEY}`);
+    await pushEncryptedSyncEntry({
+      uid,
+      dek,
+      keyVersion,
+      app: 'revision',
+      chunkKey: WORKSPACE_MANIFEST_CHUNK_KEY,
+      value: JSON.stringify(manifest),
+    });
+
+    activeCommittedRevIdByUid.set(uid, revId);
+    lastCommittedWorkspaceChecksum.set(uid, checksum);
+    pushedChecksums.set(`revision::${revChunkKey}`, checksum);
+    pushedChecksums.set(`revision::${WORKSPACE_V2_CHUNK_KEY}`, checksum);
+
+    // Phase 3: Best-effort garbage collection of superseded revision chunks & legacy workspace-v2
+    const staleDocIds: string[] = [];
+    for (const [gk, docIds] of knownSyncDocIdsByKey.entries()) {
+      if (gk === `revision::${WORKSPACE_V2_CHUNK_KEY}`) {
+        staleDocIds.push(...docIds);
+        knownSyncDocIdsByKey.delete(gk);
+        knownChunkCounts.delete(gk);
+      } else if (
+        gk.startsWith(`revision::${WORKSPACE_REV_CHUNK_PREFIX}`) &&
+        gk !== `revision::${revChunkKey}`
+      ) {
+        staleDocIds.push(...docIds);
+        knownSyncDocIdsByKey.delete(gk);
+        knownChunkCounts.delete(gk);
+      }
+    }
+    if (staleDocIds.length > 0) {
+      await batchDeleteSyncDocIds(uid, staleDocIds).catch((err) => {
+        console.warn('Non-fatal cleanup of superseded sync revision chunks failed:', err);
+      });
+    }
   });
 }
+
+export async function syncAdaptiveToCloud(params: {
+  uid: string;
+  dek: CryptoKey;
+  keyVersion: number;
+  adaptiveJson: string;
+}): Promise<void> {
+  return enqueueUidWrite(params.uid, async () => {
+    await pushEncryptedSyncEntry({
+      uid: params.uid,
+      dek: params.dek,
+      keyVersion: params.keyVersion,
+      app: 'revision',
+      chunkKey: ADAPTIVE_V1_CHUNK_KEY,
+      value: params.adaptiveJson,
+    });
+  });
+}
+
+
 
 export function subscribeEncryptedSyncDocs(
   uid: string,
@@ -466,8 +633,12 @@ export function subscribeEncryptedSyncDocs(
     revision: Record<string, string>;
     planner: Record<string, string>;
     workspaceV2Json: string | null;
+    adaptiveV1Json: string | null;
+    committedRevId: string | null;
     chunkCount: number;
     fromRemoteDevice: boolean;
+    workspaceFromRemoteDevice: boolean;
+    adaptiveFromRemoteDevice: boolean;
   }) => void,
   onError: (err: unknown) => void
 ): () => void {
@@ -481,24 +652,7 @@ export function subscribeEncryptedSyncDocs(
     q,
     async (snapshot) => {
       const currentSeq = ++seq;
-      const groups = new Map<
-        string,
-        {
-          app: AppModule;
-          chunkKey: string;
-          docIds: Set<string>;
-          chunks: Map<
-            number,
-            {
-              ciphertext: string;
-              iv: string;
-              totalChunks: number;
-              checksum: string;
-              deviceId: string;
-            }
-          >;
-        }
-      >();
+      const groups = new Map<string, SyncChunkGroup>();
 
       snapshot.docs.forEach((d) => {
         knownSyncDocIds.add(d.id);
@@ -524,68 +678,51 @@ export function subscribeEncryptedSyncDocs(
         });
       });
 
-      const revision: Record<string, string> = {};
-      const planner: Record<string, string> = {};
-      let workspaceV2Json: string | null = null;
-      let anyFromRemote = false;
-
       for (const [gk, grp] of groups.entries()) {
         knownSyncDocIdsByKey.set(gk, grp.docIds);
         const maxIdx = Math.max(0, ...Array.from(grp.chunks.keys()));
         const head = grp.chunks.get(0);
-        if (!head) continue;
-
-        knownChunkCounts.set(gk, Math.max(head.totalChunks, maxIdx + 1));
-        if (grp.chunks.size < head.totalChunks) continue;
-
-        let assembled = '';
-        let ok = true;
-        let decryptFailed = false;
-        for (let i = 0; i < head.totalChunks; i++) {
-          const c = grp.chunks.get(i);
-          if (!c || c.checksum !== head.checksum) {
-            ok = false;
-            break;
-          }
-          try {
-            assembled += await decryptText(c.ciphertext, c.iv, dek);
-          } catch {
-            ok = false;
-            decryptFailed = true;
-            break;
-          }
-        }
-        if (decryptFailed) {
-          if (currentSeq === seq) {
-            onError(new Error('Could not decrypt synced cloud data with your current vault key.'));
-          }
-          return;
-        }
-        if (!ok) continue;
-
-        const prevChecksum = pushedChecksums.get(gk);
-        if (prevChecksum !== head.checksum && head.deviceId !== localDeviceId) {
-          anyFromRemote = true;
-        }
-        pushedChecksums.set(gk, head.checksum);
-        if (grp.app === 'revision' && grp.chunkKey === WORKSPACE_V2_CHUNK_KEY) {
-          workspaceV2Json = assembled;
-        } else if (grp.app === 'revision') {
-          revision[grp.chunkKey] = assembled;
-        } else {
-          planner[grp.chunkKey] = assembled;
+        if (head) {
+          knownChunkCounts.set(gk, Math.max(head.totalChunks, maxIdx + 1));
         }
       }
 
+      const resolved = await resolveSyncedDocsFromGroups({
+        groups,
+        dek,
+        localDeviceId,
+        prevChecksums: pushedChecksums,
+      });
+
       if (currentSeq !== seq) return;
-      const fromRemote = isFirstSnapshot || anyFromRemote;
+
+      if (resolved.decryptFailed) {
+        onError(new Error('Could not decrypt synced cloud data with your current vault key.'));
+        return;
+      }
+
+      for (const [k, v] of resolved.nextChecksums.entries()) {
+        pushedChecksums.set(k, v);
+      }
+      if (resolved.committedRevId) {
+        activeCommittedRevIdByUid.set(uid, resolved.committedRevId);
+      }
+
+      const fromRemote = isFirstSnapshot || resolved.fromRemoteDevice;
+      const wsFromRemote = isFirstSnapshot || resolved.workspaceFromRemoteDevice;
+      const adaptiveFromRemote = isFirstSnapshot || resolved.adaptiveFromRemoteDevice;
       isFirstSnapshot = false;
+
       onSyncUpdate({
-        revision,
-        planner,
-        workspaceV2Json,
+        revision: resolved.revision,
+        planner: resolved.planner,
+        workspaceV2Json: resolved.workspaceV2Json,
+        adaptiveV1Json: resolved.adaptiveV1Json,
+        committedRevId: resolved.committedRevId,
         chunkCount: snapshot.size,
         fromRemoteDevice: fromRemote,
+        workspaceFromRemoteDevice: wsFromRemote,
+        adaptiveFromRemoteDevice: adaptiveFromRemote,
       });
     },
     (error) => {

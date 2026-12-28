@@ -9,9 +9,9 @@ import type { StudyFlashcard } from '../types';
 
 export type AdaptiveStage = 1 | 2 | 3 | 4;
 // Stage 1 = Recognition (Multiple Choice)
-// Stage 2 = Cued Recall (Complete Key Phrase / Scaffolded Fill-in)
-// Stage 3 = Free Recall (Type Full Answer)
-// Stage 4 = Mastered (Spaced Stability Verified)
+// Stage 2 = Cued Recall (Complete Key Phrase / Highlighted Fill-in)
+// Stage 3 = Unaided / Active Recall (Live Quiz / Legacy Stage 3)
+// Stage 4 = Mastered (Separate-Occasion Spaced Stability Verified)
 
 export interface PracticeItemInput {
   id: string;
@@ -37,7 +37,7 @@ export interface AdaptiveMemoryRecord {
   key: string;
   stage: AdaptiveStage;
   stabilityHours: number;
-  difficulty: number; // 0.15 .. 0.95 (FSRS-style difficulty estimate)
+  difficulty: number; // 0.15 .. 0.95 (custom spaced-stability difficulty estimate)
   streak: number;
   lapses: number;
   reps: number;
@@ -97,8 +97,8 @@ export interface AdaptiveQueueItem {
   missedInSession: boolean;
 }
 
-const STORAGE_KEY = 'studydeck_adaptive_v1';
 export const ADAPTIVE_UPDATED_EVENT = 'studydeck-adaptive-updated';
+export const MIN_SPACED_OCCASION_MS = 4 * 60 * 60 * 1000;
 
 export const ADAPTIVE_STAGE_META: Record<
   AdaptiveStage,
@@ -106,7 +106,7 @@ export const ADAPTIVE_STAGE_META: Record<
 > = {
   1: { box: 1, short: 'MCQ', label: 'Box 1 · Multiple Choice', minScore: 0 },
   2: { box: 2, short: 'Blank', label: 'Box 2 · Fill in the Blank', minScore: 35 },
-  3: { box: 3, short: 'Type', label: 'Box 3 · Type Answer', minScore: 65 },
+  3: { box: 3, short: 'Recall', label: 'Box 3 · Active Recall', minScore: 65 },
   4: { box: 4, short: 'Mastered', label: 'Box 4 · Mastered', minScore: 90 },
 };
 
@@ -207,44 +207,284 @@ export function formatDueLabel(nextDueAt: number | undefined, reps: number, nowM
   return `In ${months}mo`;
 }
 
-export function loadAdaptiveMemoryMap(): Record<string, AdaptiveMemoryRecord> {
+const LEGACY_STORAGE_KEY = 'studydeck_adaptive_v1';
+const SCOPED_STORAGE_PREFIX = 'studydeck_adaptive_v2_';
+const SCOPED_RESETS_PREFIX = 'studydeck_adaptive_resets_v2_';
+const LEGACY_CLAIMED_BY_KEY = 'studydeck_adaptive_legacy_claimed_by';
+const MIGRATED_FLAG_PREFIX = 'studydeck_adaptive_v2_migrated_';
+
+let activeAdaptiveScope = 'guest';
+
+function normalizeScope(uid?: string | null): string {
+  const clean = typeof uid === 'string' ? uid.trim() : '';
+  return clean || 'guest';
+}
+
+export function getAdaptiveAccountScope(): string {
+  return activeAdaptiveScope;
+}
+
+export function getAdaptiveStorageKey(uid?: string | null): string {
+  return `${SCOPED_STORAGE_PREFIX}${normalizeScope(uid ?? activeAdaptiveScope)}`;
+}
+
+function getAdaptiveResetsStorageKey(uid?: string | null): string {
+  return `${SCOPED_RESETS_PREFIX}${normalizeScope(uid ?? activeAdaptiveScope)}`;
+}
+
+function dispatchAdaptiveUpdated(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATED_EVENT));
+  }
+}
+
+function readRawJsonRecord<T>(key: string): Record<string, T> {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, AdaptiveMemoryRecord>) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, T>)
+      : {};
   } catch {
     return {};
   }
 }
 
-export function saveAdaptiveMemoryMap(map: Record<string, AdaptiveMemoryRecord>): void {
+export function loadAdaptiveMemoryMap(uidOverride?: string | null): Record<string, AdaptiveMemoryRecord> {
+  if (typeof localStorage === 'undefined') return {};
+  const scope = normalizeScope(uidOverride !== undefined ? uidOverride : activeAdaptiveScope);
+  const scopedKey = `${SCOPED_STORAGE_PREFIX}${scope}`;
+  const raw = localStorage.getItem(scopedKey);
+  if (raw !== null) {
+    return readRawJsonRecord<AdaptiveMemoryRecord>(scopedKey);
+  }
+  // If guest scope is read on initial boot before setAdaptiveAccountScope runs, transparently check legacy key
+  if (scope === 'guest' && !localStorage.getItem(`${MIGRATED_FLAG_PREFIX}guest`)) {
+    const claimedBy = localStorage.getItem(LEGACY_CLAIMED_BY_KEY);
+    if (!claimedBy || claimedBy === 'guest') {
+      return readRawJsonRecord<AdaptiveMemoryRecord>(LEGACY_STORAGE_KEY);
+    }
+  }
+  return {};
+}
+
+export function saveAdaptiveMemoryMap(
+  map: Record<string, AdaptiveMemoryRecord>,
+  uidOverride?: string | null
+): void {
   if (typeof localStorage === 'undefined') return;
+  const scope = normalizeScope(uidOverride !== undefined ? uidOverride : activeAdaptiveScope);
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATED_EVENT));
+    localStorage.setItem(`${SCOPED_STORAGE_PREFIX}${scope}`, JSON.stringify(map));
+    if (scope === normalizeScope(activeAdaptiveScope)) {
+      dispatchAdaptiveUpdated();
     }
   } catch {
     // ignore storage quota errors
   }
 }
 
+export function loadAdaptiveResetMap(uidOverride?: string | null): Record<string, number> {
+  if (typeof localStorage === 'undefined') return {};
+  return readRawJsonRecord<number>(
+    getAdaptiveResetsStorageKey(uidOverride !== undefined ? uidOverride : activeAdaptiveScope)
+  );
+}
+
+export function saveAdaptiveResetMap(
+  resets: Record<string, number>,
+  uidOverride?: string | null
+): void {
+  if (typeof localStorage === 'undefined') return;
+  const scope = normalizeScope(uidOverride !== undefined ? uidOverride : activeAdaptiveScope);
+  try {
+    // Prune very old reset timestamps (> 180 days) and bound size cleanly
+    const entries = Object.entries(resets)
+      .filter(([, ts]) => typeof ts === 'number' && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 1500);
+    localStorage.setItem(`${SCOPED_RESETS_PREFIX}${scope}`, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/**
+ * Sets the active user scope ('guest' or signed-in uid) for adaptive memory.
+ * Safely migrates legacy `studydeck_adaptive_v1` at most once into its owning scope
+ * so signing out or switching accounts never leaks one user's mastery records into another.
+ */
+export function setAdaptiveAccountScope(
+  uid: string | null,
+  opts?: { allowLegacyMigration?: boolean; mergeFromGuest?: boolean }
+): Record<string, AdaptiveMemoryRecord> {
+  const nextScope = normalizeScope(uid);
+  activeAdaptiveScope = nextScope;
+
+  if (typeof localStorage === 'undefined') return {};
+
+  const scopedKey = `${SCOPED_STORAGE_PREFIX}${nextScope}`;
+  const migratedFlagKey = `${MIGRATED_FLAG_PREFIX}${nextScope}`;
+  const existingScopedRaw = localStorage.getItem(scopedKey);
+  const alreadyMigrated = localStorage.getItem(migratedFlagKey) === '1';
+
+  if (existingScopedRaw === null && !alreadyMigrated) {
+    const claimedBy = localStorage.getItem(LEGACY_CLAIMED_BY_KEY);
+    const legacyMap = readRawJsonRecord<AdaptiveMemoryRecord>(LEGACY_STORAGE_KEY);
+    const hasLegacy = Object.keys(legacyMap).length > 0;
+    const canClaimLegacy =
+      hasLegacy &&
+      (!claimedBy || claimedBy === nextScope) &&
+      (nextScope === 'guest' || Boolean(opts?.allowLegacyMigration));
+
+    if (canClaimLegacy) {
+      localStorage.setItem(LEGACY_CLAIMED_BY_KEY, nextScope);
+      localStorage.setItem(scopedKey, JSON.stringify(legacyMap));
+    } else if (existingScopedRaw === null) {
+      localStorage.setItem(scopedKey, JSON.stringify({}));
+    }
+    localStorage.setItem(migratedFlagKey, '1');
+  }
+
+  if (opts?.mergeFromGuest && nextScope !== 'guest') {
+    const guestMap = loadAdaptiveMemoryMap('guest');
+    if (Object.keys(guestMap).length > 0) {
+      const merged = mergeAdaptiveMemoryMaps(loadAdaptiveMemoryMap(nextScope), guestMap);
+      localStorage.setItem(scopedKey, JSON.stringify(merged.records));
+    }
+  }
+
+  const loaded = loadAdaptiveMemoryMap(nextScope);
+  dispatchAdaptiveUpdated();
+  return loaded;
+}
+
+export function clearAdaptiveMemoryForScope(uid?: string | null): void {
+  const scope = normalizeScope(uid ?? activeAdaptiveScope);
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${SCOPED_STORAGE_PREFIX}${scope}`, JSON.stringify({}));
+    localStorage.setItem(`${SCOPED_RESETS_PREFIX}${scope}`, JSON.stringify({}));
+    if (scope === normalizeScope(activeAdaptiveScope)) {
+      dispatchAdaptiveUpdated();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export interface AdaptiveSyncEnvelope {
+  version: 1;
+  updatedAt: string;
+  records: Record<string, AdaptiveMemoryRecord>;
+  resets?: Record<string, number>;
+}
+
+export function serializeAdaptiveSyncEnvelope(uid?: string | null): string {
+  const scope = normalizeScope(uid !== undefined ? uid : activeAdaptiveScope);
+  const envelope: AdaptiveSyncEnvelope = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    records: loadAdaptiveMemoryMap(scope),
+    resets: loadAdaptiveResetMap(scope),
+  };
+  return JSON.stringify(envelope);
+}
+
+export function parseAdaptiveSyncEnvelope(rawJson: string): AdaptiveSyncEnvelope | null {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (
+      (parsed as AdaptiveSyncEnvelope).version === 1 &&
+      (parsed as AdaptiveSyncEnvelope).records &&
+      typeof (parsed as AdaptiveSyncEnvelope).records === 'object'
+    ) {
+      const env = parsed as AdaptiveSyncEnvelope;
+      return {
+        version: 1,
+        updatedAt: typeof env.updatedAt === 'string' ? env.updatedAt : new Date().toISOString(),
+        records: env.records || {},
+        resets: env.resets && typeof env.resets === 'object' ? env.resets : {},
+      };
+    }
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      records: parsed as Record<string, AdaptiveMemoryRecord>,
+      resets: {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function mergeAdaptiveMemoryMaps(
+  localMap: Record<string, AdaptiveMemoryRecord>,
+  remoteMap: Record<string, AdaptiveMemoryRecord>,
+  localResets: Record<string, number> = {},
+  remoteResets: Record<string, number> = {}
+): { records: Record<string, AdaptiveMemoryRecord>; resets: Record<string, number> } {
+  const mergedResets: Record<string, number> = {};
+  for (const key of new Set([...Object.keys(localResets), ...Object.keys(remoteResets)])) {
+    const ts = Math.max(Number(localResets[key]) || 0, Number(remoteResets[key]) || 0);
+    if (ts > 0) mergedResets[key] = ts;
+  }
+
+  const merged: Record<string, AdaptiveMemoryRecord> = {};
+  const allKeys = new Set([...Object.keys(localMap), ...Object.keys(remoteMap)]);
+
+  for (const key of allKeys) {
+    const lRec = localMap[key];
+    const rRec = remoteMap[key];
+    const resetAt = mergedResets[key] || 0;
+
+    const lValid = lRec && typeof lRec === 'object' && (!resetAt || (lRec.lastSeenAt || 0) > resetAt);
+    const rValid = rRec && typeof rRec === 'object' && (!resetAt || (rRec.lastSeenAt || 0) > resetAt);
+
+    if (lValid && !rValid) {
+      merged[key] = lRec;
+    } else if (!lValid && rValid) {
+      merged[key] = rRec;
+    } else if (lValid && rValid) {
+      const lSeen = Number(lRec.lastSeenAt) || 0;
+      const rSeen = Number(rRec.lastSeenAt) || 0;
+      if (Math.abs(lSeen - rSeen) > 500) {
+        merged[key] = lSeen >= rSeen ? lRec : rRec;
+      } else {
+        const lReps = Number(lRec.reps) || 0;
+        const rReps = Number(rRec.reps) || 0;
+        merged[key] = lReps >= rReps ? lRec : rRec;
+      }
+    }
+  }
+
+  return { records: merged, resets: mergedResets };
+}
+
 export function resetAdaptiveDeckProgress(items: PracticeItemInput[]): void {
+  const now = Date.now();
   const map = loadAdaptiveMemoryMap();
+  const resets = loadAdaptiveResetMap();
   for (const item of items) {
     const { key } = findAdaptiveRecord(item, map);
-    delete map[key];
-    delete map[makeAdaptiveItemKey(item.subjectName, item.section, item.question)];
-    delete map[makeLegacyAdaptiveItemKey(item.subjectName, item.section, item.question)];
+    const canonicalKey = makeAdaptiveItemKey(item.subjectName, item.section, item.question);
+    const legacyKey = makeLegacyAdaptiveItemKey(item.subjectName, item.section, item.question);
+    for (const k of [key, canonicalKey, legacyKey]) {
+      if (!k) continue;
+      delete map[k];
+      resets[k] = now;
+    }
   }
+  saveAdaptiveResetMap(resets);
   saveAdaptiveMemoryMap(map);
 }
 
 /**
- * Computes FSRS power-law retrievability R(t) = (1 + t / (9 * S))^-1 in (0, 1].
- * Accurately models spaced long-tail memory decay; lower R => higher study urgency.
+ * Computes power-law retrievability R(t) = (1 + t / (9 * S))^-1 in (0, 1].
+ * Models spaced long-tail memory decay; lower R => higher study urgency.
  */
 export function computeRetrievability(rec: AdaptiveMemoryRecord | undefined, nowMs = Date.now()): number {
   if (!rec || !rec.lastSeenAt) return 0;
@@ -254,11 +494,11 @@ export function computeRetrievability(rec: AdaptiveMemoryRecord | undefined, now
 }
 
 /**
- * Updates memory stability, difficulty, and next stage using FSRS-calibrated spacing + retrieval effort:
+ * Updates memory stability, difficulty, and next stage using StudyWeb's spaced-stability
+ * and retrieval-effort algorithm:
  * - Successful unassisted recall gains more stability when retrievability had faded (desirable difficulty).
- * - Fast zero-lapse Stage 1 recognition can advance straight to Stage 2/3 cleanly.
+ * - Repeated lapse penalties demote stage cleanly and shrink intervals.
  * - Assisted (hint) holds stage steady with modest stability gain.
- * - Lapse demotes stage by 1 (minimum 1), increases difficulty, and decays stability cleanly.
  */
 export function updateAdaptiveRecord(
   prev: AdaptiveMemoryRecord | undefined,
@@ -269,21 +509,28 @@ export function updateAdaptiveRecord(
     stageTested: AdaptiveStage;
     latencyMs: number;
     flashcardBox?: 1 | 2 | 3 | 4 | 5;
+    flashcardReps?: number;
+    flashcardIntervalDays?: number;
     source?: AdaptiveSource;
     twoStep?: boolean;
+    sameSessionRepeat?: boolean;
+    afterFeedback?: boolean;
+    nowMs?: number;
+    minSpacedOccasionMs?: number;
     subjectName?: string;
     section?: string;
     questionPreview?: string;
   }
 ): AdaptiveMemoryRecord {
-  const now = Date.now();
+  const now = outcome.nowMs ?? Date.now();
+  const minSpacedMs = outcome.minSpacedOccasionMs ?? MIN_SPACED_OCCASION_MS;
   const baseDifficulty = prev?.difficulty ?? 0.45;
   const baseStability =
     prev?.stabilityHours ??
-    (outcome.flashcardBox && outcome.flashcardBox >= 4 ? 72 : outcome.flashcardBox === 3 ? 24 : 4);
+    (outcome.flashcardBox && outcome.flashcardBox >= 4 ? 48 : outcome.flashcardBox === 3 ? 18 : 4);
 
   const latencySec = Math.max(0.5, Math.min(45, outcome.latencyMs / 1000));
-  const speedBonus = latencySec <= 3.5 ? 1.28 : latencySec <= 6 ? 1.14 : latencySec <= 13 ? 1.0 : 0.85;
+  const speedBonus = latencySec <= 3.5 ? 1.25 : latencySec <= 6 ? 1.12 : latencySec <= 13 ? 1.0 : 0.85;
   const prevR = prev ? computeRetrievability(prev, now) : 0.4;
   // Desirable difficulty: recalling an item near its threshold boosts memory trace up to +45%
   const desirableDifficultyBoost = 1 + Math.max(0, 1 - prevR) * 0.45;
@@ -329,11 +576,12 @@ export function updateAdaptiveRecord(
   }
 
   if (outcome.usedHint) {
-    const nextStability = Math.min(24 * 60, Math.max(2, baseStability * 1.25));
-    const nextScore = Math.min(84, prevScore + 6);
+    const nextStability = Math.min(24 * 30, Math.max(2, baseStability * 1.2));
+    const nextScore = Math.min(78, prevScore + 5);
+    const cappedStage = Math.min(2, Math.max(1, prevStage, outcome.stageTested)) as AdaptiveStage;
     return {
       key,
-      stage: outcome.stageTested,
+      stage: cappedStage,
       stabilityHours: nextStability,
       difficulty: Math.min(0.95, baseDifficulty + 0.03),
       streak: prev?.streak || 0,
@@ -351,74 +599,128 @@ export function updateAdaptiveRecord(
     };
   }
 
+  // Post-feedback attempt in the same session: record recovery step without inflating mastery
+  if (outcome.afterFeedback) {
+    const nextStability = Math.min(18, Math.max(4, baseStability * 1.15));
+    const nextScore = Math.min(58, prevScore + 9);
+    const cappedStage = Math.min(2, Math.max(1, prevStage)) as AdaptiveStage;
+    return {
+      key,
+      stage: cappedStage,
+      stabilityHours: nextStability,
+      difficulty: Math.min(0.95, Math.max(0.2, baseDifficulty + 0.01)),
+      streak: Math.min(1, (prev?.streak || 0) + 1),
+      lapses: prev?.lapses || 0,
+      reps: (prev?.reps || 0) + 1,
+      correctCount: prevCorrect + 1,
+      score: nextScore,
+      lastResult: 'correct',
+      lastSeenAt: now,
+      nextDueAt: now + nextStability * 3600000,
+      avgLatencyMs: prev?.avgLatencyMs
+        ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
+        : outcome.latencyMs,
+      ...meta,
+    };
+  }
+
+  // Same-session non-error verification (e.g. Deep Understanding format switch):
+  // Reinforces stability modestly but never graduates directly to Mastered in one sitting.
+  if (outcome.sameSessionRepeat) {
+    const nextStability = Math.min(24, Math.max(6, baseStability * 1.25));
+    const nextScore = Math.min(84, prevScore + 8);
+    const cappedStage = Math.min(
+      3,
+      Math.max(prevStage >= 4 ? 3 : prevStage, Math.min(2, outcome.stageTested))
+    ) as AdaptiveStage;
+    return {
+      key,
+      stage: prevStage >= 4 ? 4 : cappedStage,
+      stabilityHours: nextStability,
+      difficulty: Math.max(0.15, baseDifficulty - 0.02),
+      streak: (prev?.streak || 0) + 1,
+      lapses: prev?.lapses || 0,
+      reps: (prev?.reps || 0) + 1,
+      correctCount: prevCorrect + 1,
+      score: prevStage >= 4 ? Math.max(90, prevScore) : nextScore,
+      lastResult: 'correct',
+      lastSeenAt: now,
+      nextDueAt: now + nextStability * 3600000,
+      avgLatencyMs: prev?.avgLatencyMs
+        ? Math.round(prev.avgLatencyMs * 0.7 + outcome.latencyMs * 0.3)
+        : outcome.latencyMs,
+      ...meta,
+    };
+  }
+
   const isPracticeTwoStep = outcome.twoStep ?? outcome.source === 'practice';
   const stageMultiplier =
     outcome.stageTested >= 3 || (isPracticeTwoStep && outcome.stageTested >= 2)
-      ? 2.45
+      ? 2.35
       : outcome.stageTested === 2
-      ? 1.8
+      ? 1.75
       : 1.4;
   const difficultyDamping = 1.28 - baseDifficulty * 0.58;
   const nextStability = Math.min(
     24 * 120,
     Math.max(
-      4,
+      6,
       baseStability * stageMultiplier * difficultyDamping * speedBonus * desirableDifficultyBoost
     )
   );
 
-  // Fast confident mastery jump: instant recall on Stage 1 with existing streak >= 1 & 0 lapses jumps to Stage 3
-  // (Skipped in Practice mode so learners always go MCQ -> Fill in the Blank -> Mastered.)
-  const fastTrackStage3 =
-    !isPracticeTwoStep &&
-    outcome.stageTested === 1 &&
-    prevStage === 1 &&
-    latencySec <= 3.2 &&
-    (prev?.lapses || 0) === 0 &&
-    (prev?.streak || 0) >= 1;
+  // Separate-occasion spaced verification required before graduating to Mastered (Stage 4)
+  const hasSpacedPriorFromMemory = Boolean(
+    prev &&
+      prev.lastSeenAt > 0 &&
+      now - prev.lastSeenAt >= minSpacedMs &&
+      prev.lastResult !== 'wrong' &&
+      prevCorrect >= 1
+  );
+  const hasSpacedPriorFromFlashcard = Boolean(
+    (!prev || prev.lastSeenAt === 0 || now - prev.lastSeenAt >= minSpacedMs) &&
+      (outcome.flashcardReps ?? 0) >= 2 &&
+      (outcome.flashcardIntervalDays ?? 0) >= 1 &&
+      prev?.lastResult !== 'wrong'
+  );
+  const hasSpacedPrior = !outcome.sameSessionRepeat && (hasSpacedPriorFromMemory || hasSpacedPriorFromFlashcard);
+  const recoveredSinceLastWrong =
+    prev?.lastResult !== 'wrong' && ((prev?.lapses || 0) === 0 || (prev?.streak || 0) >= 1);
+  const canGraduateMastered = hasSpacedPrior && prevCorrect >= 1 && recoveredSinceLastWrong;
 
   const speedPts = latencySec <= 4 ? 4 : latencySec <= 9 ? 2 : 0;
   const streakPts = Math.min(4, prev?.streak || 0);
   let nextScore = prevScore;
   let nextStage: AdaptiveStage = prevStage;
 
-  const prevDemonstrated =
-    prevStage >= 2 || prevCorrect >= 1 || (outcome.flashcardBox ?? 0) >= 3;
-
   if (outcome.stageTested === 1) {
-    if (fastTrackStage3) {
-      nextStage = 3;
-      nextScore = Math.min(82, Math.max(66, prevScore + 28 + speedPts));
-    } else if (prevStage <= 1) {
-      // Promote from Box 1 (MCQ) -> Box 2 (Fill in the Blank)
+    if (prevStage <= 1) {
+      // Promote from Box 1 (MCQ) -> Box 2 (Fill in the Blank / Recall)
       nextStage = 2;
-      nextScore = Math.min(58, Math.max(36, prevScore + 20 + speedPts + streakPts));
+      nextScore = Math.min(56, Math.max(36, prevScore + 18 + speedPts + streakPts));
     } else {
-      // Pure-MCQ review on an already-known card contributes smoothly without skipping directly to Mastered
-      nextScore = Math.min(86, prevScore + 8 + Math.round(speedPts / 2));
-      nextStage = isPracticeTwoStep
-        ? (Math.max(prevStage, 2) as AdaptiveStage)
-        : (Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage);
+      // Recognition review alone reinforces gently without graduating an unmastered item to Mastered
+      nextScore = prevStage >= 4 ? Math.min(100, prevScore + 3) : Math.min(82, prevScore + 7 + Math.round(speedPts / 2));
+      nextStage = prevStage >= 4 ? 4 : (Math.max(prevStage, 2) as AdaptiveStage);
     }
   } else if (outcome.stageTested === 2) {
-    if (isPracticeTwoStep && prevDemonstrated) {
-      // Practice is 2-step once prior recall is shown: passing Fill in the Blank masters the card
+    if (canGraduateMastered && (isPracticeTwoStep || prevStage >= 3 || prevScore >= 65)) {
       nextStage = 4;
-      nextScore = Math.min(100, Math.max(92, prevScore + 26 + speedPts + streakPts));
-    } else if (prevStage <= 2) {
-      nextStage = isPracticeTwoStep ? 2 : 3;
-      nextScore = Math.min(82, Math.max(64, prevScore + 22 + speedPts + streakPts));
+      nextScore = Math.min(100, Math.max(92, prevScore + 22 + speedPts + streakPts));
+    } else if (prevStage >= 4) {
+      nextStage = 4;
+      nextScore = Math.min(100, Math.max(92, prevScore + 5 + speedPts));
     } else {
-      nextScore = Math.min(94, prevScore + 10 + Math.round(speedPts / 2));
-      nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+      nextStage = isPracticeTwoStep ? 2 : 3;
+      nextScore = Math.min(84, Math.max(64, prevScore + 18 + speedPts + streakPts));
     }
   } else if (outcome.stageTested === 3) {
-    if (prevDemonstrated) {
+    if (canGraduateMastered) {
       nextStage = 4;
-      nextScore = Math.min(100, Math.max(92, prevScore + 24 + speedPts + streakPts));
+      nextScore = Math.min(100, Math.max(92, prevScore + 22 + speedPts + streakPts));
     } else {
-      nextStage = 3;
-      nextScore = Math.min(84, Math.max(72, prevScore + 24 + speedPts + streakPts));
+      nextStage = prevStage >= 4 ? 4 : 3;
+      nextScore = prevStage >= 4 ? Math.min(100, Math.max(92, prevScore + 5)) : Math.min(84, Math.max(70, prevScore + 18 + speedPts + streakPts));
     }
   } else {
     nextStage = 4;
@@ -541,12 +843,20 @@ export function computeFlashcardBlankProbability(item: {
 
 /**
  * Syncs a Flashcards rating (1=Again, 2=Hard, 3=Good, 4=Easy) into Adaptive Quiz memory so
- * Flashcard mastery directly drives MCQ vs Fill-in-the-Blank vs Free Recall progression.
+ * Flashcard mastery directly drives MCQ vs Fill-in-the-Blank progression.
  */
 export function syncFlashcardReviewToAdaptive(
   card: StudyFlashcard,
   subjectName: string,
-  rating: 1 | 2 | 3 | 4
+  rating: 1 | 2 | 3 | 4,
+  opts?: {
+    prevLastReviewedAt?: number;
+    prevReps?: number;
+    prevIntervalDays?: number;
+    sameSessionRepeat?: boolean;
+    nowMs?: number;
+    minSpacedOccasionMs?: number;
+  }
 ): void {
   const section = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
   const map = loadAdaptiveMemoryMap();
@@ -556,11 +866,18 @@ export function syncFlashcardReviewToAdaptive(
     question: card.q,
   });
 
-  const now = Date.now();
+  const now = opts?.nowMs ?? Date.now();
+  const minSpacedMs = opts?.minSpacedOccasionMs ?? MIN_SPACED_OCCASION_MS;
   const box = card.box ?? 1;
   const prevScore = computeMasteryScore(prev, box);
   const prevStage: AdaptiveStage = prev?.stage ?? stageFromScore(prevScore);
   const prevCorrect = prev?.correctCount ?? Math.max(0, (prev?.reps || 0) - (prev?.lapses || 0));
+  const lastTouch = opts?.prevLastReviewedAt ?? prev?.lastSeenAt ?? 0;
+  const hasSpacedPrior =
+    !opts?.sameSessionRepeat &&
+    prev?.lastResult !== 'wrong' &&
+    ((lastTouch > 0 && now - lastTouch >= minSpacedMs && (prevCorrect >= 1 || (opts?.prevReps ?? 0) >= 1)) ||
+      ((opts?.prevReps ?? 0) >= 2 && (opts?.prevIntervalDays ?? 0) >= 1));
 
   let nextScore = prevScore;
   let nextStage: AdaptiveStage = prevStage;
@@ -568,16 +885,40 @@ export function syncFlashcardReviewToAdaptive(
     nextScore = Math.min(28, Math.max(0, Math.round(prevScore * 0.45) - 6));
     nextStage = 1;
   } else if (rating === 2) {
-    nextScore = Math.min(62, Math.max(prevScore + 6, box >= 3 ? 40 : 20));
+    nextScore = Math.min(60, Math.max(prevScore + 6, box >= 3 ? 40 : 20));
     nextStage = Math.min(2, Math.max(1, stageFromScore(nextScore))) as AdaptiveStage;
   } else if (rating === 3) {
-    const boxFloor = box >= 5 ? 94 : box >= 4 ? 76 : box >= 3 ? 58 : box >= 2 ? 38 : 36;
-    nextScore = Math.min(100, Math.max(boxFloor, prevScore + 18));
-    nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+    const boxFloor = hasSpacedPrior
+      ? box >= 5
+        ? 94
+        : box >= 4
+        ? 76
+        : box >= 3
+        ? 58
+        : 38
+      : Math.min(78, box >= 3 ? 58 : 38);
+    nextScore = hasSpacedPrior
+      ? Math.min(100, Math.max(boxFloor, prevScore + 18))
+      : Math.min(82, Math.max(boxFloor, prevScore + 16));
+    nextStage = hasSpacedPrior
+      ? (Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage)
+      : (Math.min(3, Math.max(prevStage >= 4 ? 4 : prevStage, stageFromScore(nextScore))) as AdaptiveStage);
   } else {
-    const boxFloor = box >= 5 ? 98 : box >= 4 ? 92 : box >= 3 ? 70 : 46;
-    nextScore = Math.min(100, Math.max(boxFloor, prevScore + 26));
-    nextStage = Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage;
+    const boxFloor = hasSpacedPrior
+      ? box >= 5
+        ? 98
+        : box >= 4
+        ? 92
+        : box >= 3
+        ? 70
+        : 46
+      : Math.min(82, box >= 3 ? 68 : 46);
+    nextScore = hasSpacedPrior
+      ? Math.min(100, Math.max(boxFloor, prevScore + 24))
+      : Math.min(84, Math.max(boxFloor, prevScore + 20));
+    nextStage = hasSpacedPrior
+      ? (Math.max(prevStage, stageFromScore(nextScore)) as AdaptiveStage)
+      : (Math.min(3, Math.max(prevStage >= 4 ? 4 : prevStage, stageFromScore(nextScore))) as AdaptiveStage);
   }
 
   const stabilityHours = Math.max(
@@ -628,6 +969,11 @@ export function recordGlobalQuizOutcome(params: {
   source: AdaptiveSource;
   twoStep?: boolean;
   flashcardBox?: 1 | 2 | 3 | 4 | 5;
+  flashcardReps?: number;
+  flashcardIntervalDays?: number;
+  sameSessionRepeat?: boolean;
+  afterFeedback?: boolean;
+  nowMs?: number;
 }): AdaptiveOutcomeDelta {
   const map = loadAdaptiveMemoryMap();
   const { key, rec: prev } = findAdaptiveRecordByText(map, {
@@ -643,8 +989,13 @@ export function recordGlobalQuizOutcome(params: {
     stageTested: params.stageTested,
     latencyMs: params.latencyMs,
     flashcardBox: params.flashcardBox,
+    flashcardReps: params.flashcardReps,
+    flashcardIntervalDays: params.flashcardIntervalDays,
     source: params.source,
     twoStep: params.twoStep,
+    sameSessionRepeat: params.sameSessionRepeat,
+    afterFeedback: params.afterFeedback,
+    nowMs: params.nowMs,
     subjectName: params.subjectName,
     section: params.section,
     questionPreview: stripInlineRichTags(params.question || ''),
@@ -769,7 +1120,15 @@ export function rankCardsByAdaptivePriority<T extends { question: string; sectio
     }
   }
 
-  const tiers: Array<Array<{ card: T; score: number; r: number }>> = [[], [], [], [], [], []];
+  // Priority tiers:
+  // 0: Overdue + weak mastery or repeated mistakes
+  // 1: Currently due for review (stage < 4)
+  // 2: Previously missed items needing another retrieval pass
+  // 3: New / untested items for breadth coverage
+  // 4: In-progress learning items not yet due
+  // 5: Mastered items due for periodic spaced maintenance
+  // 6: Established mastered items not yet due
+  const tiers: Array<Array<{ card: T; score: number; r: number }>> = [[], [], [], [], [], [], []];
   for (const card of cards) {
     const fc =
       (card.cardId ? fcById.get(card.cardId) : undefined) ||
@@ -787,16 +1146,21 @@ export function rankCardsByAdaptivePriority<T extends { question: string; sectio
       : fc
       ? fc.dueAt <= now && (fc.reps || 0) > 0
       : false;
-    const isWeak = Boolean(rec && (score < 35 || (rec.lapses > 0 && rec.lastResult === 'wrong')));
+    const hasMistakeHistory = Boolean(
+      (rec && (rec.lapses > 0 || rec.lastResult === 'wrong')) ||
+        (fc && (fc.lapses || 0) > 0)
+    );
+    const isWeak = Boolean(stage < 4 && (score < 60 || hasMistakeHistory));
     const isUnseen = !rec && (!fc || (fc.reps || 0) === 0);
 
-    let tier = 3;
-    if (isWeak) tier = 0;
+    let tier = 4;
+    if (isDue && isWeak) tier = 0;
     else if (isDue && stage < 4) tier = 1;
-    else if (isUnseen) tier = 2;
-    else if (stage < 4) tier = 3;
-    else if (isDue) tier = 4;
-    else tier = 5;
+    else if (hasMistakeHistory && stage < 4) tier = 2;
+    else if (isUnseen) tier = 3;
+    else if (stage < 4) tier = 4;
+    else if (isDue) tier = 5;
+    else tier = 6;
 
     tiers[tier].push({ card, score, r });
   }
@@ -804,18 +1168,15 @@ export function rankCardsByAdaptivePriority<T extends { question: string; sectio
   const result: T[] = [];
   for (const tierItems of tiers) {
     if (!tierItems.length) continue;
-    // Shuffle lightly then sort by lowest score/retrievability so weakest surface first without robotic order
-    const shuffled = cryptoShuffle(tierItems).sort(
-      (a, b) => a.score + a.r * 20 - (b.score + b.r * 20)
-    );
-    // Interleave across sections within the tier
+    // Fisher-Yates shuffle inside each priority group, then interleave across sections cleanly
+    const shuffled = cryptoShuffle(tierItems);
     const bySec = new Map<string, T[]>();
     for (const entry of shuffled) {
       const sk = (entry.card.section || 'general').trim().toLowerCase();
       if (!bySec.has(sk)) bySec.set(sk, []);
       bySec.get(sk)!.push(entry.card);
     }
-    const queues = Array.from(bySec.values());
+    const queues = cryptoShuffle(Array.from(bySec.values()));
     while (queues.some((q) => q.length > 0)) {
       for (const q of queues) {
         const next = q.shift();

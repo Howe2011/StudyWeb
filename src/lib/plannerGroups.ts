@@ -27,11 +27,30 @@ export const EXAM_GROUP_STYLE = {
   accent: '#CA8A04',
 } as const;
 
+export const PRACTICE_TITLE_RE = /\bpracti[cs](?:e|es|ed|ing)\b/i;
+
 export const TEST_EXAM_TITLE_RE =
   /\b(exam|exams|test|tests|mock|mocks|quiz|quizzes|assessment|finals|paper\s*\d+)\b/i;
 
+export function isPracticeTitle(title: string | undefined | null): boolean {
+  return PRACTICE_TITLE_RE.test(title || '');
+}
+
+export function isExamTitle(title: string | undefined | null): boolean {
+  const text = title || '';
+  if (isPracticeTitle(text)) return false;
+  return TEST_EXAM_TITLE_RE.test(text);
+}
+
 export function isExamOrTestTask(td: Pick<TodoTaskItem, 'category' | 'title'>): boolean {
+  if (isPracticeTitle(td.title)) return false;
   return td.category === 'exam' || TEST_EXAM_TITLE_RE.test(td.title || '');
+}
+
+export function isExamCalendarBlock(
+  block: Pick<CalendarStudyBlock, 'kind' | 'title'>
+): boolean {
+  return block.kind === 'exam' && !isPracticeTitle(block.title);
 }
 
 export function sanitizeHexColor(raw: unknown, fallback = '#2563EB'): string {
@@ -114,14 +133,15 @@ export function resolveTaskGroupInfo(
 }
 
 export function resolveCalendarBlockColor(
-  block: Pick<CalendarStudyBlock, 'kind' | 'groupId' | 'subjectId'>,
+  block: Pick<CalendarStudyBlock, 'kind' | 'groupId' | 'subjectId' | 'title'>,
   plannerGroups?: PlannerGroupItem[],
   subject?: StudySubject
 ): string {
-  if (block.kind === 'exam') return EXAM_GROUP_STYLE.accent;
+  const isPractice = isPracticeTitle(block.title);
+  if (block.kind === 'exam' && !isPractice) return EXAM_GROUP_STYLE.accent;
   if (block.kind === 'busy') return 'var(--mute)';
   if (block.groupId) {
-    if (block.groupId === 'exam') return EXAM_GROUP_STYLE.accent;
+    if (block.groupId === 'exam' && !isPractice) return EXAM_GROUP_STYLE.accent;
     const groups = normalizePlannerGroups(plannerGroups);
     const grp = groups.find((g) => g.id === block.groupId);
     if (grp) return grp.color;

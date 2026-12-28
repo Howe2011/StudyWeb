@@ -1,13 +1,27 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  HttpSecurityError,
+  MAX_ANSWER_LEN,
+  MAX_BATCH_ITEMS,
+  MAX_QUESTION_LEN,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  sanitizeErrorMessage,
+} from '../../server/security.ts';
 
 interface VercelRequest {
   method?: string;
   body?: unknown;
+  headers?: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string | null };
+  ip?: string;
 }
 
 interface VercelResponse {
   status(code: number): VercelResponse;
   json(data: unknown): void;
+  setHeader?(name: string, value: string): void;
 }
 
 const GRADING_MODEL_CANDIDATES = [
@@ -191,6 +205,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  let verifiedUser = null;
+  try {
+    verifiedUser = await authenticateRequest(req, { required: false });
+  } catch (err) {
+    const status = err instanceof HttpSecurityError ? err.status : 401;
+    res.status(status).json({ error: sanitizeErrorMessage(err, 'Unauthorized.') });
+    return;
+  }
+
+  const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+  const rate = checkRateLimit('quiz-grade-batch', rateKey, verifiedUser ? 20 : 8, 60_000);
+  if (!rate.allowed) {
+    res.setHeader?.('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Too many batch grading requests. Wait ${rate.retryAfterSec}s and try again.`,
+    });
+    return;
+  }
+
   let body: Record<string, unknown> = {};
   if (typeof req.body === 'string') {
     try {
@@ -203,27 +236,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     body = req.body as Record<string, unknown>;
   }
 
+  const rawListLen = Array.isArray(body.items)
+    ? body.items.length
+    : Array.isArray(body.submissions)
+    ? body.submissions.length
+    : 0;
+  if (rawListLen > MAX_BATCH_ITEMS) {
+    res.status(413).json({
+      error: `Batch too large (${rawListLen} items; max ${MAX_BATCH_ITEMS}).`,
+    });
+    return;
+  }
+
   let items: BatchItem[] = [];
   if (Array.isArray(body.items)) {
     items = body.items.map((raw, idx) => {
       const it = (raw || {}) as Record<string, unknown>;
       return {
-        id: String(it.id || `item_${idx}`),
-        question: String(it.question || ''),
-        officialAnswer: String(it.officialAnswer || ''),
-        studentAnswer: String(it.studentAnswer ?? it.playerAnswer ?? ''),
+        id: String(it.id || `item_${idx}`).slice(0, 128),
+        question: String(it.question || '').slice(0, MAX_QUESTION_LEN),
+        officialAnswer: String(it.officialAnswer || '').slice(0, MAX_ANSWER_LEN),
+        studentAnswer: String(it.studentAnswer ?? it.playerAnswer ?? '').slice(0, MAX_ANSWER_LEN),
       };
     });
   } else if (Array.isArray(body.submissions)) {
-    const question = String(body.question || '');
-    const officialAnswer = String(body.officialAnswer || '');
+    const question = String(body.question || '').slice(0, MAX_QUESTION_LEN);
+    const officialAnswer = String(body.officialAnswer || '').slice(0, MAX_ANSWER_LEN);
     items = body.submissions.map((raw, idx) => {
       const it = (raw || {}) as Record<string, unknown>;
       return {
-        id: String(it.id || it.playerId || `item_${idx}`),
+        id: String(it.id || it.playerId || `item_${idx}`).slice(0, 128),
         question,
         officialAnswer,
-        studentAnswer: String(it.studentAnswer ?? it.answer ?? ''),
+        studentAnswer: String(it.studentAnswer ?? it.answer ?? '').slice(0, MAX_ANSWER_LEN),
       };
     });
   }
@@ -247,7 +292,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   if (needsAi.length > 0) {
-    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    // Protect server-funded GEMINI_API_KEY from anonymous batch abuse
+    const apiKey = verifiedUser ? (process.env.GEMINI_API_KEY || '').trim() : '';
     if (!apiKey) {
       for (const item of needsAi) {
         results.set(item.id, {

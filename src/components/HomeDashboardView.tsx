@@ -43,11 +43,13 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { syncFlashcardReviewToAdaptive } from '../lib/adaptivePractice';
 import { renderRichInline } from '../lib/inlineRichText';
 import { isNoteEmpty } from '../lib/noteFormat';
-import { isExamOrTestTask } from '../lib/plannerGroups';
+import { isExamCalendarBlock, isExamOrTestTask, isExamTitle } from '../lib/plannerGroups';
 import {
   addLoggedStudyMinutes,
+  applyFlashcardReview,
   DEFAULT_HOME_LAYOUT,
   getUnifiedExamsForWorkspace,
   homeWidgetsFromLayout,
@@ -535,7 +537,7 @@ export function HomeDashboardView({
   const nonExamBlocksByDate = useMemo(() => {
     const map = new Map<string, CalendarStudyBlock[]>();
     for (const b of workspace.calendarBlocks) {
-      if (b.kind === 'exam') continue;
+      if (isExamCalendarBlock(b)) continue;
       const list = map.get(b.date) || [];
       list.push(b);
       map.set(b.date, list);
@@ -579,7 +581,7 @@ export function HomeDashboardView({
   const todaysBlocks = useMemo(
     () =>
       workspace.calendarBlocks
-        .filter((b) => b.date === todayStr && b.kind !== 'exam')
+        .filter((b) => b.date === todayStr && !isExamCalendarBlock(b))
         .sort((a, b) => a.startTime.localeCompare(b.startTime)),
     [workspace.calendarBlocks, todayStr]
   );
@@ -910,7 +912,7 @@ export function HomeDashboardView({
           dueDate: todayStr,
           priority: 2,
           done: false,
-          category: /\b(exam|mock|test|quiz|paper)\b/i.test(title)
+          category: isExamTitle(title)
             ? 'exam'
             : /\b(hw|homework|essay|sheet|assignment)\b/i.test(title)
             ? 'hw'
@@ -1144,31 +1146,24 @@ export function HomeDashboardView({
   };
 
   const handleRateQuickFlashcard = (cardId: string, grade: 'again' | 'hard' | 'good' | 'easy') => {
-    const DAY = 24 * 3600 * 1000;
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      flashcards: prev.flashcards.map((c) => {
-        if (c.id !== cardId) return c;
-        const currBox = c.box || 1;
-        const nextBox: 1 | 2 | 3 | 4 | 5 =
-          grade === 'again'
-            ? 1
-            : grade === 'hard'
-            ? 2
-            : grade === 'easy'
-            ? 5
-            : (Math.min(5, currBox + 1) as 1 | 2 | 3 | 4 | 5);
-        const daysGap =
-          grade === 'again' ? 0 : nextBox === 2 ? 1 : nextBox === 3 ? 3 : nextBox === 4 ? 7 : 14;
-        return {
-          ...c,
-          box: nextBox,
-          lastReviewedAt: Date.now(),
-          dueAt: grade === 'again' ? Date.now() + 10 * 60 * 1000 : Date.now() + daysGap * DAY,
-        };
-      }),
-      updatedAt: new Date().toISOString(),
-    }));
+    const rating: 1 | 2 | 3 | 4 =
+      grade === 'again' ? 1 : grade === 'hard' ? 2 : grade === 'good' ? 3 : 4;
+    const targetCard = workspace.flashcards.find((c) => c.id === cardId);
+    if (targetCard) {
+      const updated = applyFlashcardReview(targetCard, rating);
+      const subjName =
+        workspace.subjects.find((s) => s.id === updated.subjectId)?.name || 'General';
+      syncFlashcardReviewToAdaptive(updated, subjName, rating, {
+        prevLastReviewedAt: targetCard.lastReviewedAt,
+        prevReps: targetCard.reps,
+        prevIntervalDays: targetCard.intervalDays,
+      });
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: prev.flashcards.map((c) => (c.id === cardId ? updated : c)),
+        updatedAt: new Date().toISOString(),
+      }));
+    }
     setFcWidgetFlipped(false);
     setFcWidgetIdx((i) => i + 1);
   };
@@ -2694,7 +2689,7 @@ export function HomeDashboardView({
                 <div className="h-full bg-[var(--e2)]" style={{ width: `${lPct}%` }} />
               </div>
               <p className="mt-1.5 text-xs text-[var(--mute)]">
-                {mPct}% mastered · {learningCardsCount} learning · Flip &amp; Type-to-Recall modes
+                {mPct}% mastered · {learningCardsCount} learning · Flip &amp; Active Recall modes
               </p>
             </div>
           </div>

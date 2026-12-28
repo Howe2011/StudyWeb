@@ -1,14 +1,28 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  HttpSecurityError,
+  MAX_API_KEY_LEN,
+  MAX_FETCH_JSON_BYTES,
+  assertSafeAiBaseUrl,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from '../../server/security.ts';
 
 interface VercelRequest {
   method?: string;
   body?: unknown;
   headers?: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string | null };
+  ip?: string;
 }
 
 interface VercelResponse {
   status(code: number): VercelResponse;
   json(data: unknown): void;
+  setHeader?(name: string, value: string): void;
 }
 
 type UserAiProvider = 'gemini' | 'grok' | 'openai-compatible';
@@ -68,7 +82,7 @@ function parseUserAiConfig(
 
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const apiKey = (typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '') || hdrKey;
-  if (!apiKey || apiKey.length < 10) return null;
+  if (!apiKey || apiKey.length < 10 || apiKey.length > MAX_API_KEY_LEN) return null;
 
   const rawProv = (typeof obj.provider === 'string' ? obj.provider.trim() : '') || hdrProvider;
   const provider: UserAiProvider =
@@ -139,9 +153,12 @@ async function discoverOpenAiModels(
   alreadyTried: Set<string>
 ): Promise<string[]> {
   try {
-    const res = await fetch(`${baseUrl}/models`, {
+    const res = await safeExternalFetch(`${baseUrl}/models`, {
       method: 'GET',
-      signal: AbortSignal.timeout(4000),
+      timeoutMs: 4000,
+      maxBytes: MAX_FETCH_JSON_BYTES,
+      maxRedirects: 2,
+      requireHttps: true,
       headers: {
         Authorization: `Bearer ${apiKey.trim()}`,
       },
@@ -301,6 +318,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  let verifiedUser = null;
+  try {
+    verifiedUser = await authenticateRequest(req, { required: false });
+  } catch (err) {
+    const status = err instanceof HttpSecurityError ? err.status : 401;
+    res.status(status).json({ ok: false, error: sanitizeErrorMessage(err, 'Unauthorized.') });
+    return;
+  }
+
+  const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+  const rate = checkRateLimit('ai-test-key', rateKey, verifiedUser ? 20 : 10, 60_000);
+  if (!rate.allowed) {
+    res.setHeader?.('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      error: `Too many key verification attempts. Wait ${rate.retryAfterSec}s and try again.`,
+    });
+    return;
+  }
+
   let body: Record<string, unknown> = {};
   if (typeof req.body === 'string') {
     try {
@@ -367,7 +404,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const isGrok = config.provider === 'grok';
-    const baseUrl = isGrok ? DEFAULT_GROK_BASE_URL : normalizeOpenAiBaseUrl(config.baseUrl);
+    const baseUrl = isGrok
+      ? DEFAULT_GROK_BASE_URL
+      : await assertSafeAiBaseUrl(config.baseUrl);
     const candidates = buildOpenAiCandidateList(config);
     const triedSet = new Set(candidates);
     let discoveredExtra = false;
@@ -376,9 +415,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     for (let i = 0; i < candidates.length; i++) {
       const model = candidates[i];
       try {
-        const apiRes = await fetch(`${baseUrl}/chat/completions`, {
+        const apiRes = await safeExternalFetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
-          signal: AbortSignal.timeout(12000),
+          timeoutMs: 12000,
+          maxBytes: MAX_FETCH_JSON_BYTES,
+          maxRedirects: 2,
+          requireHttps: true,
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${config.apiKey}`,
@@ -418,6 +460,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     throw lastErr;
   } catch (err) {
-    res.status(400).json({ ok: false, error: extractReadableErrorMessage(err, config) });
+    if (err instanceof HttpSecurityError) {
+      res.status(err.status).json({ ok: false, error: sanitizeErrorMessage(err) });
+      return;
+    }
+    res.status(400).json({ ok: false, error: sanitizeErrorMessage(extractReadableErrorMessage(err, config)) });
   }
 }

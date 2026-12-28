@@ -2053,14 +2053,22 @@ export function MonsterBrawlArena({
   const lastBrawlDeckSigRef = useRef<string>('');
   const orderBrawlDeck = useCallback(
     (deck: QuizBrawlQuestion[]): QuizBrawlQuestion[] => {
-      if (deck.length <= 1) return [...deck];
-      if (questionFormat === 'adaptive') {
-        return rankCardsByAdaptivePriority(deck, {
-          subjectName: subjectNameRef.current,
-          flashcards: flashcardsRef.current,
-        });
-      }
-      return cryptoShuffle(deck);
+      if (deck.length === 0) return [];
+      const base =
+        deck.length === 1
+          ? [...deck]
+          : questionFormat === 'adaptive'
+          ? rankCardsByAdaptivePriority(deck, {
+              subjectName: subjectNameRef.current,
+              flashcards: flashcardsRef.current,
+            })
+          : cryptoShuffle(deck);
+      return base.map((q) => {
+        if (!q.choices || q.choices.length < 2) return q;
+        const shuffledChoices = shuffleMcqChoices(q.choices, lastChoiceOrderRef.current.get(q.id) || q.choices);
+        lastChoiceOrderRef.current.set(q.id, shuffledChoices);
+        return { ...q, choices: shuffledChoices };
+      });
     },
     [questionFormat]
   );
@@ -2081,20 +2089,42 @@ export function MonsterBrawlArena({
       const hasChoices = Boolean(q.choices && q.choices.length >= 2);
       let mode: QuizAnswerMode;
       let challenge: KeyPhraseChallenge | null = null;
+      const resolveBlankFallback = (): { mode: QuizAnswerMode; ch: KeyPhraseChallenge | null } => {
+        if (q.answer) {
+          const highlighted = extractKeyPhraseChallenge(q.answer, { highlightedOnly: true });
+          if (highlighted.blanks.length > 0) return { mode: 'blank', ch: highlighted };
+          const keyPhrase = extractKeyPhraseChallenge(q.answer, { highlightedOnly: false });
+          if (keyPhrase.blanks.length > 0) return { mode: 'blank', ch: keyPhrase };
+        }
+        return { mode: hasChoices ? 'mcq' : 'typed', ch: null };
+      };
+
       if (questionFormat === 'adaptive') {
         if (stage >= 2) {
           const ch = q.answer ? extractKeyPhraseChallenge(q.answer, { highlightedOnly: true }) : null;
           if (ch && ch.blanks.length > 0) {
             mode = 'blank';
             challenge = ch;
+          } else if (hasChoices) {
+            mode = 'mcq';
           } else {
-            mode = hasChoices ? 'mcq' : 'typed';
+            const fb = resolveBlankFallback();
+            mode = fb.mode;
+            challenge = fb.ch;
           }
+        } else if (hasChoices) {
+          mode = 'mcq';
         } else {
-          mode = hasChoices ? 'mcq' : 'typed';
+          const fb = resolveBlankFallback();
+          mode = fb.mode;
+          challenge = fb.ch;
         }
+      } else if (questionFormat === 'mcq' && hasChoices) {
+        mode = 'mcq';
       } else {
-        mode = questionFormat === 'mcq' && hasChoices ? 'mcq' : 'typed';
+        const fb = resolveBlankFallback();
+        mode = fb.mode;
+        challenge = fb.ch;
       }
       setBlankInputs([]);
       questionShownAtRef.current = Date.now();
@@ -11838,9 +11868,7 @@ export function MonsterBrawlArena({
                       )}
                       {answerFeedback.officialAnswer && (
                         <div className="mt-2 rounded-xl border border-white/15 bg-slate-950/60 px-3.5 py-2.5 text-sm font-medium text-slate-100">
-                          <span className="font-extrabold text-amber-300">
-                            {activePresentation.mode === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
-                          </span>
+                          <span className="font-extrabold text-amber-300">Official Answer: </span>
                           <span>{renderRichInline(answerFeedback.officialAnswer, { hideHighlights: true })}</span>
                         </div>
                       )}
@@ -12178,9 +12206,7 @@ export function MonsterBrawlArena({
                       )}
                       {answerFeedback.officialAnswer && (
                         <div className="mt-2 rounded-xl border border-white/15 bg-slate-950/60 px-3.5 py-2.5 text-sm font-medium text-slate-100">
-                          <span className="font-extrabold text-amber-300">
-                            {activePresentation.mode === 'typed' ? 'Model Answer:' : 'Official Answer:'}{' '}
-                          </span>
+                          <span className="font-extrabold text-amber-300">Official Answer: </span>
                           <span>{renderRichInline(answerFeedback.officialAnswer, { hideHighlights: true })}</span>
                         </div>
                       )}

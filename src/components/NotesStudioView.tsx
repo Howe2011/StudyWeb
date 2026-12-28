@@ -120,7 +120,22 @@ import {
   WorkspaceData,
   WorkspaceTab,
 } from '../types';
-import { NotionTopicEditor } from './NotionTopicEditor';
+import {
+  FLOW_CAPTION_PREFIX,
+  isCollapsiblePoint,
+  isLinkPoint,
+  parseCollapsiblePoint,
+  parseLinkPoint,
+  rollbackNoteMigration,
+  TABLE_CAPTION_PREFIX,
+} from '../lib/noteSchema';
+import { NoteBlockEditor } from './notes/NoteBlockEditor';
+import {
+  CalloutBlockView,
+  CollapsibleBlockView,
+  LinkReferenceBlockView,
+} from './notes/NoteRichBlockView';
+import { UnifiedNotesImportModal } from './notes/UnifiedNotesImportModal';
 
 interface NotesStudioViewProps {
   workspace: WorkspaceData;
@@ -130,6 +145,7 @@ interface NotesStudioViewProps {
   onSelectTopicId?: (topicId: string | null) => void;
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   onOpenImport: () => void;
+  onOpenNotebookLm?: () => void;
   onShareTopic: (subjectId: string, topicId: string) => void;
   sharedNoteByTopicId?: Map<string, SharedStudyItem>;
   onPublishTopicChanges?: (
@@ -257,6 +273,7 @@ export function NotesStudioView({
   onSelectTopicId,
   onUpdateWorkspace,
   onOpenImport,
+  onOpenNotebookLm,
   onShareTopic,
   sharedNoteByTopicId,
   onPublishTopicChanges,
@@ -332,6 +349,7 @@ export function NotesStudioView({
     });
   }, []);
   const [viewMode, setViewMode] = useState<'read' | 'edit' | 'timeline'>('read');
+  const [unifiedImportOpen, setUnifiedImportOpen] = useState(false);
   const [docZoom, setDocZoom] = useState<number>(100);
   const [editingDocHtml, setEditingDocHtml] = useState(false);
   const docEditorRef = useRef<HTMLDivElement | null>(null);
@@ -2081,8 +2099,8 @@ export function NotesStudioView({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={onOpenImport}
-                  title="Import notes or Word doc"
+                  onClick={() => setUnifiedImportOpen(true)}
+                  title="Import PDF, DOCX, Markdown, URL, or pasted notes"
                   className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
                 >
                   <Upload className="h-3 w-3" aria-hidden="true" />
@@ -2596,16 +2614,27 @@ export function NotesStudioView({
                   )}
                 </button>
 
-                {/* One-click Zero-AI Autoformat in Read View */}
+                {/* Unified Import into Current / New Note */}
+                <button
+                  type="button"
+                  onClick={() => setUnifiedImportOpen(true)}
+                  title="Import PDF, DOCX, Markdown, webpage, or pasted notes"
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
+                  <span>Import</span>
+                </button>
+
+                {/* One-click Zero-AI Smart Clean in Read View */}
                 {viewMode === 'read' && !isDocViewActive && (
                   <button
                     type="button"
                     onClick={handleAutoformatActiveNote}
-                    title="Clean broken line wraps, PDF hyphens, citations, headings, bullets, and callouts (no AI required)"
+                    title="Safe Smart Clean for wraps, PDF hyphens, spacing, and formatting (no AI required)"
                     className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="h-3.5 w-3.5 text-[var(--note-accent)]" aria-hidden="true" />
-                    <span>Autoformat</span>
+                    <span>Smart Clean</span>
                   </button>
                 )}
 
@@ -2926,6 +2955,26 @@ export function NotesStudioView({
                           {activeTopicShare ? `Share Settings (#${activeTopicShare.shareCode})` : 'Share Topic'}
                         </span>
                       </button>
+
+                      {activeTopic.notes.originalBackup && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreActionsOpen(false);
+                            const restored = rollbackNoteMigration(activeTopic.notes);
+                            if (restored) {
+                              replaceActiveNote(restored);
+                              setPublishShareNotice({ ok: true, text: 'Restored original pre-migration/import backup.' });
+                              window.setTimeout(() => setPublishShareNotice(null), 4000);
+                            }
+                          }}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-[var(--ink)] hover:bg-[var(--bg)]"
+                        >
+                          <Undo2 className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
+                          <span>Restore Original Backup</span>
+                        </button>
+                      )}
 
                       <div className="my-1 border-t border-[var(--line)]" />
 
@@ -4220,18 +4269,19 @@ export function NotesStudioView({
                                   }
 
                                   if (blk.kind === 'callout') {
+                                    const inferredTone =
+                                      blk.type === 'important' && /^definition\b/i.test(blk.title || '')
+                                        ? 'definition'
+                                        : blk.type === 'important' && /^(key\s*fact|remember|summary)\b/i.test(blk.title || '')
+                                          ? 'key-fact'
+                                          : blk.type;
                                     return (
-                                      <div
+                                      <CalloutBlockView
                                         key={i}
-                                        className={`sd-callout-card sd-callout-${blk.type} my-4`}
-                                      >
-                                        <div className="text-xs font-bold uppercase tracking-wider text-[var(--note-accent)]">
-                                          {blk.title || blk.type}
-                                        </div>
-                                        <div className="mt-1.5 text-[16px] leading-[1.72] text-[var(--ink)]">
-                                          {renderRichInline(blk.text)}
-                                        </div>
-                                      </div>
+                                        tone={inferredTone}
+                                        title={blk.title}
+                                        body={blk.text}
+                                      />
                                     );
                                   }
 
@@ -4352,6 +4402,50 @@ export function NotesStudioView({
                                     );
                                   }
 
+                                  const rawBulletTrim = blk.text.trim();
+                                  if (
+                                    rawBulletTrim.startsWith(TABLE_CAPTION_PREFIX) ||
+                                    rawBulletTrim.startsWith(FLOW_CAPTION_PREFIX)
+                                  ) {
+                                    return (
+                                      <div
+                                        key={i}
+                                        className="pl-1 text-xs italic text-[var(--mute)]"
+                                      >
+                                        {rawBulletTrim
+                                          .replace(TABLE_CAPTION_PREFIX, '')
+                                          .replace(FLOW_CAPTION_PREFIX, '')
+                                          .trim()}
+                                      </div>
+                                    );
+                                  }
+                                  if (isCollapsiblePoint(rawBulletTrim)) {
+                                    const col = parseCollapsiblePoint(rawBulletTrim);
+                                    if (col) {
+                                      return (
+                                        <CollapsibleBlockView
+                                          key={i}
+                                          title={col.title}
+                                          body={col.body}
+                                          defaultOpen={col.defaultOpen}
+                                        />
+                                      );
+                                    }
+                                  }
+                                  if (isLinkPoint(rawBulletTrim)) {
+                                    const lnk = parseLinkPoint(rawBulletTrim);
+                                    if (lnk) {
+                                      return (
+                                        <LinkReferenceBlockView
+                                          key={i}
+                                          label={lnk.label}
+                                          url={lnk.url}
+                                          note={lnk.note}
+                                        />
+                                      );
+                                    }
+                                  }
+
                                   return (
                                     <div
                                       key={i}
@@ -4427,7 +4521,7 @@ export function NotesStudioView({
                         </button>
                         <button
                           type="button"
-                          onClick={onOpenImport}
+                          onClick={() => setUnifiedImportOpen(true)}
                           className="sd-btn px-4 py-2 text-xs whitespace-nowrap"
                         >
                           <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -4753,28 +4847,15 @@ export function NotesStudioView({
               );
             })()}
 
-            {/* MODE 2: NOTION-STYLE BLOCK EDITOR */}
+            {/* MODE 2: UNIFIED V2 NOTE BLOCK EDITOR */}
             {viewMode === 'edit' && (
-              <NotionTopicEditor
+              <NoteBlockEditor
                 topicId={activeTopic.id}
                 topicName={activeTopic.name}
-                specCode={activeTopic.specCode}
-                showSpecCode={false}
-                parentTopicId={activeTopic.parentTopicId}
-                parentTopicOptions={parentTopicOptionsForEditor}
                 notes={activeTopic.notes}
-                onChangeTopicMeta={(fields) => {
-                  if (fields.name !== undefined || fields.specCode !== undefined) {
-                    updateTopic(activeTopic.id, (t) => ({
-                      ...t,
-                      ...(fields.name !== undefined ? { name: fields.name } : {}),
-                      ...(fields.specCode !== undefined ? { specCode: fields.specCode } : {}),
-                    }));
-                  }
-                  if (fields.parentTopicId !== undefined) {
-                    handleMoveNoteToParent(activeTopic.id, fields.parentTopicId || null);
-                  }
-                }}
+                onChangeTopicName={(name) =>
+                  updateTopic(activeTopic.id, (t) => ({ ...t, name }))
+                }
                 onChangeNotes={replaceActiveNote}
                 onMakeFlashcards={handleMakeFlashcardsFromTerms}
               />
@@ -6456,6 +6537,24 @@ export function NotesStudioView({
           </div>
         );
       })()}
+      <UnifiedNotesImportModal
+        open={unifiedImportOpen}
+        onClose={() => setUnifiedImportOpen(false)}
+        workspace={workspace}
+        activeSubjectId={activeSubject?.id || ''}
+        activeTopic={activeTopic || null}
+        onApply={(updater, message, targetTopicId) => {
+          onUpdateWorkspace(updater);
+          if (targetTopicId) {
+            selectTopic(targetTopicId);
+            onSelectTopicId?.(targetTopicId);
+          }
+          setPublishShareNotice({ ok: true, text: message });
+          window.setTimeout(() => setPublishShareNotice(null), 4000);
+        }}
+        onOpenLegacyUniversalImport={onOpenImport}
+        onOpenNotebookLm={onOpenNotebookLm}
+      />
     </div>
   );
 }

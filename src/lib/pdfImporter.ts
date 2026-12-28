@@ -460,9 +460,76 @@ export async function parsePdfFile(
     return s;
   };
 
-  for (const pageLines of allPageLines) {
-    for (let i = 0; i < pageLines.length; i++) {
-      const ln = pageLines[i];
+  // Detect confident repeated running headers/footers across >= 3 pages (only top/bottom 2 lines)
+  const repeatedHeaderFooterNorms = new Set<string>();
+  if (allPageLines.length >= 3) {
+    const normalizeHf = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?\b/g, '')
+        .replace(/\b\d{1,3}\s*$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const edgeCounts = new Map<string, Set<number>>();
+    allPageLines.forEach((pLines, pIdx) => {
+      const candidates = [
+        ...pLines.slice(0, 2),
+        ...pLines.slice(Math.max(0, pLines.length - 2)),
+      ];
+      for (const ln of candidates) {
+        const norm = normalizeHf(ln.plain);
+        if (norm.length < 4 || norm.length > 90) continue;
+        // Never treat obvious numbered headings as running headers/footers
+        if (/^#/.test(ln.plain) || ln.fontSize >= bodyFontSize * 1.25) continue;
+        const pages = edgeCounts.get(norm) || new Set<number>();
+        pages.add(pIdx);
+        edgeCounts.set(norm, pages);
+      }
+    });
+    const minPages = Math.max(3, Math.ceil(allPageLines.length * 0.55));
+    for (const [norm, pages] of edgeCounts.entries()) {
+      if (pages.size >= minPages) repeatedHeaderFooterNorms.add(norm);
+    }
+  }
+
+  const isRepeatedHeaderFooter = (ln: PdfLine): boolean => {
+    if (repeatedHeaderFooterNorms.size === 0) return false;
+    const norm = ln.plain
+      .toLowerCase()
+      .replace(/\bpage\s*\d+(?:\s*(?:of|\/)\s*\d+)?\b/g, '')
+      .replace(/\b\d{1,3}\s*$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return repeatedHeaderFooterNorms.has(norm);
+  };
+
+  for (let pIdx = 0; pIdx < allPageLines.length; pIdx++) {
+    const rawPageLines = allPageLines[pIdx];
+    const pageLines = rawPageLines.filter((ln, idx) => {
+      const isEdge = idx < 2 || idx >= rawPageLines.length - 2;
+      return !(isEdge && isRepeatedHeaderFooter(ln));
+    });
+
+    // Optional two-column reading order check: detect if most mid-body lines fall clearly left or right
+    let orderedLines = pageLines;
+    if (pageLines.length >= 10) {
+      const midX = 290;
+      const leftLines = pageLines.filter((l) => l.xStart < midX - 45 && l.plain.length < 68);
+      const rightLines = pageLines.filter((l) => l.xStart >= midX + 5 && l.plain.length < 68);
+      if (
+        leftLines.length >= 4 &&
+        rightLines.length >= 4 &&
+        leftLines.length + rightLines.length >= pageLines.length * 0.65
+      ) {
+        const headers = pageLines.filter(
+          (l) => !leftLines.includes(l) && !rightLines.includes(l)
+        );
+        orderedLines = [...headers, ...leftLines, ...rightLines];
+      }
+    }
+
+    for (let i = 0; i < orderedLines.length; i++) {
+      const ln = orderedLines[i];
       const bulletMatch = ln.markdown.match(/^[•▪◦‣–—*-]\s+(.+)$/);
       const orderedMatch = ln.markdown.match(/^(?:\*\*)?(\d+(?:\.\d+)*)([.)])\s*(.+)$/);
 
@@ -513,7 +580,39 @@ export async function parsePdfFile(
         continue;
       }
 
+      // Detect tab-like multi-column text rows (3+ spaces separating short cells) as markdown table rows
+      const tabularCols = ln.plain.split(/\s{4,}/).map((c) => c.trim()).filter(Boolean);
+      if (tabularCols.length >= 2 && tabularCols.length <= 5 && tabularCols.every((c) => c.length <= 45)) {
+        const prev = outLines[outLines.length - 1];
+        const nextPlain = orderedLines[i + 1]?.plain || '';
+        const nextCols = nextPlain.split(/\s{4,}/).map((c) => c.trim()).filter(Boolean);
+        if ((prev && prev.startsWith('|')) || nextCols.length === tabularCols.length) {
+          if (!prev || !prev.startsWith('|')) {
+            outLines.push(`| ${tabularCols.join(' | ')} |`);
+            outLines.push(`| ${tabularCols.map(() => '---').join(' | ')} |`);
+          } else {
+            outLines.push(`| ${tabularCols.join(' | ')} |`);
+          }
+          continue;
+        }
+      }
+
       const prevLine = outLines[outLines.length - 1];
+      const prevWasHyphenWrap =
+        prevLine &&
+        !prevLine.startsWith('#') &&
+        !prevLine.startsWith('|') &&
+        /[a-z]{2,}-$/.test(prevLine) &&
+        /^[a-z]{2,}/.test(ln.plain) &&
+        i > 0 &&
+        Math.abs(orderedLines[i - 1].y - ln.y) <= bodyFontSize * 1.9;
+
+      const normalizedMd = normalizeNumberedHeadingPrefix(ln.markdown);
+      if (prevWasHyphenWrap) {
+        outLines[outLines.length - 1] = `${prevLine.slice(0, -1)}${normalizedMd}`;
+        continue;
+      }
+
       const prevWasRegularText =
         prevLine &&
         !prevLine.startsWith('#') &&
@@ -521,9 +620,8 @@ export async function parsePdfFile(
         !/[.!?:]$/.test(prevLine) &&
         ln.xStart <= baseLeftX + 36 &&
         i > 0 &&
-        Math.abs(pageLines[i - 1].y - ln.y) <= bodyFontSize * 1.75;
+        Math.abs(orderedLines[i - 1].y - ln.y) <= bodyFontSize * 1.75;
 
-      const normalizedMd = normalizeNumberedHeadingPrefix(ln.markdown);
       if (prevWasRegularText && !/^[A-Z0-9\s&/()-]{4,50}$/.test(ln.plain)) {
         outLines[outLines.length - 1] = `${prevLine} ${normalizedMd}`;
       } else {

@@ -1,10 +1,24 @@
 import { createHash } from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  HttpSecurityError,
+  MAX_API_KEY_LEN,
+  MAX_AUTOFORMAT_CHARS,
+  MAX_FETCH_JSON_BYTES,
+  assertSafeAiBaseUrl,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from '../../server/security.ts';
 
 interface VercelRequest {
   method?: string;
   body?: unknown;
   headers?: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string | null };
+  ip?: string;
 }
 
 interface VercelResponse {
@@ -324,7 +338,7 @@ function parseUserAiConfig(
 
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const apiKey = (typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '') || hdrKey;
-  if (!apiKey || apiKey.length < 10) return null;
+  if (!apiKey || apiKey.length < 10 || apiKey.length > MAX_API_KEY_LEN) return null;
 
   const rawProv = (typeof obj.provider === 'string' ? obj.provider.trim() : '') || hdrProvider;
   const provider: UserAiProvider =
@@ -398,9 +412,12 @@ async function discoverOpenAiModels(
   alreadyTried: Set<string>
 ): Promise<string[]> {
   try {
-    const res = await fetch(`${baseUrl}/models`, {
+    const res = await safeExternalFetch(`${baseUrl}/models`, {
       method: 'GET',
-      signal: AbortSignal.timeout(4000),
+      timeoutMs: 4000,
+      maxBytes: MAX_FETCH_JSON_BYTES,
+      maxRedirects: 2,
+      requireHttps: true,
       headers: {
         Authorization: `Bearer ${apiKey.trim()}`,
       },
@@ -1276,6 +1293,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  let verifiedUser = null;
+  try {
+    verifiedUser = await authenticateRequest(req, { required: false });
+  } catch (err) {
+    const status = err instanceof HttpSecurityError ? err.status : 401;
+    res.status(status).json({ error: sanitizeErrorMessage(err, 'Unauthorized.') });
+    return;
+  }
+
+  const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+  const rate = checkRateLimit('ai-autoformat', rateKey, verifiedUser ? 20 : 8, 60_000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Too many AI formatting requests. Wait ${rate.retryAfterSec}s and try again.`,
+    });
+    return;
+  }
+
   let body: Record<string, unknown> = {};
   if (typeof req.body === 'string') {
     try {
@@ -1304,7 +1340,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const compacted = compactInputForAi(String(body.rawText || '').trim());
+  const rawTextInput = String(body.rawText || '').trim();
+  if (rawTextInput.length > MAX_AUTOFORMAT_CHARS) {
+    res.status(413).json({
+      error: `Study text is too large (${rawTextInput.length.toLocaleString()} chars; max ${MAX_AUTOFORMAT_CHARS.toLocaleString()}). Split it into smaller parts.`,
+    });
+    return;
+  }
+
+  const compacted = compactInputForAi(rawTextInput);
   if (!compacted) {
     res.status(400).json({
       error: 'No useful study content found after filtering webpage navigation/noise. Paste study notes directly.',
@@ -1592,7 +1636,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const isGrok = activeConfig.provider === 'grok';
-    const baseUrl = isGrok ? DEFAULT_GROK_BASE_URL : normalizeOpenAiBaseUrl(activeConfig.baseUrl);
+    const baseUrl = isGrok
+      ? DEFAULT_GROK_BASE_URL
+      : await assertSafeAiBaseUrl(activeConfig.baseUrl);
     const candidates = buildOpenAiCandidateList(activeConfig);
     const triedSet = new Set(candidates);
     let discoveredExtra = false;
@@ -1622,9 +1668,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         if (opts.withJsonFormat) bodyObj.response_format = { type: 'json_object' };
         if (opts.withReasoningEffort && tuning.reasoning_effort) bodyObj.reasoning_effort = tuning.reasoning_effort;
         if (opts.stream) bodyObj.stream_options = { include_usage: true };
-        return fetch(`${baseUrl}/chat/completions`, {
+        return safeExternalFetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
-          signal: AbortSignal.timeout(45000),
+          timeoutMs: 45_000,
+          maxBytes: MAX_FETCH_JSON_BYTES * 2,
+          maxRedirects: 2,
+          requireHttps: true,
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${activeConfig.apiKey}`,
@@ -1875,12 +1924,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     res.status(200).json({ formatted: finalFormatted, usage });
   } catch (err) {
-    const msg = extractReadableErrorMessage(err, config);
+    const status = err instanceof HttpSecurityError ? err.status : 502;
+    const msg =
+      err instanceof HttpSecurityError
+        ? sanitizeErrorMessage(err)
+        : sanitizeErrorMessage(extractReadableErrorMessage(err, config));
     if (wantsStream) {
       sendSse({ type: 'error', error: msg });
       res.end();
       return;
     }
-    res.status(502).json({ error: msg });
+    res.status(status).json({ error: msg });
   }
 }

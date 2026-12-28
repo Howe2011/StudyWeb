@@ -9,22 +9,17 @@ import {
 } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import { AppLaunchScreen } from './components/AppLaunchScreen';
-import { CalendarView } from './components/CalendarView';
-import { CommunityTypeFilter, CommunityView } from './components/CommunityView';
+import type { CommunityTypeFilter } from './components/CommunityView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
 import { HomeDashboardView } from './components/HomeDashboardView';
 import { MobileBottomNav } from './components/MobileBottomNav';
-import { NotesStudioView } from './components/NotesStudioView';
-import { PlannerView } from './components/PlannerView';
-import { PracticeSubMode, PracticeView } from './components/PracticeView';
-import { ProfileVaultView, VaultSection } from './components/ProfileVaultView';
-import { ProgressView } from './components/ProgressView';
+import type { PracticeSubMode } from './components/PracticeView';
+import type { VaultSection } from './components/ProfileVaultView';
 import type { QuizLaunchRequest } from './components/QuizView';
 import type { ShareTargetConfig } from './components/ShareItemModal';
 import { Sidebar } from './components/Sidebar';
-import { SubjectsView } from './components/SubjectsView';
-import { TimerEngineMode, TimerView } from './components/TimerView';
+import type { TimerEngineMode } from './components/TimerView';
 import { TopBar } from './components/TopBar';
 import { OfflineIndicator } from './components/PwaControls';
 import { FloatingTimerPipController } from './lib/floatingTimerPip';
@@ -48,7 +43,6 @@ import {
   ensureBootstrapAdminRole,
   fetchUserAccount,
   loadEncryptedProfile,
-  pushEncryptedSyncEntry,
   recordActivity,
   registerOrHeartbeatDevice,
   removeDevice,
@@ -58,25 +52,48 @@ import {
   subscribeActivity,
   subscribeDevices,
   subscribeEncryptedSyncDocs,
+  syncAdaptiveToCloud,
   syncWorkspaceToCloud,
   unlockVaultWithPassphrase,
   unlockVaultWithRecoveryCode,
   updateDisplayName,
-  WORKSPACE_V2_CHUNK_KEY,
 } from './lib/syncService';
 import {
+  ADAPTIVE_UPDATED_EVENT,
+  clearAdaptiveMemoryForScope,
+  loadAdaptiveMemoryMap,
+  loadAdaptiveResetMap,
+  mergeAdaptiveMemoryMaps,
+  parseAdaptiveSyncEnvelope,
+  saveAdaptiveMemoryMap,
+  saveAdaptiveResetMap,
+  serializeAdaptiveSyncEnvelope,
+  setAdaptiveAccountScope,
+} from './lib/adaptivePractice';
+import {
   addLoggedStudyMinutes,
+  areWorkspacesContentEqual,
   buildDeckSnapshot,
   buildTopicTreeList,
+  clearSyncBaseWorkspace,
   clearWorkspaceLocal,
   convertLegacyEntriesToWorkspace,
   createEmptyWorkspace,
   detectHasGuestWorkspaceData,
+  dismissLocalConflictBackup,
+  hasPendingLocalSync,
+  loadLocalConflictBackups,
+  loadSyncBaseWorkspace,
   loadWorkspaceFromLocal,
   mergeWorkspaces,
+  mergeWorkspacesThreeWay,
   migrateLegacyBrowserStorage,
   normalizeWorkspace,
+  recordDeletedTombstones,
+  saveLocalConflictBackup,
+  saveSyncBaseWorkspace,
   saveWorkspaceToLocal,
+  setPendingLocalSync,
 } from './lib/workspaceStore';
 import {
   AppearanceSettings,
@@ -90,6 +107,7 @@ import {
   UserAccountDoc,
   UserActivityDoc,
   UserDeviceDoc,
+  WorkspaceConflictRecord,
   WorkspaceData,
   WorkspaceTab,
 } from './types';
@@ -113,16 +131,59 @@ const LazyUniversalImportModal = lazy(() =>
   import('./components/UniversalImportModal').then((m) => ({ default: m.UniversalImportModal }))
 );
 
+const LazySubjectsView = lazy(() =>
+  import('./components/SubjectsView').then((m) => ({ default: m.SubjectsView }))
+);
+const LazyNotesStudioView = lazy(() =>
+  import('./components/NotesStudioView').then((m) => ({ default: m.NotesStudioView }))
+);
+const LazyCalendarView = lazy(() =>
+  import('./components/CalendarView').then((m) => ({ default: m.CalendarView }))
+);
+const LazyPlannerView = lazy(() =>
+  import('./components/PlannerView').then((m) => ({ default: m.PlannerView }))
+);
+const LazyTimerView = lazy(() =>
+  import('./components/TimerView').then((m) => ({ default: m.TimerView }))
+);
+const LazyCommunityView = lazy(() =>
+  import('./components/CommunityView').then((m) => ({ default: m.CommunityView }))
+);
+const LazyProgressView = lazy(() =>
+  import('./components/ProgressView').then((m) => ({ default: m.ProgressView }))
+);
+const LazyProfileVaultView = lazy(() =>
+  import('./components/ProfileVaultView').then((m) => ({ default: m.ProfileVaultView }))
+);
+const LazyPracticeView = lazy(() =>
+  import('./components/PracticeView').then((m) => ({ default: m.PracticeView }))
+);
+
+function RouteViewFallback() {
+  return (
+    <div
+      className="flex h-full w-full items-center justify-center p-8 text-xs font-medium text-[var(--muted)]"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex items-center gap-2.5">
+        <span className="h-4 w-4 animate-spin rounded-full border-2 border-[var(--line)] border-t-[var(--brand)]" />
+        <span>Loading view…</span>
+      </div>
+    </div>
+  );
+}
+
 const MemoSidebar = memo(Sidebar);
 const MemoTopBar = memo(TopBar);
 const MemoHomeDashboardView = memo(HomeDashboardView);
-const MemoSubjectsView = memo(SubjectsView);
-const MemoNotesStudioView = memo(NotesStudioView);
-const MemoCalendarView = memo(CalendarView);
-const MemoPlannerView = memo(PlannerView);
-const MemoCommunityView = memo(CommunityView);
-const MemoProgressView = memo(ProgressView);
-const MemoProfileVaultView = memo(ProfileVaultView);
+const MemoSubjectsView = memo(LazySubjectsView);
+const MemoNotesStudioView = memo(LazyNotesStudioView);
+const MemoCalendarView = memo(LazyCalendarView);
+const MemoPlannerView = memo(LazyPlannerView);
+const MemoCommunityView = memo(LazyCommunityView);
+const MemoProgressView = memo(LazyProgressView);
+const MemoProfileVaultView = memo(LazyProfileVaultView);
 const MemoMobileBottomNav = memo(MobileBottomNav);
 
 const DEFAULT_LOOK: AppearanceSettings = {
@@ -590,6 +651,10 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [importToast]);
 
+  const [conflictBackups, setConflictBackups] = useState<WorkspaceConflictRecord[]>([]);
+  const localDirtyRef = useRef<boolean>(false);
+  const suppressAdaptiveSyncRef = useRef<boolean>(false);
+  const adaptiveSyncTimerRef = useRef<number | null>(null);
   const cloudHydratedRef = useRef<boolean>(false);
   const lastAuthUidRef = useRef<string | null | undefined>(undefined);
   const syncTimerRef = useRef<number | null>(null);
@@ -786,9 +851,54 @@ export default function App() {
     return () => mq.removeEventListener('change', applyShellTheme);
   }, [look]);
 
-  // Network status listener
+  const isAccountSuspended = Boolean(
+    account?.disabled &&
+      firebaseUser?.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+  );
+
+  const vaultUnlocked = useMemo(() => Boolean(firebaseUser && account && dek), [
+    firebaseUser,
+    account,
+    dek,
+  ]);
+
+  // Network status listener + offline pending sync flush on reconnect
   useEffect(() => {
-    const onOnline = () => setSyncState((s) => (s === 'offline' ? 'idle' : s));
+    const onOnline = () => {
+      setSyncState((s) => (s === 'offline' ? 'idle' : s));
+      if (!vaultUnlocked || !firebaseUser || !account || !dek || isAccountSuspended) return;
+      if (!cloudHydratedRef.current) return;
+      const uid = firebaseUser.uid;
+      if (localDirtyRef.current || hasPendingLocalSync(uid)) {
+        const wsToPush = latestWorkspaceRef.current;
+        setSyncState('syncing');
+        void syncWorkspaceToCloud({
+          uid,
+          dek,
+          keyVersion: account.keyVersion,
+          workspace: wsToPush,
+        })
+          .then(() => {
+            saveSyncBaseWorkspace(uid, wsToPush);
+            if (areWorkspacesContentEqual(latestWorkspaceRef.current, wsToPush)) {
+              localDirtyRef.current = false;
+              setPendingLocalSync(uid, false);
+            }
+            setSyncState('synced');
+            setSyncErrorMessage(null);
+          })
+          .catch((err) => {
+            console.error(err);
+            setSyncState('error');
+          });
+      }
+      void syncAdaptiveToCloud({
+        uid,
+        dek,
+        keyVersion: account.keyVersion,
+        adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+      }).catch(console.warn);
+    };
     const onOffline = () => setSyncState('offline');
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -796,13 +906,7 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
-
-  const vaultUnlocked = useMemo(() => Boolean(firebaseUser && account && dek), [
-    firebaseUser,
-    account,
-    dek,
-  ]);
+  }, [vaultUnlocked, firebaseUser, account, dek, isAccountSuspended]);
 
   const latestUidRef = useRef<string | null>(firebaseUser?.uid || null);
   latestUidRef.current = firebaseUser?.uid || null;
@@ -823,15 +927,20 @@ export default function App() {
     }
   }, []);
 
-  // Workspace updater: debounces localStorage writes so clicks/typing never block on JSON.stringify
+  // Workspace updater: records deletion tombstones, marks dirty sync state, and debounces localStorage writes
   const updateWorkspace = useCallback((updater: (prev: WorkspaceData) => WorkspaceData) => {
     setWorkspace((prev) => {
       const rawNext = updater(prev);
       if (rawNext === prev) return prev;
-      const next = normalizeWorkspace(rawNext);
+      const normalized = normalizeWorkspace(rawNext);
+      const next = recordDeletedTombstones(prev, normalized);
       next.updatedAt = new Date().toISOString();
       latestWorkspaceRef.current = next;
       pendingLocalSaveRef.current = { workspace: next, uid: latestUidRef.current };
+      localDirtyRef.current = true;
+      if (latestUidRef.current) {
+        setPendingLocalSync(latestUidRef.current, true);
+      }
       return next;
     });
   }, []);
@@ -882,11 +991,6 @@ export default function App() {
     };
   }, [flushPendingLocalSave]);
 
-  const isAccountSuspended = Boolean(
-    account?.disabled &&
-      firebaseUser?.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
-  );
-
   // Debounced encrypted cloud push whenever workspace changes while unlocked
   useEffect(() => {
     if (!vaultUnlocked || !firebaseUser || !account || !dek) return;
@@ -896,24 +1000,41 @@ export default function App() {
     }
     if (!cloudHydratedRef.current) return;
 
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSyncState('offline');
+      return;
+    }
+
     if (syncTimerRef.current) {
       window.clearTimeout(syncTimerRef.current);
     }
+    const uid = firebaseUser.uid;
     syncTimerRef.current = window.setTimeout(() => {
+      const wsToPush = latestWorkspaceRef.current;
       setSyncState('syncing');
       void syncWorkspaceToCloud({
-        uid: firebaseUser.uid,
+        uid,
         dek,
         keyVersion: account.keyVersion,
-        workspace: latestWorkspaceRef.current,
+        workspace: wsToPush,
       })
         .then(() => {
+          saveSyncBaseWorkspace(uid, wsToPush);
+          if (
+            latestWorkspaceRef.current === wsToPush ||
+            areWorkspacesContentEqual(latestWorkspaceRef.current, wsToPush)
+          ) {
+            localDirtyRef.current = false;
+            setPendingLocalSync(uid, false);
+          }
           setSyncState('synced');
           setSyncErrorMessage(null);
         })
         .catch((err) => {
           console.error(err);
-          setSyncState('error');
+          setPendingLocalSync(uid, true);
+          localDirtyRef.current = true;
+          setSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
           setSyncErrorMessage(extractReadableFirestoreError(err));
         });
     }, 1500);
@@ -922,6 +1043,38 @@ export default function App() {
       if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
     };
   }, [workspace, vaultUnlocked, firebaseUser, account, dek, isAccountSuspended]);
+
+  // Debounced encrypted cloud push whenever adaptive mastery memory updates while unlocked
+  useEffect(() => {
+    if (!vaultUnlocked || !firebaseUser || !account || !dek || isAccountSuspended) return;
+    const uid = firebaseUser.uid;
+    const onAdaptiveUpdated = () => {
+      if (suppressAdaptiveSyncRef.current) {
+        suppressAdaptiveSyncRef.current = false;
+        return;
+      }
+      if (!cloudHydratedRef.current) return;
+      if (adaptiveSyncTimerRef.current) {
+        window.clearTimeout(adaptiveSyncTimerRef.current);
+      }
+      adaptiveSyncTimerRef.current = window.setTimeout(() => {
+        void syncAdaptiveToCloud({
+          uid,
+          dek,
+          keyVersion: account.keyVersion,
+          adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+        }).catch(console.warn);
+      }, 1500);
+    };
+    window.addEventListener(ADAPTIVE_UPDATED_EVENT, onAdaptiveUpdated);
+    return () => {
+      window.removeEventListener(ADAPTIVE_UPDATED_EVENT, onAdaptiveUpdated);
+      if (adaptiveSyncTimerRef.current) {
+        window.clearTimeout(adaptiveSyncTimerRef.current);
+        adaptiveSyncTimerRef.current = null;
+      }
+    };
+  }, [vaultUnlocked, firebaseUser, account, dek, isAccountSuspended]);
 
   // Live Focus Timer & Pomodoro tick loop
   useEffect(() => {
@@ -1533,7 +1686,10 @@ export default function App() {
       if (!user) {
         setAccount(null);
         setDek(null);
+        setConflictBackups([]);
+        localDirtyRef.current = false;
         setSyncState(navigator.onLine ? 'idle' : 'offline');
+        setAdaptiveAccountScope(null);
         // Initial mount already initialized guest workspace from local storage; only reload when signing out
         if (prevUid !== undefined) {
           setWorkspace(migrateLegacyBrowserStorage().workspace);
@@ -1545,6 +1701,9 @@ export default function App() {
 
       const cachedLocalUserWs = loadWorkspaceFromLocal(user.uid);
       setWorkspace(cachedLocalUserWs || createEmptyWorkspace());
+      setConflictBackups(loadLocalConflictBackups(user.uid));
+      localDirtyRef.current = hasPendingLocalSync(user.uid);
+      setAdaptiveAccountScope(user.uid, { allowLegacyMigration: Boolean(cachedLocalUserWs) });
 
       await loadSignedInAccount(user);
     });
@@ -1573,31 +1732,149 @@ export default function App() {
     const unsubDocs = subscribeEncryptedSyncDocs(
       uid,
       dek,
-      ({ revision, planner, workspaceV2Json, chunkCount: count, fromRemoteDevice }) => {
+      ({
+        revision,
+        planner,
+        workspaceV2Json,
+        adaptiveV1Json,
+        chunkCount: count,
+        workspaceFromRemoteDevice,
+      }) => {
         if (cancelled) return;
         setChunkCount(count);
         setSyncState('synced');
         setSyncErrorMessage(null);
 
+        // 1) Merge account-scoped adaptive mastery memory if present in cloud
+        if (adaptiveV1Json) {
+          const remoteEnv = parseAdaptiveSyncEnvelope(adaptiveV1Json);
+          if (remoteEnv) {
+            const localMap = loadAdaptiveMemoryMap(uid);
+            const localResets = loadAdaptiveResetMap(uid);
+            const mergedAdaptive = mergeAdaptiveMemoryMaps(
+              localMap,
+              remoteEnv.records,
+              localResets,
+              remoteEnv.resets || {}
+            );
+            const localDigest = JSON.stringify({ r: localMap, x: localResets });
+            const mergedDigest = JSON.stringify({
+              r: mergedAdaptive.records,
+              x: mergedAdaptive.resets,
+            });
+            const remoteDigest = JSON.stringify({
+              r: remoteEnv.records,
+              x: remoteEnv.resets || {},
+            });
+            if (localDigest !== mergedDigest) {
+              suppressAdaptiveSyncRef.current = true;
+              saveAdaptiveResetMap(mergedAdaptive.resets, uid);
+              saveAdaptiveMemoryMap(mergedAdaptive.records, uid);
+            }
+            if (mergedDigest !== remoteDigest && !isAccountSuspended) {
+              void syncAdaptiveToCloud({
+                uid,
+                dek,
+                keyVersion: account.keyVersion,
+                adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+              }).catch(console.warn);
+            }
+          }
+        } else if (!cloudHydratedRef.current) {
+          const localAdaptive = loadAdaptiveMemoryMap(uid);
+          if (Object.keys(localAdaptive).length > 0 && !isAccountSuspended) {
+            void syncAdaptiveToCloud({
+              uid,
+              dek,
+              keyVersion: account.keyVersion,
+              adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+            }).catch(console.warn);
+          }
+        }
+
+        // 2) Reconcile workspace safely without discarding unsynchronized local edits
         if (workspaceV2Json) {
-          if (!cloudHydratedRef.current || fromRemoteDevice) {
+          if (!cloudHydratedRef.current || workspaceFromRemoteDevice) {
             try {
               const cloudWs = normalizeWorkspace(JSON.parse(workspaceV2Json));
               const cur = latestWorkspaceRef.current;
-              const isSameSnapshot =
-                !fromRemoteDevice &&
-                Boolean(cloudWs.updatedAt) &&
-                cur.updatedAt === cloudWs.updatedAt &&
-                cur.subjects.length === cloudWs.subjects.length &&
-                cur.topics.length === cloudWs.topics.length &&
-                cur.todos.length === cloudWs.todos.length &&
-                cur.flashcards.length === cloudWs.flashcards.length &&
-                cur.calendarBlocks.length === cloudWs.calendarBlocks.length;
-              cloudHydratedRef.current = true;
-              setCloudSettled(true);
-              if (!isSameSnapshot) {
-                setWorkspace(cloudWs);
-                saveWorkspaceToLocal(cloudWs, uid);
+              const baseWs = loadSyncBaseWorkspace(uid);
+              const pendingLocal = localDirtyRef.current || hasPendingLocalSync(uid);
+              const curHasUnsavedLegacyContent =
+                !cloudHydratedRef.current &&
+                baseWs === null &&
+                !areWorkspacesContentEqual(cur, createEmptyWorkspace()) &&
+                !areWorkspacesContentEqual(cur, cloudWs);
+
+              if (pendingLocal || curHasUnsavedLegacyContent) {
+                const mergeRes = mergeWorkspacesThreeWay(baseWs, cur, cloudWs);
+                if (mergeRes.hadConflict) {
+                  const rec: WorkspaceConflictRecord = {
+                    id: `conf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                    createdAt: new Date().toISOString(),
+                    reason:
+                      'Changes were made both offline / locally and on another device before syncing.',
+                    itemsSummary: mergeRes.conflictSummary.slice(0, 8),
+                    localSnapshot: cur,
+                    remoteSnapshot: cloudWs,
+                  };
+                  saveLocalConflictBackup(uid, rec);
+                  setConflictBackups(loadLocalConflictBackups(uid));
+                }
+
+                cloudHydratedRef.current = true;
+                setCloudSettled(true);
+
+                if (!areWorkspacesContentEqual(cur, mergeRes.merged)) {
+                  setWorkspace(mergeRes.merged);
+                  latestWorkspaceRef.current = mergeRes.merged;
+                  saveWorkspaceToLocal(mergeRes.merged, uid);
+                }
+                saveSyncBaseWorkspace(uid, cloudWs);
+
+                if (!areWorkspacesContentEqual(mergeRes.merged, cloudWs) && !isAccountSuspended) {
+                  const mergedSnapshot = mergeRes.merged;
+                  setSyncState('syncing');
+                  void syncWorkspaceToCloud({
+                    uid,
+                    dek,
+                    keyVersion: account.keyVersion,
+                    workspace: mergedSnapshot,
+                  })
+                    .then(() => {
+                      saveSyncBaseWorkspace(uid, mergedSnapshot);
+                      if (areWorkspacesContentEqual(latestWorkspaceRef.current, mergedSnapshot)) {
+                        localDirtyRef.current = false;
+                        setPendingLocalSync(uid, false);
+                      }
+                      if (!cancelled) {
+                        setSyncState('synced');
+                        setSyncErrorMessage(null);
+                      }
+                    })
+                    .catch((err) => {
+                      console.error(err);
+                      if (!cancelled) {
+                        setSyncState('error');
+                        setSyncErrorMessage(extractReadableFirestoreError(err));
+                      }
+                    });
+                } else {
+                  localDirtyRef.current = false;
+                  setPendingLocalSync(uid, false);
+                }
+              } else {
+                const isSameSnapshot = areWorkspacesContentEqual(cur, cloudWs);
+                cloudHydratedRef.current = true;
+                setCloudSettled(true);
+                saveSyncBaseWorkspace(uid, cloudWs);
+                localDirtyRef.current = false;
+                setPendingLocalSync(uid, false);
+                if (!isSameSnapshot) {
+                  setWorkspace(cloudWs);
+                  latestWorkspaceRef.current = cloudWs;
+                  saveWorkspaceToLocal(cloudWs, uid);
+                }
               }
             } catch {
               cloudHydratedRef.current = true;
@@ -1617,24 +1894,51 @@ export default function App() {
             cloudHydratedRef.current = true;
             setCloudSettled(true);
             setWorkspace(converted.workspace);
+            latestWorkspaceRef.current = converted.workspace;
             saveWorkspaceToLocal(converted.workspace, uid);
+            saveSyncBaseWorkspace(uid, converted.workspace);
             if (converted.hadLegacyData) {
               void syncWorkspaceToCloud({
                 uid,
                 dek,
                 keyVersion: account.keyVersion,
                 workspace: converted.workspace,
-              }).catch((err) => {
-                console.error(err);
-                if (!cancelled) {
-                  setSyncState('error');
-                  setSyncErrorMessage(extractReadableFirestoreError(err));
-                }
-              });
+              })
+                .then(() => {
+                  localDirtyRef.current = false;
+                  setPendingLocalSync(uid, false);
+                })
+                .catch((err) => {
+                  console.error(err);
+                  if (!cancelled) {
+                    setSyncState('error');
+                    setSyncErrorMessage(extractReadableFirestoreError(err));
+                  }
+                });
             }
           } else {
             cloudHydratedRef.current = true;
             setCloudSettled(true);
+            // If local edits exist while cloud is still empty, push them promptly
+            if (
+              (localDirtyRef.current || hasPendingLocalSync(uid)) &&
+              !areWorkspacesContentEqual(latestWorkspaceRef.current, createEmptyWorkspace()) &&
+              !isAccountSuspended
+            ) {
+              const wsToPush = latestWorkspaceRef.current;
+              void syncWorkspaceToCloud({
+                uid,
+                dek,
+                keyVersion: account.keyVersion,
+                workspace: wsToPush,
+              })
+                .then(() => {
+                  saveSyncBaseWorkspace(uid, wsToPush);
+                  localDirtyRef.current = false;
+                  setPendingLocalSync(uid, false);
+                })
+                .catch(console.error);
+            }
           }
         }
       },
@@ -1662,7 +1966,7 @@ export default function App() {
       unsubDevices();
       unsubActivity();
     };
-  }, [firebaseUser, account, dek, extractReadableFirestoreError]);
+  }, [firebaseUser, account, dek, isAccountSuspended, extractReadableFirestoreError]);
 
   const deckSnapshot = useMemo(
     () =>
@@ -2394,11 +2698,14 @@ export default function App() {
     }
     resetSyncMemoryCache();
     cloudHydratedRef.current = false;
+    localDirtyRef.current = false;
     setDek(null);
     setAccount(null);
     setProfile(null);
+    setConflictBackups([]);
     setAccountLoadError(null);
     setSyncErrorMessage(null);
+    setAdaptiveAccountScope(null);
     await signOut(auth);
     resetCloudDecksCache();
     notifyMcqDecksUpdated();
@@ -2413,7 +2720,9 @@ export default function App() {
       const merged = mergeWorkspaces(latestWorkspaceRef.current, guestWs);
       cloudHydratedRef.current = true;
       setWorkspace(merged);
+      latestWorkspaceRef.current = merged;
       saveWorkspaceToLocal(merged, uid);
+      setAdaptiveAccountScope(uid, { mergeFromGuest: true });
       setSyncState('syncing');
       setSyncErrorMessage(null);
       await syncWorkspaceToCloud({
@@ -2422,6 +2731,15 @@ export default function App() {
         keyVersion,
         workspace: merged,
       });
+      await syncAdaptiveToCloud({
+        uid,
+        dek: activeDek,
+        keyVersion,
+        adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+      }).catch(console.warn);
+      saveSyncBaseWorkspace(uid, merged);
+      localDirtyRef.current = false;
+      setPendingLocalSync(uid, false);
       await recordActivity(uid, 'Merged browser study data into encrypted cloud').catch(console.warn);
       setSyncState('synced');
     },
@@ -2517,16 +2835,29 @@ export default function App() {
       setSyncErrorMessage('Cloud sync is paused because this account is suspended.');
       return;
     }
+    const uid = firebaseUser.uid;
     setSyncState('syncing');
     setSyncErrorMessage(null);
     try {
-      await registerOrHeartbeatDevice(firebaseUser.uid).catch(console.warn);
+      await registerOrHeartbeatDevice(uid).catch(console.warn);
+      const wsToPush = latestWorkspaceRef.current;
       await syncWorkspaceToCloud({
-        uid: firebaseUser.uid,
+        uid,
         dek,
         keyVersion: account.keyVersion,
-        workspace: latestWorkspaceRef.current,
+        workspace: wsToPush,
       });
+      await syncAdaptiveToCloud({
+        uid,
+        dek,
+        keyVersion: account.keyVersion,
+        adaptiveJson: serializeAdaptiveSyncEnvelope(uid),
+      }).catch(console.warn);
+      saveSyncBaseWorkspace(uid, wsToPush);
+      if (areWorkspacesContentEqual(latestWorkspaceRef.current, wsToPush)) {
+        localDirtyRef.current = false;
+        setPendingLocalSync(uid, false);
+      }
       setSyncState('synced');
     } catch (err) {
       console.error(err);
@@ -2534,6 +2865,22 @@ export default function App() {
       setSyncErrorMessage(extractReadableFirestoreError(err));
     }
   };
+
+  const handleResolveConflictBackup = useCallback(
+    (conflictId: string, action: 'keep-local' | 'keep-remote' | 'dismiss') => {
+      if (!firebaseUser) return;
+      const uid = firebaseUser.uid;
+      const match = conflictBackups.find((c) => c.id === conflictId);
+      if (match && action === 'keep-local') {
+        updateWorkspace(() => match.localSnapshot);
+      } else if (match && action === 'keep-remote') {
+        updateWorkspace(() => match.remoteSnapshot);
+      }
+      dismissLocalConflictBackup(uid, conflictId);
+      setConflictBackups(loadLocalConflictBackups(uid));
+    },
+    [firebaseUser, conflictBackups, updateWorkspace]
+  );
 
   const handleImportGuestNow = async () => {
     if (!firebaseUser || !account || !dek || isAccountSuspended) return;
@@ -2552,26 +2899,38 @@ export default function App() {
   };
 
   const handleResetWorkspace = async () => {
+    const uid = firebaseUser?.uid || null;
     const empty = createEmptyWorkspace();
-    clearWorkspaceLocal(firebaseUser?.uid || null);
+    clearWorkspaceLocal(uid);
+    clearAdaptiveMemoryForScope(uid);
+    if (uid) clearSyncBaseWorkspace(uid);
     setWorkspace(empty);
-    saveWorkspaceToLocal(empty, firebaseUser?.uid || null);
+    latestWorkspaceRef.current = empty;
+    saveWorkspaceToLocal(empty, uid);
+    localDirtyRef.current = false;
+    if (uid) setPendingLocalSync(uid, false);
 
     if (firebaseUser && account && dek) {
       setSyncState('syncing');
       try {
-        await pushEncryptedSyncEntry({
+        await syncWorkspaceToCloud({
           uid: firebaseUser.uid,
           dek,
           keyVersion: account.keyVersion,
-          app: 'revision',
-          chunkKey: WORKSPACE_V2_CHUNK_KEY,
-          value: JSON.stringify(empty),
+          workspace: empty,
         });
+        await syncAdaptiveToCloud({
+          uid: firebaseUser.uid,
+          dek,
+          keyVersion: account.keyVersion,
+          adaptiveJson: serializeAdaptiveSyncEnvelope(firebaseUser.uid),
+        }).catch(console.warn);
+        saveSyncBaseWorkspace(firebaseUser.uid, empty);
         await recordActivity(firebaseUser.uid, 'Cleared workspace data to empty starter state');
         setSyncState('synced');
       } catch (err) {
         console.error(err);
+        setPendingLocalSync(firebaseUser.uid, true);
         setSyncState('error');
       }
     }
@@ -2959,6 +3318,7 @@ export default function App() {
             contextLabel={activeTab === 'vault' || activeTab === 'admin' ? 'Account & Data' : activeTab}
             onReset={handleResetToHome}
           >
+          <Suspense fallback={<RouteViewFallback />}>
           {activeTab === 'home' && (
             <MemoHomeDashboardView
               workspace={workspace}
@@ -3002,6 +3362,7 @@ export default function App() {
               onEnsureSidebarOpen={handleEnsureNotesSidebarOpen}
               onUpdateWorkspace={updateWorkspace}
               onOpenImport={handleOpenImportModal}
+              onOpenNotebookLm={() => setNotebookLmModalOpen(true)}
               onShareTopic={handleShareTopic}
               sharedNoteByTopicId={sharedNoteByTopicId}
               onPublishTopicChanges={handlePublishTopicChanges}
@@ -3033,7 +3394,7 @@ export default function App() {
           )}
 
           {activeTab === 'timer' && (
-            <TimerView
+            <LazyTimerView
               workspace={workspace}
               onUpdateWorkspace={updateWorkspace}
               timerMode={timerMode}
@@ -3132,6 +3493,8 @@ export default function App() {
               syncState={syncState}
               syncError={syncErrorMessage}
               hasGuestData={hasGuestData}
+              conflictBackups={conflictBackups}
+              onResolveConflictBackup={handleResolveConflictBackup}
               initialSection={activeTab === 'admin' ? 'admin' : vaultSection}
               onOpenAuth={handleOpenAuthModal}
               onRetryAccountLoad={
@@ -3160,6 +3523,7 @@ export default function App() {
             />
           )}
 
+          </Suspense>
           </ErrorBoundary>
           )}
 
@@ -3169,7 +3533,8 @@ export default function App() {
                 contextLabel="practice"
                 onReset={handleResetToHome}
               >
-                <PracticeView
+                <Suspense fallback={<RouteViewFallback />}>
+                <LazyPracticeView
                   workspace={workspace}
                   selectedSubjectId={selectedSubjectId}
                   onSelectSubjectId={setSelectedSubjectId}
@@ -3192,6 +3557,7 @@ export default function App() {
                   onNavigate={handleNavigate}
                   onReturnToLastNotes={handleReturnToLastNotes}
                 />
+                </Suspense>
               </ErrorBoundary>
             </div>
           )}

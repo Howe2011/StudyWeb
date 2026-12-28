@@ -1,14 +1,30 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  HttpSecurityError,
+  MAX_ANSWER_LEN,
+  MAX_API_KEY_LEN,
+  MAX_FETCH_JSON_BYTES,
+  MAX_QUESTION_LEN,
+  assertSafeAiBaseUrl,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from '../../server/security.ts';
 
 interface VercelRequest {
   method?: string;
   body?: unknown;
+  headers?: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string | null };
+  ip?: string;
 }
 
 interface VercelResponse {
   status(code: number): VercelResponse;
   json(data: unknown): void;
-  setHeader(name: string, value: string): void;
+  setHeader?(name: string, value: string): void;
 }
 
 const GRADING_MODEL_CANDIDATES = [
@@ -366,6 +382,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  let verifiedUser = null;
+  try {
+    verifiedUser = await authenticateRequest(req, { required: false });
+  } catch (err) {
+    const status = err instanceof HttpSecurityError ? err.status : 401;
+    res.status(status).json({ error: sanitizeErrorMessage(err, 'Unauthorized.') });
+    return;
+  }
+
+  const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+  const rate = checkRateLimit('quiz-grade', rateKey, verifiedUser ? 60 : 25, 60_000);
+  if (!rate.allowed) {
+    res.setHeader?.('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Too many grading requests. Wait ${rate.retryAfterSec}s and try again.`,
+    });
+    return;
+  }
+
   let body: Record<string, unknown> = {};
   if (typeof req.body === 'string') {
     try {
@@ -386,6 +421,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.status(400).json({ error: 'question and officialAnswer are required.' });
     return;
   }
+  if (
+    question.length > MAX_QUESTION_LEN ||
+    officialAnswer.length > MAX_ANSWER_LEN ||
+    studentAnswer.length > MAX_ANSWER_LEN
+  ) {
+    res.status(413).json({ error: 'Question or answer exceeds maximum allowed length.' });
+    return;
+  }
 
   if (!studentAnswer) {
     res.status(200).json({ correct: false, source: 'local', latencyMs: 0 });
@@ -399,10 +442,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const byokObj =
     body.byok && typeof body.byok === 'object' ? (body.byok as Record<string, unknown>) : null;
-  const byokKey = byokObj && typeof byokObj.apiKey === 'string' ? byokObj.apiKey.trim() : '';
+  const rawByokKey = byokObj && typeof byokObj.apiKey === 'string' ? byokObj.apiKey.trim() : '';
+  const byokKey = rawByokKey.length <= MAX_API_KEY_LEN ? rawByokKey : '';
   const byokProvider =
     byokObj && typeof byokObj.provider === 'string' ? byokObj.provider.trim() : 'gemini';
-  const byokModel = byokObj && typeof byokObj.model === 'string' ? byokObj.model.trim() : '';
+  const byokModel = byokObj && typeof byokObj.model === 'string' ? byokObj.model.trim().slice(0, 128) : '';
   const byokBaseUrl =
     byokObj && typeof byokObj.baseUrl === 'string' ? byokObj.baseUrl.trim() : '';
 
@@ -410,15 +454,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const started = Date.now();
 
   if (byokKey && (byokProvider === 'grok' || byokProvider === 'openai-compatible')) {
-    const baseUrl =
-      byokProvider === 'grok'
-        ? 'https://api.x.ai/v1'
-        : (byokBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
     const model = byokModel || (byokProvider === 'grok' ? 'grok-3-mini' : 'gpt-4o-mini');
     try {
-      const apiRes = await fetch(`${baseUrl}/chat/completions`, {
+      const baseUrl =
+        byokProvider === 'grok'
+          ? 'https://api.x.ai/v1'
+          : await assertSafeAiBaseUrl(byokBaseUrl);
+      const apiRes = await safeExternalFetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
-        signal: AbortSignal.timeout(6500),
+        timeoutMs: 6500,
+        maxBytes: MAX_FETCH_JSON_BYTES,
+        maxRedirects: 2,
+        requireHttps: true,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${byokKey}`,
@@ -451,18 +498,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
       }
     } catch {
-      // fall through to Gemini/fallback
+      // fall through to server fallback cleanly without exposing internal errors
     }
   }
 
-  const apiKey =
-    (byokProvider === 'gemini' && byokKey) || (process.env.GEMINI_API_KEY || '').trim();
+  const serverKey = (process.env.GEMINI_API_KEY || '').trim();
+  const hasUserGeminiKey = byokProvider === 'gemini' && Boolean(byokKey);
+  // Protect server-funded GEMINI_API_KEY from anonymous quota abuse
+  const apiKey = hasUserGeminiKey ? byokKey : verifiedUser ? serverKey : '';
   if (!apiKey) {
     res.status(200).json({
       correct: smartSemanticFallbackCheck(studentAnswer, officialAnswer),
       source: 'fallback',
       latencyMs: 0,
-      error: 'GEMINI_API_KEY not configured on server',
+      ...(verifiedUser ? {} : { requiresAuth: true }),
     });
     return;
   }
@@ -532,11 +581,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || 'Grading failed.');
   res.status(200).json({
     correct: smartSemanticFallbackCheck(studentAnswer, officialAnswer),
     source: 'fallback',
     latencyMs: Date.now() - started,
-    error: msg.slice(0, 220),
+    error: sanitizeErrorMessage(lastErr, 'Grading failed.'),
   });
 }

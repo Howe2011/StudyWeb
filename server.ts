@@ -11,6 +11,16 @@ import {
 } from './server/quizEngine.ts';
 import { parseUserAiConfig, registerAiRoutes } from './server/aiRouter.ts';
 import { registerWebImportRoutes } from './server/webImport.ts';
+import {
+  HttpSecurityError,
+  MAX_ANSWER_LEN,
+  MAX_BATCH_ITEMS,
+  MAX_QUESTION_LEN,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  sanitizeErrorMessage,
+} from './server/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -73,7 +83,18 @@ app.all('/api/quiz/decks/:id', rejectSharedDeckRoute);
 
 app.post('/api/quiz/grade', async (req: Request, res: Response) => {
   try {
-    const body = req.body as {
+    const verifiedUser = await authenticateRequest(req, { required: false });
+    const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+    const rate = checkRateLimit('quiz-grade', rateKey, verifiedUser ? 60 : 25, 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many grading requests. Wait ${rate.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
       question?: string;
       officialAnswer?: string;
       studentAnswer?: string;
@@ -86,19 +107,39 @@ app.post('/api/quiz/grade', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'question and officialAnswer are required.' });
       return;
     }
+    if (
+      question.length > MAX_QUESTION_LEN ||
+      officialAnswer.length > MAX_ANSWER_LEN ||
+      studentAnswer.length > MAX_ANSWER_LEN
+    ) {
+      res.status(413).json({ error: 'Question or answer exceeds maximum allowed length.' });
+      return;
+    }
     const userAiConfig = parseUserAiConfig(body.byok, req.headers);
     const outcome = await gradeSingleAnswer(question, officialAnswer, studentAnswer, userAiConfig);
     res.json(outcome);
   } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Grading failed.',
+    const status = err instanceof HttpSecurityError ? err.status : 500;
+    res.status(status).json({
+      error: sanitizeErrorMessage(err, 'Grading failed.'),
     });
   }
 });
 
 app.post('/api/quiz/grade-batch', async (req: Request, res: Response) => {
   try {
-    const body = req.body as {
+    const verifiedUser = await authenticateRequest(req, { required: false });
+    const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+    const rate = checkRateLimit('quiz-grade-batch', rateKey, verifiedUser ? 20 : 8, 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many batch grading requests. Wait ${rate.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
       items?: Array<{
         id?: string;
         question?: string;
@@ -107,12 +148,18 @@ app.post('/api/quiz/grade-batch', async (req: Request, res: Response) => {
       }>;
       byok?: unknown;
     };
+    if (Array.isArray(body.items) && body.items.length > MAX_BATCH_ITEMS) {
+      res.status(413).json({
+        error: `Batch too large (${body.items.length} items; max ${MAX_BATCH_ITEMS}).`,
+      });
+      return;
+    }
     const items = Array.isArray(body.items)
       ? body.items.map((it, idx) => ({
-          id: String(it.id || `item_${idx}`),
-          question: String(it.question || ''),
-          officialAnswer: String(it.officialAnswer || ''),
-          studentAnswer: String(it.studentAnswer || ''),
+          id: String(it?.id || `item_${idx}`).slice(0, 128),
+          question: String(it?.question || '').slice(0, MAX_QUESTION_LEN),
+          officialAnswer: String(it?.officialAnswer || '').slice(0, MAX_ANSWER_LEN),
+          studentAnswer: String(it?.studentAnswer || '').slice(0, MAX_ANSWER_LEN),
         }))
       : [];
 
@@ -124,8 +171,9 @@ app.post('/api/quiz/grade-batch', async (req: Request, res: Response) => {
     const results = await gradeBatchAnswers(items, userAiConfig);
     res.json({ results });
   } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Batch grading failed.',
+    const status = err instanceof HttpSecurityError ? err.status : 500;
+    res.status(status).json({
+      error: sanitizeErrorMessage(err, 'Batch grading failed.'),
     });
   }
 });

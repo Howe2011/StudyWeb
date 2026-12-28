@@ -205,6 +205,99 @@ export interface TimelineEventItem {
 
 export type NoteAccentColor = 'default' | 'blue' | 'green' | 'purple' | 'amber' | 'rose';
 
+export type NoteProcessingLevel = 'raw' | 'smart-clean' | 'smart-structure' | 'ai-improve';
+
+export type NoteCalloutTone =
+  | 'key-fact'
+  | 'definition'
+  | 'warning'
+  | 'example'
+  | 'tip'
+  | 'formula'
+  | 'quote'
+  | 'important'
+  | 'note';
+
+export type NoteSourceType =
+  | 'manual'
+  | 'pdf'
+  | 'docx'
+  | 'txt'
+  | 'markdown'
+  | 'html'
+  | 'url'
+  | 'gdocs'
+  | 'quizlet'
+  | 'gizmo'
+  | 'notebooklm'
+  | 'flashcards'
+  | 'mcq'
+  | 'image'
+  | 'backup';
+
+export interface NoteSourceMeta {
+  sourceType: NoteSourceType;
+  sourceLabel?: string;
+  sourceUrl?: string;
+  fileName?: string;
+  mimeType?: string;
+  pageCount?: number;
+  importedAt: string;
+  detectedConfidence?: 'high' | 'medium' | 'low';
+}
+
+export type NoteBlockV2 =
+  | { id: string; type: 'heading'; text: string; level: 1 | 2 | 3; sectionId?: string; partRole?: NotePartRole; accentColor?: NoteAccentColor }
+  | { id: string; type: 'paragraph'; text: string; sectionId?: string }
+  | { id: string; type: 'bullet'; text: string; indent?: number; sectionId?: string }
+  | { id: string; type: 'numbered'; text: string; index?: number; sectionId?: string }
+  | { id: string; type: 'checklist'; text: string; checked: boolean; sectionId?: string }
+  | { id: string; type: 'callout'; tone: NoteCalloutTone; title?: string; body: string; accentColor?: NoteAccentColor; sectionId?: string }
+  | { id: string; type: 'table'; headers: string[]; rows: string[][]; caption?: string; accentColor?: NoteAccentColor; sectionId?: string }
+  | { id: string; type: 'math'; latex: string; label?: string; display?: boolean; sectionId?: string }
+  | { id: string; type: 'code'; code: string; language?: string; caption?: string; sectionId?: string }
+  | { id: string; type: 'image'; src: string; alt?: string; caption?: string; width?: 'sm' | 'md' | 'lg' | 'full'; sectionId?: string }
+  | { id: string; type: 'flow'; steps: string[]; caption?: string; sectionId?: string }
+  | { id: string; type: 'collapsible'; title: string; body: string; defaultOpen?: boolean; sectionId?: string }
+  | { id: string; type: 'link'; label: string; url: string; note?: string; sectionId?: string }
+  | { id: string; type: 'divider'; sectionId?: string };
+
+export interface NoteMigrationMeta {
+  schemaVersion: number;
+  status: 'migrated' | 'already-current' | 'preserved-legacy' | 'failed';
+  migratedAt?: string;
+  sourceFormat?: 'legacy-structured' | 'legacy-html' | 'original-html' | 'empty' | 'v2';
+  warnings?: string[];
+  preservedOriginal?: boolean;
+}
+
+export interface NoteOriginalBackup {
+  savedAt: string;
+  reason: 'migration' | 'import-replace' | 'ai-improve' | 'smart-structure' | 'smart-clean';
+  summary: string;
+  sections: NoteSectionBlock[];
+  keyTerms: KeyTermPair[];
+  examTip: string;
+  workedExample: string;
+  accentColor?: NoteAccentColor;
+  hasLegacyHtml?: boolean;
+  hasOriginalHtml?: boolean;
+  preferOriginalFormat?: boolean;
+}
+
+export interface NoteTransformSnapshot {
+  id: string;
+  label: string;
+  level: NoteProcessingLevel;
+  createdAt: string;
+  summary: string;
+  sections: NoteSectionBlock[];
+  keyTerms: KeyTermPair[];
+  examTip: string;
+  workedExample: string;
+  blocks?: NoteBlockV2[];
+}
+
 export interface StructuredNoteData {
   summary: string;
   sections: NoteSectionBlock[];
@@ -216,6 +309,14 @@ export interface StructuredNoteData {
   originalHtml?: string;
   preferOriginalFormat?: boolean;
   updatedAt: string;
+  // Optional additive v2 fields (backward-compatible with all existing consumers)
+  schemaVersion?: number;
+  blocks?: NoteBlockV2[];
+  sourceMeta?: NoteSourceMeta;
+  processingLevel?: NoteProcessingLevel;
+  migrationMeta?: NoteMigrationMeta;
+  originalBackup?: NoteOriginalBackup;
+  transformSnapshots?: NoteTransformSnapshot[];
 }
 
 export interface SharedTopicLink {
@@ -469,7 +570,17 @@ export interface WorkspaceData {
   };
   homeWidgets: HomeWidgetPrefs;
   homeLayout?: HomeWidgetLayoutItem[];
+  deletedIds?: Record<string, string>;
   updatedAt: string;
+}
+
+export interface WorkspaceConflictRecord {
+  id: string;
+  createdAt: string;
+  reason: string;
+  itemsSummary: string[];
+  localSnapshot: WorkspaceData;
+  remoteSnapshot: WorkspaceData;
 }
 
 // ============================================================================

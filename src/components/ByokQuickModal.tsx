@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { Check, Eye, EyeOff, KeyRound, Loader2, Sparkles, Trash2, X } from 'lucide-react';
+import { buildApiHeaders } from '../lib/apiAuthHeaders';
 import {
   ByokProvider,
   DEFAULT_GEMINI_FORMAT_MODEL,
@@ -104,7 +105,7 @@ export function ByokQuickModal({
       };
       const res = await fetch('/api/ai/test-key', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ byok: payload }),
       });
       const data = (await res.json()) as { ok?: boolean; model?: string; error?: string };

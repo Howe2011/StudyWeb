@@ -39,6 +39,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { buildApiHeaders } from '../lib/apiAuthHeaders';
 import { isRichFormattedHtml, sanitizeDocumentHtml } from '../lib/documentRenderer';
 import {
   encodeNoteImagePoint,
@@ -798,7 +799,7 @@ export function UniversalImportModal({
       const normalized = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
       const res = await fetch('/api/import/url', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ url: normalized }),
       });
 
@@ -881,7 +882,7 @@ export function UniversalImportModal({
         const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
         const res = await fetch('/api/import/url', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ url: normalized }),
         });
         const data = await parseJsonResponseSafe<{
@@ -1758,10 +1759,10 @@ export function UniversalImportModal({
       const res = await fetch('/api/ai/autoformat', {
         method: 'POST',
         signal: controller.signal,
-        headers: {
+        headers: await buildApiHeaders({
           'Content-Type': 'application/json',
           Accept: 'text/event-stream, application/json',
-        },
+        }),
         body: JSON.stringify({
           rawText,
           preset: formatOptions.preset || 'balanced-visual',

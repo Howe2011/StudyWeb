@@ -414,7 +414,10 @@ function LiveQuizViewInner({
     streak: 0,
     bestStreak: 0,
     bonusPoints: 0,
+    seenQuestionKeys: new Set<string>(),
+    missedQuestionKeys: new Set<string>(),
   });
+  const submittingClassicAnswerRef = useRef<boolean>(false);
   const brawlCoopListenersRef = useRef<{
     onWorld?: (world: BrawlWorldSnapshot) => void;
     onHero?: (hero: BrawlHeroPacket) => void;
@@ -772,6 +775,8 @@ function LiveQuizViewInner({
               streak: 0,
               bestStreak: 0,
               bonusPoints: 0,
+              seenQuestionKeys: new Set<string>(),
+              missedQuestionKeys: new Set<string>(),
             };
             try {
               sessionStorage.setItem(
@@ -977,6 +982,8 @@ function LiveQuizViewInner({
       stageTested: AdaptiveStage;
       elapsedMs?: number;
       source: 'live-quiz' | 'monster-brawl';
+      sameSessionRepeat?: boolean;
+      afterFeedback?: boolean;
     }): AdaptiveOutcomeDelta | null => {
       const q = String(params.question || '').trim();
       if (!q) return null;
@@ -993,6 +1000,10 @@ function LiveQuizViewInner({
         source: params.source,
         twoStep: isAdaptiveTwoStep,
         flashcardBox: matchedFc?.box,
+        flashcardReps: matchedFc?.reps,
+        flashcardIntervalDays: matchedFc?.intervalDays,
+        sameSessionRepeat: params.sameSessionRepeat,
+        afterFeedback: params.afterFeedback,
       });
 
       if (onUpdateWorkspace) {
@@ -1044,6 +1055,7 @@ function LiveQuizViewInner({
     const roundKey = `${room.code}:${room.roundId || room.currentIndex}`;
     if (roundKey !== lastRoundKeyRef.current) {
       lastRoundKeyRef.current = roundKey;
+      submittingClassicAnswerRef.current = false;
       setAnswerInput('');
       setBlankInputs([]);
       setLastMasteryDelta(null);
@@ -1365,6 +1377,8 @@ function LiveQuizViewInner({
             streak: 0,
             bestStreak: 0,
             bonusPoints: 0,
+            seenQuestionKeys: new Set<string>(),
+            missedQuestionKeys: new Set<string>(),
           };
           const reshuffled = await hostRestartCloudRoom({
             code: room.code,
@@ -3093,9 +3107,7 @@ function LiveQuizViewInner({
     try {
       const useFlashcardsSource = !embedded && (subTab === 'flashcards' || mcqSource === 'flashcards');
       const effectiveFormat: QuizQuestionFormat =
-        !embedded && subTab === 'multiple-choice' && questionFormat === 'typed'
-          ? 'adaptive'
-          : questionFormat;
+        questionFormat === 'typed' ? 'adaptive' : questionFormat;
 
       let deckIdToUse = selectedDeck?.id || '';
       let deckTitleToUse = selectedDeck?.title || '';
@@ -3416,26 +3428,35 @@ function LiveQuizViewInner({
       answerText: string,
       opts?: { answerMode?: QuizAnswerMode; blankParts?: string[]; stageTested?: AdaptiveStage }
     ) => {
-      if (!room || room.status !== 'question') return;
+      if (!room || room.status !== 'question' || submittingClassicAnswerRef.current) return;
       const currentMe = playerId ? room.players.find((p) => p.id === playerId) : null;
       if (currentMe?.hasSubmitted) return;
+      submittingClassicAnswerRef.current = true;
       const roundKey = `${room.code}:${room.roundId || room.currentIndex}`;
       if (opts?.stageTested) {
         lastSubmittedStageRef.current = { roundKey, stage: opts.stageTested };
       }
       playQuizTone('submit', muted);
       if (backendMode === 'server') {
-        const byok = getByokConfig();
-        await sendWs({
-          type: 'quiz:submit',
-          answer: answerText,
-          ...(opts?.answerMode ? { answerMode: opts.answerMode } : {}),
-          ...(opts?.blankParts ? { blankParts: opts.blankParts } : {}),
-          ...(byok ? { byok } : {}),
-        });
+        try {
+          const byok = getByokConfig();
+          await sendWs({
+            type: 'quiz:submit',
+            answer: answerText,
+            ...(opts?.answerMode ? { answerMode: opts.answerMode } : {}),
+            ...(opts?.blankParts ? { blankParts: opts.blankParts } : {}),
+            ...(byok ? { byok } : {}),
+          });
+        } catch (err) {
+          submittingClassicAnswerRef.current = false;
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to submit answer.');
+        }
         return;
       }
-      if (!playerId) return;
+      if (!playerId) {
+        submittingClassicAnswerRef.current = false;
+        return;
+      }
       try {
         await submitCloudAnswer({
           code: room.code,
@@ -3454,6 +3475,7 @@ function LiveQuizViewInner({
                   (room.currentQuestion?.choices?.length ?? 0) >= 2))),
         });
       } catch (err) {
+        submittingClassicAnswerRef.current = false;
         setErrorMsg(err instanceof Error ? err.message : 'Failed to submit answer.');
       }
     },
@@ -3507,13 +3529,20 @@ function LiveQuizViewInner({
         '';
       const resolvedMode: QuizAnswerMode =
         opts?.answerMode ||
-        (room?.questionFormat === 'mcq' || (question.choices?.length ?? 0) >= 2 ? 'mcq' : 'typed');
+        (room?.questionFormat === 'mcq' || (question.choices?.length ?? 0) >= 2 ? 'mcq' : 'blank');
       const stageTested: AdaptiveStage =
         opts?.stageTested || (resolvedMode === 'mcq' ? 1 : resolvedMode === 'blank' ? 2 : 3);
       const isMcq = resolvedMode === 'mcq';
 
       const applyLocalScoreAndMastery = (correct: boolean) => {
         const track = brawlStatsTrackRef.current;
+        const normQKey = normalizeAdaptiveQuestion(question.question);
+        const alreadySeen = normQKey ? track.seenQuestionKeys.has(normQKey) : false;
+        const hadMissedBefore = normQKey ? track.missedQuestionKeys.has(normQKey) : false;
+        if (normQKey) {
+          track.seenQuestionKeys.add(normQKey);
+          if (!correct) track.missedQuestionKeys.add(normQKey);
+        }
         let pointsAwarded = 0;
         if (correct) {
           track.correctCount += 1;
@@ -3532,6 +3561,8 @@ function LiveQuizViewInner({
           stageTested,
           elapsedMs: opts?.elapsedMs,
           source: 'monster-brawl',
+          sameSessionRepeat: alreadySeen,
+          afterFeedback: hadMissedBefore,
         });
         return { pointsAwarded, streak: track.streak, masteryDelta };
       };
@@ -4026,7 +4057,7 @@ function LiveQuizViewInner({
                       ) : (
                         <>
                           <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                          <span>Typed Recall</span>
+                          <span>Active Recall</span>
                         </>
                       )}
                     </div>
@@ -4729,7 +4760,7 @@ function LiveQuizViewInner({
   // ============================================================================
   // SHARED PRE-GAME RENDER HELPERS (Game Mode Settings & Flashcards Manager)
   // ============================================================================
-  const renderGameModeSettings = (allowTypedFormat: boolean) => (
+  const renderGameModeSettings = (_allowTypedFormat?: boolean) => (
     <div className="grid gap-4 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4 lg:grid-cols-12">
       <div className="space-y-2 lg:col-span-7">
         <div className="text-xs font-semibold uppercase tracking-wider text-[var(--mute)]">
@@ -4869,28 +4900,6 @@ function LiveQuizViewInner({
             </div>
           </button>
 
-          {allowTypedFormat && (
-            <button
-              type="button"
-              aria-pressed={questionFormat === 'typed'}
-              onClick={() => setQuestionFormat('typed')}
-              className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                questionFormat === 'typed'
-                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))]'
-                  : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                  <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" aria-hidden="true" />
-                  <span>Typed Recall</span>
-                </div>
-                <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  Type free-text answers checked by Smart grading.
-                </div>
-              </div>
-            </button>
-          )}
         </div>
       </div>
 

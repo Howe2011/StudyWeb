@@ -21,14 +21,13 @@ export type StudyActivityFormat =
   | 'flashcard'
   | 'mcq'
   | 'blank'
-  | 'typed'
   | 'monster';
 
 export interface StudySessionEntry extends AdaptiveQueueItem {
   format: StudyActivityFormat;
   supportedFormats: StudyActivityFormat[];
   monsterArchetypeId?: MonsterArchetypeId;
-  monsterAttackFormat?: 'mcq' | 'blank' | 'typed';
+  monsterAttackFormat?: 'mcq' | 'blank';
   isFollowUpVerification?: boolean;
 }
 
@@ -67,7 +66,7 @@ export const SESSION_STYLE_META: Record<
   challenge: {
     id: 'challenge',
     label: 'Challenge',
-    shortDesc: 'Prioritises difficult & previously missed items using no-choice recall',
+    shortDesc: 'Prioritises difficult & previously missed items using key-phrase recall & boss fights',
   },
   'mcq-only': {
     id: 'mcq-only',
@@ -80,7 +79,6 @@ export const ACTIVITY_FORMAT_LABEL: Record<StudyActivityFormat, string> = {
   flashcard: 'Flashcard Recall',
   mcq: 'Multiple Choice',
   blank: 'Fill in the Blank',
-  typed: 'Typed Recall',
   monster: 'Monster Challenge',
 };
 
@@ -120,7 +118,6 @@ export function detectSupportedFormats(params: {
     allowMonster,
   } = params;
   const plainAnswer = cleanPlainText(item.answer);
-  const words = plainAnswer ? plainAnswer.split(/\s+/).filter(Boolean) : [];
   const formats: StudyActivityFormat[] = [];
 
   // Flashcard recall requires genuine flashcard origin (or explicit Leitner card metadata)
@@ -144,26 +141,14 @@ export function detectSupportedFormats(params: {
     formats.push('blank');
   }
 
-  // Typed free recall only for concise answers (1..10 words, <= 85 chars)
-  if (
-    plainAnswer.length >= 1 &&
-    plainAnswer.length <= 85 &&
-    words.length >= 1 &&
-    words.length <= 10 &&
-    !/\n/.test(String(item.answer || '').trim())
-  ) {
-    formats.push('typed');
-  }
-
   // Monster Challenge checkpoint when deck/subject has >= 4 items and at least one gradable answer format
   const hasMcq = formats.includes('mcq');
   const hasBlank = formats.includes('blank');
-  const hasTyped = formats.includes('typed');
-  if (allowMonster && poolSize >= 4 && (hasMcq || hasBlank || hasTyped)) {
+  if (allowMonster && poolSize >= 4 && (hasMcq || hasBlank)) {
     formats.push('monster');
   }
 
-  // Safety fallback if none matched (e.g. single long non-highlighted card without authored MCQ)
+  // Safety fallback if none matched (e.g. single non-highlighted card without authored MCQ)
   if (formats.length === 0) {
     if (mcqChoices.length >= 2 && (hasAuthoredMcq || distinctPoolAnswerCount >= 4)) {
       formats.push('mcq');
@@ -178,24 +163,17 @@ export function detectSupportedFormats(params: {
 function pickBestMonsterAttackFormat(
   supported: StudyActivityFormat[],
   style: StudySessionStyle
-): 'mcq' | 'blank' | 'typed' {
-  const hasTyped = supported.includes('typed');
+): 'mcq' | 'blank' {
   const hasBlank = supported.includes('blank');
   const hasMcq = supported.includes('mcq');
 
-  if (style === 'challenge') {
-    if (hasTyped) return 'typed';
+  if (style === 'challenge' || style === 'deep') {
     if (hasBlank) return 'blank';
-    if (hasMcq) return 'mcq';
-  }
-  if (style === 'deep') {
-    if (hasBlank) return 'blank';
-    if (hasTyped) return 'typed';
     if (hasMcq) return 'mcq';
   }
   if (hasMcq) return 'mcq';
   if (hasBlank) return 'blank';
-  return 'typed';
+  return 'mcq';
 }
 
 function pickFormatWithoutBackToBack(
@@ -233,7 +211,8 @@ function interleaveSections<T extends { item: PracticeItemInput }>(list: T[]): T
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key)!.push(entry);
   }
-  const queues = Array.from(buckets.values());
+  // Shuffle section bucket order as well so repeated sessions do not start from the same section
+  const queues = cryptoShuffle(Array.from(buckets.values()));
   const out: T[] = [];
   while (queues.some((q) => q.length > 0)) {
     for (const q of queues) {
@@ -254,11 +233,70 @@ interface CandidateMeta {
   isDue: boolean;
   isWeak: boolean;
   isHard: boolean;
+  isNewItem: boolean;
+  hasMissedHistory: boolean;
+  priorityTier: number;
   hasAuthoredMcq: boolean;
   mcqChoices: string[];
   challenge: KeyPhraseChallenge;
   supportedFormats: StudyActivityFormat[];
   baseUrgency: number;
+}
+
+function computePriorityTier(params: {
+  stage: AdaptiveStage;
+  isDue: boolean;
+  isWeak: boolean;
+  isNewItem: boolean;
+  hasMissedHistory: boolean;
+}): number {
+  const { stage, isDue, isWeak, isNewItem, hasMissedHistory } = params;
+  // 0: Overdue + weak/mistake-prone items (previously attempted)
+  if (!isNewItem && isDue && isWeak) return 0;
+  // 1: Currently due items (learning / active recall)
+  if (!isNewItem && isDue && stage < 4) return 1;
+  // 2: Previously missed or lapsed items needing extra retrieval
+  if (hasMissedHistory && stage < 4) return 2;
+  // 3: New or untested items
+  if (isNewItem && stage < 4) return 3;
+  // 4: In-progress learning items not yet due
+  if (stage < 4) return 4;
+  // 5: Mastered items due for spaced maintenance
+  if (isDue) return 5;
+  // 6: Mastered items not yet due (cram / review all)
+  return 6;
+}
+
+function orderByTieredShuffle(
+  pool: CandidateMeta[],
+  tierOrder?: number[],
+  withinTierWeight?: (c: CandidateMeta) => number
+): CandidateMeta[] {
+  const order = tierOrder || [0, 1, 2, 3, 4, 5, 6];
+  const byTier = new Map<number, CandidateMeta[]>();
+  for (const cand of pool) {
+    const t = cand.priorityTier;
+    if (!byTier.has(t)) byTier.set(t, []);
+    byTier.get(t)!.push(cand);
+  }
+  const ordered: CandidateMeta[] = [];
+  for (const t of order) {
+    const bucket = byTier.get(t);
+    if (!bucket || bucket.length === 0) continue;
+    // Always Fisher-Yates shuffle inside each priority tier first
+    let shuffled = cryptoShuffle(bucket);
+    // Optional sub-grouping inside a tier preserves randomness among equally urgent items
+    if (withinTierWeight) {
+      const jittered = shuffled.map((item) => ({
+        item,
+        rank: withinTierWeight(item),
+      }));
+      jittered.sort((a, b) => b.rank - a.rank);
+      shuffled = jittered.map((x) => x.item);
+    }
+    ordered.push(...interleaveSections(shuffled));
+  }
+  return ordered;
 }
 
 export function buildVariedStudySession(
@@ -297,17 +335,23 @@ export function buildVariedStudySession(
   let weakCount = 0;
   let masteredCount = 0;
   const availableFormatSet = new Set<StudyActivityFormat>();
+  const seenKeys = new Set<string>();
 
-  const candidates: CandidateMeta[] = allItems.map((item, rawIdx) => {
+  const candidates: CandidateMeta[] = [];
+  allItems.forEach((item, rawIdx) => {
     const { key, rec } = findAdaptiveRecord(item, memoryMap);
+    // Guarantee no duplicate item appears inside the candidate pool for the same session
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
     const stage = resolveCurrentStage(item, memoryMap);
     const score = computeMasteryScore(rec, item.flashcardBox);
     const r = computeRetrievability(rec, now);
     const isDue = rec
       ? rec.nextDueAt <= now
-      : typeof item.flashcardDueAt === 'number'
+      : typeof item.flashcardDueAt === 'number' && (item.flashcardReps || 0) > 0
       ? item.flashcardDueAt <= now
-      : stage < 4;
+      : false;
     const isWeak =
       stage < 4 &&
       (score < 65 ||
@@ -320,6 +364,17 @@ export function buildVariedStudySession(
       (rec?.lapses || 0) > 0 ||
       rec?.lastResult === 'wrong' ||
       score < 55;
+    const repsTotal = (rec?.reps ?? 0) + (item.flashcardReps ?? 0);
+    const isNewItem = !rec && repsTotal === 0;
+    const hasMissedHistory =
+      (rec?.lapses || 0) > 0 || (item.flashcardLapses || 0) > 0 || rec?.lastResult === 'wrong';
+    const priorityTier = computePriorityTier({
+      stage,
+      isDue,
+      isWeak,
+      isNewItem,
+      hasMissedHistory,
+    });
 
     if (isDue || stage < 4) dueCount += 1;
     if (isWeak) weakCount += 1;
@@ -359,7 +414,7 @@ export function buildVariedStudySession(
       (rec?.lapses || 0) * 1.8 +
       (rec?.lastResult === 'wrong' ? 3.5 : 0);
 
-    return {
+    candidates.push({
       item,
       key,
       rec,
@@ -369,12 +424,15 @@ export function buildVariedStudySession(
       isDue,
       isWeak,
       isHard,
+      isNewItem,
+      hasMissedHistory,
+      priorityTier,
       hasAuthoredMcq,
       mcqChoices,
       challenge,
       supportedFormats,
       baseUrgency,
-    };
+    });
   });
 
   // Filter eligible items based on filterMode & style
@@ -396,64 +454,37 @@ export function buildVariedStudySession(
   let remainingItemCount = 0;
 
   if (style === 'deep') {
-    const deepSorted = cryptoShuffle(pool).sort((a, b) => {
-      const aDeep =
-        (a.isWeak ? 20 : 0) +
-        (100 - a.score) * 0.25 +
-        (a.rec?.lapses || 0) * 4 +
-        (a.isDue ? 4 : 0) +
-        (1 - a.retrievability) * 3;
-      const bDeep =
-        (b.isWeak ? 20 : 0) +
-        (100 - b.score) * 0.25 +
-        (b.rec?.lapses || 0) * 4 +
-        (b.isDue ? 4 : 0) +
-        (1 - b.retrievability) * 3;
-      return bDeep - aDeep;
-    });
-    const maxUnique = Math.min(waveSize >= 8 ? 7 : waveSize, deepSorted.length);
-    selected = interleaveSections(deepSorted.slice(0, maxUnique));
-    remainingItemCount = Math.max(0, deepSorted.length - selected.length);
+    // Weak & overdue first, then lapsed, due, unseen, learning, mastered maintenance; randomized inside each tier
+    const deepOrdered = orderByTieredShuffle(pool, [0, 2, 1, 3, 4, 5, 6]);
+    const maxUnique = Math.min(waveSize >= 8 ? 7 : waveSize, deepOrdered.length);
+    selected = deepOrdered.slice(0, maxUnique);
+    remainingItemCount = Math.max(0, deepOrdered.length - selected.length);
   } else if (style === 'challenge') {
-    const challengeSorted = cryptoShuffle(pool).sort((a, b) => {
-      const aDiff =
-        (a.rec?.difficulty ?? 0.45) * 14 +
-        (a.rec?.lapses || 0) * 4.5 +
-        (a.rec?.lastResult === 'wrong' ? 8 : 0) +
-        (100 - a.score) * 0.14 +
-        (a.isDue ? 3 : 0);
-      const bDiff =
-        (b.rec?.difficulty ?? 0.45) * 14 +
-        (b.rec?.lapses || 0) * 4.5 +
-        (b.rec?.lastResult === 'wrong' ? 8 : 0) +
-        (100 - b.score) * 0.14 +
-        (b.isDue ? 3 : 0);
-      return bDiff - aDiff;
-    });
-    const maxCount = Math.min(waveSize, challengeSorted.length);
-    selected = interleaveSections(challengeSorted.slice(0, maxCount));
-    remainingItemCount = Math.max(0, challengeSorted.length - selected.length);
+    // Overdue weak & previously missed first, with randomized order inside each tier
+    const challengeOrdered = orderByTieredShuffle(pool, [0, 2, 1, 3, 4, 5, 6]);
+    const maxCount = Math.min(waveSize, challengeOrdered.length);
+    selected = challengeOrdered.slice(0, maxCount);
+    remainingItemCount = Math.max(0, challengeOrdered.length - selected.length);
   } else if (style === 'mcq-only') {
-    const mcqSorted = cryptoShuffle(pool).sort((a, b) => {
-      if (a.hasAuthoredMcq !== b.hasAuthoredMcq) {
-        return a.hasAuthoredMcq ? -1 : 1;
-      }
-      return b.baseUrgency - a.baseUrgency;
-    });
+    const mcqOrdered = orderByTieredShuffle(
+      pool,
+      [0, 1, 2, 3, 4, 5, 6],
+      (c) => (c.hasAuthoredMcq ? 1 : 0)
+    );
     const maxCount =
-      filterMode === 'cram' && mcqSorted.length <= 15
-        ? mcqSorted.length
-        : Math.min(waveSize, mcqSorted.length);
-    selected = interleaveSections(mcqSorted.slice(0, maxCount));
-    remainingItemCount = Math.max(0, mcqSorted.length - selected.length);
+      filterMode === 'cram' && mcqOrdered.length <= 15
+        ? mcqOrdered.length
+        : Math.min(waveSize, mcqOrdered.length);
+    selected = mcqOrdered.slice(0, maxCount);
+    remainingItemCount = Math.max(0, mcqOrdered.length - selected.length);
   } else {
-    const variedSorted = cryptoShuffle(pool).sort((a, b) => b.baseUrgency - a.baseUrgency);
+    const variedOrdered = orderByTieredShuffle(pool, [0, 1, 2, 3, 4, 5, 6]);
     const maxCount =
-      filterMode === 'cram' && variedSorted.length <= 15
-        ? variedSorted.length
-        : Math.min(waveSize, variedSorted.length);
-    selected = interleaveSections(variedSorted.slice(0, maxCount));
-    remainingItemCount = Math.max(0, variedSorted.length - selected.length);
+      filterMode === 'cram' && variedOrdered.length <= 15
+        ? variedOrdered.length
+        : Math.min(waveSize, variedOrdered.length);
+    selected = variedOrdered.slice(0, maxCount);
+    remainingItemCount = Math.max(0, variedOrdered.length - selected.length);
   }
 
   const queue: StudySessionEntry[] = [];
@@ -507,31 +538,27 @@ export function buildVariedStudySession(
 
     if (style === 'challenge') {
       preferredOrder = allowMonsterHere
-        ? ['monster', 'typed', 'blank', 'flashcard', 'mcq']
-        : cand.stage >= 2 || cand.score >= 40
-        ? ['typed', 'blank', 'flashcard', 'mcq']
-        : ['blank', 'typed', 'flashcard', 'mcq'];
+        ? ['monster', 'blank', 'flashcard', 'mcq']
+        : ['blank', 'flashcard', 'mcq'];
     } else if (style === 'deep') {
       preferredOrder =
         cand.stage <= 1
-          ? ['flashcard', 'mcq', 'blank', 'typed']
+          ? ['flashcard', 'mcq', 'blank']
           : progressRatio < 0.4
-          ? ['flashcard', 'blank', 'mcq', 'typed']
-          : ['blank', 'typed', 'flashcard', 'mcq'];
+          ? ['flashcard', 'blank', 'mcq']
+          : ['blank', 'flashcard', 'mcq'];
     } else {
       if (allowMonsterHere) {
-        preferredOrder = ['monster', 'blank', 'typed', 'mcq', 'flashcard'];
+        preferredOrder = ['monster', 'blank', 'mcq', 'flashcard'];
       } else if (idx === 0) {
         preferredOrder =
           cand.stage >= 2
-            ? ['flashcard', 'blank', 'mcq', 'typed']
-            : ['flashcard', 'mcq', 'blank', 'typed'];
-      } else if (progressRatio < 0.4) {
-        preferredOrder = ['mcq', 'flashcard', 'blank', 'typed'];
-      } else if (progressRatio < 0.78) {
-        preferredOrder = ['blank', 'typed', 'flashcard', 'mcq'];
+            ? ['flashcard', 'blank', 'mcq']
+            : ['flashcard', 'mcq', 'blank'];
+      } else if (progressRatio < 0.45) {
+        preferredOrder = ['mcq', 'flashcard', 'blank'];
       } else {
-        preferredOrder = ['typed', 'blank', 'flashcard', 'mcq'];
+        preferredOrder = ['blank', 'flashcard', 'mcq'];
       }
     }
 
@@ -552,11 +579,7 @@ export function buildVariedStudySession(
         : undefined;
 
     const sessionStage: AdaptiveStage =
-      chosenFormat === 'typed' || attackFormat === 'typed'
-        ? 3
-        : chosenFormat === 'blank' || attackFormat === 'blank'
-        ? 2
-        : 1;
+      chosenFormat === 'blank' || attackFormat === 'blank' ? 2 : 1;
 
     queue.push({
       item: cand.item,
@@ -595,7 +618,7 @@ export function buildVariedStudySession(
       );
       if (altCandidates.length === 0) return;
 
-      const altOrder: StudyActivityFormat[] = ['typed', 'blank', 'mcq', 'flashcard'];
+      const altOrder: StudyActivityFormat[] = ['blank', 'mcq', 'flashcard'];
       const preferredAlt = altOrder.find((f) => altCandidates.includes(f)) || altCandidates[0];
 
       const origPos = queue.findIndex((q) => q.key === orig.key && !q.isFollowUpVerification);
@@ -617,11 +640,11 @@ export function buildVariedStudySession(
             altCandidates.find((f) => f !== prevFmt) ||
             preferredAlt;
 
-      const verifyStage: AdaptiveStage =
-        finalAlt === 'typed' ? 3 : finalAlt === 'blank' ? 2 : 1;
+      const verifyStage: AdaptiveStage = finalAlt === 'blank' ? 2 : 1;
 
       queue.splice(insertPos, 0, {
         ...orig,
+        mcqChoices: finalAlt === 'mcq' ? cryptoShuffle(orig.mcqChoices) : orig.mcqChoices,
         sessionStage: verifyStage,
         format: finalAlt,
         isFollowUpVerification: true,
@@ -644,7 +667,7 @@ export function buildVariedStudySession(
           ) || cur.supportedFormats.find((f) => f !== 'monster' && f !== prev.format);
         if (alt) {
           cur.format = alt;
-          cur.sessionStage = alt === 'typed' ? 3 : alt === 'blank' ? 2 : 1;
+          cur.sessionStage = alt === 'blank' ? 2 : 1;
         }
       }
     }
@@ -654,7 +677,6 @@ export function buildVariedStudySession(
     flashcard: 0,
     mcq: 0,
     blank: 0,
-    typed: 0,
     monster: 0,
   };
   for (const q of queue) {
@@ -687,8 +709,8 @@ export function pickRecoveryFormatForEntry(
   );
   const stepBackOrder: StudyActivityFormat[] =
     style === 'challenge'
-      ? ['blank', 'flashcard', 'mcq', 'typed']
-      : ['flashcard', 'mcq', 'blank', 'typed'];
+      ? ['blank', 'flashcard', 'mcq']
+      : ['flashcard', 'mcq', 'blank'];
 
   const alt = stepBackOrder.find(
     (f) => nonMonster.includes(f) && f !== entry.format && f !== prevFormat

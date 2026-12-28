@@ -1,16 +1,28 @@
-import dns from 'dns/promises';
-import net from 'net';
 import * as cheerio from 'cheerio';
 import type { Element } from 'domhandler';
+import {
+  HttpSecurityError,
+  MAX_FETCH_HTML_BYTES,
+  assertSafeExternalUrl,
+  authenticateRequest,
+  checkRateLimit,
+  getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from '../../server/security.ts';
 
 interface VercelRequest {
   method?: string;
   body?: unknown;
+  headers?: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string | null };
+  ip?: string;
 }
 
 interface VercelResponse {
   status(code: number): VercelResponse;
   json(data: unknown): void;
+  setHeader?(name: string, value: string): void;
 }
 
 interface WebImportedCard {
@@ -29,59 +41,6 @@ interface WebImportResponse {
   cards: WebImportedCard[];
 }
 
-function isPrivateIpAddress(ip: string): boolean {
-  const clean = ip.replace(/^::ffff:/i, '');
-  if (!net.isIP(clean)) return true;
-  if (clean === '127.0.0.1' || clean === '::1' || clean === '0.0.0.0') return true;
-  if (clean.startsWith('10.') || clean.startsWith('192.168.') || clean.startsWith('169.254.')) {
-    return true;
-  }
-  const parts = clean.split('.').map(Number);
-  if (parts.length === 4 && parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) {
-    return true;
-  }
-  if (/^(?:fc|fd|fe80)/i.test(clean)) return true;
-  return false;
-}
-
-async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error('Please enter a valid web URL starting with https:// or http://.');
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Only http:// and https:// URLs are supported.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === '0.0.0.0' ||
-    host === '127.0.0.1' ||
-    host === '[::1]'
-  ) {
-    throw new Error('Local or internal URLs cannot be fetched.');
-  }
-  if (net.isIP(host) && isPrivateIpAddress(host)) {
-    throw new Error('Private network addresses are not allowed.');
-  }
-  try {
-    const records = await dns.lookup(host, { all: true });
-    if (records.some((r) => isPrivateIpAddress(r.address))) {
-      throw new Error('This host resolves to a restricted private address.');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('restricted')) throw err;
-    const code = (err as { code?: string } | null)?.code;
-    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ENODATA') {
-      throw new Error(`Could not find website "${host}". Check the URL spelling and try again.`);
-    }
-  }
-  return parsed;
-}
 
 function extractInlineText($: cheerio.CheerioAPI, el: Element): string {
   const parts: string[] = [];
@@ -636,9 +595,12 @@ function extractGoogleDocIdFromUrl(url: URL): string | null {
 }
 
 function describeFetchError(err: unknown, domain: string): { status: number; message: string } {
+  if (err instanceof HttpSecurityError) {
+    return { status: err.status, message: sanitizeErrorMessage(err) };
+  }
   if (err instanceof Error) {
-    if (err.message.includes('restricted') || err.message.includes('Private')) {
-      return { status: 400, message: err.message };
+    if (err.message.includes('restricted') || err.message.includes('Private') || err.message.includes('Local or internal')) {
+      return { status: 400, message: sanitizeErrorMessage(err) };
     }
     if (err.name === 'TimeoutError' || err.name === 'AbortError' || /timed out/i.test(err.message)) {
       return {
@@ -670,6 +632,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  let verifiedUser = null;
+  try {
+    verifiedUser = await authenticateRequest(req, { required: false });
+  } catch (err) {
+    const status = err instanceof HttpSecurityError ? err.status : 401;
+    res.status(status).json({ error: sanitizeErrorMessage(err, 'Unauthorized.') });
+    return;
+  }
+
+  const rateKey = verifiedUser ? `uid:${verifiedUser.uid}` : `ip:${getClientIp(req)}`;
+  const rate = checkRateLimit('import-url', rateKey, verifiedUser ? 30 : 12, 60_000);
+  if (!rate.allowed) {
+    res.setHeader?.('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Too many URL import requests. Please wait ${rate.retryAfterSec}s and try again.`,
+    });
+    return;
+  }
+
   let body: Record<string, unknown> = {};
   if (typeof req.body === 'string') {
     try {
@@ -692,9 +673,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   let safeUrl: URL;
   try {
-    safeUrl = await assertSafeExternalUrl(rawUrl);
+    const target = await assertSafeExternalUrl(rawUrl);
+    safeUrl = target.url;
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL.' });
+    const status = err instanceof HttpSecurityError ? err.status : 400;
+    res.status(status).json({ error: sanitizeErrorMessage(err, 'Invalid URL.') });
     return;
   }
 
@@ -705,10 +688,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const gDocId = extractGoogleDocIdFromUrl(safeUrl);
     if (gDocId) {
       const exportHtmlUrl = `https://docs.google.com/document/d/${encodeURIComponent(gDocId)}/export?format=html`;
-      const gRes = await fetch(exportHtmlUrl, {
+      const gRes = await safeExternalFetch(exportHtmlUrl, {
         method: 'GET',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12000),
+        timeoutMs: 12000,
+        maxBytes: MAX_FETCH_HTML_BYTES,
+        maxRedirects: 4,
+        requireHttps: true,
         headers: BROWSER_HEADERS,
       });
 
@@ -772,16 +757,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return;
     }
 
-    const fetchRes = await fetch(safeUrl.toString(), {
+    const fetchRes = await safeExternalFetch(safeUrl.toString(), {
       method: 'GET',
-      redirect: 'follow',
-      signal: AbortSignal.timeout(12000),
+      timeoutMs: 12000,
+      maxBytes: MAX_FETCH_HTML_BYTES,
+      maxRedirects: 4,
       headers: BROWSER_HEADERS,
     });
-
-    if (fetchRes.url) {
-      await assertSafeExternalUrl(fetchRes.url);
-    }
 
     if (fetchRes.status === 401 || fetchRes.status === 403 || fetchRes.status === 429) {
       const hint = isDeckSite

@@ -27,11 +27,16 @@ import {
   createGeminiClient,
   DEFAULT_GROK_BASE_URL,
   discoverOpenAiModels,
-  normalizeOpenAiBaseUrl,
   parseUserAiConfig,
   shouldFallbackToNextModel,
   type UserAiConfig,
 } from './aiRouter.ts';
+import {
+  MAX_FETCH_JSON_BYTES,
+  assertSafeAiBaseUrl,
+  safeExternalFetch,
+  sanitizeErrorMessage,
+} from './security.ts';
 
 const GRADING_MODEL_CANDIDATES = [
   'gemini-3.5-flash-lite',
@@ -55,7 +60,9 @@ async function gradeViaOpenAiCompatible(
   userContent: string
 ): Promise<{ text: string; model: string }> {
   const isGrok = config.provider === 'grok';
-  const baseUrl = isGrok ? DEFAULT_GROK_BASE_URL : normalizeOpenAiBaseUrl(config.baseUrl);
+  const baseUrl = isGrok
+    ? DEFAULT_GROK_BASE_URL
+    : await assertSafeAiBaseUrl(config.baseUrl);
   const cacheKey = `${config.provider}|${baseUrl}|${config.apiKey.slice(-8)}`;
   const cachedModel = cachedWorkingOpenAiModelByKey.get(cacheKey);
   const effectiveConfig: UserAiConfig =
@@ -70,8 +77,12 @@ async function gradeViaOpenAiCompatible(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      let res = await fetch(`${baseUrl}/chat/completions`, {
+      let res = await safeExternalFetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
+        timeoutMs: 5000,
+        maxBytes: MAX_FETCH_JSON_BYTES,
+        maxRedirects: 2,
+        requireHttps: true,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiKey}`,
@@ -90,8 +101,12 @@ async function gradeViaOpenAiCompatible(
       if (!res.ok && res.status === 400) {
         const errText = await res.text().catch(() => '');
         if (/response_format|json_object/i.test(errText) && !/model/i.test(errText)) {
-          res = await fetch(`${baseUrl}/chat/completions`, {
+          res = await safeExternalFetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
+            timeoutMs: 5000,
+            maxBytes: MAX_FETCH_JSON_BYTES,
+            maxRedirects: 2,
+            requireHttps: true,
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${config.apiKey}`,
@@ -299,14 +314,14 @@ export async function gradeSingleAnswer(
         usedByok: true,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeErrorMessage(err, 'Grading failed.');
       console.error('BYOK quiz grading fallback used:', msg);
       return {
         correct: smartSemanticFallbackCheck(trimmed, officialAnswer),
         source: 'fallback',
         latencyMs: Date.now() - started,
         usedByok: true,
-        error: msg.slice(0, 220),
+        error: msg,
       };
     }
   }

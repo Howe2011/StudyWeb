@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { AdminPanel } from './AdminPanel';
 import { ErrorBoundary } from './ErrorBoundary';
+import { buildApiHeaders } from '../lib/apiAuthHeaders';
 import {
   downloadBoldMcqTemplate,
   downloadFlashcardsCsvTemplate,
@@ -36,6 +37,7 @@ import {
 import {
   AdaptiveMemoryRecord,
   loadAdaptiveMemoryMap,
+  mergeAdaptiveMemoryMaps,
   saveAdaptiveMemoryMap,
 } from '../lib/adaptivePractice';
 import {
@@ -76,6 +78,7 @@ import {
   UserAccountDoc,
   UserActivityDoc,
   UserDeviceDoc,
+  WorkspaceConflictRecord,
   WorkspaceData,
 } from '../types';
 
@@ -102,6 +105,8 @@ interface ProfileVaultViewProps {
   syncState: 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
   syncError?: string | null;
   hasGuestData: boolean;
+  conflictBackups?: WorkspaceConflictRecord[];
+  onResolveConflictBackup?: (conflictId: string, action: 'keep-local' | 'keep-remote' | 'dismiss') => void;
   initialSection?: VaultSection;
   onOpenAuth: () => void;
   onRetryAccountLoad?: () => Promise<void>;
@@ -256,6 +261,8 @@ export function ProfileVaultView({
   syncState,
   syncError,
   hasGuestData,
+  conflictBackups = [],
+  onResolveConflictBackup,
   initialSection = 'account',
   onOpenAuth,
   onRetryAccountLoad,
@@ -860,8 +867,8 @@ export function ProfileVaultView({
         if (importMode === 'replace') {
           saveAdaptiveMemoryMap(restoreAdaptive);
         } else {
-          const mergedAdaptive = { ...loadAdaptiveMemoryMap(), ...restoreAdaptive };
-          saveAdaptiveMemoryMap(mergedAdaptive);
+          const mergedAdaptive = mergeAdaptiveMemoryMaps(loadAdaptiveMemoryMap(), restoreAdaptive);
+          saveAdaptiveMemoryMap(mergedAdaptive.records);
         }
       }
 
@@ -948,7 +955,7 @@ export function ProfileVaultView({
       };
       const res = await fetch('/api/ai/test-key', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ byok: payload }),
       });
       const rawText = await res.text();
@@ -2298,6 +2305,59 @@ export function ProfileVaultView({
                 {syncState === 'error' && syncError && (
                   <div className="mt-3 rounded-xl border border-[var(--bad)] bg-[var(--bg)] p-3 text-xs leading-relaxed text-[var(--bad)]">
                     {syncError}
+                  </div>
+                )}
+
+                {conflictBackups.length > 0 && (
+                  <div className="mt-4 space-y-2.5 rounded-xl border border-[color-mix(in_srgb,var(--e2)_45%,var(--line))] bg-[var(--bg)] p-3.5 text-xs">
+                    <div className="font-semibold text-[var(--ink)]">
+                      Sync conflict backups preserved ({conflictBackups.length})
+                    </div>
+                    <p className="text-[var(--mute)]">
+                      Both offline/local and cloud changes were merged safely. Review or restore a pre-merge snapshot if needed:
+                    </p>
+                    <div className="space-y-2">
+                      {conflictBackups.map((cb) => (
+                        <div
+                          key={cb.id}
+                          className="space-y-2 rounded-lg border border-[var(--line)] bg-[var(--card)] p-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[var(--ink)]">
+                              {formatVaultTimestamp(cb.createdAt, 'Recent conflict')}
+                            </span>
+                            <span className="text-[11px] text-[var(--mute)]">
+                              {cb.itemsSummary.slice(0, 3).join(' · ') || cb.reason}
+                            </span>
+                          </div>
+                          {onResolveConflictBackup && (
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onResolveConflictBackup(cb.id, 'keep-local')}
+                                className="sd-btn px-2.5 py-1 text-[11px]"
+                              >
+                                Restore Local Copy
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onResolveConflictBackup(cb.id, 'keep-remote')}
+                                className="sd-btn px-2.5 py-1 text-[11px]"
+                              >
+                                Restore Cloud Snapshot
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onResolveConflictBackup(cb.id, 'dismiss')}
+                                className="sd-btn px-2.5 py-1 text-[11px] text-[var(--mute)]"
+                              >
+                                Keep Merged &amp; Dismiss
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 

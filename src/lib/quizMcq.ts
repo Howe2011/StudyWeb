@@ -1676,11 +1676,13 @@ export function cryptoShuffle<T>(arr: readonly T[]): T[] {
   if (n <= 1) return copy;
   const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
   if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
-    // Batch all random values in a single call instead of allocating a Uint32Array per element
     const buf = new Uint32Array(n);
     cryptoObj.getRandomValues(buf);
     for (let i = n - 1; i > 0; i--) {
-      const j = buf[i] % (i + 1);
+      const span = i + 1;
+      const limit = Math.floor(0x100000000 / span) * span;
+      const raw = buf[i];
+      const j = raw < limit ? raw % span : cryptoRandomInt(span);
       [copy[i], copy[j]] = [copy[j], copy[i]];
     }
     return copy;

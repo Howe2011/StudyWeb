@@ -40,7 +40,11 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { formatWordCountUnderscores, syncFlashcardReviewToAdaptive } from '../lib/adaptivePractice';
+import {
+  formatDueLabel,
+  formatWordCountUnderscores,
+  syncFlashcardReviewToAdaptive,
+} from '../lib/adaptivePractice';
 import { getByokConfig } from '../lib/byokStore';
 import { gradeAnswerViaVercelOrLocal } from '../lib/liveQuizCloud';
 import { smartSemanticFallbackCheck } from '../lib/quizGrader';
@@ -300,6 +304,7 @@ export function FlashcardsView({
   const [typedReason, setTypedReason] = useState<string | null>(null);
   const gradeSeqRef = useRef<number>(0);
   const stepTimerRef = useRef<number | null>(null);
+  const ratingInFlightRef = useRef<boolean>(false);
   const [animPhase, setAnimPhase] = useState<'in' | 'in-l' | 'in-r' | 'out-l' | 'out-r' | 'idle'>('in');
   const [busy, setBusy] = useState<boolean>(false);
 
@@ -1270,6 +1275,7 @@ export function FlashcardsView({
       setHasPausedSession(false);
       resetCardFaceForCurrent();
       setAnimPhase('in');
+      ratingInFlightRef.current = false;
       setBusy(false);
       setScreen('play');
     },
@@ -1503,7 +1509,10 @@ export function FlashcardsView({
 
   const rateCurrentCard = useCallback(
     (rating: 1 | 2 | 3 | 4) => {
-      if (screen !== 'play' || !seenAnswer || busy || !currentCard) return;
+      if (screen !== 'play' || !seenAnswer || busy || ratingInFlightRef.current || !currentCard) {
+        return;
+      }
+      ratingInFlightRef.current = true;
       studyTracker.pingActivity();
       const prefersReduced =
         typeof window !== 'undefined' &&
@@ -1512,7 +1521,12 @@ export function FlashcardsView({
 
       const updated = applyFlashcardReview(currentCard, rating);
       const subjectName = subjById.get(updated.subjectId)?.name || 'General';
-      syncFlashcardReviewToAdaptive(updated, subjectName, rating);
+      syncFlashcardReviewToAdaptive(updated, subjectName, rating, {
+        prevLastReviewedAt: currentCard.lastReviewedAt,
+        prevReps: currentCard.reps,
+        prevIntervalDays: currentCard.intervalDays,
+        sameSessionRepeat: againIds.includes(currentCard.id),
+      });
 
       onUpdateWorkspace((prev) => ({
         ...prev,
@@ -1546,6 +1560,7 @@ export function FlashcardsView({
 
         resetCardFaceForCurrent();
         setAnimPhase(rating === 1 ? 'in-r' : 'in');
+        ratingInFlightRef.current = false;
         setBusy(false);
       };
 
@@ -4616,8 +4631,7 @@ export function FlashcardsView({
           const renderManageCardRow = (card: StudyFlashcard, showDeckMeta = true) => {
             const subjName = subjById.get(card.subjectId)?.name || 'General';
             const checked = selectedManageIds.has(card.id);
-            const isDue = card.dueAt <= nowMsManage;
-            const daysUntilDue = Math.max(1, Math.ceil((card.dueAt - nowMsManage) / 86400000));
+            const dueLabel = formatDueLabel(card.dueAt, Math.max(1, card.reps || 0), nowMsManage);
             const boxDotColor =
               card.box >= 4 ? 'var(--ok)' : card.box <= 2 ? 'var(--e2)' : 'var(--e3)';
 
@@ -4685,7 +4699,7 @@ export function FlashcardsView({
                           Box {card.box}/5
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span>{isDue ? 'Due now' : `In ${daysUntilDue}d`}</span>
+                        <span>{dueLabel}</span>
                         {showDeckMeta && (
                           <>
                             <span aria-hidden="true">·</span>
