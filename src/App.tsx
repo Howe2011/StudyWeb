@@ -96,6 +96,7 @@ import {
   saveWorkspaceToLocal,
   setPendingLocalSync,
 } from './lib/workspaceStore';
+import { cleanupBlankNotes } from './lib/notesExplorer';
 import {
   AppearanceSettings,
   DecryptedProfile,
@@ -1088,6 +1089,25 @@ export default function App() {
       }
     };
   }, [vaultUnlocked, firebaseUser, account, dek, isAccountSuspended]);
+
+  // Post-hydration, post-sync cleanup of genuinely blank notes (runs once per session/account).
+  // Never runs while storage is hydrating, vault is locked, or cloud sync is in flight.
+  const blankNoteCleanupKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!authResolved || !cloudSettled) return;
+    if (firebaseUser) {
+      if (!vaultUnlocked || syncState === 'syncing') return;
+    }
+    const sessionKey = firebaseUser ? `uid:${firebaseUser.uid}` : 'guest';
+    if (blankNoteCleanupKeyRef.current === sessionKey) return;
+    blankNoteCleanupKeyRef.current = sessionKey;
+
+    const protectTopicIds = selectedTopicId ? new Set([selectedTopicId]) : undefined;
+    updateWorkspace((prev) => {
+      const res = cleanupBlankNotes(prev, { protectTopicIds });
+      return res.changed ? res.workspace : prev;
+    });
+  }, [authResolved, cloudSettled, firebaseUser, vaultUnlocked, syncState, selectedTopicId, updateWorkspace]);
 
   // Live Focus Timer & Pomodoro tick loop
   useEffect(() => {
@@ -3369,6 +3389,7 @@ export default function App() {
               workspace={workspace}
               selectedSubjectId={selectedSubjectId}
               initialTopicId={selectedTopicId}
+              userUid={firebaseUser?.uid || null}
               onSelectSubjectId={setSelectedSubjectId}
               onSelectTopicId={handleNotesTopicChange}
               sidebarOpen={!pageSidebarsCollapsed.notes}

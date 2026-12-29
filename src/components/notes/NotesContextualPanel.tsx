@@ -17,7 +17,8 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { NoteBlockV2, StudySubject, StudyTopic } from '../../types';
+import { NoteBlockV2, NoteFolder, StudySubject, StudyTopic } from '../../types';
+import { getFolderBreadcrumbLabel } from '../../lib/notesExplorer';
 import { extractPlainTextFromNote } from '../../lib/noteSchema';
 import { formatShortcut } from '../../lib/platformShortcuts';
 
@@ -27,7 +28,7 @@ interface NotesContextualPanelProps {
   subject: StudySubject | null;
   topic: StudyTopic | null;
   subjects: StudySubject[];
-  allTopics: StudyTopic[];
+  folders: NoteFolder[];
   blocks: NoteBlockV2[];
   activeHeadingId: string | null;
   linkedCardsCount: number;
@@ -40,7 +41,7 @@ interface NotesContextualPanelProps {
   onOpenShortcuts?: () => void;
   onJumpToHeading: (blockId: string) => void;
   onChangeTags: (tags: string[]) => void;
-  onMoveNote: (newParentTopicId: string | null, newSubjectId: string) => void;
+  onMoveNote: (newFolderId: string | null, newSubjectId: string) => void;
   onRevertSnapshot?: (snapshotId: string) => void;
   onRestoreBackup: () => void;
   onStudyFlashcards: () => void;
@@ -116,7 +117,7 @@ export function NotesContextualPanel({
   subject,
   topic,
   subjects,
-  allTopics,
+  folders,
   blocks,
   activeHeadingId,
   linkedCardsCount,
@@ -163,18 +164,18 @@ export function NotesContextualPanel({
   const readMins = Math.max(1, Math.round(wordCount / 220));
   const snapshots = topic?.notes?.transformSnapshots || [];
 
-  const parentCandidates = useMemo(() => {
+  const folderCandidates = useMemo(() => {
     if (!topic) return [];
-    return allTopics.filter(
-      (t) => t.subjectId === topic.subjectId && t.id !== topic.id && !t.taskOnly
-    );
-  }, [allTopics, topic]);
+    return folders
+      .filter((f) => f.subjectId === topic.subjectId)
+      .map((f) => ({
+        id: f.id,
+        label: getFolderBreadcrumbLabel(f.id, folders) || f.name,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [folders, topic]);
 
-  const currentParentId = topic
-    ? topic.noteParentTopicId !== undefined
-      ? topic.noteParentTopicId
-      : topic.parentTopicId || ''
-    : '';
+  const currentFolderId = topic?.noteFolderId || '';
 
   return (
     <aside
@@ -286,16 +287,16 @@ export function NotesContextualPanel({
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-[var(--mute)]">Parent topic</span>
+                  <span className="text-[11px] text-[var(--mute)]">Folder</span>
                   <select
-                    value={currentParentId}
+                    value={currentFolderId}
                     onChange={(e) => onMoveNote(e.target.value || null, topic.subjectId)}
                     className="sd-input w-full py-1.5 text-xs"
                   >
-                    <option value="">Top level in {subject?.name || 'Subject'}</option>
-                    {parentCandidates.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
+                    <option value="">Root ({subject?.name || 'Subject'})</option>
+                    {folderCandidates.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.label}
                       </option>
                     ))}
                   </select>
@@ -370,6 +371,12 @@ export function NotesContextualPanel({
                   <dt className="text-[var(--mute)]">Modified</dt>
                   <dd className="text-[var(--ink)]">{formatDateQuiet(topic.notes?.updatedAt)}</dd>
                 </div>
+                {topic.specCode && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[var(--mute)]">Spec link</dt>
+                    <dd className="truncate font-mono text-[11px] text-[var(--ink)]">{topic.specCode}</dd>
+                  </div>
+                )}
                 {topic.notes?.sourceMeta?.sourceLabel && (
                   <div className="space-y-0.5 pt-1">
                     <dt className="text-[var(--mute)]">Imported from</dt>

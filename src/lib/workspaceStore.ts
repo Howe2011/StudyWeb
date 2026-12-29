@@ -15,6 +15,10 @@ import {
   normalizePlannerGroups,
 } from './plannerGroups';
 import {
+  migrateLegacyHierarchyToFolders,
+  sanitizeNoteFolders,
+} from './notesExplorer';
+import {
   CalendarStudyBlock,
   CustomCountdownItem,
   DailyStudyTaskItem,
@@ -28,6 +32,7 @@ import {
   HomeWidgetLayoutItem,
   HomeWidgetPrefs,
   McqFolderGroup,
+  NoteFolder,
   PastPaperScore,
   PlannerGroupItem,
   PlannerSchedulePrefs,
@@ -155,6 +160,7 @@ export function createEmptyWorkspace(): WorkspaceData {
     version: 2,
     subjects: [],
     topics: [],
+    noteFolders: [],
     flashcards: [],
     deckGroups: [],
     mcqSubjects: [],
@@ -751,17 +757,33 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
     }
   }
 
+  const rawSubjectIds = new Set(normalizedSubjects.map((s) => s.id));
+  const rawTopics = sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []).map((t) => {
+    const mig = migrateNoteToV2(t.notes, { preserveUpdatedAt: true });
+    if (mig.status === 'failed') {
+      console.warn(`Note migration skipped for "${t.name}" (${t.id}):`, mig.warnings.join('; '));
+      return t;
+    }
+    return mig.changed ? { ...t, notes: mig.note } : t;
+  });
+  const rawFolders: NoteFolder[] = Array.isArray(r.noteFolders) ? r.noteFolders : [];
+  const folderMigration = migrateLegacyHierarchyToFolders(
+    rawTopics,
+    sanitizeNoteFolders(rawFolders, rawSubjectIds.size > 0 ? rawSubjectIds : undefined)
+  );
+  const validFolderIds = new Set(folderMigration.folders.map((f) => f.id));
+  const normalizedTopics = folderMigration.topics.map((t) => {
+    if (t.noteFolderId && !validFolderIds.has(t.noteFolderId)) {
+      return { ...t, noteFolderId: '' };
+    }
+    return t;
+  });
+
   return {
     version: 2,
     subjects: normalizedSubjects,
-    topics: sanitizeTopicParents(Array.isArray(r.topics) ? r.topics : []).map((t) => {
-      const mig = migrateNoteToV2(t.notes, { preserveUpdatedAt: true });
-      if (mig.status === 'failed') {
-        console.warn(`Note migration skipped for "${t.name}" (${t.id}):`, mig.warnings.join('; '));
-        return t;
-      }
-      return mig.changed ? { ...t, notes: mig.note } : t;
-    }),
+    topics: normalizedTopics,
+    noteFolders: folderMigration.folders,
     flashcards: Array.isArray(r.flashcards)
       ? r.flashcards.map((fc) => {
           const cleanTopicId =
@@ -990,6 +1012,7 @@ function findOrAddTopic(
     subjectId,
     name: cleanName,
     specCode,
+    taskOnly: true,
     completed: false,
     notes: createEmptyStructuredNote(),
     createdAt: new Date().toISOString(),
@@ -1869,6 +1892,7 @@ function collectEntityKeys(ws: WorkspaceData): Set<string> {
   const keys = new Set<string>();
   for (const s of ws.subjects) keys.add(`subj:${s.id}`);
   for (const t of ws.topics) keys.add(`top:${t.id}`);
+  for (const nf of ws.noteFolders || []) keys.add(`nf:${nf.id}`);
   for (const c of ws.flashcards) keys.add(`fc:${c.id}`);
   for (const td of ws.todos) keys.add(`todo:${td.id}`);
   for (const b of ws.calendarBlocks) keys.add(`blk:${b.id}`);
@@ -2286,6 +2310,25 @@ export function mergeWorkspacesThreeWay(
     )
   );
 
+  const noteFolders = sanitizeNoteFolders(
+    reconcileCollection<NoteFolder>(
+      'nf',
+      (f) => f.id,
+      (f) => f.name,
+      (f, fallback) => Math.max(parseIsoMs(f.updatedAt), parseIsoMs(f.createdAt)) || parseIsoMs(fallback),
+      base?.noteFolders || [],
+      local.noteFolders || [],
+      remote.noteFolders || [],
+      (_b, l, r) => {
+        const lMs = parseIsoMs(l.updatedAt) || parseIsoMs(l.createdAt);
+        const rMs = parseIsoMs(r.updatedAt) || parseIsoMs(r.createdAt);
+        const primary = rMs > lMs || (rMs === lMs && preferRemote) ? r : l;
+        return { ...primary };
+      }
+    ),
+    new Set(subjects.map((s) => s.id))
+  );
+
   const flashcards = reconcileCollection<StudyFlashcard>(
     'fc',
     (c) => c.id,
@@ -2494,6 +2537,7 @@ export function mergeWorkspacesThreeWay(
     version: 2,
     subjects,
     topics,
+    noteFolders,
     flashcards,
     deckGroups,
     mcqSubjects,

@@ -63,6 +63,7 @@ import {
   NoteAccentColor,
   NoteBlockV2,
   NoteCalloutTone,
+  NoteFolder,
   StructuredNoteData,
   StudySubject,
   StudyTopic,
@@ -99,7 +100,9 @@ export type HonestSyncState = 'idle' | 'syncing' | 'synced' | 'error' | 'offline
 interface ContinuousNoteEditorProps {
   subject: StudySubject | null;
   topic: StudyTopic;
+  folderPath?: NoteFolder[];
   parentTopicName?: string | null;
+  onOpenFolder?: (folderId: string | null) => void;
   syncState?: HonestSyncState;
   recallMode: 'off' | 'answers' | 'terms';
   isHistorySubject?: boolean;
@@ -241,7 +244,9 @@ interface SlashOption {
 export function ContinuousNoteEditor({
   subject,
   topic,
+  folderPath,
   parentTopicName,
+  onOpenFolder,
   syncState = 'idle',
   recallMode,
   isHistorySubject = false,
@@ -1106,24 +1111,51 @@ export function ContinuousNoteEditor({
       >
         {/* Quiet top action row */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <nav aria-label="Note path" className="flex min-w-0 flex-wrap items-center gap-1">
             {subject && (
-              <>
+              <button
+                type="button"
+                onClick={() => onOpenFolder?.(null)}
+                disabled={!onOpenFolder}
+                className={`inline-flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 transition-colors ${
+                  onOpenFolder
+                    ? 'cursor-pointer font-medium text-[var(--ink)]/80 hover:bg-[var(--card)] hover:text-[var(--ink)]'
+                    : 'font-medium text-[var(--ink)]/75'
+                }`}
+              >
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
                   style={{ backgroundColor: subject.color || 'var(--e3)' }}
                   aria-hidden="true"
                 />
-                <span className="truncate font-medium text-[var(--ink)]/75">{subject.name}</span>
-              </>
+                <span className="truncate">{subject.name}</span>
+              </button>
             )}
-            {parentTopicName && (
-              <>
-                <span aria-hidden="true">·</span>
+            {folderPath && folderPath.length > 0 ? (
+              folderPath.map((f) => (
+                <span key={f.id} className="inline-flex min-w-0 items-center gap-1">
+                  <ChevronRight className="h-3 w-3 shrink-0 text-[var(--mute)]/70" aria-hidden="true" />
+                  <button
+                    type="button"
+                    onClick={() => onOpenFolder?.(f.id)}
+                    disabled={!onOpenFolder}
+                    className={`truncate rounded px-1 py-0.5 transition-colors ${
+                      onOpenFolder
+                        ? 'cursor-pointer hover:bg-[var(--card)] hover:text-[var(--ink)]'
+                        : ''
+                    }`}
+                  >
+                    {f.name}
+                  </button>
+                </span>
+              ))
+            ) : parentTopicName ? (
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <ChevronRight className="h-3 w-3 shrink-0 text-[var(--mute)]/70" aria-hidden="true" />
                 <span className="truncate">{parentTopicName}</span>
-              </>
-            )}
-          </div>
+              </span>
+            ) : null}
+          </nav>
 
           <div className="flex items-center gap-1">
             {/* Quiet honest save/sync indicator */}

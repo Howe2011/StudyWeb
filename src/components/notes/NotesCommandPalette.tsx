@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   FilePlus2,
   FileText,
+  FolderPlus,
   Keyboard,
   Maximize2,
   Menu,
@@ -10,17 +11,19 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import { StudySubject, StudyTopic } from '../../types';
-import { extractPlainTextFromNote } from '../../lib/noteSchema';
+import { NoteFolder, StudySubject, StudyTopic } from '../../types';
+import { getFolderBreadcrumbLabel, searchAllNotes } from '../../lib/notesExplorer';
 import { formatShortcut } from '../../lib/platformShortcuts';
 
 interface NotesCommandPaletteProps {
   open: boolean;
   onClose: () => void;
   subjects: StudySubject[];
+  folders: NoteFolder[];
   topics: StudyTopic[];
   onSelectNote: (subjectId: string, topicId: string) => void;
   onCreateNote: () => void;
+  onCreateFolder?: () => void;
   onOpenImport: () => void;
   onToggleLeftPanel: () => void;
   onToggleRightPanel: () => void;
@@ -58,9 +61,11 @@ export function NotesCommandPalette({
   open,
   onClose,
   subjects,
+  folders,
   topics,
   onSelectNote,
   onCreateNote,
+  onCreateFolder,
   onOpenImport,
   onToggleLeftPanel,
   onToggleRightPanel,
@@ -84,6 +89,17 @@ export function NotesCommandPalette({
 
     const actions: PaletteItem[] = [
       { id: 'act_new', group: 'Actions', label: 'Create new note', icon: FilePlus2, action: onCreateNote },
+      ...(onCreateFolder
+        ? [
+            {
+              id: 'act_new_folder',
+              group: 'Actions',
+              label: 'Create new folder',
+              icon: FolderPlus,
+              action: onCreateFolder,
+            },
+          ]
+        : []),
       {
         id: 'act_import',
         group: 'Actions',
@@ -137,39 +153,49 @@ export function NotesCommandPalette({
         : []),
     ].filter((a) => !q || a.label.toLowerCase().includes(q));
 
-    const noteMatches: PaletteItem[] = [];
-    for (const t of topics) {
-      if (t.taskOnly && !t.notes?.sections?.length && !t.notes?.summary) continue;
-      const sName = subjName.get(t.subjectId) || '';
-      const plain = q ? extractPlainTextFromNote(t.notes) : '';
-      const inTitle = !q || t.name.toLowerCase().includes(q) || sName.toLowerCase().includes(q);
-      const inTags = Boolean(q && (t.tags || []).some((tg) => tg.toLowerCase().includes(q)));
-      const bodyIdx = q ? plain.toLowerCase().indexOf(q) : -1;
-
-      if (inTitle || inTags || bodyIdx >= 0) {
-        let snippet = sName;
-        if (bodyIdx >= 0) {
-          const start = Math.max(0, bodyIdx - 32);
-          snippet = `${start > 0 ? '…' : ''}${plain.slice(start, bodyIdx + q.length + 52).replace(/\n/g, ' ')}…`;
-        }
-        noteMatches.push({
-          id: `note_${t.id}`,
-          group: q ? 'Matching notes' : 'Recent notes',
-          label: t.name,
-          snippet,
-          icon: FileText,
-          action: () => onSelectNote(t.subjectId, t.id),
-        });
-      }
-      if (noteMatches.length >= (q ? 18 : 8)) break;
-    }
+    const noteMatches: PaletteItem[] = q
+      ? searchAllNotes(q, subjects, folders, topics, 18).map((res) => {
+          const path = [res.subject?.name || '', res.folderPathLabel].filter(Boolean).join(' / ');
+          const meta = [path, res.snippet].filter(Boolean).join(' — ');
+          return {
+            id: `note_${res.topic.id}`,
+            group: 'Matching notes',
+            label: res.topic.name,
+            snippet: meta,
+            icon: FileText,
+            action: () => onSelectNote(res.topic.subjectId, res.topic.id),
+          };
+        })
+      : topics
+          .filter((t) => !t.taskOnly)
+          .slice()
+          .sort((a, b) => {
+            const ta = Date.parse(a.notes?.updatedAt || a.createdAt || '') || 0;
+            const tb = Date.parse(b.notes?.updatedAt || b.createdAt || '') || 0;
+            return tb - ta;
+          })
+          .slice(0, 8)
+          .map((t) => {
+            const sName = subjName.get(t.subjectId) || '';
+            const folderPath = getFolderBreadcrumbLabel(t.noteFolderId, folders);
+            return {
+              id: `note_${t.id}`,
+              group: 'Recent notes',
+              label: t.name,
+              snippet: [sName, folderPath].filter(Boolean).join(' / '),
+              icon: FileText,
+              action: () => onSelectNote(t.subjectId, t.id),
+            };
+          });
 
     return [...noteMatches, ...actions];
   }, [
     query,
     subjects,
+    folders,
     topics,
     onCreateNote,
+    onCreateFolder,
     onOpenImport,
     onToggleLeftPanel,
     onToggleRightPanel,

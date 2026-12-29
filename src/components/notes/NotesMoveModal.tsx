@@ -1,0 +1,178 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Folder, FolderInput, X } from 'lucide-react';
+import { NoteFolder, StudySubject } from '../../types';
+import { canMoveFolderInto, getFolderBreadcrumbLabel } from '../../lib/notesExplorer';
+
+export interface MoveTargetItem {
+  kind: 'folder' | 'note';
+  id: string;
+  name: string;
+  currentSubjectId: string;
+  currentFolderId: string | null;
+}
+
+interface NotesMoveModalProps {
+  open: boolean;
+  item: MoveTargetItem | null;
+  subjects: StudySubject[];
+  folders: NoteFolder[];
+  onClose: () => void;
+  onConfirmMove: (
+    item: MoveTargetItem,
+    targetSubjectId: string,
+    targetFolderId: string | null
+  ) => void;
+}
+
+export function NotesMoveModal({
+  open,
+  item,
+  subjects,
+  folders,
+  onClose,
+  onConfirmMove,
+}: NotesMoveModalProps) {
+  const [targetSubjectId, setTargetSubjectId] = useState('');
+  const [targetFolderId, setTargetFolderId] = useState('');
+
+  useEffect(() => {
+    if (open && item) {
+      setTargetSubjectId(item.currentSubjectId || subjects[0]?.id || '');
+      setTargetFolderId(item.currentFolderId || '');
+    }
+  }, [open, item, subjects]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  const validFolders = useMemo(() => {
+    if (!item || !targetSubjectId) return [];
+    return folders
+      .filter((f) => {
+        if (f.subjectId !== targetSubjectId) return false;
+        if (item.kind === 'folder') {
+          return canMoveFolderInto(folders, item.id, f.id);
+        }
+        return true;
+      })
+      .map((f) => ({
+        folder: f,
+        label: getFolderBreadcrumbLabel(f.id, folders) || f.name,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [item, targetSubjectId, folders]);
+
+  if (!open || !item) return null;
+
+  const targetSubject = subjects.find((s) => s.id === targetSubjectId);
+  const unchanged =
+    targetSubjectId === item.currentSubjectId &&
+    (targetFolderId || null) === (item.currentFolderId || null);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Move ${item.kind}`}
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <FolderInput className="h-4 w-4 shrink-0 text-[var(--e3)]" />
+            <h2 className="truncate font-display text-sm font-bold text-[var(--ink)]">
+              Move “{item.name}”
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="cursor-pointer rounded-md p-1 text-[var(--mute)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-5 text-xs">
+          <label className="block space-y-1.5">
+            <span className="font-semibold text-[var(--ink)]">Subject</span>
+            <select
+              value={targetSubjectId}
+              onChange={(e) => {
+                setTargetSubjectId(e.target.value);
+                setTargetFolderId('');
+              }}
+              className="sd-input w-full py-2 text-xs"
+            >
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1.5">
+            <span className="font-semibold text-[var(--ink)]">Destination folder</span>
+            <select
+              value={targetFolderId}
+              onChange={(e) => setTargetFolderId(e.target.value)}
+              className="sd-input w-full py-2 text-xs"
+            >
+              <option value="">
+                Root of {targetSubject?.name || 'subject'}
+              </option>
+              {validFolders.map(({ folder, label }) => (
+                <option key={folder.id} value={folder.id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-[11.5px] text-[var(--mute)]">
+            <Folder className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {targetSubject?.name || 'Subject'}
+              {targetFolderId
+                ? ` / ${getFolderBreadcrumbLabel(targetFolderId, folders)}`
+                : ' (top level)'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] px-5 py-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="sd-btn px-3 py-1.5 text-xs"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!targetSubjectId || unchanged}
+            onClick={() => {
+              onConfirmMove(item, targetSubjectId, targetFolderId || null);
+              onClose();
+            }}
+            className="sd-btn-pri px-3.5 py-1.5 text-xs font-semibold disabled:opacity-45"
+          >
+            Move here
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1202,6 +1202,50 @@ export function migrateWorkspaceNotes(workspace: WorkspaceData): {
 export function extractPlainTextFromNote(note: Partial<StructuredNoteData> | null | undefined): string {
   if (!note) return '';
   const parts: string[] = [];
+  if (Array.isArray(note.blocks) && note.blocks.length > 0) {
+    for (const blk of note.blocks) {
+      if (!blk) continue;
+      if ('text' in blk && typeof blk.text === 'string' && blk.text.trim()) {
+        parts.push(blk.text.trim());
+      } else if (blk.type === 'callout' || blk.type === 'collapsible') {
+        const line = [blk.title?.trim(), blk.body?.trim()].filter(Boolean).join(': ');
+        if (line) parts.push(line);
+      } else if (blk.type === 'code' && blk.code?.trim()) {
+        parts.push(blk.code.trim());
+      } else if (blk.type === 'math' && blk.latex?.trim()) {
+        parts.push(blk.latex.trim());
+      } else if (blk.type === 'flow' && Array.isArray(blk.steps)) {
+        const flowText = blk.steps.filter((s) => s?.trim()).join(' → ');
+        if (flowText) parts.push(flowText);
+        if (blk.caption?.trim()) parts.push(blk.caption.trim());
+      } else if (blk.type === 'link') {
+        const linkText = [blk.label?.trim(), blk.url?.trim(), blk.note?.trim()].filter(Boolean).join(' ');
+        if (linkText) parts.push(linkText);
+      } else if (blk.type === 'table') {
+        if (blk.caption?.trim()) parts.push(blk.caption.trim());
+        if (Array.isArray(blk.headers) && blk.headers.length > 0) {
+          parts.push(blk.headers.filter((h) => h?.trim()).join(' | '));
+        }
+        for (const row of blk.rows || []) {
+          const rt = (row || []).filter((c) => c?.trim()).join(' | ');
+          if (rt) parts.push(rt);
+        }
+      } else if (blk.type === 'image') {
+        const imgText = [blk.caption?.trim(), blk.alt?.trim()].filter(Boolean).join(' ');
+        if (imgText) parts.push(imgText);
+      }
+    }
+    if (note.summary?.trim() && !parts.some((p) => p.includes(note.summary!.trim()))) {
+      parts.unshift(note.summary.trim());
+    }
+    if (note.examTip?.trim() && !parts.some((p) => p.includes(note.examTip!.trim()))) {
+      parts.push(note.examTip.trim());
+    }
+    if (note.workedExample?.trim() && !parts.some((p) => p.includes(note.workedExample!.trim()))) {
+      parts.push(note.workedExample.trim());
+    }
+    return parts.join('\n').trim();
+  }
   if (note.summary?.trim()) parts.push(note.summary.trim());
   for (const sec of note.sections || []) {
     if (sec.heading?.trim()) parts.push(sec.heading.trim());

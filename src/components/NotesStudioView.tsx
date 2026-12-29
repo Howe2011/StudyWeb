@@ -141,9 +141,22 @@ import {
   LinkReferenceBlockView,
 } from './notes/NoteRichBlockView';
 import { ContinuousNoteEditor, HonestSyncState } from './notes/ContinuousNoteEditor';
+import { FolderContentsView } from './notes/FolderContentsView';
 import { NotesCommandPalette } from './notes/NotesCommandPalette';
 import { NotesContextualPanel } from './notes/NotesContextualPanel';
-import { NotesWorkspaceSidebar, SidebarQuickFilter } from './notes/NotesWorkspaceSidebar';
+import { MoveTargetItem, NotesMoveModal } from './notes/NotesMoveModal';
+import { NotesWorkspaceSidebar } from './notes/NotesWorkspaceSidebar';
+import {
+  deleteFolderPromotingChildren,
+  ExplorerDropPosition,
+  getFolderPath,
+  loadNotesExplorerPrefs,
+  makeFolderId,
+  moveFolderSafe,
+  moveNoteSafe,
+  NotesExplorerPrefs,
+  saveNotesExplorerPrefs,
+} from '../lib/notesExplorer';
 import { formatShortcut } from '../lib/platformShortcuts';
 import { NotesShortcutsModal } from './notes/NotesShortcutsModal';
 import { UnifiedNotesImportModal } from './notes/UnifiedNotesImportModal';
@@ -152,6 +165,7 @@ interface NotesStudioViewProps {
   workspace: WorkspaceData;
   selectedSubjectId: string;
   initialTopicId?: string | null;
+  userUid?: string | null;
   onSelectSubjectId: (id: string) => void;
   onSelectTopicId?: (topicId: string | null) => void;
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
@@ -282,6 +296,7 @@ export function NotesStudioView({
   workspace,
   selectedSubjectId,
   initialTopicId,
+  userUid = null,
   onSelectSubjectId,
   onSelectTopicId,
   onUpdateWorkspace,
@@ -298,13 +313,43 @@ export function NotesStudioView({
   onToggleSidebar,
   syncState = 'idle',
 }: NotesStudioViewProps) {
-  const activeSubject = useMemo(
-    () =>
-      workspace.subjects.find((s) => s.id === selectedSubjectId) ||
-      workspace.subjects[0] ||
-      null,
-    [workspace.subjects, selectedSubjectId]
+  const allFolders = useMemo(() => workspace.noteFolders || [], [workspace.noteFolders]);
+  const [explorerPrefs, setExplorerPrefs] = useState<NotesExplorerPrefs>(() =>
+    loadNotesExplorerPrefs(userUid)
   );
+  const prefsUidRef = useRef<string | null>(userUid);
+  useEffect(() => {
+    if (prefsUidRef.current !== userUid) {
+      prefsUidRef.current = userUid;
+      setExplorerPrefs(loadNotesExplorerPrefs(userUid));
+    }
+  }, [userUid]);
+
+  const activeSubject = useMemo(() => {
+    const byProp = workspace.subjects.find((s) => s.id === selectedSubjectId);
+    if (byProp) return byProp;
+    const byPref = explorerPrefs.lastSubjectId
+      ? workspace.subjects.find((s) => s.id === explorerPrefs.lastSubjectId)
+      : undefined;
+    return byPref || workspace.subjects[0] || null;
+  }, [workspace.subjects, selectedSubjectId, explorerPrefs.lastSubjectId]);
+
+  const [activeMode, setActiveMode] = useState<'folder' | 'note'>(() => {
+    if (initialTopicId) return 'note';
+    const sid = selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || '';
+    const remembered = sid ? explorerPrefs.lastBySubject[sid] : undefined;
+    return remembered?.kind === 'note' && remembered.id ? 'note' : 'folder';
+  });
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(() => {
+    const sid = selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || '';
+    const remembered = sid ? explorerPrefs.lastBySubject[sid] : undefined;
+    return remembered?.kind === 'folder' ? remembered.id : null;
+  });
+  const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(
+    () => new Set(explorerPrefs.expandedFolderIds || [])
+  );
+  const [moveTarget, setMoveTarget] = useState<MoveTargetItem | null>(null);
+  const [importDefaultFolderId, setImportDefaultFolderId] = useState<string | null>(null);
 
   const [sessionDraftTopicIds, setSessionDraftTopicIds] = useState<Set<string>>(() => new Set());
 
@@ -366,7 +411,6 @@ export function NotesStudioView({
   const [viewMode, setViewMode] = useState<'read' | 'edit' | 'timeline'>('read');
   const [unifiedImportOpen, setUnifiedImportOpen] = useState(false);
   const [importAfterBlockId, setImportAfterBlockId] = useState<string | null>(null);
-  const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>('all');
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -600,12 +644,24 @@ export function NotesStudioView({
         prev.has(initialTopicId) ? prev : new Set([initialTopicId])
       );
       setSelectedTopicId(initialTopicId);
+      setActiveMode('note');
       setViewMode('edit');
     } else if (hasNotes && !rawTarget.taskOnly) {
       setSelectedTopicId(initialTopicId);
+      setActiveMode('note');
       setViewMode('read');
     }
-  }, [initialTopicId, activeSubject, workspace.topics, hasTopicNotes]);
+    if (rawTarget.noteFolderId) {
+      const path = getFolderPath(rawTarget.noteFolderId, allFolders);
+      if (path.length > 0) {
+        setExpandedFolderIds((prev) => {
+          const next = new Set(prev);
+          for (const f of path) next.add(f.id);
+          return next;
+        });
+      }
+    }
+  }, [initialTopicId, activeSubject, workspace.topics, allFolders, hasTopicNotes]);
 
   useEffect(() => {
     if (activeSubject && activeSubject.id !== selectedSubjectId) {
@@ -613,13 +669,70 @@ export function NotesStudioView({
     }
   }, [activeSubject, selectedSubjectId, onSelectSubjectId]);
 
-  const activeTopic = useMemo(() => {
-    if (!topicTreeNodes.length) return null;
+  const activeFolder = useMemo(() => {
+    if (!activeFolderId || !activeSubject) return null;
     return (
-      topicTreeNodes.find((n) => n.topic.id === selectedTopicId)?.topic ||
-      topicTreeNodes[0].topic
+      allFolders.find((f) => f.id === activeFolderId && f.subjectId === activeSubject.id) || null
     );
-  }, [topicTreeNodes, selectedTopicId]);
+  }, [allFolders, activeFolderId, activeSubject]);
+
+  const activeTopic = useMemo(() => {
+    if (activeMode !== 'note' || !activeSubject) return null;
+    if (!selectedTopicId) return null;
+    return (
+      workspace.topics.find(
+        (t) => t.id === selectedTopicId && t.subjectId === activeSubject.id && !t.taskOnly
+      ) || null
+    );
+  }, [activeMode, activeSubject, selectedTopicId, workspace.topics]);
+
+  const activeTopicFolderPath = useMemo(() => {
+    if (!activeTopic?.noteFolderId) return [];
+    return getFolderPath(activeTopic.noteFolderId, allFolders);
+  }, [activeTopic, allFolders]);
+
+  // If the selected note was deleted or removed (e.g. blank-note cleanup), fall back cleanly to folder contents view
+  useEffect(() => {
+    if (activeMode === 'note' && activeSubject && !activeTopic) {
+      const existsInSubject = workspace.topics.some(
+        (t) => t.id === selectedTopicId && t.subjectId === activeSubject.id && !t.taskOnly
+      );
+      if (!existsInSubject) {
+        setActiveMode('folder');
+        setActiveFolderId(null);
+      }
+    }
+  }, [activeMode, activeSubject, activeTopic, selectedTopicId, workspace.topics]);
+
+  // Persist explorer preferences (active subject, last open folder/note per subject, expanded folders)
+  useEffect(() => {
+    if (!activeSubject) return;
+    setExplorerPrefs((prev) => {
+      const entry =
+        activeMode === 'note' && activeTopic
+          ? { kind: 'note' as const, id: activeTopic.id }
+          : { kind: 'folder' as const, id: activeFolder?.id ?? null };
+      const existing = prev.lastBySubject[activeSubject.id];
+      const expandedArr = Array.from(expandedFolderIds);
+      const sameEntry = existing && existing.kind === entry.kind && existing.id === entry.id;
+      const sameSubj = prev.lastSubjectId === activeSubject.id;
+      const prevExpanded = prev.expandedFolderIds || [];
+      const sameExpanded =
+        prevExpanded.length === expandedArr.length &&
+        prevExpanded.every((id, i) => id === expandedArr[i]);
+      if (sameEntry && sameSubj && sameExpanded) return prev;
+      const next: NotesExplorerPrefs = {
+        lastSubjectId: activeSubject.id,
+        lastBySubject: {
+          ...prev.lastBySubject,
+          [activeSubject.id]: entry,
+        },
+        expandedFolderIds: expandedArr,
+      };
+      saveNotesExplorerPrefs(next, userUid);
+      return next;
+    });
+  }, [activeSubject, activeMode, activeTopic, activeFolder, expandedFolderIds, userUid]);
 
   const activeTopicShare = useMemo(
     () => (activeTopic ? sharedNoteByTopicId?.get(activeTopic.id) || null : null),
@@ -2099,13 +2212,83 @@ export function NotesStudioView({
     );
   }
 
-  const handleCreateNoteFromSidebar = (subjectId: string, parentTopicId?: string | null) => {
-    const newId = makeId("topic");
+  const showNotice = (text: string, ok = true) => {
+    setPublishShareNotice({ ok, text });
+    window.setTimeout(() => setPublishShareNotice(null), 3500);
+  };
+
+  const handleToggleExpandFolder = (folderId: string) => {
+    setExpandedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  };
+
+  const handleSwitchSubject = (subjectId: string) => {
+    if (!subjectId || subjectId === activeSubject?.id) return;
+    const remembered = explorerPrefs.lastBySubject[subjectId];
+    onSelectSubjectId(subjectId);
+    setSidebarSearch('');
+    setViewMode('read');
+    if (remembered?.kind === 'note' && remembered.id) {
+      const exists = workspace.topics.some(
+        (t) => t.id === remembered.id && t.subjectId === subjectId && !t.taskOnly
+      );
+      if (exists) {
+        setSelectedTopicId(remembered.id);
+        setActiveMode('note');
+        onSelectTopicId?.(remembered.id);
+        const note = workspace.topics.find((t) => t.id === remembered.id);
+        if (note?.noteFolderId) {
+          const path = getFolderPath(note.noteFolderId, allFolders);
+          if (path.length > 0) {
+            setExpandedFolderIds((prev) => {
+              const next = new Set(prev);
+              for (const f of path) next.add(f.id);
+              return next;
+            });
+          }
+        }
+        return;
+      }
+    }
+    const validFolderId =
+      remembered?.kind === 'folder' &&
+      remembered.id &&
+      allFolders.some((f) => f.id === remembered.id && f.subjectId === subjectId)
+        ? remembered.id
+        : null;
+    setActiveFolderId(validFolderId);
+    setActiveMode('folder');
+    onSelectTopicId?.(null);
+  };
+
+  const handleOpenFolder = (folderId: string | null) => {
+    setActiveFolderId(folderId);
+    setActiveMode('folder');
+    setViewMode('read');
+    onSelectTopicId?.(null);
+    if (folderId) {
+      const path = getFolderPath(folderId, allFolders);
+      if (path.length > 0) {
+        setExpandedFolderIds((prev) => {
+          const next = new Set(prev);
+          for (const f of path) next.add(f.id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleCreateNoteFromSidebar = (subjectId: string, folderId?: string | null) => {
+    const newId = makeId('topic');
     const created: StudyTopic = {
       id: newId,
       subjectId,
-      ...(parentTopicId ? { parentTopicId, noteParentTopicId: parentTopicId } : {}),
-      name: "Untitled note",
+      noteFolderId: folderId || '',
+      name: 'Untitled note',
       noteOnly: true,
       completed: false,
       notes: createEmptyStructuredNote(),
@@ -2119,60 +2302,212 @@ export function NotesStudioView({
     if (subjectId !== activeSubject?.id) {
       onSelectSubjectId(subjectId);
     }
+    if (folderId) {
+      setExpandedFolderIds((prev) => {
+        const next = new Set(prev);
+        for (const f of getFolderPath(folderId, allFolders)) next.add(f.id);
+        return next;
+      });
+    }
     setSelectedTopicId(newId);
+    setActiveMode('note');
     onSelectTopicId?.(newId);
-    setViewMode("read");
+    setViewMode('read');
+  };
+
+  const handleCreateFolder = (subjectId: string, name: string, parentFolderId: string | null) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const nowIso = new Date().toISOString();
+    const folderId = makeFolderId();
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      noteFolders: [
+        ...(prev.noteFolders || []),
+        {
+          id: folderId,
+          subjectId,
+          ...(parentFolderId ? { parentFolderId } : {}),
+          name: clean,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      updatedAt: nowIso,
+    }));
+    if (parentFolderId) {
+      setExpandedFolderIds((prev) => {
+        const next = new Set(prev);
+        for (const f of getFolderPath(parentFolderId, allFolders)) next.add(f.id);
+        return next;
+      });
+    }
+    showNotice(`Created folder "${clean}".`);
+  };
+
+  const handleRenameFolder = (folderId: string, nextName: string) => {
+    const clean = nextName.trim();
+    if (!clean) return;
+    const nowIso = new Date().toISOString();
+    onUpdateWorkspace((prev) => ({
+      ...prev,
+      noteFolders: (prev.noteFolders || []).map((f) =>
+        f.id === folderId ? { ...f, name: clean, updatedAt: nowIso } : f
+      ),
+      updatedAt: nowIso,
+    }));
+  };
+
+  const handleDeleteFolder = (folderId: string) => {
+    const target = allFolders.find((f) => f.id === folderId);
+    if (!target) return;
+    const fallbackParentId = target.parentFolderId || null;
+    onUpdateWorkspace((prev) => {
+      const res = deleteFolderPromotingChildren(prev.noteFolders || [], prev.topics, folderId);
+      return {
+        ...prev,
+        noteFolders: res.folders,
+        topics: res.topics,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    if (activeMode === 'folder' && activeFolderId === folderId) {
+      setActiveFolderId(fallbackParentId);
+    }
+    showNotice(`Deleted folder "${target.name}". Items inside were kept.`);
+  };
+
+  const handleMoveFolderDrop = (
+    folderId: string,
+    targetParentId: string | null,
+    targetSubjectId: string,
+    position: ExplorerDropPosition,
+    siblingFolderId?: string | null
+  ) => {
+    onUpdateWorkspace((prev) => {
+      const res = moveFolderSafe(
+        prev.noteFolders || [],
+        prev.topics,
+        folderId,
+        targetParentId,
+        targetSubjectId,
+        position,
+        siblingFolderId
+      );
+      if (!res.moved) return prev;
+      return {
+        ...prev,
+        noteFolders: res.folders,
+        topics: res.topics,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    if (position === 'inside' && targetParentId) {
+      setExpandedFolderIds((prev) => new Set(prev).add(targetParentId));
+    }
+  };
+
+  const handleMoveNoteDrop = (
+    noteId: string,
+    targetFolderId: string | null,
+    targetSubjectId: string,
+    position: ExplorerDropPosition,
+    siblingNoteId?: string | null
+  ) => {
+    onUpdateWorkspace((prev) => {
+      const res = moveNoteSafe(
+        prev.topics,
+        prev.noteFolders || [],
+        noteId,
+        targetFolderId,
+        targetSubjectId,
+        position,
+        siblingNoteId
+      );
+      if (!res.moved) return prev;
+      return {
+        ...prev,
+        topics: res.topics,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    if (position === 'inside' && targetFolderId) {
+      setExpandedFolderIds((prev) => new Set(prev).add(targetFolderId));
+    }
   };
 
   const handleMoveNoteAcrossWorkspace = (
     topicId: string,
-    newParentTopicId: string | null,
+    newFolderId: string | null,
     newSubjectId?: string
   ) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) => {
-        if (t.id !== topicId) return t;
-        const targetSubj = newSubjectId || t.subjectId;
-        const safeParent = newParentTopicId === topicId ? null : newParentTopicId;
-        return {
-          ...t,
-          subjectId: targetSubj,
-          parentTopicId: safeParent || undefined,
-          noteParentTopicId: safeParent || "",
-        };
-      }),
-      updatedAt: new Date().toISOString(),
-    }));
+    const existing = workspace.topics.find((t) => t.id === topicId);
+    if (!existing) return;
+    const targetSubj = newSubjectId || existing.subjectId;
+    handleMoveNoteDrop(topicId, newFolderId, targetSubj, 'inside', null);
+    if (targetSubj !== activeSubject?.id && activeTopic?.id === topicId) {
+      onSelectSubjectId(targetSubj);
+    }
+  };
+
+  const handleConfirmMoveModal = (
+    item: MoveTargetItem,
+    targetSubjectId: string,
+    targetFolderId: string | null
+  ) => {
+    if (item.kind === 'folder') {
+      handleMoveFolderDrop(item.id, targetFolderId, targetSubjectId, 'inside', null);
+      if (targetSubjectId !== activeSubject?.id && activeFolderId === item.id) {
+        onSelectSubjectId(targetSubjectId);
+      }
+      showNotice(`Moved folder "${item.name}".`);
+    } else {
+      handleMoveNoteDrop(item.id, targetFolderId, targetSubjectId, 'inside', null);
+      if (targetSubjectId !== activeSubject?.id && activeTopic?.id === item.id) {
+        onSelectSubjectId(targetSubjectId);
+      }
+      showNotice(`Moved note "${item.name}".`);
+    }
+    if (targetFolderId) {
+      setExpandedFolderIds((prev) => new Set(prev).add(targetFolderId));
+    }
+    setMoveTarget(null);
   };
 
   const handleSelectNoteFromWorkspace = (subjectId: string, topicId: string) => {
+    const note = workspace.topics.find((t) => t.id === topicId);
     if (subjectId !== activeSubject?.id) {
       onSelectSubjectId(subjectId);
     }
+    if (note?.noteFolderId) {
+      const path = getFolderPath(note.noteFolderId, allFolders);
+      if (path.length > 0) {
+        setExpandedFolderIds((prev) => {
+          const next = new Set(prev);
+          for (const f of path) next.add(f.id);
+          return next;
+        });
+      }
+    }
+    setSidebarSearch('');
     selectTopic(topicId);
+    setActiveMode('note');
     onSelectTopicId?.(topicId);
-    setViewMode("read");
+    setViewMode('read');
   };
 
   const handleJumpToHeading = (blockId: string) => {
     const target = document.querySelector(`[data-note-heading-id="${blockId}"]`);
     if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       setActiveHeadingId(blockId);
       setMobileToolsOpen(false);
     }
   };
 
-  const parentTopicName = useMemo(() => {
-    if (!activeTopic) return null;
-    const pid =
-      activeTopic.noteParentTopicId !== undefined
-        ? activeTopic.noteParentTopicId
-        : activeTopic.parentTopicId || "";
-    if (!pid) return null;
-    return workspace.topics.find((t) => t.id === pid)?.name || null;
-  }, [activeTopic, workspace.topics]);
+  const parentTopicName = activeTopicFolderPath.length > 0
+    ? activeTopicFolderPath[activeTopicFolderPath.length - 1].name
+    : null;
 
   const cmdKLabel = useMemo(() => formatShortcut('K'), []);
   const shortcutsLabel = useMemo(() => formatShortcut('/'), []);
@@ -2220,13 +2555,9 @@ export function NotesStudioView({
       {/* Compact Workspace Top Bar (left sidebar is controlled by TopBar's hamburger button) */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--card)]/90 px-3 backdrop-blur">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-xs font-medium text-[var(--ink)]/80">
-            {activeSubject?.name || "Notes"}
-            {activeTopic ? ` / ${activeTopic.name || "Untitled"}` : ""}
+          <span className="truncate text-xs font-medium text-[var(--mute)]">
+            {focusMode ? 'Focus mode' : activeMode === 'folder' ? 'Explorer' : 'Notes'}
           </span>
-          {focusMode && (
-            <span className="ml-1 text-[11px] font-medium text-[var(--e3)]">Focus</span>
-          )}
         </div>
 
         <div className="flex items-center gap-1">
@@ -2323,26 +2654,37 @@ export function NotesStudioView({
           <div className="min-h-0 overflow-hidden h-full lg:w-[252px]">
             <NotesWorkspaceSidebar
               subjects={workspace.subjects}
+              folders={allFolders}
               topics={workspace.topics}
-              activeSubjectId={activeSubject?.id || ""}
+              activeSubject={activeSubject}
+              activeFolderId={activeFolder?.id ?? null}
               activeTopicId={activeTopic?.id || null}
+              activeMode={activeMode}
+              expandedFolderIds={expandedFolderIds}
               searchQuery={sidebarSearch}
-              quickFilter={quickFilter}
               onSearchChange={setSidebarSearch}
-              onQuickFilterChange={setQuickFilter}
+              onSwitchSubject={handleSwitchSubject}
+              onToggleExpandFolder={handleToggleExpandFolder}
+              onOpenFolder={handleOpenFolder}
               onSelectNote={handleSelectNoteFromWorkspace}
               onCreateNote={handleCreateNoteFromSidebar}
+              onCreateFolder={handleCreateFolder}
               onCreateSubject={handleCreateSubject}
+              onRenameFolder={handleRenameFolder}
               onRenameNote={(topicId, nextName) =>
                 updateTopic(topicId, (t) => ({ ...t, name: nextName }))
               }
               onToggleFavourite={(topicId) =>
                 updateTopic(topicId, (t) => ({ ...t, favourite: !t.favourite }))
               }
-              onMoveNote={handleMoveNoteAcrossWorkspace}
+              onMoveFolderDrop={handleMoveFolderDrop}
+              onMoveNoteDrop={handleMoveNoteDrop}
+              onRequestMove={(item) => setMoveTarget(item)}
+              onDeleteFolder={handleDeleteFolder}
               onDeleteNote={handleDeleteTopic}
-              onOpenImport={() => {
-                setImportAfterBlockId(activeCursorBlockId);
+              onOpenImport={(targetFolderId) => {
+                setImportDefaultFolderId(targetFolderId);
+                setImportAfterBlockId(null);
                 setUnifiedImportOpen(true);
               }}
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
@@ -2350,40 +2692,45 @@ export function NotesStudioView({
           </div>
         </aside>
 
-        {/* Centre Panel: Seamless Continuous Editor OR History Timeline */}
+        {/* Centre Panel: Folder Contents View, Seamless Continuous Editor, or History Timeline */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]">
-          {!activeTopic ? (
+          {activeSubject && (activeMode === 'folder' || !activeTopic) ? (
+            <FolderContentsView
+              subject={activeSubject}
+              folder={activeFolder}
+              folders={allFolders}
+              topics={workspace.topics}
+              onOpenFolder={handleOpenFolder}
+              onOpenNote={(topicId) => handleSelectNoteFromWorkspace(activeSubject.id, topicId)}
+              onCreateNote={(folderId) => handleCreateNoteFromSidebar(activeSubject.id, folderId)}
+              onCreateFolder={(name, parentFolderId) =>
+                handleCreateFolder(activeSubject.id, name, parentFolderId)
+              }
+              onRenameFolder={handleRenameFolder}
+              onRenameNote={(topicId, nextName) =>
+                updateTopic(topicId, (t) => ({ ...t, name: nextName }))
+              }
+              onRequestMove={(item) => setMoveTarget(item)}
+              onDeleteFolder={handleDeleteFolder}
+              onDeleteNote={handleDeleteTopic}
+              onToggleFavourite={(topicId) =>
+                updateTopic(topicId, (t) => ({ ...t, favourite: !t.favourite }))
+              }
+              onOpenImport={(targetFolderId) => {
+                setImportDefaultFolderId(targetFolderId);
+                setImportAfterBlockId(null);
+                setUnifiedImportOpen(true);
+              }}
+            />
+          ) : !activeTopic ? (
             <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
               <FileText className="mb-3 h-8 w-8 text-[var(--mute)]" />
               <h2 className="font-display text-lg font-bold text-[var(--ink)]">
                 Select or create a note
               </h2>
               <p className="mt-1 max-w-sm text-xs text-[var(--mute)]">
-                Open any note from the navigation tree, import a PDF/DOCX/URL, or start writing fresh.
+                Create a subject or import study material to get started.
               </p>
-              <div className="mt-4 flex flex-wrap justify-center gap-2">
-                {activeSubject && (
-                  <button
-                    type="button"
-                    onClick={() => handleCreateNoteFromSidebar(activeSubject.id, null)}
-                    className="sd-btn-pri px-4 py-2 text-xs font-semibold"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>New Note</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportAfterBlockId(null);
-                    setUnifiedImportOpen(true);
-                  }}
-                  className="sd-btn px-4 py-2 text-xs font-semibold"
-                >
-                  <Upload className="h-3.5 w-3.5 text-[var(--e3)]" />
-                  <span>Import Material</span>
-                </button>
-              </div>
             </div>
           ) : viewMode === "timeline" && isHistorySubject ? (
             <div className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
@@ -3219,7 +3566,9 @@ export function NotesStudioView({
             <ContinuousNoteEditor
               subject={activeSubject}
               topic={activeTopic}
+              folderPath={activeTopicFolderPath}
               parentTopicName={parentTopicName}
+              onOpenFolder={handleOpenFolder}
               syncState={syncState}
               recallMode={readRecallMode}
               isHistorySubject={isHistorySubject}
@@ -3266,7 +3615,7 @@ export function NotesStudioView({
               subject={activeSubject}
               topic={activeTopic || null}
               subjects={workspace.subjects}
-              allTopics={workspace.topics}
+              folders={allFolders}
               blocks={liveBlocks}
               activeHeadingId={activeHeadingId}
               linkedCardsCount={activeTopicLinkedCards.length}
@@ -3329,7 +3678,7 @@ export function NotesStudioView({
                 subject={activeSubject}
                 topic={activeTopic || null}
                 subjects={workspace.subjects}
-                allTopics={workspace.topics}
+                folders={allFolders}
                 blocks={liveBlocks}
                 activeHeadingId={activeHeadingId}
                 linkedCardsCount={activeTopicLinkedCards.length}
@@ -4264,17 +4613,30 @@ export function NotesStudioView({
           </div>
         );
       })()}
+      <NotesMoveModal
+        open={Boolean(moveTarget)}
+        item={moveTarget}
+        subjects={workspace.subjects}
+        folders={allFolders}
+        onClose={() => setMoveTarget(null)}
+        onConfirmMove={handleConfirmMoveModal}
+      />
       <UnifiedNotesImportModal
         open={unifiedImportOpen}
-        onClose={() => setUnifiedImportOpen(false)}
+        onClose={() => {
+          setUnifiedImportOpen(false);
+          setImportDefaultFolderId(null);
+        }}
         workspace={workspace}
         activeSubjectId={activeSubject?.id || ''}
-        activeTopic={activeTopic || null}
+        activeTopic={activeMode === 'note' ? activeTopic : null}
+        defaultFolderId={importDefaultFolderId ?? (activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null)}
         insertAfterBlockId={importAfterBlockId}
         onApply={(updater, message, targetTopicId) => {
           onUpdateWorkspace(updater);
           if (targetTopicId) {
             selectTopic(targetTopicId);
+            setActiveMode('note');
             onSelectTopicId?.(targetTopicId);
           }
           setPublishShareNotice({ ok: true, text: message });
@@ -4287,13 +4649,23 @@ export function NotesStudioView({
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         subjects={workspace.subjects}
+        folders={allFolders}
         topics={workspace.topics}
         onSelectNote={handleSelectNoteFromWorkspace}
         onCreateNote={() => {
           const sid = activeSubject?.id || workspace.subjects[0]?.id;
-          if (sid) handleCreateNoteFromSidebar(sid, null);
+          const fid = activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null;
+          if (sid) handleCreateNoteFromSidebar(sid, fid);
+        }}
+        onCreateFolder={() => {
+          const sid = activeSubject?.id || workspace.subjects[0]?.id;
+          if (sid) {
+            const parentId = activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null;
+            handleCreateFolder(sid, 'New folder', parentId);
+          }
         }}
         onOpenImport={() => {
+          setImportDefaultFolderId(activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null);
           setImportAfterBlockId(activeCursorBlockId);
           setUnifiedImportOpen(true);
         }}

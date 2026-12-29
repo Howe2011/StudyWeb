@@ -23,11 +23,13 @@ import {
 } from 'lucide-react';
 import {
   NoteBlockV2,
+  NoteFolder,
   NoteProcessingLevel,
   StructuredNoteData,
   StudyTopic,
   WorkspaceData,
 } from '../../types';
+import { getFolderBreadcrumbLabel } from '../../lib/notesExplorer';
 import { buildApiHeaders } from '../../lib/apiAuthHeaders';
 import { fileToOptimizedDataUrl } from '../../lib/imageUtils';
 import {
@@ -59,6 +61,7 @@ interface UnifiedNotesImportModalProps {
   workspace: WorkspaceData;
   activeSubjectId: string;
   activeTopic: StudyTopic | null;
+  defaultFolderId?: string | null;
   insertAfterBlockId?: string | null;
   onApply: (updater: (prev: WorkspaceData) => WorkspaceData, message: string, targetTopicId?: string) => void;
   onOpenLegacyUniversalImport?: () => void;
@@ -139,6 +142,7 @@ export function UnifiedNotesImportModal({
   workspace,
   activeSubjectId,
   activeTopic,
+  defaultFolderId = null,
   insertAfterBlockId = null,
   onApply,
   onOpenLegacyUniversalImport,
@@ -162,7 +166,7 @@ export function UnifiedNotesImportModal({
       ? activeSubjectId
       : activeTopic?.subjectId || workspace.subjects[0]?.id || ''
   );
-  const [targetParentTopicId, setTargetParentTopicId] = useState('');
+  const [targetFolderId, setTargetFolderId] = useState(defaultFolderId || '');
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [alsoSaveFlashcards, setAlsoSaveFlashcards] = useState(false);
   const [excludedSectionIds, setExcludedSectionIds] = useState<Set<string>>(() => new Set());
@@ -187,9 +191,10 @@ export function UnifiedNotesImportModal({
         ? activeSubjectId
         : activeTopic?.subjectId || workspace.subjects[0]?.id || ''
     );
+    setTargetFolderId(defaultFolderId || '');
     setConfirmReplace(false);
     setError(null);
-  }, [open, activeTopic, activeSubjectId, insertAfterBlockId, workspace.subjects]);
+  }, [open, activeTopic, activeSubjectId, defaultFolderId, insertAfterBlockId, workspace.subjects]);
 
   const detection = useMemo(
     () =>
@@ -246,7 +251,7 @@ export function UnifiedNotesImportModal({
     setPageCount(undefined);
     setSourceHtml(undefined);
     setNewTitle('');
-    setTargetParentTopicId('');
+    setTargetFolderId(defaultFolderId || '');
     setAiOverrideNote(null);
     setExcludedSectionIds(new Set());
     setExpandedSectionIds(new Set());
@@ -462,7 +467,7 @@ export function UnifiedNotesImportModal({
           const topic: StudyTopic = {
             id,
             subjectId: subjId,
-            ...(targetParentTopicId ? { parentTopicId: targetParentTopicId, noteParentTopicId: targetParentTopicId } : {}),
+            noteFolderId: targetFolderId || '',
             name: (newTitle || preview.suggestedTitle || 'Imported Note').trim(),
             noteOnly: true,
             notes: incomingNote,
@@ -566,9 +571,14 @@ export function UnifiedNotesImportModal({
 
   const canAdvanceFrom1 = Boolean(rawText.trim()) && !busy;
   const canAdvanceFrom2 = includedSectionCount > 0;
-  const parentCandidates = workspace.topics.filter(
-    (t) => t.subjectId === targetSubjectId && !t.taskOnly
-  );
+  const allFolders: NoteFolder[] = workspace.noteFolders || [];
+  const folderCandidates = allFolders
+    .filter((f) => f.subjectId === targetSubjectId)
+    .map((f) => ({
+      id: f.id,
+      label: getFolderBreadcrumbLabel(f.id, allFolders) || f.name,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 
   return (
     <div
@@ -1297,7 +1307,7 @@ export function UnifiedNotesImportModal({
                       value={targetSubjectId}
                       onChange={(e) => {
                         setTargetSubjectId(e.target.value);
-                        setTargetParentTopicId('');
+                        setTargetFolderId('');
                       }}
                       className="sd-input w-full text-sm"
                     >
@@ -1309,16 +1319,16 @@ export function UnifiedNotesImportModal({
                     </select>
                   </label>
                   <label className="block space-y-1">
-                    <span className="text-xs font-semibold text-[var(--ink)]">Parent topic (optional)</span>
+                    <span className="text-xs font-semibold text-[var(--ink)]">Folder (optional)</span>
                     <select
-                      value={targetParentTopicId}
-                      onChange={(e) => setTargetParentTopicId(e.target.value)}
+                      value={targetFolderId}
+                      onChange={(e) => setTargetFolderId(e.target.value)}
                       className="sd-input w-full text-sm"
                     >
-                      <option value="">Top level</option>
-                      {parentCandidates.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
+                      <option value="">Root folder</option>
+                      {folderCandidates.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.label}
                         </option>
                       ))}
                     </select>

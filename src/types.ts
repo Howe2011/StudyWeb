@@ -336,12 +336,24 @@ export interface SharedTopicLink {
   includedSubTopicIds?: string[];
 }
 
+export interface NoteFolder {
+  id: string;
+  subjectId: string;
+  parentFolderId?: string;
+  name: string;
+  order?: number;
+  specTopicId?: string; // optional preserved link to legacy specification item
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface StudyTopic {
   id: string;
   subjectId: string;
   parentTopicId?: string;
-  noteParentTopicId?: string; // Independent parent in Study Notes ('' = explicitly top-level, undefined = inherit parentTopicId)
-  noteOrder?: number; // Independent display order inside Study Notes
+  noteFolderId?: string; // Independent folder container in Notes Studio ('' or undefined = subject root)
+  noteParentTopicId?: string; // Legacy independent parent in Study Notes (kept for backward migration)
+  noteOrder?: number; // Independent display order inside Study Notes / folder
   name: string;
   subtitle?: string;
   favourite?: boolean;
@@ -556,6 +568,7 @@ export interface WorkspaceData {
   version: 2;
   subjects: StudySubject[];
   topics: StudyTopic[];
+  noteFolders?: NoteFolder[];
   flashcards: StudyFlashcard[];
   deckGroups?: DeckGroup[];
   mcqSubjects?: string[];
