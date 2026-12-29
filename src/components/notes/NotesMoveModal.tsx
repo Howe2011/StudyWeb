@@ -141,14 +141,26 @@ export function NotesMoveModal({
             </select>
           </label>
 
-          <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-[11.5px] text-[var(--mute)]">
-            <Folder className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">
-              {targetSubject?.name || 'Subject'}
-              {targetFolderId
-                ? ` / ${getFolderBreadcrumbLabel(targetFolderId, folders)}`
-                : ' (top level)'}
-            </span>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-[11.5px] text-[var(--mute)]">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: targetSubject?.color || 'var(--e3)' }}
+                aria-hidden="true"
+              />
+              <Folder className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {targetSubject?.name || 'Subject'}
+                {targetFolderId
+                  ? ` / ${getFolderBreadcrumbLabel(targetFolderId, folders)}`
+                  : ' (top level)'}
+              </span>
+            </div>
+            {item.kind === 'folder' && (
+              <p className="px-0.5 text-[11px] text-[var(--mute)]">
+                Any subfolders and notes inside will move with this folder.
+              </p>
+            )}
           </div>
         </div>
 

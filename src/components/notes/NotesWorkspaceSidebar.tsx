@@ -76,6 +76,36 @@ interface DragPayload {
   id: string;
 }
 
+function parseDragPayload(e: DragEvent<HTMLElement>): DragPayload | null {
+  try {
+    const raw = e.dataTransfer.getData('application/studyweb-item');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DragPayload>;
+    if ((parsed.kind === 'folder' || parsed.kind === 'note') && typeof parsed.id === 'string' && parsed.id) {
+      return { kind: parsed.kind, id: parsed.id };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function HighlightQuery({ text, query }: { text: string; query: string }) {
+  const q = query.trim();
+  if (!q) return <>{text}</>;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="rounded bg-[color-mix(in_srgb,var(--e3)_20%,transparent)] px-0.5 text-inherit">
+        {text.slice(idx, idx + q.length)}
+      </mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
 export function NotesWorkspaceSidebar({
   subjects,
   folders,
@@ -122,6 +152,7 @@ export function NotesWorkspaceSidebar({
   } | null>(null);
 
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
   const cmdKLabel = useMemo(() => formatShortcut('K'), []);
 
   useEffect(() => {
@@ -145,6 +176,28 @@ export function NotesWorkspaceSidebar({
       window.removeEventListener('keydown', onKey);
     };
   }, [switcherOpen]);
+
+  useEffect(() => {
+    if (!menuKey) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('[data-explorer-menu]')) return;
+      setMenuKey(null);
+      setConfirmDeleteKey(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuKey(null);
+        setConfirmDeleteKey(null);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuKey]);
 
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return null;
@@ -287,8 +340,8 @@ export function NotesWorkspaceSidebar({
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
-                  const raw = e.dataTransfer.getData('application/studyweb-item');
-                  const payload: DragPayload | null = dragItem || (raw ? JSON.parse(raw) : null);
+                  e.stopPropagation();
+                  const payload = dragItem || parseDragPayload(e);
                   const pos = computeDropPos(e, true);
                   setDragItem(null);
                   setDropIndicator(null);
@@ -394,26 +447,34 @@ export function NotesWorkspaceSidebar({
                   </button>
                 )}
 
+                {drop === 'inside' && (
+                  <span className="pointer-events-none shrink-0 rounded bg-[var(--e3)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--pri-ink)]">
+                    Inside
+                  </span>
+                )}
+
                 <button
                   type="button"
+                  data-explorer-menu
                   onClick={(e) => {
                     e.stopPropagation();
                     setConfirmDeleteKey(null);
                     setMenuKey(isMenuOpen ? null : rowKey);
                   }}
                   aria-label="Folder options"
-                  className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-0 transition-opacity hover:bg-[var(--line)]/60 hover:text-[var(--ink)] group-hover:opacity-100 focus-within:opacity-100"
+                  className={`flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] transition-opacity hover:bg-[var(--line)]/60 hover:text-[var(--ink)] ${
+                    isMenuOpen || isSelected
+                      ? 'opacity-100'
+                      : 'opacity-70 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100'
+                  }`}
                 >
                   <MoreHorizontal className="h-3.5 w-3.5" />
                 </button>
 
                 {isMenuOpen && (
                   <div
+                    data-explorer-menu
                     className="absolute right-1 top-full z-40 mt-1 w-44 rounded-lg border border-[var(--line)] bg-[var(--card)] p-1 text-xs shadow-lg"
-                    onMouseLeave={() => {
-                      setMenuKey(null);
-                      setConfirmDeleteKey(null);
-                    }}
                   >
                     <button
                       type="button"
@@ -544,8 +605,8 @@ export function NotesWorkspaceSidebar({
               }}
               onDrop={(e) => {
                 e.preventDefault();
-                const raw = e.dataTransfer.getData('application/studyweb-item');
-                const payload: DragPayload | null = dragItem || (raw ? JSON.parse(raw) : null);
+                e.stopPropagation();
+                const payload = dragItem || parseDragPayload(e);
                 const pos = computeDropPos(e, false);
                 setDragItem(null);
                 setDropIndicator(null);
@@ -622,24 +683,26 @@ export function NotesWorkspaceSidebar({
 
               <button
                 type="button"
+                data-explorer-menu
                 onClick={(e) => {
                   e.stopPropagation();
                   setConfirmDeleteKey(null);
                   setMenuKey(isMenuOpen ? null : rowKey);
                 }}
                 aria-label="Note options"
-                className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] opacity-0 transition-opacity hover:bg-[var(--line)]/60 hover:text-[var(--ink)] group-hover:opacity-100 focus-within:opacity-100"
+                className={`flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--mute)] transition-opacity hover:bg-[var(--line)]/60 hover:text-[var(--ink)] ${
+                  isMenuOpen || isSelected
+                    ? 'opacity-100'
+                    : 'opacity-70 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100'
+                }`}
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
               </button>
 
               {isMenuOpen && (
                 <div
+                  data-explorer-menu
                   className="absolute right-1 top-full z-40 mt-1 w-44 rounded-lg border border-[var(--line)] bg-[var(--card)] p-1 text-xs shadow-lg"
-                  onMouseLeave={() => {
-                    setMenuKey(null);
-                    setConfirmDeleteKey(null);
-                  }}
                 >
                   <button
                     type="button"
@@ -905,7 +968,30 @@ export function NotesWorkspaceSidebar({
       </div>
 
       {/* Scrollable body: EITHER global search results OR active subject's explorer tree */}
-      <div className="flex-1 overflow-y-auto px-2 py-2">
+      <div
+        ref={treeScrollRef}
+        onDragOver={(e) => {
+          if (!dragItem || searchResults || !activeSubject) return;
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            setDropIndicator({ key: 'root', position: 'inside' });
+          }
+        }}
+        onDrop={(e) => {
+          if (searchResults || !activeSubject || e.target !== e.currentTarget) return;
+          e.preventDefault();
+          const payload = dragItem || parseDragPayload(e);
+          setDragItem(null);
+          setDropIndicator(null);
+          if (!payload) return;
+          if (payload.kind === 'folder') {
+            onMoveFolderDrop(payload.id, null, activeSubject.id, 'inside', null);
+          } else {
+            onMoveNoteDrop(payload.id, null, activeSubject.id, 'inside', null);
+          }
+        }}
+        className="flex-1 overflow-y-auto px-2 py-2"
+      >
         {searchResults ? (
           <div className="space-y-0.5">
             <div className="px-2 pb-1 text-[11px] font-semibold tracking-wide text-[var(--mute)]">
@@ -914,7 +1000,7 @@ export function NotesWorkspaceSidebar({
             {searchResults.length === 0 ? (
               <p className="px-2 py-4 text-xs text-[var(--mute)]">No notes match your search.</p>
             ) : (
-              searchResults.map(({ topic, subject, folderPathLabel }) => {
+              searchResults.map(({ topic, subject, folderPathLabel, snippet }) => {
                 const loc = [subject?.name, folderPathLabel].filter(Boolean).join(' / ');
                 return (
                   <button
@@ -929,10 +1015,17 @@ export function NotesWorkspaceSidebar({
                     <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mute)]" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[13px] font-medium text-[var(--ink)]">
-                        {topic.name || 'Untitled note'}
+                        <HighlightQuery text={topic.name || 'Untitled note'} query={searchQuery} />
                       </div>
                       {loc && (
-                        <div className="truncate text-[11px] text-[var(--mute)]">{loc}</div>
+                        <div className="truncate text-[11px] text-[var(--mute)]">
+                          <HighlightQuery text={loc} query={searchQuery} />
+                        </div>
+                      )}
+                      {snippet && (
+                        <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--mute)]/80">
+                          <HighlightQuery text={snippet} query={searchQuery} />
+                        </div>
                       )}
                     </div>
                   </button>
@@ -954,8 +1047,8 @@ export function NotesWorkspaceSidebar({
               }}
               onDrop={(e) => {
                 e.preventDefault();
-                const raw = e.dataTransfer.getData('application/studyweb-item');
-                const payload: DragPayload | null = dragItem || (raw ? JSON.parse(raw) : null);
+                e.stopPropagation();
+                const payload = dragItem || parseDragPayload(e);
                 setDragItem(null);
                 setDropIndicator(null);
                 if (!payload || !activeSubject) return;

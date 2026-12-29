@@ -1092,6 +1092,7 @@ export default function App() {
 
   // Post-hydration, post-sync cleanup of genuinely blank notes (runs once per session/account).
   // Never runs while storage is hydrating, vault is locked, or cloud sync is in flight.
+  const bootTimeRef = useRef<number>(Date.now());
   const blankNoteCleanupKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!authResolved || !cloudSettled) return;
@@ -1102,12 +1103,14 @@ export default function App() {
     if (blankNoteCleanupKeyRef.current === sessionKey) return;
     blankNoteCleanupKeyRef.current = sessionKey;
 
-    const protectTopicIds = selectedTopicId ? new Set([selectedTopicId]) : undefined;
     updateWorkspace((prev) => {
-      const res = cleanupBlankNotes(prev, { protectTopicIds });
+      const res = cleanupBlankNotes(prev, {
+        graceMs: 0,
+        maxUpdatedMs: bootTimeRef.current,
+      });
       return res.changed ? res.workspace : prev;
     });
-  }, [authResolved, cloudSettled, firebaseUser, vaultUnlocked, syncState, selectedTopicId, updateWorkspace]);
+  }, [authResolved, cloudSettled, firebaseUser, vaultUnlocked, syncState, updateWorkspace]);
 
   // Live Focus Timer & Pomodoro tick loop
   useEffect(() => {

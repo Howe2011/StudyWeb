@@ -13,6 +13,8 @@ import {
   sanitizeNoteFolders,
   searchAllNotes,
 } from '../src/lib/notesExplorer.ts';
+import { createEmptyStructuredNote, isNoteEmpty } from '../src/lib/noteFormat.ts';
+import { blocksToStructuredNote } from '../src/lib/noteSchema.ts';
 import { createEmptyWorkspace } from '../src/lib/workspaceStore.ts';
 import type { NoteFolder, StructuredNoteData, StudySubject, StudyTopic, WorkspaceData } from '../src/types.ts';
 
@@ -51,6 +53,54 @@ test('isNoteGenuinelyBlank detects empty markup and preserves meaningful content
     }),
     true
   );
+
+  // New empty note starts with no placeholder Core Concepts section
+  const brandNew = createEmptyStructuredNote();
+  assert.deepEqual(brandNew.sections, []);
+  assert.equal(isNoteGenuinelyBlank(brandNew), true);
+  assert.equal(isNoteEmpty(brandNew), true);
+
+  // Notes with only a "Core Concepts" heading are blank
+  const coreOnlyBlocks: StructuredNoteData = {
+    ...emptyNote(),
+    blocks: [{ id: 'h1', type: 'heading', level: 2, text: 'Core Concepts' }],
+  };
+  assert.equal(isNoteGenuinelyBlank(coreOnlyBlocks), true);
+  assert.equal(isNoteEmpty(coreOnlyBlocks), true);
+
+  const coreOnlySection: StructuredNoteData = {
+    ...emptyNote(),
+    sections: [{ id: 's1', heading: 'Core Concepts', points: [] }],
+  };
+  assert.equal(isNoteGenuinelyBlank(coreOnlySection), true);
+  assert.equal(isNoteEmpty(coreOnlySection), true);
+
+  const coreOnlyHtml: StructuredNoteData = {
+    ...emptyNote(),
+    legacyHtml: '<h2>Core Concepts</h2><p><br></p>',
+  };
+  assert.equal(isNoteGenuinelyBlank(coreOnlyHtml), true);
+  assert.equal(isNoteEmpty(coreOnlyHtml), true);
+
+  // Core Concepts heading WITH real content is preserved
+  const coreWithBody: StructuredNoteData = {
+    ...emptyNote(),
+    blocks: [
+      { id: 'h1', type: 'heading', level: 2, text: 'Core Concepts' },
+      { id: 'p1', type: 'paragraph', text: 'Plate tectonics shapes Earth.' },
+    ],
+  };
+  assert.equal(isNoteGenuinelyBlank(coreWithBody), false);
+  assert.equal(isNoteEmpty(coreWithBody), false);
+
+  // Empty headings/paragraphs do not emit ghost sections in blocksToStructuredNote
+  const emptied = blocksToStructuredNote([
+    { id: 'h_empty', type: 'heading', level: 2, text: '   ' },
+    { id: 'p_empty', type: 'paragraph', text: '' },
+  ]);
+  assert.deepEqual(emptied.sections, []);
+  assert.equal(isNoteGenuinelyBlank(emptied), true);
+  assert.equal(isNoteEmpty(emptied), true);
 
   // Preserve meaningful blocks and metadata
   assert.equal(isNoteGenuinelyBlank(noteWithText('Plate boundaries cause earthquakes')), false);
@@ -326,4 +376,40 @@ test('cleanupBlankNotes removes blank standalone notes, demotes blank legacy top
   assert.equal(ids.has('already_task'), true);
   // Legacy shared topic demoted safely to taskOnly: true
   assert.equal(res.workspace.topics.find((t) => t.id === 'legacy_blank')?.taskOnly, true);
+
+  // Reload cleanup mode (graceMs: 0, maxUpdatedMs: bootMs) deletes even recently emptied Core Concepts-only notes
+  // while still protecting notes created/edited after boot.
+  const bootMs = Date.parse('2025-06-01T12:00:00.000Z');
+  const reloadWs: WorkspaceData = {
+    ...createEmptyWorkspace(),
+    topics: [
+      {
+        id: 'core_just_emptied',
+        subjectId: 'geo',
+        name: 'Emptied Before Reload',
+        noteOnly: true,
+        notes: {
+          ...emptyNote('2025-06-01T11:59:59.000Z'),
+          blocks: [{ id: 'h1', type: 'heading', level: 2, text: 'Core Concepts' }],
+        },
+        createdAt: oldIso,
+      },
+      {
+        id: 'created_after_boot',
+        subjectId: 'geo',
+        name: 'Brand New Post-Boot',
+        noteOnly: true,
+        notes: emptyNote('2025-06-01T12:00:00.500Z'),
+        createdAt: '2025-06-01T12:00:00.500Z',
+      },
+    ],
+    updatedAt: '2025-06-01T12:00:00.500Z',
+  };
+  const reloadRes = cleanupBlankNotes(reloadWs, {
+    graceMs: 0,
+    maxUpdatedMs: bootMs,
+    nowMs: bootMs + 1000,
+  });
+  assert.deepEqual(reloadRes.removedIds, ['core_just_emptied']);
+  assert.equal(reloadRes.workspace.topics.some((t) => t.id === 'created_after_boot'), true);
 });

@@ -61,41 +61,53 @@ export function saveNotesExplorerPrefs(prefs: NotesExplorerPrefs, uid?: string |
  * Strips HTML tags, entities, and whitespace to detect genuinely empty editor markup
  * such as `<p><br></p>`, `<div>&nbsp;</div>`, etc.
  */
+function stripInvisible(text: string): string {
+  return text.replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '').trim();
+}
+
+function isPlaceholderCoreConceptsHeading(text: unknown): boolean {
+  if (typeof text !== 'string') return false;
+  const cleaned = stripInvisible(text).toLowerCase();
+  return cleaned === '' || cleaned === 'core concepts';
+}
+
 function hasMeaningfulHtml(html?: string): boolean {
   if (!html || typeof html !== 'string') return false;
-  if (/<(?:img|svg|video|audio|iframe|object|embed|table)\b/i.test(html)) {
-    // Only treat table as meaningful if it has cell text
-    if (/<(?:img|svg|video|audio|iframe|object|embed)\b/i.test(html)) return true;
+  if (/<(?:img|svg|video|audio|iframe|object|embed)\b/i.test(html)) {
+    return true;
   }
-  const stripped = html
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '')
-    .trim();
-  return stripped.length > 0;
+  const stripped = stripInvisible(
+    html
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  );
+  return stripped.length > 0 && stripped.toLowerCase() !== 'core concepts';
 }
 
 function isBlockMeaningful(blk: NoteBlockV2 | null | undefined): boolean {
   if (!blk || typeof blk !== 'object') return false;
   switch (blk.type) {
     case 'heading':
+      return !isPlaceholderCoreConceptsHeading(blk.text);
     case 'paragraph':
     case 'bullet':
     case 'numbered':
     case 'checklist':
-      return Boolean(typeof blk.text === 'string' && blk.text.replace(/\u200B|\uFEFF/g, '').trim());
+      return Boolean(typeof blk.text === 'string' && stripInvisible(blk.text));
     case 'callout':
       return Boolean(
-        (blk.title && blk.title.trim()) ||
-          (blk.body && blk.body.replace(/\u200B|\uFEFF/g, '').trim())
+        (blk.title && stripInvisible(blk.title)) ||
+          (blk.body && stripInvisible(blk.body))
       );
     case 'collapsible':
       return Boolean(
-        (blk.title && blk.title.trim() && blk.title.trim().toLowerCase() !== 'toggle section') ||
-          (blk.body && blk.body.trim())
+        (blk.title &&
+          stripInvisible(blk.title) &&
+          stripInvisible(blk.title).toLowerCase() !== 'toggle section') ||
+          (blk.body && stripInvisible(blk.body))
       );
     case 'code':
       return Boolean(blk.code && blk.code.trim());
@@ -174,12 +186,7 @@ export function isNoteGenuinelyBlank(note: StructuredNoteData | null | undefined
       ) {
         return false;
       }
-      if (
-        note.sections.length > 1 &&
-        typeof sec.heading === 'string' &&
-        sec.heading.trim() &&
-        sec.heading.trim().toLowerCase() !== 'core concepts'
-      ) {
+      if (note.sections.length > 1 && !isPlaceholderCoreConceptsHeading(sec.heading)) {
         return false;
       }
     }
@@ -686,11 +693,17 @@ export function searchAllNotes(
  */
 export function cleanupBlankNotes(
   workspace: WorkspaceData,
-  opts?: { protectTopicIds?: Set<string>; graceMs?: number; nowMs?: number }
+  opts?: {
+    protectTopicIds?: Set<string>;
+    graceMs?: number;
+    nowMs?: number;
+    maxUpdatedMs?: number;
+  }
 ): { workspace: WorkspaceData; removedIds: string[]; demotedIds: string[]; changed: boolean } {
   const protect = opts?.protectTopicIds;
   const graceMs = opts?.graceMs ?? 30_000;
   const nowMs = opts?.nowMs ?? Date.now();
+  const maxUpdatedMs = opts?.maxUpdatedMs;
   const removedIds: string[] = [];
   const demotedIds: string[] = [];
   const nextTopics: StudyTopic[] = [];
@@ -712,8 +725,13 @@ export function cleanupBlankNotes(
       nextTopics.push(t);
       continue;
     }
-    // Protect brand-new notes inside the grace window so active creation isn't interrupted
+    // Protect notes created or edited during/after the current cutoff (e.g. after page boot)
     const updatedMs = Date.parse(t.notes?.updatedAt || t.createdAt || '') || 0;
+    if (maxUpdatedMs !== undefined && updatedMs > 0 && updatedMs >= maxUpdatedMs) {
+      nextTopics.push(t);
+      continue;
+    }
+    // Protect brand-new notes inside the grace window so active creation isn't interrupted
     if (graceMs > 0 && updatedMs > 0 && nowMs - updatedMs < graceMs) {
       nextTopics.push(t);
       continue;

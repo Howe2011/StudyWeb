@@ -1693,16 +1693,14 @@ export function NotesStudioView({
   };
 
   const handleDeleteTopic = (topicId: string) => {
-    if (!activeSubject) return;
-    const idx = topicTreeNodes.findIndex((n) => n.topic.id === topicId);
-    const nextFallback =
-      topicTreeNodes[idx + 1]?.topic.id ||
-      topicTreeNodes[idx - 1]?.topic.id ||
-      '';
+    const target = workspace.topics.find((t) => t.id === topicId);
+    const targetSubjectId = target?.subjectId || activeSubject?.id || '';
+    const parentFolderId = target?.noteFolderId || null;
+    if (!targetSubjectId) return;
     onUpdateWorkspace((prev) => {
       const { topics: nextTopics, permanentlyDeleted } = deleteNoteTopicInWorkspace(
         prev.topics,
-        activeSubject.id,
+        targetSubjectId,
         topicId,
         createEmptyStructuredNote()
       );
@@ -1726,7 +1724,10 @@ export function NotesStudioView({
     });
     setConfirmDeleteTopicId(null);
     if (selectedTopicId === topicId) {
-      setSelectedTopicId(nextFallback);
+      setSelectedTopicId('');
+      setActiveFolderId(parentFolderId);
+      setActiveMode('folder');
+      onSelectTopicId?.(null);
     }
   };
 

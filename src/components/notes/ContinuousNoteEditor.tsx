@@ -270,10 +270,7 @@ export function ContinuousNoteEditor({
   onNotify,
 }: ContinuousNoteEditorProps) {
   const resolveBlocks = useCallback((note: StructuredNoteData): NoteBlockV2[] => {
-    const raw =
-      Array.isArray(note.blocks) && note.blocks.length > 0
-        ? note.blocks
-        : structuredNoteToBlocks(note);
+    const raw = Array.isArray(note.blocks) ? note.blocks : structuredNoteToBlocks(note);
     return raw.length > 0 ? raw : [createBlock('paragraph')];
   }, []);
 
@@ -306,9 +303,32 @@ export function ContinuousNoteEditor({
   const insertImageAfterRef = useRef<string | null>(null);
   const commitTimerRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const latestNotesRef = useRef(topic.notes);
   latestNotesRef.current = topic.notes;
   const lastUpdatedAtRef = useRef<string | undefined>(topic.notes.updatedAt);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [moreMenuOpen]);
 
   // Sync editor state when switching topics OR when external update (like Import Centre / Restore) mutates topic.notes
   useEffect(() => {
@@ -975,9 +995,15 @@ export function ContinuousNoteEditor({
 
   const readMins = Math.max(1, Math.round(wordCount / 220));
   const isNoteEmpty =
-    blocks.length === 1 &&
-    blocks[0].type === 'paragraph' &&
-    !blocks[0].text.trim() &&
+    blocks.every((b) =>
+      b.type === 'divider'
+        ? true
+        : b.type === 'heading'
+          ? b.text.replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '').trim().toLowerCase() === '' ||
+            b.text.replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '').trim().toLowerCase() === 'core concepts'
+          : (b.type === 'paragraph' || b.type === 'bullet' || b.type === 'numbered' || b.type === 'checklist') &&
+            !b.text.replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '').trim()
+    ) &&
     !hasOriginalHtmlDoc &&
     (!topic.notes.keyTerms || topic.notes.keyTerms.length === 0);
 
@@ -1225,13 +1251,14 @@ export function ContinuousNoteEditor({
             </button>
 
             {/* Overflow More menu */}
-            <div className="relative">
+            <div className="relative" ref={moreMenuRef}>
               <button
                 type="button"
                 onClick={() => {
                   setConfirmDelete(false);
                   setMoreMenuOpen((v) => !v);
                 }}
+                aria-expanded={moreMenuOpen}
                 aria-label="More note actions"
                 className="cursor-pointer rounded-md p-1.5 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
               >
@@ -1239,13 +1266,7 @@ export function ContinuousNoteEditor({
               </button>
 
               {moreMenuOpen && (
-                <div
-                  className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-xl border border-[var(--line)] bg-[var(--card)] p-1.5 text-xs shadow-xl"
-                  onMouseLeave={() => {
-                    setMoreMenuOpen(false);
-                    setConfirmDelete(false);
-                  }}
-                >
+                <div className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded-xl border border-[var(--line)] bg-[var(--card)] p-1.5 text-xs shadow-xl">
                   <button
                     type="button"
                     onClick={handleRunSmartClean}
@@ -1661,9 +1682,16 @@ export function ContinuousNoteEditor({
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               insertBlockAfter(blk.id, createBlock('paragraph'));
-                            } else if (e.key === 'Backspace' && !blk.text && blocks.length > 1) {
+                            } else if (e.key === 'Backspace' && !blk.text) {
                               e.preventDefault();
-                              deleteBlock(blk.id);
+                              if (blocks.length > 1) {
+                                deleteBlock(blk.id);
+                              } else {
+                                const blank = createBlock('paragraph');
+                                updateBlocks(() => [blank], { recordUndo: true, immediate: true });
+                                setFocusedBlockId(blank.id);
+                                focusBlockElement(blank.id);
+                              }
                             } else if (e.key === 'ArrowUp') {
                               e.preventDefault();
                               focusAdjacentBlock(blk.id, -1);
@@ -1803,9 +1831,17 @@ export function ContinuousNoteEditor({
                                       ? createBlock('numbered', { index: (blk.index || 1) + 1 })
                                       : createBlock(blk.type)
                                   );
-                                } else if (e.key === 'Backspace' && !blk.text && blocks.length > 1) {
-                                  e.preventDefault();
-                                  deleteBlock(blk.id);
+                                } else if (e.key === 'Backspace' && !blk.text) {
+                                  if (blocks.length > 1) {
+                                    e.preventDefault();
+                                    deleteBlock(blk.id);
+                                  } else if (blk.type !== 'paragraph') {
+                                    e.preventDefault();
+                                    const blank = createBlock('paragraph');
+                                    updateBlocks(() => [blank], { recordUndo: true, immediate: true });
+                                    setFocusedBlockId(blank.id);
+                                    focusBlockElement(blank.id);
+                                  }
                                 } else if (e.key === 'ArrowUp' && !e.shiftKey) {
                                   const ta = e.currentTarget;
                                   const beforeCursor = ta.value.slice(0, ta.selectionStart ?? 0);

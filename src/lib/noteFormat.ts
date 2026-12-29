@@ -119,13 +119,7 @@ export function makeNoteId(prefix: string): string {
 export function createEmptyStructuredNote(summary = ''): StructuredNoteData {
   return {
     summary,
-    sections: [
-      {
-        id: makeNoteId('sec'),
-        heading: 'Core Concepts',
-        points: [],
-      },
-    ],
+    sections: [],
     keyTerms: [],
     examTip: '',
     workedExample: '',
@@ -161,34 +155,104 @@ export function estimateNoteReadingMinutes(note: StructuredNoteData): number {
   return Math.max(1, Math.ceil(words / 180));
 }
 
+function stripInvisibleText(text: string): string {
+  return text.replace(/\u00A0|\u200B|\u200C|\u200D|\uFEFF/g, '').trim();
+}
+
+function isPlaceholderCoreConcepts(text: unknown): boolean {
+  if (typeof text !== 'string') return false;
+  const cleaned = stripInvisibleText(text).toLowerCase();
+  return cleaned === '' || cleaned === 'core concepts';
+}
+
 export function isNoteEmpty(note: StructuredNoteData | null | undefined): boolean {
   if (!note || typeof note !== 'object') return true;
-  const hasSummary = typeof note.summary === 'string' && note.summary.trim().length > 0;
+  if (Array.isArray(note.blocks) && note.blocks.length > 0) {
+    const hasBlockContent = note.blocks.some((blk) => {
+      if (!blk || typeof blk !== 'object') return false;
+      switch (blk.type) {
+        case 'heading':
+          return !isPlaceholderCoreConcepts(blk.text);
+        case 'paragraph':
+        case 'bullet':
+        case 'numbered':
+        case 'checklist':
+          return Boolean(typeof blk.text === 'string' && stripInvisibleText(blk.text));
+        case 'callout':
+          return Boolean(
+            (blk.title && stripInvisibleText(blk.title)) ||
+              (blk.body && stripInvisibleText(blk.body))
+          );
+        case 'collapsible':
+          return Boolean(
+            (blk.title &&
+              stripInvisibleText(blk.title) &&
+              stripInvisibleText(blk.title).toLowerCase() !== 'toggle section') ||
+              (blk.body && stripInvisibleText(blk.body))
+          );
+        case 'code':
+          return Boolean(blk.code && blk.code.trim());
+        case 'math':
+          return Boolean(blk.latex && blk.latex.trim());
+        case 'image':
+          return Boolean(blk.src && blk.src.trim());
+        case 'link':
+          return Boolean((blk.url && blk.url.trim()) || (blk.label && blk.label.trim()));
+        case 'flow':
+          return Array.isArray(blk.steps) && blk.steps.some((s) => typeof s === 'string' && s.trim().length > 0);
+        case 'table':
+          return (
+            (Array.isArray(blk.rows) &&
+              blk.rows.some((r) => Array.isArray(r) && r.some((c) => typeof c === 'string' && c.trim().length > 0))) ||
+            (Array.isArray(blk.headers) &&
+              blk.headers.some((h) => {
+                const t = typeof h === 'string' ? h.trim() : '';
+                return t.length > 0 && !/^column\s+\d+$/i.test(t);
+              }))
+          );
+        case 'divider':
+        default:
+          return false;
+      }
+    });
+    if (hasBlockContent) return false;
+  }
+  const hasSummary = typeof note.summary === 'string' && stripInvisibleText(note.summary).length > 0;
   const sections = Array.isArray(note.sections) ? note.sections : [];
   const hasSections = sections.some(
     (s) =>
       s &&
       ((Array.isArray(s.points) &&
-        s.points.some((p) => typeof p === 'string' && p.trim().length > 0)) ||
-        (typeof s.heading === 'string' && s.heading.trim().length > 0 && sections.length > 1))
+        s.points.some((p) => typeof p === 'string' && stripInvisibleText(p).length > 0)) ||
+        (sections.length > 1 && !isPlaceholderCoreConcepts(s.heading)))
   );
   const keyTerms = Array.isArray(note.keyTerms) ? note.keyTerms : [];
   const hasTerms = keyTerms.some(
     (k) =>
       k &&
-      typeof k.term === 'string' &&
-      k.term.trim() &&
-      typeof k.definition === 'string' &&
-      k.definition.trim()
+      ((typeof k.term === 'string' && k.term.trim()) ||
+        (typeof k.definition === 'string' && k.definition.trim()))
   );
-  const hasTip = typeof note.examTip === 'string' && note.examTip.trim().length > 0;
-  const hasEx = typeof note.workedExample === 'string' && note.workedExample.trim().length > 0;
+  const hasTip = typeof note.examTip === 'string' && stripInvisibleText(note.examTip).length > 0;
+  const hasEx =
+    typeof note.workedExample === 'string' && stripInvisibleText(note.workedExample).length > 0;
   const docHtml = note.originalHtml || note.legacyHtml;
-  const hasLegacy = Boolean(
-    typeof docHtml === 'string' &&
-      docHtml &&
-      (/<img\b/i.test(docHtml) || docHtml.replace(/<[^>]+>/g, '').trim().length > 0)
-  );
+  let hasLegacy = false;
+  if (typeof docHtml === 'string' && docHtml) {
+    if (/<(?:img|svg|video|audio|iframe|object|embed)\b/i.test(docHtml)) {
+      hasLegacy = true;
+    } else {
+      const stripped = stripInvisibleText(
+        docHtml
+          .replace(/<style[\s\S]*?<\/style>/gi, '')
+          .replace(/<script[\s\S]*?<\/script>/gi, '')
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+      );
+      hasLegacy = stripped.length > 0 && stripped.toLowerCase() !== 'core concepts';
+    }
+  }
   return !hasSummary && !hasSections && !hasTerms && !hasTip && !hasEx && !hasLegacy;
 }
 

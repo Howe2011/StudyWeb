@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronRight,
   FilePlus2,
@@ -73,6 +73,28 @@ export function FolderContentsView({
   const [renameDraft, setRenameDraft] = useState('');
   const [menuKey, setMenuKey] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!menuKey) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('[data-folder-menu]')) return;
+      setMenuKey(null);
+      setConfirmDeleteKey(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuKey(null);
+        setConfirmDeleteKey(null);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuKey]);
 
   const path = useMemo(
     () => (folder ? getFolderPath(folder.id, folders) : []),
@@ -171,7 +193,7 @@ export function FolderContentsView({
                 className="sd-input w-full max-w-md font-display text-2xl font-bold"
               />
             ) : (
-              <div className="flex items-center gap-2.5">
+              <div className="group flex items-center gap-2.5">
                 {folder && (
                   <Folder className="h-6 w-6 shrink-0 text-[var(--e3)]" aria-hidden="true" />
                 )}
@@ -186,6 +208,20 @@ export function FolderContentsView({
                 >
                   {folder ? folder.name : subject.name}
                 </h1>
+                {folder && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(folder.name);
+                      setRenamingKey('heading');
+                    }}
+                    aria-label="Rename folder"
+                    title="Rename folder"
+                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--mute)] opacity-70 transition-all hover:bg-[var(--card)] hover:text-[var(--ink)] sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             )}
             <p className="mt-1 font-mono-num text-xs text-[var(--mute)]">{countLabel}</p>
@@ -316,7 +352,12 @@ export function FolderContentsView({
               return (
                 <div
                   key={cf.id}
-                  className="group relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)]"
+                  onClick={() => {
+                    if (!isRenaming) onOpenFolder(cf.id);
+                  }}
+                  className={`group relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] ${
+                    isRenaming ? '' : 'cursor-pointer'
+                  }`}
                 >
                   <Folder className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
                   {isRenaming ? (
@@ -324,6 +365,7 @@ export function FolderContentsView({
                       type="text"
                       autoFocus
                       value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onBlur={() => {
                         if (renameDraft.trim()) onRenameFolder(cf.id, renameDraft.trim());
@@ -342,7 +384,10 @@ export function FolderContentsView({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => onOpenFolder(cf.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenFolder(cf.id);
+                      }}
                       className="min-w-0 flex-1 cursor-pointer truncate text-left text-sm font-medium text-[var(--ink)]"
                     >
                       {cf.name}
@@ -353,24 +398,25 @@ export function FolderContentsView({
                   </span>
                   <button
                     type="button"
+                    data-folder-menu
                     aria-label={`Options for ${cf.name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       setConfirmDeleteKey(null);
                       setMenuKey(isMenuOpen ? null : rowKey);
                     }}
-                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--mute)] opacity-60 transition-opacity hover:bg-[var(--bg)] hover:text-[var(--ink)] group-hover:opacity-100"
+                    className={`flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--mute)] transition-opacity hover:bg-[var(--bg)] hover:text-[var(--ink)] ${
+                      isMenuOpen ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'
+                    }`}
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
 
                   {isMenuOpen && (
                     <div
+                      data-folder-menu
+                      onClick={(e) => e.stopPropagation()}
                       className="absolute right-3 top-full z-40 mt-1 w-44 rounded-lg border border-[var(--line)] bg-[var(--card)] p-1 text-xs shadow-lg"
-                      onMouseLeave={() => {
-                        setMenuKey(null);
-                        setConfirmDeleteKey(null);
-                      }}
                     >
                       <button
                         type="button"
@@ -443,7 +489,12 @@ export function FolderContentsView({
               return (
                 <div
                   key={note.id}
-                  className="group relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)]"
+                  onClick={() => {
+                    if (!isRenaming) onOpenNote(note.id);
+                  }}
+                  className={`group relative flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] ${
+                    isRenaming ? '' : 'cursor-pointer'
+                  }`}
                 >
                   <FileText className="h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
                   {isRenaming ? (
@@ -451,6 +502,7 @@ export function FolderContentsView({
                       type="text"
                       autoFocus
                       value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onBlur={() => {
                         if (renameDraft.trim()) onRenameNote(note.id, renameDraft.trim());
@@ -469,7 +521,10 @@ export function FolderContentsView({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => onOpenNote(note.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenNote(note.id);
+                      }}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-sm text-[var(--ink)]"
                     >
                       <span className="truncate font-medium">{note.name || 'Untitled note'}</span>
@@ -489,24 +544,25 @@ export function FolderContentsView({
                   </span>
                   <button
                     type="button"
+                    data-folder-menu
                     aria-label={`Options for ${note.name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       setConfirmDeleteKey(null);
                       setMenuKey(isMenuOpen ? null : rowKey);
                     }}
-                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--mute)] opacity-60 transition-opacity hover:bg-[var(--bg)] hover:text-[var(--ink)] group-hover:opacity-100"
+                    className={`flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--mute)] transition-opacity hover:bg-[var(--bg)] hover:text-[var(--ink)] ${
+                      isMenuOpen ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'
+                    }`}
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
 
                   {isMenuOpen && (
                     <div
+                      data-folder-menu
+                      onClick={(e) => e.stopPropagation()}
                       className="absolute right-3 top-full z-40 mt-1 w-44 rounded-lg border border-[var(--line)] bg-[var(--card)] p-1 text-xs shadow-lg"
-                      onMouseLeave={() => {
-                        setMenuKey(null);
-                        setConfirmDeleteKey(null);
-                      }}
                     >
                       <button
                         type="button"

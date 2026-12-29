@@ -534,9 +534,14 @@ export function blocksToStructuredNote(
     }
 
     if (blk.type === 'heading' && blk.level <= 2) {
+      const headingText = blk.text.trim();
+      if (!headingText) {
+        current = null;
+        continue;
+      }
       current = {
         id: blk.sectionId || makeNoteId('sec'),
-        heading: blk.text.trim() || 'Section',
+        heading: headingText,
         points: [],
         ...(blk.partRole ? { partRole: blk.partRole } : {}),
         ...(blk.accentColor && blk.accentColor !== 'default' ? { accentColor: blk.accentColor } : {}),
@@ -545,43 +550,59 @@ export function blocksToStructuredNote(
       continue;
     }
 
-    const sec = ensureSection(blk.sectionId);
     switch (blk.type) {
       case 'heading':
-        sec.points.push(`### ${blk.text.trim()}`);
+        if (blk.text.trim()) {
+          ensureSection(blk.sectionId).points.push(`### ${blk.text.trim()}`);
+        }
         break;
       case 'paragraph':
-        if (blk.text.trim()) sec.points.push(`¶ ${blk.text.trim()}`);
+        if (blk.text.trim()) {
+          ensureSection(blk.sectionId).points.push(`¶ ${blk.text.trim()}`);
+        }
         break;
       case 'bullet':
         if (blk.text.trim()) {
-          sec.points.push((blk.indent || 0) > 0 ? `↳ ${blk.text.trim()}` : blk.text.trim());
+          ensureSection(blk.sectionId).points.push(
+            (blk.indent || 0) > 0 ? `↳ ${blk.text.trim()}` : blk.text.trim()
+          );
         }
         break;
       case 'numbered':
-        if (blk.text.trim()) sec.points.push(`@ol:${blk.index || 1}|${blk.text.trim()}`);
+        if (blk.text.trim()) {
+          ensureSection(blk.sectionId).points.push(`@ol:${blk.index || 1}|${blk.text.trim()}`);
+        }
         break;
       case 'checklist':
-        sec.points.push(`@check:${blk.checked ? '1' : '0'}|${blk.text.trim()}`);
+        if (blk.text.trim() || blk.checked) {
+          ensureSection(blk.sectionId).points.push(
+            `@check:${blk.checked ? '1' : '0'}|${blk.text.trim()}`
+          );
+        }
         break;
       case 'callout': {
+        const body = blk.body.trim();
+        const titleTrim = blk.title?.trim() || '';
+        if (!body && !titleTrim) break;
+        const sec = ensureSection(blk.sectionId);
         // Keep exact tone round-trippable:
         // - If tone is definition/key-fact and user didn't give custom accent, use @callout with explicit title fallback
         // - If tone is tip/warning/important/example/formula/quote, encode with @callout (fixes lost tone bug!)
         if (blk.accentColor && blk.accentColor !== 'default') {
-          const title = (blk.title || toneDefaultLabel(blk.tone)).trim();
-          sec.points.push(`📌 [color:${blk.accentColor}] ${title} | ${blk.body.trim()}`);
+          const title = (titleTrim || toneDefaultLabel(blk.tone)).trim();
+          sec.points.push(`📌 [color:${blk.accentColor}] ${title} | ${body}`);
         } else {
           const legacyType = mapToneToLegacyCalloutType(blk.tone);
           const defaultLabel = toneDefaultLabel(blk.tone);
           const title =
-            blk.title?.trim() ||
+            titleTrim ||
             (blk.tone === 'definition' || blk.tone === 'key-fact' ? defaultLabel : undefined);
-          sec.points.push(encodeCalloutPoint(legacyType, blk.body.trim(), title));
+          sec.points.push(encodeCalloutPoint(legacyType, body, title));
         }
         break;
       }
       case 'table': {
+        const sec = ensureSection(blk.sectionId);
         if (blk.accentColor && blk.accentColor !== 'default') {
           sec.points.push(`@table-color:${blk.accentColor}`);
         }
@@ -598,10 +619,16 @@ export function blocksToStructuredNote(
         break;
       }
       case 'math':
-        sec.points.push(encodeMathPoint(blk.latex.trim(), blk.label?.trim() || undefined));
+        if (blk.latex.trim()) {
+          ensureSection(blk.sectionId).points.push(
+            encodeMathPoint(blk.latex.trim(), blk.label?.trim() || undefined)
+          );
+        }
         break;
       case 'code':
-        sec.points.push(encodeCodePoint(blk.code, blk.language || 'text'));
+        if (blk.code.trim()) {
+          ensureSection(blk.sectionId).points.push(encodeCodePoint(blk.code, blk.language || 'text'));
+        }
         break;
       case 'image':
         if (blk.src) {
@@ -611,7 +638,7 @@ export function blocksToStructuredNote(
             lg: 'wide',
             full: 'full',
           };
-          sec.points.push(
+          ensureSection(blk.sectionId).points.push(
             encodeNoteImagePoint({
               src: blk.src,
               ...(blk.caption ? { caption: blk.caption } : {}),
@@ -622,6 +649,7 @@ export function blocksToStructuredNote(
         break;
       case 'flow':
         if (blk.steps.length > 0) {
+          const sec = ensureSection(blk.sectionId);
           sec.points.push(`⇒ ${blk.steps.map((s) => s.trim()).filter(Boolean).join(' → ')}`);
           if (blk.caption?.trim()) {
             sec.points.push(`${FLOW_CAPTION_PREFIX}${blk.caption.trim()}`);
@@ -629,15 +657,21 @@ export function blocksToStructuredNote(
         }
         break;
       case 'collapsible':
-        sec.points.push(encodeCollapsiblePoint(blk.title, blk.body, Boolean(blk.defaultOpen)));
+        if (blk.title.trim() || blk.body.trim()) {
+          ensureSection(blk.sectionId).points.push(
+            encodeCollapsiblePoint(blk.title, blk.body, Boolean(blk.defaultOpen))
+          );
+        }
         break;
       case 'link': {
         const encoded = encodeLinkPoint(blk.label, blk.url, blk.note);
-        if (encoded) sec.points.push(encoded);
+        if (encoded) ensureSection(blk.sectionId).points.push(encoded);
         break;
       }
       case 'divider':
-        sec.points.push('@divider');
+        if (current) {
+          current.points.push('@divider');
+        }
         break;
     }
   }
