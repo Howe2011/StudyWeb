@@ -25,6 +25,9 @@ interface AssistantUsagePanelProps {
   usage: AssistantUsageState;
   serverUsage?: ServerAssistantUsageSnapshot | null;
   serverUsageError?: string;
+  userApiConnected?: boolean;
+  userApiProvider?: string;
+  userApiModel?: string;
   refreshing: boolean;
   onRefreshStatus: () => void;
   onUpdateLimits: (next: Partial<AssistantUsageLimits>) => void;
@@ -79,6 +82,9 @@ export function AssistantUsagePanel({
   usage,
   serverUsage = null,
   serverUsageError,
+  userApiConnected = false,
+  userApiProvider,
+  userApiModel,
   refreshing,
   onRefreshStatus,
   onUpdateLimits,
@@ -142,33 +148,33 @@ export function AssistantUsagePanel({
         </div>
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
-          {/* Compliance Gate Banner */}
-          <div className="rounded-xl border border-[color-mix(in_srgb,#d97706_42%,var(--line))] bg-[color-mix(in_srgb,#d97706_8%,var(--bg))] p-3.5 text-[12.5px]">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]" aria-hidden="true" />
-              <div className="space-y-1">
-                <div className="font-semibold text-[var(--ink)]">
-                  Live generation paused — compliance gate active
+          {/* Account API Status Banner */}
+          {!userApiConnected ? (
+            <div className="rounded-xl border border-[color-mix(in_srgb,#d97706_42%,var(--line))] bg-[color-mix(in_srgb,#d97706_8%,var(--bg))] p-3.5 text-[12.5px]">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]" aria-hidden="true" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-[var(--ink)]">
+                    AI Assistant unavailable — no API connected to your account
+                  </div>
+                  <p className="leading-relaxed text-[var(--mute)]">
+                    Connect your own API key in <strong>Profile &amp; Vault</strong> to enable
+                    chat and structured generation. The website&apos;s API key is never used here.
+                  </p>
                 </div>
-                <p className="leading-relaxed text-[var(--mute)]">
-                  Google&apos;s published Gemini API terms include age and audience restrictions.
-                  The Gemini adapter is isolated and disabled for this student-facing workspace
-                  until the application owner confirms permitted eligibility. No API key is exposed
-                  to the browser, and no live Gemini requests are made.
-                </p>
               </div>
             </div>
-          </div>
+          ) : null}
 
           {/* Summary KPI Grid */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-              <div className="text-[11px] font-medium text-[var(--mute)]">Active provider</div>
+              <div className="text-[11px] font-medium text-[var(--mute)]">Account API</div>
               <div className="mt-1 truncate text-[14px] font-bold text-[var(--ink)]">
-                {activeProvider ? activeProvider.displayName : 'None active'}
+                {userApiConnected ? userApiProvider || 'Connected' : 'Unavailable'}
               </div>
               <div className="mt-0.5 truncate text-[11px] text-[var(--mute)]">
-                {serverStatus.activeModel || 'No model selected'}
+                {userApiConnected ? userApiModel || 'Default model' : 'No key in Profile & Vault'}
               </div>
             </div>
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">

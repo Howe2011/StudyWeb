@@ -65,6 +65,7 @@ import {
   buildStudyWebContextCatalog,
   retrieveRelevantContext,
 } from '../lib/studywebAssistantTools';
+import { useByokConfig } from '../lib/byokStore';
 import { CloudQuizDeck, loadCloudDecks, readCachedCloudDecks } from '../lib/liveQuizCloud';
 import { AssistantMarkdown } from './assistant/AssistantMarkdown';
 import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
@@ -122,10 +123,32 @@ export function AssistantView({
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [usageModalOpen, setUsageModalOpen] = useState(false);
 
+  // Account-connected BYOK API key (website API key is NEVER used for AI Assistant)
+  const byokConfig = useByokConfig();
+  const hasUserApi = Boolean(byokConfig && byokConfig.apiKey.trim());
+  const mappedProviderId =
+    byokConfig?.provider === 'gemini'
+      ? 'gemini'
+      : byokConfig?.provider === 'grok'
+        ? 'custom'
+        : byokConfig?.provider === 'openai-compatible'
+          ? 'openai'
+          : 'gemini';
+  const userApiLabel =
+    byokConfig?.provider === 'gemini'
+      ? 'Gemini (Your API)'
+      : byokConfig?.provider === 'grok'
+        ? 'Grok (Your API)'
+        : byokConfig?.provider === 'openai-compatible'
+          ? 'OpenAI-compatible (Your API)'
+          : '';
+  const userApiModel = byokConfig?.verifiedModel || byokConfig?.model || '';
+
   // Provider architecture status & usage
   const [serverStatus, setServerStatus] = useState<AssistantServerStatus>(() =>
     getFallbackProviderCatalog()
   );
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [serverUsage, setServerUsage] = useState<ServerAssistantUsageSnapshot | null>(null);
   const [serverUsageError, setServerUsageError] = useState<string | undefined>(undefined);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -246,6 +269,15 @@ export function AssistantView({
     [serverStatus]
   );
 
+  // Sync selectedModel when server status arrives
+  useEffect(() => {
+    if (!activeProvider) return;
+    const valid = activeProvider.availableModels.some((m) => m.id === selectedModel);
+    if (!valid) {
+      setSelectedModel(activeProvider.defaultModel || activeProvider.availableModels[0]?.id || '');
+    }
+  }, [activeProvider, selectedModel]);
+
   // Auto-scroll on message changes
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
@@ -271,7 +303,7 @@ export function AssistantView({
     if (isStreaming) abortRef.current?.abort();
     const chat = createConversation(
       serverStatus.activeProviderId || 'gemini',
-      serverStatus.activeModel || ''
+      selectedModel || serverStatus.activeModel || ''
     );
     setConversations((prev) => [chat, ...prev]);
     setActiveId(chat.id);
@@ -348,12 +380,12 @@ export function AssistantView({
     }
   ) => {
     const cleanPrompt = promptText.trim();
-    if (!cleanPrompt || isStreaming) return;
+    if (!cleanPrompt || isStreaming || !hasUserApi || !byokConfig) return;
 
     let base = opts?.baseConversations ?? conversations;
     let chatId = opts?.targetChatId ?? activeId;
-    const providerId = serverStatus.activeProviderId || 'gemini';
-    const modelId = serverStatus.activeModel || '';
+    const providerId = mappedProviderId;
+    const modelId = userApiModel || selectedModel || '';
 
     if (!chatId || !base.some((c) => c.id === chatId)) {
       const fresh = createConversation(providerId, modelId);
@@ -426,6 +458,13 @@ export function AssistantView({
         instructions:
           'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math.',
         artifactMode,
+        userApi: {
+          provider: byokConfig.provider,
+          apiKey: byokConfig.apiKey,
+          ...(byokConfig.baseUrl ? { baseUrl: byokConfig.baseUrl } : {}),
+          ...(byokConfig.model ? { model: byokConfig.model } : {}),
+          ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+        },
         signal: controller.signal,
         onDelta: (delta) => {
           setConversations((prev) =>
@@ -670,17 +709,17 @@ export function AssistantView({
             >
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-full"
-                style={{ backgroundColor: activeProvider ? 'var(--ok)' : '#d97706' }}
+                style={{ backgroundColor: hasUserApi ? 'var(--ok)' : '#d97706' }}
                 aria-hidden="true"
               />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[12px] font-semibold text-[var(--ink)]">
-                  {activeProvider ? activeProvider.displayName : 'Provider paused'}
+                  {hasUserApi ? userApiLabel : 'Unavailable'}
                 </span>
                 <span className="block truncate text-[11px] text-[var(--mute)]">
-                  {activeProvider
-                    ? 'Usage & limits dashboard'
-                    : 'Compliance gate · View usage'}
+                  {hasUserApi
+                    ? `${userApiModel || 'Default model'} · Connected`
+                    : 'No API connected to account'}
                 </span>
               </span>
               <Activity className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
@@ -744,7 +783,7 @@ export function AssistantView({
                   </p>
                 </div>
 
-                {!activeProvider && (
+                {!hasUserApi && (
                   <div className="mx-auto flex max-w-[640px] items-start gap-2.5 rounded-xl border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--card))] px-4 py-3 text-[12.5px]">
                     <ShieldAlert
                       className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]"
@@ -752,12 +791,13 @@ export function AssistantView({
                     />
                     <div className="min-w-0 flex-1 text-[var(--mute)] leading-relaxed">
                       <strong className="text-[var(--ink)]">
-                        Live AI generation is currently disabled.
+                        AI Assistant is unavailable — no API key connected to your account.
                       </strong>{' '}
-                      The Gemini adapter is isolated pending owner compliance verification under
-                      Google&apos;s published Gemini API age and audience terms. You can still use
-                      the StudyWeb Panel to retrieve context, inspect weak flashcards, and create,
-                      edit, and save Notes, Flashcards, and MCQs.
+                      Connect your own Gemini, Grok, or OpenAI-compatible API key in{' '}
+                      <strong>Profile &amp; Vault</strong> to enable chat. The website&apos;s API
+                      key is never used for this workspace. You can still use the StudyWeb Panel to
+                      retrieve context and manually create, edit, and save Notes, Flashcards, and
+                      MCQs.
                     </div>
                   </div>
                 )}
@@ -1020,9 +1060,14 @@ export function AssistantView({
                 value={composer}
                 onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={handleComposerKeyDown}
-                placeholder="Ask about your notes, generate flashcards or MCQs, or revise a topic…"
+                disabled={!hasUserApi}
+                placeholder={
+                  hasUserApi
+                    ? 'Ask about your notes, generate flashcards or MCQs, or revise a topic…'
+                    : 'Unavailable — connect your own API key in Profile & Vault to enable chat'
+                }
                 aria-label="Message prompt"
-                className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--mute)] focus:outline-none"
+                className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--mute)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
               />
               <div className="mt-1 flex flex-wrap items-center justify-between gap-2 px-1">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1052,6 +1097,21 @@ export function AssistantView({
                     <option value="flashcards">Flashcard set</option>
                     <option value="mcq">MCQ set</option>
                   </select>
+
+                  {activeProvider && activeProvider.availableModels.length > 0 && (
+                    <select
+                      value={selectedModel || activeProvider.defaultModel || ''}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      aria-label="AI model"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                    >
+                      {activeProvider.availableModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
 
                 {isStreaming ? (
@@ -1067,11 +1127,11 @@ export function AssistantView({
                   <button
                     type="button"
                     onClick={() => sendPrompt(composer)}
-                    disabled={!composer.trim()}
+                    disabled={!hasUserApi || !composer.trim()}
                     className="sd-btn sd-btn-pri gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <SendHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Send</span>
+                    <span>{hasUserApi ? 'Send' : 'Unavailable'}</span>
                   </button>
                 )}
               </div>
@@ -1079,7 +1139,11 @@ export function AssistantView({
 
             <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--mute)]">
               <span>Enter to send · Shift+Enter for new line</span>
-              <span>Text-only workspace · Provider credentials stay server-side</span>
+              <span>
+                {hasUserApi
+                  ? 'Using your connected account API key'
+                  : 'Disabled until you connect an API key in Profile & Vault'}
+              </span>
             </div>
           </div>
         </div>
@@ -1113,6 +1177,9 @@ export function AssistantView({
           usage={usage}
           serverUsage={serverUsage}
           serverUsageError={serverUsageError}
+          userApiConnected={hasUserApi}
+          userApiProvider={userApiLabel}
+          userApiModel={userApiModel}
           refreshing={statusLoading}
           onRefreshStatus={refreshProviderStatus}
           onUpdateLimits={handleUpdateLimits}

@@ -5,7 +5,6 @@ import express from 'express';
 import {
   AssistantProviderAdapter,
   createInMemoryServerUsageLedger,
-  getAssistantProviderAdapter,
   getAssistantProviderDescriptors,
   registerAssistantProviderRoutes,
   validateAssistantChatRequest,
@@ -170,54 +169,48 @@ async function withTestServer(
   }
 }
 
-test('server provider layer enforces Gemini compliance gate, labels placeholders honestly, and never exposes keys', async () => {
-  const descriptors = getAssistantProviderDescriptors();
-  const gemini = descriptors.find((p) => p.id === 'gemini');
-  assert.ok(gemini);
-  assert.equal(gemini.implementationState, 'compliance_disabled');
-  assert.equal(gemini.status, 'disabled_compliance');
-  assert.equal(gemini.serverKeyConfigured, false);
-  assert.equal(gemini.availableModels.length, 0);
+test('server provider layer strictly uses user BYOK keys and never uses website GEMINI_API_KEY', async () => {
+  const prevSiteKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'website-server-key-must-never-be-used';
+  try {
+    const descriptors = getAssistantProviderDescriptors();
+    for (const d of descriptors) {
+      assert.equal(d.serverKeyConfigured, false);
+      assert.equal(JSON.stringify(d).includes('website-server-key-must-never-be-used'), false);
+    }
 
-  for (const id of ['openai', 'anthropic', 'custom'] as const) {
-    const desc = descriptors.find((p) => p.id === id);
-    assert.ok(desc);
-    assert.equal(desc.implementationState, 'placeholder');
-    assert.equal(desc.status, 'not_configured');
+    const anthropic = descriptors.find((p) => p.id === 'anthropic');
+    assert.ok(anthropic);
+    assert.equal(anthropic.implementationState, 'placeholder');
+    assert.equal(anthropic.status, 'not_configured');
+
+    const gemini = descriptors.find((p) => p.id === 'gemini');
+    assert.ok(gemini);
+    assert.equal(gemini.implementationState, 'implemented');
+    assert.equal(gemini.serverKeyConfigured, false);
+
+    // Rejects invalid / non-text payloads
+    assert.throws(() =>
+      validateAssistantChatRequest({
+        provider: 'gemini',
+        messages: [{ role: 'user', content: { imageUrl: 'https://example.com/a.png' } }],
+      })
+    );
+    assert.throws(() =>
+      validateAssistantChatRequest({
+        provider: 'unknown_provider',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+    );
+  } finally {
+    if (prevSiteKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevSiteKey;
   }
-
-  const adapter = getAssistantProviderAdapter('gemini');
-  assert.ok(adapter);
-  await assert.rejects(
-    () =>
-      adapter.streamChat({
-        model: 'gemini-2.5-flash',
-        messages: [{ role: 'user', content: 'Hello' }],
-        signal: new AbortController().signal,
-        onDelta: () => {},
-      }),
-    (err: unknown) =>
-      typeof err === 'object' &&
-      err !== null &&
-      (err as { code?: string }).code === 'provider_compliance_disabled'
-  );
-
-  // Rejects invalid / non-text payloads
-  assert.throws(() =>
-    validateAssistantChatRequest({
-      provider: 'gemini',
-      messages: [{ role: 'user', content: { imageUrl: 'https://example.com/a.png' } }],
-    })
-  );
-  assert.throws(() =>
-    validateAssistantChatRequest({
-      provider: 'unknown_provider',
-      messages: [{ role: 'user', content: 'hi' }],
-    })
-  );
 });
 
-test('HTTP routes reject unauthenticated chat/usage requests and enforce provider states', async () => {
+test('HTTP routes reject unauthenticated users and reject users without a connected API key even if GEMINI_API_KEY is set', async () => {
+  const prevSiteKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'website-server-key-must-never-be-used';
   const ledger = createInMemoryServerUsageLedger();
   const fakeAuth = async (req: express.Request) => {
     const auth = req.header('authorization') || '';
@@ -232,67 +225,81 @@ test('HTTP routes reject unauthenticated chat/usage requests and enforce provide
     return null;
   };
 
-  await withTestServer(
-    (app) => {
-      registerAssistantProviderRoutes(app, { authenticate: fakeAuth, usageLedger: ledger });
-    },
-    async (baseUrl) => {
-      // Unauthenticated chat -> 401
-      const unauthChat = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'openai',
-          messages: [{ role: 'user', content: 'Hello' }],
-        }),
-      });
-      assert.equal(unauthChat.status, 401);
-      const unauthChatJson = (await unauthChat.json()) as { error?: { code?: string } };
-      assert.equal(unauthChatJson.error?.code, 'auth_required');
+  try {
+    await withTestServer(
+      (app) => {
+        registerAssistantProviderRoutes(app, { authenticate: fakeAuth, usageLedger: ledger });
+      },
+      async (baseUrl) => {
+        // Unauthenticated chat -> 401
+        const unauthChat = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'gemini',
+            messages: [{ role: 'user', content: 'Hello' }],
+          }),
+        });
+        assert.equal(unauthChat.status, 401);
+        const unauthChatJson = (await unauthChat.json()) as { error?: { code?: string } };
+        assert.equal(unauthChatJson.error?.code, 'auth_required');
 
-      // Unauthenticated usage -> 401
-      const unauthUsage = await fetch(`${baseUrl}/api/assistant/usage`);
-      assert.equal(unauthUsage.status, 401);
+        // Unauthenticated usage -> 401
+        const unauthUsage = await fetch(`${baseUrl}/api/assistant/usage`);
+        assert.equal(unauthUsage.status, 401);
 
-      // Authenticated status is readable and exposes no secrets
-      const statusRes = await fetch(`${baseUrl}/api/assistant/status`);
-      assert.equal(statusRes.status, 200);
-      const statusJson = (await statusRes.json()) as { requiresAuthForChat?: boolean };
-      assert.equal(statusJson.requiresAuthForChat, true);
+        // Status explicitly states website API key is NOT used
+        const statusRes = await fetch(`${baseUrl}/api/assistant/status`);
+        assert.equal(statusRes.status, 200);
+        const statusJson = (await statusRes.json()) as {
+          requiresAuthForChat?: boolean;
+          requiresUserApiKey?: boolean;
+          usesWebsiteApiKey?: boolean;
+          activeProviderId?: string | null;
+        };
+        assert.equal(statusJson.requiresAuthForChat, true);
+        assert.equal(statusJson.requiresUserApiKey, true);
+        assert.equal(statusJson.usesWebsiteApiKey, false);
+        assert.equal(statusJson.activeProviderId, null);
 
-      // Authenticated Gemini -> 403 compliance disabled
-      const geminiRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer test-user-token',
-        },
-        body: JSON.stringify({
-          provider: 'gemini',
-          messages: [{ role: 'user', content: 'Hello' }],
-        }),
-      });
-      assert.equal(geminiRes.status, 403);
-      const geminiJson = (await geminiRes.json()) as { error?: { code?: string } };
-      assert.equal(geminiJson.error?.code, 'provider_compliance_disabled');
+        // Authenticated user WITHOUT connected BYOK key -> 403 user_api_not_connected
+        const noByokRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer test-user-token',
+          },
+          body: JSON.stringify({
+            provider: 'gemini',
+            messages: [{ role: 'user', content: 'Hello' }],
+          }),
+        });
+        assert.equal(noByokRes.status, 403);
+        const noByokJson = (await noByokRes.json()) as { error?: { code?: string } };
+        assert.equal(noByokJson.error?.code, 'user_api_not_connected');
 
-      // Authenticated OpenAI placeholder -> 503 not configured
-      const openaiRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer test-user-token',
-        },
-        body: JSON.stringify({
-          provider: 'openai',
-          messages: [{ role: 'user', content: 'Hello' }],
-        }),
-      });
-      assert.equal(openaiRes.status, 503);
-      const openaiJson = (await openaiRes.json()) as { error?: { code?: string } };
-      assert.equal(openaiJson.error?.code, 'provider_not_configured');
-    }
-  );
+        // Authenticated user WITH connected BYOK key hitting placeholder Anthropic -> 503
+        const anthropicRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer test-user-token',
+          },
+          body: JSON.stringify({
+            provider: 'anthropic',
+            messages: [{ role: 'user', content: 'Hello' }],
+            byok: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
+          }),
+        });
+        assert.equal(anthropicRes.status, 503);
+        const anthropicJson = (await anthropicRes.json()) as { error?: { code?: string } };
+        assert.equal(anthropicJson.error?.code, 'provider_not_configured');
+      }
+    );
+  } finally {
+    if (prevSiteKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevSiteKey;
+  }
 });
 
 test('HTTP SSE route streams deltas, validated structured artifacts, usage, and enforces budgets', async () => {
@@ -376,6 +383,7 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
         model: 'test-model',
         messages: [{ role: 'user', content: 'Quiz me on flux' }],
         artifactMode: 'mcq',
+        userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
         baseUrl,
         getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
         onDelta: (t) => deltas.push(t),
@@ -405,6 +413,7 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
         provider: 'custom',
         model: 'test-model',
         messages: [{ role: 'user', content: 'Another quiz' }],
+        userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
         baseUrl,
         getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
         onDelta: () => {},
@@ -417,6 +426,7 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
             provider: 'custom',
             model: 'test-model',
             messages: [{ role: 'user', content: 'Should fail budget' }],
+            userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
             baseUrl,
             getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
             onDelta: () => {},
@@ -498,6 +508,7 @@ test('client abort triggers server response-close AbortSignal and records aborte
             provider: 'custom',
             model: 'slow-model',
             messages: [{ role: 'user', content: 'Stream slowly' }],
+            userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
             signal: controller.signal,
             baseUrl,
             getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),

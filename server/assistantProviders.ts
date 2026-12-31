@@ -1,33 +1,46 @@
 /**
- * Modular server-side AI provider architecture for StudyWeb AI Workspace.
+ * Modular server-side AI proxy for StudyWeb AI Workspace.
  *
- * Security & Compliance invariants:
- * - API keys live strictly server-side (never exposed to browser JS, localStorage,
- *   Firebase documents, or API responses).
- * - Requires authenticated Firebase users on chat and usage endpoints so shared
- *   server-side credentials cannot be consumed by unauthenticated visitors.
+ * Strict API-key policy:
+ * - NEVER reads, checks, or uses the website's server API key (GEMINI_API_KEY).
+ * - Requires BOTH:
+ *     1) An authenticated Firebase user (`401 auth_required`), AND
+ *     2) The user account's own connected BYOK API key passed ephemerally per request
+ *        (`403 user_api_not_connected` when absent).
+ * - User API keys are used strictly in-memory for the single outbound call — NEVER
+ *   logged, stored on the server, written to Firestore, or echoed in any response.
  * - Enforces rate limiting AND daily/monthly usage budgets server-side per uid.
+ * - Validates user-supplied OpenAI-compatible base URLs against SSRF via assertSafeAiBaseUrl.
  * - Cancels upstream generation on RESPONSE disconnection (res.on('close') when
  *   !res.writableEnded), NOT IncomingMessage close.
- * - Validates structured artifacts emitted by providers before streaming.
- * - COMPLIANCE GATE: Google's published Gemini API terms impose age and audience
- *   restrictions. This module does NOT activate or read process.env.GEMINI_API_KEY
- *   for the student-facing AI workspace. The Gemini adapter remains isolated and
- *   disabled until the application owner establishes that the intended use is permitted.
+ * - Validates structured artifacts emitted by providers before streaming `event: artifact`.
  * - Text-only assistant: rejects non-text modalities, image uploads, audio, or agent tools.
  */
 
+import { GoogleGenAI } from '@google/genai';
 import type { Express, Request, Response } from 'express';
 import {
+  DEFAULT_GROK_BASE_URL,
+  DEFAULT_GROK_MODEL,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
+  type UserAiConfig,
+  parseUserAiConfig,
+} from './aiRouter.ts';
+import {
+  ARTIFACT_JSON_SCHEMAS,
   AssistantArtifactMode,
   validateStructuredArtifact,
 } from '../src/lib/assistantArtifactSchema.ts';
 import {
   HttpSecurityError,
   VerifiedFirebaseUser,
+  assertSafeAiBaseUrl,
   authenticateRequest,
   checkRateLimit,
   getClientIp,
+  safeExternalFetch,
+  sanitizeErrorMessage,
 } from './security.ts';
 
 export type AssistantProviderId = 'gemini' | 'openai' | 'anthropic' | 'custom';
@@ -87,6 +100,7 @@ export interface AssistantProviderAdapter {
     messages: AssistantChatPayloadMessage[];
     instructions?: string;
     artifactMode?: AssistantArtifactMode;
+    userAiConfig?: UserAiConfig;
     signal: AbortSignal;
     onDelta: (text: string) => void;
     onArtifact?: (rawArtifact: unknown) => void;
@@ -300,48 +314,427 @@ export function createInMemoryServerUsageLedger(
 const MAX_MESSAGES = 60;
 const MAX_MESSAGE_CHARS = 32_000;
 const MAX_INSTRUCTIONS_CHARS = 12_000;
+const MAX_SSE_STREAM_BYTES = 4 * 1024 * 1024;
+const USER_GEMINI_DEFAULT_MODEL = 'gemini-helium';
+
+function buildArtifactSchema(mode: Exclude<AssistantArtifactMode, 'none'>): Record<string, unknown> {
+  const raw = JSON.parse(JSON.stringify(ARTIFACT_JSON_SCHEMAS[mode])) as Record<string, unknown>;
+  const props = raw.properties as Record<string, Record<string, unknown>> | undefined;
+  if (props?.type && 'const' in props.type) {
+    props.type = { type: 'string', enum: [props.type.const] };
+  }
+  return raw;
+}
+
+function buildInputFromMessages(messages: AssistantChatPayloadMessage[]): {
+  input: string;
+  systemMessages: string[];
+} {
+  const systemMessages: string[] = [];
+  const turns: AssistantChatPayloadMessage[] = [];
+  for (const m of messages) {
+    if (m.role === 'system') systemMessages.push(m.content);
+    else turns.push(m);
+  }
+  if (turns.length === 0) return { input: '', systemMessages };
+  if (turns.length === 1 && turns[0].role === 'user') {
+    return { input: turns[0].content, systemMessages };
+  }
+  const transcript = turns
+    .map((t) => `${t.role === 'assistant' ? 'Assistant' : 'User'}: ${t.content}`)
+    .join('\n\n');
+  return { input: transcript, systemMessages };
+}
+
+function readUsageNumber(usageObj: Record<string, unknown>, keys: string[]): number {
+  for (const k of keys) {
+    const v = usageObj[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      return Math.round(v);
+    }
+  }
+  return 0;
+}
+
+function sanitizeUserGeminiModel(raw: string | undefined): string {
+  const m = (raw || '').trim();
+  if (!m) return USER_GEMINI_DEFAULT_MODEL;
+  if (/^gemini-(?:1\.5|2\.0|pro\b)/i.test(m)) return USER_GEMINI_DEFAULT_MODEL;
+  return m;
+}
+
+function mapUserProviderError(err: unknown, providerLabel: string): {
+  statusCode: number;
+  code: string;
+  message: string;
+} {
+  const raw = sanitizeErrorMessage(err, `Your connected ${providerLabel} API request failed.`);
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+  const upper = raw.toUpperCase();
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('INVALID_API_KEY')
+  ) {
+    return {
+      statusCode: 403,
+      code: 'provider_error',
+      message: `Your connected ${providerLabel} API key was rejected or lacks access to this model. Update it in Profile & Vault.`,
+    };
+  }
+  if (status === 429 || upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA')) {
+    return {
+      statusCode: 429,
+      code: 'rate_limited',
+      message: `Your connected ${providerLabel} API hit a rate limit or quota limit. Wait a moment and try again.`,
+    };
+  }
+  if (status === 404 || upper.includes('NOT_FOUND')) {
+    return {
+      statusCode: 404,
+      code: 'invalid_model',
+      message: `The selected model is not available on your connected ${providerLabel} account.`,
+    };
+  }
+  return {
+    statusCode: status >= 400 && status < 600 ? status : 502,
+    code: 'provider_error',
+    message: raw,
+  };
+}
+
+function emitValidatedArtifact(params: {
+  rawJson: string;
+  artifactMode: Exclude<AssistantArtifactMode, 'none'>;
+  onDelta: (text: string) => void;
+  onArtifact?: (rawArtifact: unknown) => void;
+}) {
+  const trimmed = params.rawJson
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw Object.assign(
+      new Error('The model did not return valid structured JSON. Try again or switch to Chat reply.'),
+      { statusCode: 502, code: 'provider_error' }
+    );
+  }
+  const validated = validateStructuredArtifact(parsed);
+  if (!validated.ok) {
+    throw Object.assign(
+      new Error(`Generated ${params.artifactMode} did not pass validation: ${validated.error}`),
+      { statusCode: 502, code: 'provider_error' }
+    );
+  }
+  const label =
+    params.artifactMode === 'note'
+      ? 'note'
+      : params.artifactMode === 'flashcards'
+        ? 'flashcard set'
+        : 'MCQ set';
+  params.onDelta(
+    `Generated a structured ${label} preview below. Review and edit before saving.`
+  );
+  params.onArtifact?.(validated.payload);
+}
 
 /**
- * Isolated Gemini adapter — strictly DISABLED under the owner compliance gate.
- * Does NOT read or call process.env.GEMINI_API_KEY and makes zero outbound API requests.
+ * Stream chat using ONLY the user's connected Gemini API key.
+ * NEVER reads or falls back to process.env.GEMINI_API_KEY.
  */
-const geminiComplianceDisabledAdapter: AssistantProviderAdapter = {
-  id: 'gemini',
-  getSafeDescriptor() {
-    return {
-      id: 'gemini',
-      displayName: 'Google Gemini API',
-      implementationState: 'compliance_disabled',
-      status: 'disabled_compliance',
-      statusMessage:
-        'Disabled pending compliance review. Google’s published Gemini API terms include age and audience restrictions that must be verified for student-facing use before activation.',
-      serverKeyConfigured: false,
-      supportsStreaming: true,
-      supportsStructuredArtifacts: true,
-      quotaExposure: 'none',
-      externalDashboardUrl: 'https://aistudio.google.com/usage',
-      defaultModel: null,
-      availableModels: [],
-      complianceNote:
-        'Do not activate for student-facing chat until the application owner confirms permitted age/audience eligibility under Google’s terms. A paid key or popup confirmation does not waive those restrictions.',
-    };
-  },
-  async streamChat() {
-    throw Object.assign(
-      new Error(
-        'The Gemini provider is isolated and disabled pending owner compliance verification under Google’s Gemini API age and audience terms.'
-      ),
-      { statusCode: 403, code: 'provider_compliance_disabled' }
-    );
-  },
-};
+async function streamWithUserGemini(params: {
+  userAiConfig: UserAiConfig;
+  model: string;
+  messages: AssistantChatPayloadMessage[];
+  instructions?: string;
+  artifactMode: AssistantArtifactMode;
+  signal: AbortSignal;
+  onDelta: (text: string) => void;
+  onArtifact?: (rawArtifact: unknown) => void;
+}) {
+  const selectedModel = sanitizeUserGeminiModel(
+    params.model || params.userAiConfig.verifiedModel || params.userAiConfig.model
+  );
+  const { input, systemMessages } = buildInputFromMessages(params.messages);
+  if (!input) {
+    throw Object.assign(new Error('Message cannot be empty.'), {
+      statusCode: 400,
+      code: 'invalid_request',
+    });
+  }
 
-function createPlaceholderAdapter(params: {
-  id: Exclude<AssistantProviderId, 'gemini'>;
+  const structuredMode: Exclude<AssistantArtifactMode, 'none'> | null =
+    params.artifactMode === 'note' ||
+    params.artifactMode === 'flashcards' ||
+    params.artifactMode === 'mcq'
+      ? params.artifactMode
+      : null;
+  const systemInstruction = [
+    params.instructions?.trim() || '',
+    ...systemMessages,
+    structuredMode
+      ? `Return ONLY valid JSON matching the requested ${structuredMode} schema. Do not wrap in markdown code fences.`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n') || undefined;
+
+  const ai = new GoogleGenAI({
+    apiKey: params.userAiConfig.apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let jsonBuffer = '';
+
+  try {
+    const stream = await ai.interactions.create({
+      model: selectedModel,
+      input,
+      ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+      ...(structuredMode
+        ? {
+            response_format: {
+              type: 'text' as const,
+              mime_type: 'application/json' as const,
+              schema: buildArtifactSchema(structuredMode),
+            },
+          }
+        : {}),
+      stream: true,
+      store: false,
+    });
+
+    for await (const event of stream as AsyncIterable<Record<string, unknown>>) {
+      if (params.signal.aborted) {
+        const abortErr = new Error('Response stopped.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      if (event.event_type === 'step.delta') {
+        const delta = event.delta as { type?: unknown; text?: unknown } | undefined;
+        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text) {
+          if (structuredMode) jsonBuffer += delta.text;
+          else params.onDelta(delta.text);
+        }
+      } else if (event.event_type === 'interaction.completed') {
+        const interaction = event.interaction as { usage?: Record<string, unknown> } | undefined;
+        const u = interaction?.usage;
+        if (u && typeof u === 'object') {
+          inputTokens = readUsageNumber(u, ['total_input_tokens', 'input_tokens', 'prompt_tokens']);
+          outputTokens = readUsageNumber(u, ['total_output_tokens', 'output_tokens', 'candidates_tokens']);
+          totalTokens = readUsageNumber(u, ['total_tokens']) || inputTokens + outputTokens;
+        }
+      }
+    }
+
+    if (params.signal.aborted) {
+      const abortErr = new Error('Response stopped.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    if (structuredMode) {
+      emitValidatedArtifact({
+        rawJson: jsonBuffer,
+        artifactMode: structuredMode,
+        onDelta: params.onDelta,
+        onArtifact: params.onArtifact,
+      });
+    }
+
+    return {
+      inputTokens,
+      outputTokens,
+      totalTokens: totalTokens || inputTokens + outputTokens,
+      rateLimit: null,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    if (typeof err === 'object' && err !== null && 'code' in err && 'statusCode' in err) {
+      throw err;
+    }
+    const mapped = mapUserProviderError(err, 'Gemini');
+    throw Object.assign(new Error(mapped.message), {
+      statusCode: mapped.statusCode,
+      code: mapped.code,
+    });
+  }
+}
+
+/**
+ * Stream chat using ONLY the user's connected Grok or OpenAI-compatible API key.
+ * Validates baseUrl strictly via assertSafeAiBaseUrl() and safeExternalFetch().
+ */
+async function streamWithUserOpenAiCompatible(params: {
+  userAiConfig: UserAiConfig;
+  model: string;
+  messages: AssistantChatPayloadMessage[];
+  instructions?: string;
+  artifactMode: AssistantArtifactMode;
+  signal: AbortSignal;
+  onDelta: (text: string) => void;
+  onArtifact?: (rawArtifact: unknown) => void;
+}) {
+  const isGrok = params.userAiConfig.provider === 'grok';
+  const providerLabel = isGrok ? 'Grok' : 'OpenAI-compatible';
+  const rawBaseUrl = isGrok
+    ? DEFAULT_GROK_BASE_URL
+    : params.userAiConfig.baseUrl || DEFAULT_OPENAI_BASE_URL;
+  const safeBaseUrl = (await assertSafeAiBaseUrl(rawBaseUrl)).replace(/\/+$/, '');
+  const endpoint = `${safeBaseUrl}/chat/completions`;
+  const selectedModel =
+    params.model.trim() ||
+    params.userAiConfig.verifiedModel ||
+    params.userAiConfig.model ||
+    (isGrok ? DEFAULT_GROK_MODEL : DEFAULT_OPENAI_MODEL);
+
+  const structuredMode: Exclude<AssistantArtifactMode, 'none'> | null =
+    params.artifactMode === 'note' ||
+    params.artifactMode === 'flashcards' ||
+    params.artifactMode === 'mcq'
+      ? params.artifactMode
+      : null;
+
+  const systemParts = [
+    params.instructions?.trim() || '',
+    structuredMode
+      ? `Return ONLY valid JSON matching this schema (no markdown fences): ${JSON.stringify(buildArtifactSchema(structuredMode))}`
+      : '',
+  ].filter(Boolean);
+
+  const apiMessages = [
+    ...(systemParts.length > 0 ? [{ role: 'system', content: systemParts.join('\n\n') }] : []),
+    ...params.messages.map((m) => ({ role: m.role, content: m.content })),
+  ];
+
+  const response = await safeExternalFetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      Authorization: `Bearer ${params.userAiConfig.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: selectedModel,
+      messages: apiMessages,
+      stream: true,
+      stream_options: { include_usage: true },
+      ...(structuredMode ? { response_format: { type: 'json_object' } } : {}),
+    }),
+    signal: params.signal,
+    maxBytes: MAX_SSE_STREAM_BYTES,
+  });
+
+  if (!response.ok) {
+    let errText = `HTTP ${response.status}`;
+    try {
+      const json = (await response.json()) as { error?: { message?: string } };
+      if (json?.error?.message) errText = json.error.message;
+    } catch {
+      // ignore non-json error body
+    }
+    const mapped = mapUserProviderError(
+      Object.assign(new Error(errText), { status: response.status }),
+      providerLabel
+    );
+    throw Object.assign(new Error(mapped.message), {
+      statusCode: mapped.statusCode,
+      code: mapped.code,
+    });
+  }
+
+  if (!response.body) {
+    throw Object.assign(new Error(`${providerLabel} returned an empty stream.`), {
+      statusCode: 502,
+      code: 'provider_error',
+    });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let jsonBuffer = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+
+  try {
+    while (true) {
+      if (params.signal.aborted) {
+        const abortErr = new Error('Response stopped.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(data) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+            usage?: Record<string, unknown>;
+          };
+          const content = parsed.choices?.[0]?.delta?.content;
+          if (typeof content === 'string' && content) {
+            if (structuredMode) jsonBuffer += content;
+            else params.onDelta(content);
+          }
+          if (parsed.usage && typeof parsed.usage === 'object') {
+            inputTokens = readUsageNumber(parsed.usage, ['prompt_tokens', 'input_tokens']);
+            outputTokens = readUsageNumber(parsed.usage, ['completion_tokens', 'output_tokens']);
+            totalTokens = readUsageNumber(parsed.usage, ['total_tokens']) || inputTokens + outputTokens;
+          }
+        } catch {
+          // ignore non-JSON keepalive frames
+        }
+      }
+    }
+
+    if (structuredMode) {
+      emitValidatedArtifact({
+        rawJson: jsonBuffer,
+        artifactMode: structuredMode,
+        onDelta: params.onDelta,
+        onArtifact: params.onArtifact,
+      });
+    }
+
+    return {
+      inputTokens,
+      outputTokens,
+      totalTokens: totalTokens || inputTokens + outputTokens,
+      rateLimit: null,
+    };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function createByokAdapter(params: {
+  id: AssistantProviderId;
   displayName: string;
   externalDashboardUrl: string;
   quotaExposure: QuotaExposureKind;
-  envHint: string;
 }): AssistantProviderAdapter {
   return {
     id: params.id,
@@ -349,9 +742,10 @@ function createPlaceholderAdapter(params: {
       return {
         id: params.id,
         displayName: params.displayName,
-        implementationState: 'placeholder',
+        implementationState: 'implemented',
         status: 'not_configured',
-        statusMessage: `Placeholder adapter only (no live implementation enabled). Configure credentials strictly in server environment variables (${params.envHint}) when connecting a compliant adapter.`,
+        statusMessage:
+          'Uses only the API key connected to your StudyWeb account in Profile & Vault. The website API key is never used here.',
         serverKeyConfigured: false,
         supportsStreaming: true,
         supportsStructuredArtifacts: true,
@@ -361,39 +755,86 @@ function createPlaceholderAdapter(params: {
         availableModels: [],
       };
     },
-    async streamChat() {
-      throw Object.assign(
-        new Error(
-          `${params.displayName} is a placeholder adapter and is not enabled on this server yet.`
-        ),
-        { statusCode: 503, code: 'provider_not_configured' }
-      );
+    async streamChat({ model, messages, instructions, artifactMode, userAiConfig, signal, onDelta, onArtifact }) {
+      if (!userAiConfig || !userAiConfig.apiKey.trim()) {
+        throw Object.assign(
+          new Error(
+            'No API key is connected to your account. Connect your own API key in Profile & Vault to enable the AI Assistant. The website API key is not used.'
+          ),
+          { statusCode: 403, code: 'user_api_not_connected' }
+        );
+      }
+
+      if (userAiConfig.provider === 'gemini') {
+        return streamWithUserGemini({
+          userAiConfig,
+          model,
+          messages,
+          instructions,
+          artifactMode: artifactMode ?? 'none',
+          signal,
+          onDelta,
+          onArtifact,
+        });
+      }
+
+      return streamWithUserOpenAiCompatible({
+        userAiConfig,
+        model,
+        messages,
+        instructions,
+        artifactMode: artifactMode ?? 'none',
+        signal,
+        onDelta,
+        onArtifact,
+      });
     },
   };
 }
 
 export const DEFAULT_PROVIDER_ADAPTERS: AssistantProviderAdapter[] = [
-  geminiComplianceDisabledAdapter,
-  createPlaceholderAdapter({
+  createByokAdapter({
+    id: 'gemini',
+    displayName: 'Google Gemini API (Your Key)',
+    externalDashboardUrl: 'https://aistudio.google.com/usage',
+    quotaExposure: 'none',
+  }),
+  createByokAdapter({
     id: 'openai',
-    displayName: 'OpenAI API',
+    displayName: 'OpenAI / Compatible API (Your Key)',
     externalDashboardUrl: 'https://platform.openai.com/usage',
     quotaExposure: 'headers',
-    envHint: 'ASSISTANT_OPENAI_API_KEY',
   }),
-  createPlaceholderAdapter({
+  {
     id: 'anthropic',
-    displayName: 'Anthropic API',
-    externalDashboardUrl: 'https://console.anthropic.com/settings/usage',
-    quotaExposure: 'headers',
-    envHint: 'ASSISTANT_ANTHROPIC_API_KEY',
-  }),
-  createPlaceholderAdapter({
+    getSafeDescriptor() {
+      return {
+        id: 'anthropic',
+        displayName: 'Anthropic API',
+        implementationState: 'placeholder',
+        status: 'not_configured',
+        statusMessage: 'Placeholder adapter only. Connect a Gemini, Grok, or OpenAI-compatible key in Profile & Vault.',
+        serverKeyConfigured: false,
+        supportsStreaming: true,
+        supportsStructuredArtifacts: true,
+        quotaExposure: 'headers',
+        externalDashboardUrl: 'https://console.anthropic.com/settings/usage',
+        defaultModel: null,
+        availableModels: [],
+      };
+    },
+    async streamChat() {
+      throw Object.assign(
+        new Error('Anthropic is not enabled for account API keys yet. Use Gemini, Grok, or OpenAI-compatible in Profile & Vault.'),
+        { statusCode: 503, code: 'provider_not_configured' }
+      );
+    },
+  },
+  createByokAdapter({
     id: 'custom',
-    displayName: 'Custom API Provider',
+    displayName: 'Grok / Custom OpenAI-Compatible (Your Key)',
     externalDashboardUrl: '',
     quotaExposure: 'none',
-    envHint: 'ASSISTANT_CUSTOM_BASE_URL / ASSISTANT_CUSTOM_API_KEY',
   }),
 ];
 
@@ -517,6 +958,11 @@ export interface AssistantRouteOptions {
     opts?: { required?: boolean }
   ) => Promise<VerifiedFirebaseUser | null>;
   now?: () => Date;
+  /**
+   * When true (default), strictly requires a user-connected BYOK API key on every
+   * chat request. Website GEMINI_API_KEY is NEVER used regardless of this flag.
+   */
+  requireUserApiKey?: boolean;
 }
 
 export function registerAssistantProviderRoutes(
@@ -527,8 +973,9 @@ export function registerAssistantProviderRoutes(
   const usageLedger = opts.usageLedger ?? createInMemoryServerUsageLedger();
   const authFn = opts.authenticate ?? authenticateRequest;
   const getNow = opts.now ?? (() => new Date());
+  const requireUserApiKey = opts.requireUserApiKey ?? true;
 
-  // Safe provider catalog (contains zero secrets and never reads GEMINI_API_KEY)
+  // Safe provider catalog (NEVER uses or exposes website GEMINI_API_KEY)
   app.get('/api/assistant/status', async (req: Request, res: Response) => {
     try {
       const verifiedUser = await authFn(req, { required: false });
@@ -543,16 +990,16 @@ export function registerAssistantProviderRoutes(
       }
 
       const providers = getAssistantProviderDescriptors(adapters);
-      const activeProvider = providers.find((p) => p.status === 'ready') ?? null;
-
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        mode: 'api-provider-architecture',
+        mode: 'user-byok-only',
         textOnly: true,
-        complianceGateActive: providers.some((p) => p.status === 'disabled_compliance'),
+        complianceGateActive: false,
         requiresAuthForChat: true,
-        activeProviderId: activeProvider?.id ?? null,
-        activeModel: activeProvider?.defaultModel ?? null,
+        requiresUserApiKey: true,
+        usesWebsiteApiKey: false,
+        activeProviderId: null,
+        activeModel: null,
         providers,
       });
     } catch {
@@ -593,7 +1040,7 @@ export function registerAssistantProviderRoutes(
     }
   });
 
-  // Authenticated, rate-limited, budget-enforced text-only SSE chat endpoint
+  // Authenticated, rate-limited, BYOK-only SSE chat endpoint
   app.post('/api/assistant/chat/stream', async (req: Request, res: Response) => {
     let verifiedUser: VerifiedFirebaseUser | null = null;
     let attemptRecorded = false;
@@ -601,7 +1048,7 @@ export function registerAssistantProviderRoutes(
     let onResponseClose: (() => void) | null = null;
 
     try {
-      // 1. Strictly require authenticated Firebase user so server credentials cannot be abused
+      // 1. Strictly require authenticated Firebase user
       verifiedUser = await authFn(req, { required: true });
       if (!verifiedUser) {
         res.status(401).json({
@@ -636,7 +1083,23 @@ export function registerAssistantProviderRoutes(
         return;
       }
 
-      // 4. Enforce compliance gate and provider readiness
+      // 4. Strictly require the USER's connected API key — website API key is NEVER used
+      const userAiConfig = parseUserAiConfig(
+        (req.body as { byok?: unknown } | undefined)?.byok,
+        req.headers
+      );
+      if (requireUserApiKey && !userAiConfig) {
+        res.status(403).json({
+          error: {
+            code: 'user_api_not_connected',
+            message:
+              'The AI Assistant is unavailable because no API key is connected to your account. Connect your own API key in Profile & Vault. The website API key is not used.',
+          },
+        });
+        return;
+      }
+
+      // 5. Honor explicit placeholder/disabled adapters when configured
       const descriptor = adapter.getSafeDescriptor();
       if (descriptor.status === 'disabled_compliance') {
         res.status(403).json({
@@ -648,7 +1111,7 @@ export function registerAssistantProviderRoutes(
         });
         return;
       }
-      if (descriptor.status !== 'ready') {
+      if (descriptor.implementationState === 'placeholder') {
         res.status(503).json({
           error: {
             code: 'provider_not_configured',
@@ -659,7 +1122,7 @@ export function registerAssistantProviderRoutes(
         return;
       }
 
-      // 5. Enforce server-side daily & monthly usage budgets BEFORE calling provider
+      // 6. Enforce server-side daily & monthly usage budgets BEFORE calling provider
       const now = getNow();
       const budget = usageLedger.checkBudget(verifiedUser.uid, now);
       if (!budget.allowed) {
@@ -673,11 +1136,10 @@ export function registerAssistantProviderRoutes(
         return;
       }
 
-      // Record attempted request before launching stream
       usageLedger.recordAttempt(verifiedUser.uid, now);
       attemptRecorded = true;
 
-      // 6. Wire proper RESPONSE-disconnection cancellation (NOT IncomingMessage close!)
+      // 7. Wire proper RESPONSE-disconnection cancellation (NOT IncomingMessage close!)
       abortController = new AbortController();
       onResponseClose = () => {
         if (!res.writableEnded) {
@@ -699,6 +1161,7 @@ export function registerAssistantProviderRoutes(
         messages: payload.messages,
         instructions: payload.instructions,
         artifactMode: payload.artifactMode,
+        userAiConfig: userAiConfig ?? undefined,
         signal: abortController.signal,
         onDelta: (text) => {
           if (text && !res.writableEnded && !abortController?.signal.aborted) {
@@ -724,7 +1187,12 @@ export function registerAssistantProviderRoutes(
       usageLedger.recordSuccess(verifiedUser.uid, usage, getNow());
       writeSse(res, 'usage', {
         provider: adapter.id,
-        model: payload.model || descriptor.defaultModel || '',
+        model:
+          payload.model ||
+          userAiConfig?.verifiedModel ||
+          userAiConfig?.model ||
+          descriptor.defaultModel ||
+          '',
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
         totalTokens: usage.totalTokens,
@@ -754,7 +1222,7 @@ export function registerAssistantProviderRoutes(
       const statusCode =
         e?.statusCode && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
       const code = e?.code || 'provider_error';
-      const message = e?.message || 'Unable to process assistant request.';
+      const message = sanitizeErrorMessage(err, e?.message || 'Unable to process assistant request.');
       if (res.headersSent) {
         if (!res.writableEnded) {
           writeSse(res, 'error', { code, message });

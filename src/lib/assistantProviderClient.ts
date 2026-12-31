@@ -59,6 +59,8 @@ export interface AssistantServerStatus {
   textOnly: boolean;
   complianceGateActive: boolean;
   requiresAuthForChat: boolean;
+  requiresUserApiKey?: boolean;
+  usesWebsiteApiKey?: boolean;
   activeProviderId: AssistantProviderId | null;
   activeModel: string | null;
   providers: AssistantProviderInfo[];
@@ -116,6 +118,7 @@ export interface AssistantStreamUsageEvent {
 
 export type AssistantProviderErrorCode =
   | 'auth_required'
+  | 'user_api_not_connected'
   | 'usage_budget_exceeded'
   | 'provider_compliance_disabled'
   | 'provider_not_configured'
@@ -145,20 +148,22 @@ export interface ParsedSseEvent {
 
 export function getFallbackProviderCatalog(): AssistantServerStatus {
   return {
-    mode: 'api-provider-architecture',
+    mode: 'user-byok-only',
     textOnly: true,
-    complianceGateActive: true,
+    complianceGateActive: false,
     requiresAuthForChat: true,
+    requiresUserApiKey: true,
+    usesWebsiteApiKey: false,
     activeProviderId: null,
     activeModel: null,
     providers: [
       {
         id: 'gemini',
-        displayName: 'Google Gemini API',
-        implementationState: 'compliance_disabled',
-        status: 'disabled_compliance',
+        displayName: 'Google Gemini API (Your Key)',
+        implementationState: 'implemented',
+        status: 'not_configured',
         statusMessage:
-          'Disabled pending compliance review. Google’s published Gemini API terms include age and audience restrictions that must be verified for student-facing use before activation.',
+          'Uses only the API key connected to your StudyWeb account in Profile & Vault. The website API key is never used.',
         serverKeyConfigured: false,
         supportsStreaming: true,
         supportsStructuredArtifacts: true,
@@ -166,8 +171,6 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
         externalDashboardUrl: 'https://aistudio.google.com/usage',
         defaultModel: null,
         availableModels: [],
-        complianceNote:
-          'Isolated and disabled until the application owner verifies permitted age/audience eligibility.',
       },
       {
         id: 'openai',
@@ -298,6 +301,7 @@ export async function fetchServerAssistantUsage(
 function mapErrorCode(rawCode: string | undefined, status: number): AssistantProviderErrorCode {
   if (
     rawCode === 'auth_required' ||
+    rawCode === 'user_api_not_connected' ||
     rawCode === 'usage_budget_exceeded' ||
     rawCode === 'provider_compliance_disabled' ||
     rawCode === 'provider_not_configured' ||
@@ -314,12 +318,21 @@ function mapErrorCode(rawCode: string | undefined, status: number): AssistantPro
   return 'provider_error';
 }
 
+export interface AssistantUserApiPayload {
+  provider: 'gemini' | 'grok' | 'openai-compatible';
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+  verifiedModel?: string;
+}
+
 export async function streamAssistantChat(params: {
   provider: AssistantProviderId;
   model: string;
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   instructions?: string;
   artifactMode?: AssistantArtifactMode;
+  userApi?: AssistantUserApiPayload;
   signal?: AbortSignal;
   baseUrl?: string;
   getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
@@ -348,6 +361,7 @@ export async function streamAssistantChat(params: {
         ...(params.artifactMode && params.artifactMode !== 'none'
           ? { artifactMode: params.artifactMode }
           : {}),
+        ...(params.userApi ? { byok: params.userApi } : {}),
       }),
       cache: 'no-store',
       signal: params.signal,
