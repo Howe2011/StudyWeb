@@ -74,6 +74,7 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   community: 'Community Share',
   quiz: 'Practice',
   progress: 'Progress',
+  assistant: 'AI Assistant',
   vault: 'Account & Data',
   admin: 'Admin',
 };

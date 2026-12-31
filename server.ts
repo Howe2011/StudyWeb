@@ -10,6 +10,7 @@ import {
   gradeSingleAnswer,
 } from './server/quizEngine.ts';
 import { parseUserAiConfig, registerAiRoutes } from './server/aiRouter.ts';
+import { registerAssistantProviderRoutes } from './server/assistantProviders.ts';
 import { registerWebImportRoutes } from './server/webImport.ts';
 import {
   HttpSecurityError,
@@ -55,6 +56,7 @@ app.use(express.json({ limit: '4mb' }));
 
 registerWebImportRoutes(app);
 registerAiRoutes(app);
+registerAssistantProviderRoutes(app);
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({

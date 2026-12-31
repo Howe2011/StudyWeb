@@ -160,6 +160,9 @@ const LazyProfileVaultView = lazy(() =>
 const LazyPracticeView = lazy(() =>
   import('./components/PracticeView').then((m) => ({ default: m.PracticeView }))
 );
+const LazyAssistantView = lazy(() =>
+  import('./components/AssistantView').then((m) => ({ default: m.AssistantView }))
+);
 
 function RouteViewFallback() {
   return (
@@ -186,6 +189,7 @@ const MemoPlannerView = memo(LazyPlannerView);
 const MemoCommunityView = memo(LazyCommunityView);
 const MemoProgressView = memo(LazyProgressView);
 const MemoProfileVaultView = memo(LazyProfileVaultView);
+const MemoAssistantView = memo(LazyAssistantView);
 const MemoMobileBottomNav = memo(MobileBottomNav);
 
 const DEFAULT_LOOK: AppearanceSettings = {
@@ -381,7 +385,7 @@ function dailyBriefingStorageKey(uid?: string | null): string {
   return `studyweb_daily_briefing_dismissed:${uid || 'local'}`;
 }
 
-type PageSidebarKey = 'subjects' | 'notes' | 'practice' | 'calendar' | 'planner';
+type PageSidebarKey = 'subjects' | 'notes' | 'practice' | 'calendar' | 'planner' | 'assistant';
 
 const PAGE_SIDEBAR_STORAGE_KEYS: Record<PageSidebarKey, string> = {
   subjects: 'studydeck_subjects_sidebar_collapsed',
@@ -389,6 +393,7 @@ const PAGE_SIDEBAR_STORAGE_KEYS: Record<PageSidebarKey, string> = {
   practice: 'studydeck_practice_sidebar_collapsed',
   calendar: 'studydeck_calendar_sidebar_collapsed',
   planner: 'studydeck_planner_sidebar_collapsed',
+  assistant: 'studydeck_assistant_sidebar_collapsed',
 };
 
 function loadInitialPageSidebarsCollapsed(): Record<PageSidebarKey, boolean> {
@@ -398,6 +403,7 @@ function loadInitialPageSidebarsCollapsed(): Record<PageSidebarKey, boolean> {
     practice: false,
     calendar: false,
     planner: false,
+    assistant: false,
   };
   try {
     (Object.keys(PAGE_SIDEBAR_STORAGE_KEYS) as PageSidebarKey[]).forEach((key) => {
@@ -3022,6 +3028,7 @@ export default function App() {
   const activeSidebarPageKey: PageSidebarKey | null = useMemo(() => {
     if (activeTab === 'subjects') return 'subjects';
     if (activeTab === 'notes') return 'notes';
+    if (activeTab === 'assistant') return 'assistant';
     if (activeTab === 'calendar') return 'calendar';
     if (activeTab === 'planner') return 'planner';
     if (
@@ -3515,6 +3522,15 @@ export default function App() {
             <MemoProgressView
               workspace={workspace}
               onNavigate={handleNavigate}
+            />
+          )}
+
+          {activeTab === 'assistant' && (
+            <MemoAssistantView
+              workspace={workspace}
+              uid={firebaseUser?.uid ?? null}
+              sidebarOpen={pageSidebarOpen}
+              onUpdateWorkspace={updateWorkspace}
             />
           )}
 

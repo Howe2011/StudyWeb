@@ -17,6 +17,7 @@ export type WorkspaceTab =
   | 'quiz'
   | 'community'
   | 'progress'
+  | 'assistant'
   | 'vault'
   | 'admin';
 
