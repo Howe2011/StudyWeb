@@ -32,6 +32,7 @@ export interface AssistantNoteArtifact {
     action: 'created' | 'appended' | 'replaced';
     topicId: string;
     at: number;
+    copyCount?: number;
   };
 }
 
@@ -53,6 +54,7 @@ export interface AssistantFlashcardsArtifact {
     count: number;
     sectionName: string;
     at: number;
+    skippedDuplicates?: number;
   };
 }
 
@@ -77,6 +79,7 @@ export interface AssistantMcqArtifact {
     deckId: string;
     count: number;
     at: number;
+    skippedDuplicates?: number;
   };
 }
 

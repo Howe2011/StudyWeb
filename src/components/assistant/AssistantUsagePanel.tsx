@@ -8,17 +8,23 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { AssistantServerStatus } from '../../lib/assistantProviderClient';
+import {
+  AssistantServerStatus,
+  ServerAssistantUsageSnapshot,
+} from '../../lib/assistantProviderClient';
 import {
   AssistantUsageLimits,
   AssistantUsageState,
   computeUsageProgress,
+  getLocalTimezoneLabel,
   getUsageTotals,
 } from '../../lib/assistantUsageStore';
 
 interface AssistantUsagePanelProps {
   serverStatus: AssistantServerStatus;
   usage: AssistantUsageState;
+  serverUsage?: ServerAssistantUsageSnapshot | null;
+  serverUsageError?: string;
   refreshing: boolean;
   onRefreshStatus: () => void;
   onUpdateLimits: (next: Partial<AssistantUsageLimits>) => void;
@@ -71,6 +77,8 @@ function ProgressRow({
 export function AssistantUsagePanel({
   serverStatus,
   usage,
+  serverUsage = null,
+  serverUsageError,
   refreshing,
   onRefreshStatus,
   onUpdateLimits,
@@ -80,6 +88,7 @@ export function AssistantUsagePanel({
   const [draftLimits, setDraftLimits] = useState<AssistantUsageLimits>(usage.limits);
 
   const totals = getUsageTotals(usage);
+  const localTz = getLocalTimezoneLabel();
   const activeProvider =
     serverStatus.providers.find((p) => p.id === serverStatus.activeProviderId) ?? null;
 
@@ -163,14 +172,16 @@ export function AssistantUsagePanel({
               </div>
             </div>
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-              <div className="text-[11px] font-medium text-[var(--mute)]">Requests today</div>
+              <div className="text-[11px] font-medium text-[var(--mute)]">Attempted today (local)</div>
               <div className="mt-1 text-[18px] font-bold tabular-nums text-[var(--ink)]">
-                {formatNumber(totals.today.requests)}
+                {formatNumber(totals.today.attemptedRequests)}
               </div>
-              <div className="mt-0.5 text-[11px] text-[var(--mute)]">Measured by StudyWeb</div>
+              <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                {formatNumber(totals.today.successfulRequests)} ok · {formatNumber(totals.today.failedRequests)} failed · {formatNumber(totals.today.abortedRequests)} stopped
+              </div>
             </div>
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-              <div className="text-[11px] font-medium text-[var(--mute)]">Total tokens (month)</div>
+              <div className="text-[11px] font-medium text-[var(--mute)]">Total tokens (month, local)</div>
               <div className="mt-1 text-[18px] font-bold tabular-nums text-[var(--ink)]">
                 {formatNumber(totals.month.totalTokens)}
               </div>
@@ -193,13 +204,57 @@ export function AssistantUsagePanel({
             </div>
           </div>
 
-          {/* Local Limits Progress */}
+          {/* Server-Enforced Usage Budgets */}
+          <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
+            <div>
+              <h3 className="text-[13.5px] font-semibold">Server-enforced usage budgets</h3>
+              <p className="text-[11.5px] text-[var(--mute)]">
+                Enforced server-side per authenticated account · UTC reset
+                {serverUsage ? ` (${serverUsage.dailyKey} / ${serverUsage.monthlyKey})` : ''}.
+              </p>
+            </div>
+            {serverUsage ? (
+              <div className="space-y-3 pt-1">
+                <ProgressRow
+                  label="Daily server requests"
+                  used={serverUsage.today.attemptedRequests}
+                  limit={serverUsage.limits.dailyRequestsLimit}
+                  badge="Enforced server-side"
+                />
+                <ProgressRow
+                  label="Daily server tokens"
+                  used={serverUsage.today.totalTokens}
+                  limit={serverUsage.limits.dailyTokensLimit}
+                  badge="Enforced server-side"
+                />
+                <ProgressRow
+                  label="Monthly server tokens"
+                  used={serverUsage.month.totalTokens}
+                  limit={serverUsage.limits.monthlyTokensLimit}
+                  badge="Enforced server-side"
+                />
+                <div className="grid grid-cols-2 gap-2 pt-1 text-[11.5px] text-[var(--mute)] sm:grid-cols-4">
+                  <span>Succeeded: <strong className="text-[var(--ink)]">{formatNumber(serverUsage.today.successfulRequests)}</strong></span>
+                  <span>Failed: <strong className="text-[var(--ink)]">{formatNumber(serverUsage.today.failedRequests)}</strong></span>
+                  <span>Stopped: <strong className="text-[var(--ink)]">{formatNumber(serverUsage.today.abortedRequests)}</strong></span>
+                  <span>Input / Output: <strong className="text-[var(--ink)]">{formatNumber(serverUsage.today.inputTokens)} / {formatNumber(serverUsage.today.outputTokens)}</strong></span>
+                </div>
+                <p className="text-[11px] text-[var(--mute)]">{serverUsage.persistenceNote}</p>
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--mute)]">
+                {serverUsageError || 'Sign in to inspect server-enforced AI usage limits.'}
+              </p>
+            )}
+          </div>
+
+          {/* Local / Device-Specific Statistics & Preferences */}
           <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h3 className="text-[13.5px] font-semibold">Application-level usage limits</h3>
+                <h3 className="text-[13.5px] font-semibold">Local / device-specific statistics</h3>
                 <p className="text-[11.5px] text-[var(--mute)]">
-                  Local guardrails configured in StudyWeb (separate from provider billing quotas).
+                  Stored only in this browser using local timezone ({localTz}: {totals.todayKey} / {totals.monthKey}). Separate from server budgets and provider billing.
                 </p>
               </div>
               <button
@@ -276,23 +331,31 @@ export function AssistantUsagePanel({
               </div>
             ) : (
               <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-2 gap-2 rounded-lg border border-[color-mix(in_srgb,var(--line)_65%,transparent)] bg-[var(--card)] px-3 py-2 text-[11.5px] text-[var(--mute)] sm:grid-cols-3">
+                  <span>Attempted: <strong className="text-[var(--ink)]">{formatNumber(totals.today.attemptedRequests)}</strong></span>
+                  <span>Succeeded: <strong className="text-[var(--ink)]">{formatNumber(totals.today.successfulRequests)}</strong></span>
+                  <span>Failed: <strong className="text-[var(--ink)]">{formatNumber(totals.today.failedRequests)}</strong></span>
+                  <span>Stopped: <strong className="text-[var(--ink)]">{formatNumber(totals.today.abortedRequests)}</strong></span>
+                  <span>Input tokens: <strong className="text-[var(--ink)]">{formatNumber(totals.today.inputTokens)}</strong></span>
+                  <span>Output tokens: <strong className="text-[var(--ink)]">{formatNumber(totals.today.outputTokens)}</strong></span>
+                </div>
                 <ProgressRow
                   label="Daily requests"
-                  used={totals.today.requests}
+                  used={totals.today.attemptedRequests}
                   limit={usage.limits.dailyRequestsLimit}
-                  badge="Measured vs local limit"
+                  badge="Local / device only"
                 />
                 <ProgressRow
                   label="Daily tokens"
                   used={totals.today.totalTokens}
                   limit={usage.limits.dailyTokensLimit}
-                  badge="Measured vs local limit"
+                  badge="Local / device only"
                 />
                 <ProgressRow
                   label="Monthly tokens"
                   used={totals.month.totalTokens}
                   limit={usage.limits.monthlyTokensLimit}
-                  badge="Measured vs local limit"
+                  badge="Local / device only"
                 />
               </div>
             )}
@@ -330,12 +393,12 @@ export function AssistantUsagePanel({
             <h3 className="text-[13.5px] font-semibold">Provider adapters</h3>
             <div className="grid gap-2.5 sm:grid-cols-2">
               {serverStatus.providers.map((p) => {
-                const statusBadge =
-                  p.status === 'ready'
-                    ? { label: 'Connected', color: 'var(--ok)' }
-                    : p.status === 'disabled_compliance'
-                      ? { label: 'Disabled (compliance)', color: '#d97706' }
-                      : { label: 'Not configured', color: 'var(--mute)' };
+                const implBadge =
+                  p.implementationState === 'implemented'
+                    ? { label: 'Implemented', color: 'var(--ok)' }
+                    : p.implementationState === 'compliance_disabled'
+                      ? { label: 'Compliance disabled', color: '#d97706' }
+                      : { label: 'Placeholder only', color: 'var(--mute)' };
                 return (
                   <div
                     key={p.id}
@@ -348,9 +411,9 @@ export function AssistantUsagePanel({
                         </span>
                         <span
                           className="text-[11px] font-semibold"
-                          style={{ color: statusBadge.color }}
+                          style={{ color: implBadge.color }}
                         >
-                          {statusBadge.label}
+                          {implBadge.label}
                         </span>
                       </div>
                       <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">

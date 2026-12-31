@@ -1,12 +1,14 @@
 /**
- * Accurate, provider-agnostic AI usage and limits tracker for StudyWeb.
+ * Local/device-specific AI usage statistics tracker for StudyWeb.
  *
- * Accuracy & honesty guarantees:
- * - Clearly separates:
- *   1. StudyWeb-measured usage (recorded from real completed API responses).
- *   2. Provider-reported quota / rate-limit headers (null when not exposed — NEVER invented).
- *   3. Application-level local limits (configured by user/app).
- *   4. Estimated cost (computed ONLY when unit pricing is explicitly known; null otherwise).
+ * IMPORTANT ACCURACY DISTINCTIONS:
+ * - Stats recorded here are LOCAL / DEVICE-SPECIFIC browser records using the
+ *   user's local timezone (NOT authoritative server billing quotas).
+ * - Actual enforceable daily/monthly usage budgets live on the server and are
+ *   fetched from GET /api/assistant/usage.
+ * - Tracks attemptedRequests, successfulRequests, failedRequests, abortedRequests,
+ *   inputTokens, outputTokens, totalTokens, and estimatedCostUsd separately.
+ * - Never invents provider-reported quotas (null when not exposed).
  * - Never stores API keys or credentials.
  */
 
@@ -22,19 +24,21 @@ export interface AssistantUsageLimits {
 }
 
 export interface AssistantUsageBucket {
-  requests: number;
+  attemptedRequests: number;
+  successfulRequests: number;
+  failedRequests: number;
+  abortedRequests: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number | null;
-  errors: number;
 }
 
 export interface AssistantUsageState {
-  version: 1;
+  version: 2;
   limits: AssistantUsageLimits;
-  daily: Record<string, AssistantUsageBucket>; // YYYY-MM-DD -> bucket
-  monthly: Record<string, AssistantUsageBucket>; // YYYY-MM -> bucket
+  daily: Record<string, AssistantUsageBucket>; // local YYYY-MM-DD -> bucket
+  monthly: Record<string, AssistantUsageBucket>; // local YYYY-MM -> bucket
   byProvider: Partial<Record<AssistantProviderId, AssistantUsageBucket>>;
   providerReportedQuota: AssistantRateLimitSnapshot | null;
   lastError: {
@@ -45,7 +49,7 @@ export interface AssistantUsageState {
   updatedAt: string;
 }
 
-export const ASSISTANT_USAGE_STORAGE_PREFIX = 'studyweb_assistant_usage_v1:';
+export const ASSISTANT_USAGE_STORAGE_PREFIX = 'studyweb_assistant_usage_v2:';
 
 export const DEFAULT_USAGE_LIMITS: AssistantUsageLimits = {
   dailyRequestsLimit: 50,
@@ -57,20 +61,43 @@ export function assistantUsageStorageKey(uid?: string | null): string {
   return `${ASSISTANT_USAGE_STORAGE_PREFIX}${uid || 'guest'}`;
 }
 
+export function getLocalTimezoneLabel(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local time';
+  } catch {
+    return 'Local time';
+  }
+}
+
+export function todayDayKey(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function currentMonthKey(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
 export function createEmptyUsageBucket(): AssistantUsageBucket {
   return {
-    requests: 0,
+    attemptedRequests: 0,
+    successfulRequests: 0,
+    failedRequests: 0,
+    abortedRequests: 0,
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
     estimatedCostUsd: null,
-    errors: 0,
   };
 }
 
 export function createInitialUsageState(): AssistantUsageState {
   return {
-    version: 1,
+    version: 2,
     limits: { ...DEFAULT_USAGE_LIMITS },
     daily: {},
     monthly: {},
@@ -81,37 +108,43 @@ export function createInitialUsageState(): AssistantUsageState {
   };
 }
 
-export function todayDayKey(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
-}
-
-export function currentMonthKey(now = new Date()): string {
-  return now.toISOString().slice(0, 7);
-}
-
 function sanitizeBucket(raw: unknown): AssistantUsageBucket {
   if (!raw || typeof raw !== 'object') return createEmptyUsageBucket();
   const b = raw as Record<string, unknown>;
-  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
   const inputTokens = n(b.inputTokens);
   const outputTokens = n(b.outputTokens);
   const totalTokens = n(b.totalTokens) || inputTokens + outputTokens;
+  // Backward-compatible read of legacy requests/errors fields
+  const successfulRequests = n(b.successfulRequests ?? b.requests);
+  const failedRequests = n(b.failedRequests ?? b.errors);
+  const abortedRequests = n(b.abortedRequests);
+  const attemptedRequests = Math.max(
+    n(b.attemptedRequests),
+    successfulRequests + failedRequests + abortedRequests
+  );
   return {
-    requests: n(b.requests),
+    attemptedRequests,
+    successfulRequests,
+    failedRequests,
+    abortedRequests,
     inputTokens,
     outputTokens,
     totalTokens,
     estimatedCostUsd:
-      typeof b.estimatedCostUsd === 'number' && Number.isFinite(b.estimatedCostUsd) && b.estimatedCostUsd >= 0
+      typeof b.estimatedCostUsd === 'number' &&
+      Number.isFinite(b.estimatedCostUsd) &&
+      b.estimatedCostUsd >= 0
         ? b.estimatedCostUsd
         : null,
-    errors: n(b.errors),
   };
 }
 
 export function loadAssistantUsage(uid?: string | null): AssistantUsageState {
   try {
-    const raw = globalThis.localStorage?.getItem(assistantUsageStorageKey(uid));
+    const raw =
+      globalThis.localStorage?.getItem(assistantUsageStorageKey(uid)) ??
+      globalThis.localStorage?.getItem(`studyweb_assistant_usage_v1:${uid || 'guest'}`);
     if (!raw) return createInitialUsageState();
     const parsed = JSON.parse(raw) as Partial<AssistantUsageState>;
     if (!parsed || typeof parsed !== 'object') return createInitialUsageState();
@@ -153,7 +186,7 @@ export function loadAssistantUsage(uid?: string | null): AssistantUsageState {
     }
 
     return {
-      version: 1,
+      version: 2,
       limits,
       daily,
       monthly,
@@ -195,14 +228,7 @@ export function estimateTokenCostUsd(
 
 function addToBucket(
   prev: AssistantUsageBucket | undefined,
-  delta: {
-    requests: number;
-    inputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
-    estimatedCostUsd: number | null;
-    errors: number;
-  }
+  delta: AssistantUsageBucket
 ): AssistantUsageBucket {
   const base = prev ?? createEmptyUsageBucket();
   const nextCost =
@@ -210,12 +236,41 @@ function addToBucket(
       ? base.estimatedCostUsd
       : (base.estimatedCostUsd ?? 0) + delta.estimatedCostUsd;
   return {
-    requests: base.requests + delta.requests,
+    attemptedRequests: base.attemptedRequests + delta.attemptedRequests,
+    successfulRequests: base.successfulRequests + delta.successfulRequests,
+    failedRequests: base.failedRequests + delta.failedRequests,
+    abortedRequests: base.abortedRequests + delta.abortedRequests,
     inputTokens: base.inputTokens + delta.inputTokens,
     outputTokens: base.outputTokens + delta.outputTokens,
     totalTokens: base.totalTokens + delta.totalTokens,
     estimatedCostUsd: nextCost,
-    errors: base.errors + delta.errors,
+  };
+}
+
+export function recordAssistantAttempt(
+  state: AssistantUsageState,
+  entry: { provider?: AssistantProviderId; now?: Date }
+): AssistantUsageState {
+  const now = entry.now ?? new Date();
+  const day = todayDayKey(now);
+  const month = currentMonthKey(now);
+  const delta: AssistantUsageBucket = {
+    ...createEmptyUsageBucket(),
+    attemptedRequests: 1,
+  };
+  return {
+    ...state,
+    daily: { ...state.daily, [day]: addToBucket(state.daily[day], delta) },
+    monthly: { ...state.monthly, [month]: addToBucket(state.monthly[month], delta) },
+    ...(entry.provider
+      ? {
+          byProvider: {
+            ...state.byProvider,
+            [entry.provider]: addToBucket(state.byProvider[entry.provider], delta),
+          },
+        }
+      : {}),
+    updatedAt: now.toISOString(),
   };
 }
 
@@ -228,6 +283,7 @@ export function recordAssistantUsage(
     totalTokens?: number;
     pricing?: { inputCostPerMillionUsd: number | null; outputCostPerMillionUsd: number | null } | null;
     rateLimit?: AssistantRateLimitSnapshot | null;
+    countAttempt?: boolean;
     now?: Date;
   }
 ): AssistantUsageState {
@@ -239,25 +295,21 @@ export function recordAssistantUsage(
   const totalTokens = Math.max(0, Math.round(entry.totalTokens ?? inputTokens + outputTokens));
   const estimatedCostUsd = estimateTokenCostUsd(inputTokens, outputTokens, entry.pricing);
 
-  const delta = {
-    requests: 1,
+  const delta: AssistantUsageBucket = {
+    attemptedRequests: entry.countAttempt ? 1 : 0,
+    successfulRequests: 1,
+    failedRequests: 0,
+    abortedRequests: 0,
     inputTokens,
     outputTokens,
     totalTokens,
     estimatedCostUsd,
-    errors: 0,
   };
 
   return {
     ...state,
-    daily: {
-      ...state.daily,
-      [day]: addToBucket(state.daily[day], delta),
-    },
-    monthly: {
-      ...state.monthly,
-      [month]: addToBucket(state.monthly[month], delta),
-    },
+    daily: { ...state.daily, [day]: addToBucket(state.daily[day], delta) },
+    monthly: { ...state.monthly, [month]: addToBucket(state.monthly[month], delta) },
     byProvider: {
       ...state.byProvider,
       [entry.provider]: addToBucket(state.byProvider[entry.provider], delta),
@@ -274,19 +326,19 @@ export function recordAssistantError(
     provider?: AssistantProviderId;
     code: string;
     message: string;
+    aborted?: boolean;
+    countAttempt?: boolean;
     now?: Date;
   }
 ): AssistantUsageState {
   const now = entry.now ?? new Date();
   const day = todayDayKey(now);
   const month = currentMonthKey(now);
-  const delta = {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    estimatedCostUsd: null,
-    errors: 1,
+  const delta: AssistantUsageBucket = {
+    ...createEmptyUsageBucket(),
+    attemptedRequests: entry.countAttempt ? 1 : 0,
+    failedRequests: entry.aborted ? 0 : 1,
+    abortedRequests: entry.aborted ? 1 : 0,
   };
   return {
     ...state,
@@ -300,11 +352,15 @@ export function recordAssistantError(
           },
         }
       : {}),
-    lastError: {
-      code: entry.code,
-      message: entry.message.slice(0, 300),
-      at: now.getTime(),
-    },
+    ...(entry.aborted
+      ? {}
+      : {
+          lastError: {
+            code: entry.code,
+            message: entry.message.slice(0, 300),
+            at: now.getTime(),
+          },
+        }),
     updatedAt: now.toISOString(),
   };
 }
@@ -339,34 +395,22 @@ export function computeUsageProgress(used: number, limit: number): number {
 }
 
 export function getUsageTotals(state: AssistantUsageState, now = new Date()) {
-  const today = state.daily[todayDayKey(now)] ?? createEmptyUsageBucket();
-  const month = state.monthly[currentMonthKey(now)] ?? createEmptyUsageBucket();
-  let allTimeRequests = 0;
-  let allTimeInput = 0;
-  let allTimeOutput = 0;
-  let allTimeTotal = 0;
-  let allTimeErrors = 0;
-  let allTimeCost: number | null = null;
+  const todayKey = todayDayKey(now);
+  const monthKey = currentMonthKey(now);
+  const today = state.daily[todayKey] ?? createEmptyUsageBucket();
+  const month = state.monthly[monthKey] ?? createEmptyUsageBucket();
+  const allTime = createEmptyUsageBucket();
   for (const bucket of Object.values(state.monthly)) {
-    allTimeRequests += bucket.requests;
-    allTimeInput += bucket.inputTokens;
-    allTimeOutput += bucket.outputTokens;
-    allTimeTotal += bucket.totalTokens;
-    allTimeErrors += bucket.errors;
+    allTime.attemptedRequests += bucket.attemptedRequests;
+    allTime.successfulRequests += bucket.successfulRequests;
+    allTime.failedRequests += bucket.failedRequests;
+    allTime.abortedRequests += bucket.abortedRequests;
+    allTime.inputTokens += bucket.inputTokens;
+    allTime.outputTokens += bucket.outputTokens;
+    allTime.totalTokens += bucket.totalTokens;
     if (bucket.estimatedCostUsd !== null) {
-      allTimeCost = (allTimeCost ?? 0) + bucket.estimatedCostUsd;
+      allTime.estimatedCostUsd = (allTime.estimatedCostUsd ?? 0) + bucket.estimatedCostUsd;
     }
   }
-  return {
-    today,
-    month,
-    allTime: {
-      requests: allTimeRequests,
-      inputTokens: allTimeInput,
-      outputTokens: allTimeOutput,
-      totalTokens: allTimeTotal,
-      errors: allTimeErrors,
-      estimatedCostUsd: allTimeCost,
-    },
-  };
+  return { todayKey, monthKey, today, month, allTime };
 }

@@ -1,10 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
 import {
+  AssistantProviderAdapter,
+  createInMemoryServerUsageLedger,
   getAssistantProviderAdapter,
   getAssistantProviderDescriptors,
+  registerAssistantProviderRoutes,
   validateAssistantChatRequest,
 } from '../server/assistantProviders';
+import {
+  validateStructuredArtifact,
+  type StructuredArtifactPayload,
+} from '../src/lib/assistantArtifactSchema';
 import {
   appendMessageToConversation,
   createConversation,
@@ -19,24 +28,35 @@ import {
 import {
   computeUsageProgress,
   createInitialUsageState,
+  currentMonthKey,
   estimateTokenCostUsd,
   getUsageTotals,
+  recordAssistantAttempt,
   recordAssistantError,
   recordAssistantUsage,
+  todayDayKey,
   updateAssistantLimits,
 } from '../src/lib/assistantUsageStore';
 import {
   appendNoteContent,
+  artifactFromStructuredPayload,
   buildNewNoteTopic,
   buildStudyFlashcards,
   buildStudyWebContextCatalog,
+  deduplicateFlashcardsAgainstExisting,
+  deduplicateMcqCardsAgainstExisting,
   markdownToStructuredNote,
   parseFlashcardsFromText,
   parseMcqsFromText,
   replaceNoteContent,
   retrieveRelevantContext,
 } from '../src/lib/studywebAssistantTools';
-import { parseSseBuffer } from '../src/lib/assistantProviderClient';
+import {
+  AssistantProviderError,
+  fetchServerAssistantUsage,
+  parseSseBuffer,
+  streamAssistantChat,
+} from '../src/lib/assistantProviderClient';
 import type { WorkspaceData } from '../src/types';
 
 function makeMockWorkspace(): WorkspaceData {
@@ -128,13 +148,43 @@ function makeMockWorkspace(): WorkspaceData {
   };
 }
 
-test('server provider layer enforces Gemini compliance gate and never exposes keys', async () => {
+async function withTestServer(
+  setup: (app: express.Express) => void,
+  run: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const app = express();
+  app.use(express.json());
+  setup(app);
+  const server = await new Promise<ReturnType<express.Express['listen']>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    await run(baseUrl);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+}
+
+test('server provider layer enforces Gemini compliance gate, labels placeholders honestly, and never exposes keys', async () => {
   const descriptors = getAssistantProviderDescriptors();
   const gemini = descriptors.find((p) => p.id === 'gemini');
   assert.ok(gemini);
+  assert.equal(gemini.implementationState, 'compliance_disabled');
   assert.equal(gemini.status, 'disabled_compliance');
   assert.equal(gemini.serverKeyConfigured, false);
   assert.equal(gemini.availableModels.length, 0);
+
+  for (const id of ['openai', 'anthropic', 'custom'] as const) {
+    const desc = descriptors.find((p) => p.id === id);
+    assert.ok(desc);
+    assert.equal(desc.implementationState, 'placeholder');
+    assert.equal(desc.status, 'not_configured');
+  }
 
   const adapter = getAssistantProviderAdapter('gemini');
   assert.ok(adapter);
@@ -160,24 +210,413 @@ test('server provider layer enforces Gemini compliance gate and never exposes ke
     })
   );
   assert.throws(() =>
-    validateAssistantChatRequest({ provider: 'unknown_provider', messages: [{ role: 'user', content: 'hi' }] })
+    validateAssistantChatRequest({
+      provider: 'unknown_provider',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
   );
 });
 
-test('usage store distinguishes measured usage, provider-reported quota, local limits, and estimated costs', () => {
-  const now = new Date('2026-12-31T10:00:00.000Z');
+test('HTTP routes reject unauthenticated chat/usage requests and enforce provider states', async () => {
+  const ledger = createInMemoryServerUsageLedger();
+  const fakeAuth = async (req: express.Request) => {
+    const auth = req.header('authorization') || '';
+    if (auth === 'Bearer test-user-token') {
+      return {
+        uid: 'uid_alice',
+        email: 'alice@example.com',
+        emailVerified: true,
+        isAnonymous: false,
+      };
+    }
+    return null;
+  };
+
+  await withTestServer(
+    (app) => {
+      registerAssistantProviderRoutes(app, { authenticate: fakeAuth, usageLedger: ledger });
+    },
+    async (baseUrl) => {
+      // Unauthenticated chat -> 401
+      const unauthChat = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai',
+          messages: [{ role: 'user', content: 'Hello' }],
+        }),
+      });
+      assert.equal(unauthChat.status, 401);
+      const unauthChatJson = (await unauthChat.json()) as { error?: { code?: string } };
+      assert.equal(unauthChatJson.error?.code, 'auth_required');
+
+      // Unauthenticated usage -> 401
+      const unauthUsage = await fetch(`${baseUrl}/api/assistant/usage`);
+      assert.equal(unauthUsage.status, 401);
+
+      // Authenticated status is readable and exposes no secrets
+      const statusRes = await fetch(`${baseUrl}/api/assistant/status`);
+      assert.equal(statusRes.status, 200);
+      const statusJson = (await statusRes.json()) as { requiresAuthForChat?: boolean };
+      assert.equal(statusJson.requiresAuthForChat, true);
+
+      // Authenticated Gemini -> 403 compliance disabled
+      const geminiRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer test-user-token',
+        },
+        body: JSON.stringify({
+          provider: 'gemini',
+          messages: [{ role: 'user', content: 'Hello' }],
+        }),
+      });
+      assert.equal(geminiRes.status, 403);
+      const geminiJson = (await geminiRes.json()) as { error?: { code?: string } };
+      assert.equal(geminiJson.error?.code, 'provider_compliance_disabled');
+
+      // Authenticated OpenAI placeholder -> 503 not configured
+      const openaiRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer test-user-token',
+        },
+        body: JSON.stringify({
+          provider: 'openai',
+          messages: [{ role: 'user', content: 'Hello' }],
+        }),
+      });
+      assert.equal(openaiRes.status, 503);
+      const openaiJson = (await openaiRes.json()) as { error?: { code?: string } };
+      assert.equal(openaiJson.error?.code, 'provider_not_configured');
+    }
+  );
+});
+
+test('HTTP SSE route streams deltas, validated structured artifacts, usage, and enforces budgets', async () => {
+  const fixedNow = new Date('2026-12-31T10:00:00.000Z');
+  const ledger = createInMemoryServerUsageLedger({
+    dailyRequestsLimit: 2,
+    dailyTokensLimit: 500,
+    monthlyTokensLimit: 500,
+  });
+
+  const testAdapter: AssistantProviderAdapter = {
+    id: 'custom',
+    getSafeDescriptor() {
+      return {
+        id: 'custom',
+        displayName: 'Test-only adapter',
+        implementationState: 'implemented',
+        status: 'ready',
+        statusMessage: 'Test adapter ready',
+        serverKeyConfigured: true,
+        supportsStreaming: true,
+        supportsStructuredArtifacts: true,
+        quotaExposure: 'none',
+        externalDashboardUrl: '',
+        defaultModel: 'test-model',
+        availableModels: [
+          {
+            id: 'test-model',
+            label: 'Test Model',
+            inputCostPerMillionUsd: 0,
+            outputCostPerMillionUsd: 0,
+          },
+        ],
+      };
+    },
+    async streamChat({ onDelta, onArtifact }) {
+      onDelta('Here is ');
+      onDelta('your quiz.');
+      // Invalid artifact should be filtered by server validation and never reach onArtifact on client
+      onArtifact?.({ type: 'mcq', title: 'Broken', questions: [] });
+      onArtifact?.({
+        type: 'mcq',
+        title: 'Induction Quiz',
+        deckTitle: 'Induction Quiz',
+        subject: 'Physics',
+        questions: [
+          {
+            question: 'What is the SI unit of magnetic flux?',
+            options: ['Tesla', 'Weber', 'Henry', 'Volt'],
+            correctIndex: 1,
+            explanation: 'Flux is measured in Webers (Wb).',
+            difficulty: 'medium',
+          },
+        ],
+      });
+      return { inputTokens: 120, outputTokens: 180, totalTokens: 300, rateLimit: null };
+    },
+  };
+
+  await withTestServer(
+    (app) => {
+      registerAssistantProviderRoutes(app, {
+        adapters: [testAdapter],
+        usageLedger: ledger,
+        authenticate: async () => ({
+          uid: 'uid_stream_test',
+          email: 'stream@example.com',
+          emailVerified: true,
+          isAnonymous: false,
+        }),
+        now: () => fixedNow,
+      });
+    },
+    async (baseUrl) => {
+      const deltas: string[] = [];
+      const artifacts: StructuredArtifactPayload[] = [];
+      let usageTokens = 0;
+
+      await streamAssistantChat({
+        provider: 'custom',
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'Quiz me on flux' }],
+        artifactMode: 'mcq',
+        baseUrl,
+        getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
+        onDelta: (t) => deltas.push(t),
+        onArtifact: (a) => artifacts.push(a),
+        onUsage: (u) => {
+          usageTokens = u.totalTokens;
+        },
+      });
+
+      assert.equal(deltas.join(''), 'Here is your quiz.');
+      assert.equal(artifacts.length, 1);
+      assert.equal(artifacts[0].type, 'mcq');
+      assert.equal(usageTokens, 300);
+
+      // Verify server usage endpoint reflects exact counts
+      const usageSnap = await fetchServerAssistantUsage(baseUrl, async () => ({
+        Accept: 'application/json',
+        Authorization: 'Bearer ok',
+      }));
+      assert.ok(usageSnap.snapshot);
+      assert.equal(usageSnap.snapshot.today.attemptedRequests, 1);
+      assert.equal(usageSnap.snapshot.today.successfulRequests, 1);
+      assert.equal(usageSnap.snapshot.today.totalTokens, 300);
+
+      // Second request succeeds (total tokens becomes 600 > dailyTokensLimit 500)
+      await streamAssistantChat({
+        provider: 'custom',
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'Another quiz' }],
+        baseUrl,
+        getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
+        onDelta: () => {},
+      });
+
+      // Third request MUST be blocked with 429 usage_budget_exceeded
+      await assert.rejects(
+        () =>
+          streamAssistantChat({
+            provider: 'custom',
+            model: 'test-model',
+            messages: [{ role: 'user', content: 'Should fail budget' }],
+            baseUrl,
+            getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
+            onDelta: () => {},
+          }),
+        (err: unknown) =>
+          err instanceof AssistantProviderError &&
+          err.status === 429 &&
+          err.code === 'usage_budget_exceeded'
+      );
+    }
+  );
+});
+
+test('client abort triggers server response-close AbortSignal and records abortedRequests', async () => {
+  const ledger = createInMemoryServerUsageLedger();
+  let adapterSignalAborted = false;
+  let signalAbortResolve: (() => void) | null = null;
+  const signalAbortedPromise = new Promise<void>((resolve) => {
+    signalAbortResolve = resolve;
+  });
+
+  const slowAdapter: AssistantProviderAdapter = {
+    id: 'custom',
+    getSafeDescriptor() {
+      return {
+        id: 'custom',
+        displayName: 'Slow test adapter',
+        implementationState: 'implemented',
+        status: 'ready',
+        statusMessage: 'Ready',
+        serverKeyConfigured: true,
+        supportsStreaming: true,
+        supportsStructuredArtifacts: false,
+        quotaExposure: 'none',
+        externalDashboardUrl: '',
+        defaultModel: 'slow-model',
+        availableModels: [],
+      };
+    },
+    async streamChat({ signal, onDelta }) {
+      onDelta('Partial ');
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            adapterSignalAborted = true;
+            signalAbortResolve?.();
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      return { inputTokens: 10, outputTokens: 5, totalTokens: 15, rateLimit: null };
+    },
+  };
+
+  await withTestServer(
+    (app) => {
+      registerAssistantProviderRoutes(app, {
+        adapters: [slowAdapter],
+        usageLedger: ledger,
+        authenticate: async () => ({
+          uid: 'uid_abort_test',
+          email: 'abort@example.com',
+          emailVerified: true,
+          isAnonymous: false,
+        }),
+      });
+    },
+    async (baseUrl) => {
+      const controller = new AbortController();
+      const received: string[] = [];
+
+      await assert.rejects(
+        () =>
+          streamAssistantChat({
+            provider: 'custom',
+            model: 'slow-model',
+            messages: [{ role: 'user', content: 'Stream slowly' }],
+            signal: controller.signal,
+            baseUrl,
+            getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
+            onDelta: (t) => {
+              received.push(t);
+              controller.abort();
+            },
+          }),
+        (err: unknown) => err instanceof AssistantProviderError && err.code === 'aborted'
+      );
+
+      assert.equal(received.join(''), 'Partial ');
+      await Promise.race([
+        signalAbortedPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Upstream AbortSignal was not triggered')), 1500)
+        ),
+      ]);
+      assert.equal(adapterSignalAborted, true);
+
+      // Wait for the route handler's post-abort microtask to persist abortedRequests
+      let snap = ledger.getSnapshot('uid_abort_test');
+      const deadline = Date.now() + 500;
+      while (snap.today.abortedRequests === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+        snap = ledger.getSnapshot('uid_abort_test');
+      }
+      assert.equal(snap.today.attemptedRequests, 1);
+      assert.equal(snap.today.abortedRequests, 1);
+      assert.equal(snap.today.successfulRequests, 0);
+    }
+  );
+});
+
+test('interrupted SSE stream without event: done rejects with stream_interrupted and preserves partial text', async () => {
+  await withTestServer(
+    (app) => {
+      app.post('/api/assistant/chat/stream', (_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write('event: delta\ndata: {"text":"Hello "}\n\n');
+        res.write('event: delta\ndata: {"text":"partial"}\n\n');
+        res.end(); // Intentionally omit event: done
+      });
+    },
+    async (baseUrl) => {
+      const received: string[] = [];
+      await assert.rejects(
+        () =>
+          streamAssistantChat({
+            provider: 'custom',
+            model: 'any',
+            messages: [{ role: 'user', content: 'Hi' }],
+            baseUrl,
+            getHeaders: async (base) => base,
+            onDelta: (t) => received.push(t),
+          }),
+        (err: unknown) =>
+          err instanceof AssistantProviderError && err.code === 'stream_interrupted'
+      );
+      assert.equal(received.join(''), 'Hello partial');
+    }
+  );
+});
+
+test('validateStructuredArtifact accepts valid schemas and rejects malformed payloads', () => {
+  const validNote = validateStructuredArtifact({
+    type: 'note',
+    title: 'Faraday Law',
+    summary: 'Changing magnetic flux induces an EMF.',
+    sections: [{ heading: 'Formula', points: ['EMF = -N dΦ/dt'] }],
+    keyTerms: [{ term: 'Magnetic flux', definition: 'Product of B and A perpendicular.' }],
+  });
+  assert.equal(validNote.ok, true);
+  if (validNote.ok) {
+    const art = artifactFromStructuredPayload(validNote.payload, { subjectId: 'sub_phys' });
+    assert.equal(art.type, 'note');
+    assert.equal(art.subjectId, 'sub_phys');
+  }
+
+  const badMcq = validateStructuredArtifact({
+    type: 'mcq',
+    title: 'Bad',
+    questions: [
+      {
+        question: 'Out of range answer',
+        options: ['A', 'B'],
+        correctIndex: 3, // invalid!
+      },
+    ],
+  });
+  assert.equal(badMcq.ok, false);
+
+  const emptyCards = validateStructuredArtifact({
+    type: 'flashcards',
+    title: 'Empty',
+    cards: [],
+  });
+  assert.equal(emptyCards.ok, false);
+});
+
+test('usage store uses local timezone keys and distinguishes attempted, succeeded, failed, and aborted requests', () => {
+  const now = new Date(2026, 11, 31, 23, 30, 0); // local time
   let state = createInitialUsageState();
   assert.equal(state.providerReportedQuota, null);
+  assert.equal(todayDayKey(now), '2026-12-31');
+  assert.equal(currentMonthKey(now), '2026-12');
 
-  // No pricing -> estimated cost stays null (never invented)
+  // Attempt + succeed (no double count)
+  state = recordAssistantAttempt(state, { provider: 'openai', now });
   state = recordAssistantUsage(state, {
     provider: 'openai',
     inputTokens: 1200,
     outputTokens: 300,
+    countAttempt: false,
     now,
   });
   let totals = getUsageTotals(state, now);
-  assert.equal(totals.today.requests, 1);
+  assert.equal(totals.today.attemptedRequests, 1);
+  assert.equal(totals.today.successfulRequests, 1);
   assert.equal(totals.today.totalTokens, 1500);
   assert.equal(totals.today.estimatedCostUsd, null);
 
@@ -189,31 +628,34 @@ test('usage store distinguishes measured usage, provider-reported quota, local l
     }),
     2
   );
-  state = recordAssistantUsage(state, {
-    provider: 'openai',
-    inputTokens: 1000,
-    outputTokens: 500,
-    pricing: { inputCostPerMillionUsd: 1, outputCostPerMillionUsd: 2 },
-    rateLimit: {
-      requestsRemaining: 42,
-      requestsLimit: 60,
-      tokensRemaining: 90_000,
-      tokensLimit: 100_000,
-      resetAt: '2026-12-31T10:01:00.000Z',
-    },
-    now,
-  });
+
+  // Attempt + fail
+  state = recordAssistantAttempt(state, { provider: 'gemini', now });
   state = recordAssistantError(state, {
     provider: 'gemini',
     code: 'provider_compliance_disabled',
     message: 'Disabled pending compliance review',
+    countAttempt: false,
     now,
   });
+
+  // Attempt + abort
+  state = recordAssistantAttempt(state, { provider: 'openai', now });
+  state = recordAssistantError(state, {
+    provider: 'openai',
+    code: 'aborted',
+    message: 'Stopped',
+    aborted: true,
+    countAttempt: false,
+    now,
+  });
+
   state = updateAssistantLimits(state, { dailyRequestsLimit: 100 });
   totals = getUsageTotals(state, now);
-  assert.equal(totals.today.requests, 2);
-  assert.equal(totals.today.errors, 1);
-  assert.equal(state.providerReportedQuota?.requestsRemaining, 42);
+  assert.equal(totals.today.attemptedRequests, 3);
+  assert.equal(totals.today.successfulRequests, 1);
+  assert.equal(totals.today.failedRequests, 1);
+  assert.equal(totals.today.abortedRequests, 1);
   assert.equal(computeUsageProgress(25, 100), 25);
 });
 
@@ -273,7 +715,7 @@ test('assistantStore groups conversations by date, supports edit/truncate, searc
   }
 });
 
-test('context retrieval selects only relevant StudyWeb items and artifact builders map to real models', () => {
+test('context retrieval, note/flashcard/MCQ builders, and duplicate-save deduplication work accurately', () => {
   const ws = makeMockWorkspace();
   const catalog = buildStudyWebContextCatalog(ws, []);
   const bioMatches = retrieveRelevantContext(catalog, 'make flashcards for mitosis cell cycle');
@@ -303,18 +745,22 @@ test('context retrieval selects only relevant StudyWeb items and artifact builde
   assert.equal(replaced.notes.sections.length, 1);
   assert.equal(replaced.notes.sections[0].heading, 'Replaced');
 
+  // Flashcard deduplication against existing cards in same subject + deck
   const fcDrafts = parseFlashcardsFromText(
-    'Q: What is Lenz Law?\nA: Induced current opposes the change in flux.\n\nQ: Unit of flux?\nA: Weber'
+    'Q: What happens during metaphase?\nA: Chromosomes align at the cell equator.\n\nQ: What is cytokinesis?\nA: Division of the cytoplasm.'
   );
   assert.equal(fcDrafts.length, 2);
   const realCards = buildStudyFlashcards({
     drafts: fcDrafts,
-    subjectId: 'sub_phys',
-    sectionName: 'Induction',
+    subjectId: 'sub_bio',
+    sectionName: 'Cell Division',
   });
-  assert.equal(realCards[0].box, 1);
-  assert.equal(realCards[0].sectionName, 'Induction');
+  const fcDedup = deduplicateFlashcardsAgainstExisting(ws.flashcards, realCards);
+  assert.equal(fcDedup.uniqueCards.length, 1);
+  assert.equal(fcDedup.skippedDuplicates, 1);
+  assert.equal(fcDedup.uniqueCards[0].q, 'What is cytokinesis?');
 
+  // MCQ deduplication when updating existing deck
   const mcqs = parseMcqsFromText(
     'Q: Which unit measures magnetic flux?\nA) Tesla\nB) Weber *\nC) Henry\nD) Volt\nExplanation: Magnetic flux is measured in Webers (Wb).',
     'hard'
@@ -322,6 +768,16 @@ test('context retrieval selects only relevant StudyWeb items and artifact builde
   assert.equal(mcqs.length, 1);
   assert.equal(mcqs[0].correctIndex, 1);
   assert.equal(mcqs[0].difficulty, 'hard');
+
+  const mcqDedup = deduplicateMcqCardsAgainstExisting(
+    [{ question: 'which unit measures   magnetic flux?' }],
+    [
+      { question: 'Which unit measures magnetic flux?' },
+      { question: 'Which unit measures magnetic flux density?' },
+    ]
+  );
+  assert.equal(mcqDedup.uniqueCards.length, 1);
+  assert.equal(mcqDedup.skippedDuplicates, 1);
 });
 
 test('parseSseBuffer handles incremental stream events cleanly', () => {

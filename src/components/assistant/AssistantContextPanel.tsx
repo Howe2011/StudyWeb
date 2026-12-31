@@ -346,8 +346,9 @@ export function AssistantContextPanel({
         {tab === 'create' && (
           <div className="space-y-3">
             <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
-              Create editable StudyWeb previews directly from structured text or drafts. Works
-              independently of any live AI provider.
+              <strong className="text-[var(--ink)]">Manual draft creation:</strong> paste structured
+              text below to open an editable StudyWeb preview. Structured AI generation will emit
+              validated previews automatically once a compliant server provider is enabled.
             </p>
 
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-1 text-[11.5px]">
@@ -432,19 +433,26 @@ export function AssistantContextPanel({
         {tab === 'usage' && (
           <div className="space-y-3">
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-2">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Local / device only
+              </div>
               <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--mute)]">Requests today</span>
+                <span className="text-[var(--mute)]">Attempted today</span>
                 <strong className="tabular-nums">
-                  {totals.today.requests} / {usage.limits.dailyRequestsLimit}
+                  {totals.today.attemptedRequests} / {usage.limits.dailyRequestsLimit}
                 </strong>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--line)_60%,var(--card))]">
                 <div
                   className="h-full rounded-full bg-[var(--e3)]"
                   style={{
-                    width: `${computeUsageProgress(totals.today.requests, usage.limits.dailyRequestsLimit)}%`,
+                    width: `${computeUsageProgress(totals.today.attemptedRequests, usage.limits.dailyRequestsLimit)}%`,
                   }}
                 />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-[var(--mute)]">
+                <span>{totals.today.successfulRequests} succeeded</span>
+                <span>{totals.today.failedRequests} failed · {totals.today.abortedRequests} stopped</span>
               </div>
               <div className="flex items-center justify-between text-[12px] pt-1">
                 <span className="text-[var(--mute)]">Monthly tokens</span>

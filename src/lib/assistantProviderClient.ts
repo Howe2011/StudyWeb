@@ -3,9 +3,18 @@
  *
  * Security invariants:
  * - Never stores, reads, or transmits API keys in browser code, localStorage, or Firebase.
- * - Text-only assistant requests.
- * - Zero fake/mock generation responses; surfaces compliance gate and provider status honestly.
+ * - Sends existing Firebase authentication headers via buildApiHeaders() on every request.
+ * - Rejects incomplete SSE streams that terminate without an explicit `event: done`.
+ * - Validates streamed structured artifacts through validateStructuredArtifact() before UI preview.
+ * - Text-only assistant requests; zero fake/mock generation responses.
  */
+
+import { buildApiHeaders } from './apiAuthHeaders';
+import {
+  AssistantArtifactMode,
+  StructuredArtifactPayload,
+  validateStructuredArtifact,
+} from './assistantArtifactSchema';
 
 export type AssistantProviderId = 'gemini' | 'openai' | 'anthropic' | 'custom';
 
@@ -14,6 +23,11 @@ export type AssistantProviderStatusState =
   | 'not_configured'
   | 'ready'
   | 'error';
+
+export type AssistantImplementationState =
+  | 'compliance_disabled'
+  | 'placeholder'
+  | 'implemented';
 
 export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
@@ -27,10 +41,12 @@ export interface AssistantModelOption {
 export interface AssistantProviderInfo {
   id: AssistantProviderId;
   displayName: string;
+  implementationState: AssistantImplementationState;
   status: AssistantProviderStatusState;
   statusMessage: string;
   serverKeyConfigured: boolean;
   supportsStreaming: boolean;
+  supportsStructuredArtifacts: boolean;
   quotaExposure: QuotaExposureKind;
   externalDashboardUrl: string;
   defaultModel: string | null;
@@ -42,6 +58,7 @@ export interface AssistantServerStatus {
   mode: string;
   textOnly: boolean;
   complianceGateActive: boolean;
+  requiresAuthForChat: boolean;
   activeProviderId: AssistantProviderId | null;
   activeModel: string | null;
   providers: AssistantProviderInfo[];
@@ -55,6 +72,39 @@ export interface AssistantRateLimitSnapshot {
   resetAt: string | null;
 }
 
+export interface ServerAssistantUsageSnapshot {
+  scope: 'server_enforced';
+  persistenceNote: string;
+  uid: string;
+  timezone: 'UTC';
+  limits: {
+    dailyRequestsLimit: number;
+    dailyTokensLimit: number;
+    monthlyTokensLimit: number;
+  };
+  dailyKey: string;
+  monthlyKey: string;
+  today: {
+    attemptedRequests: number;
+    successfulRequests: number;
+    failedRequests: number;
+    abortedRequests: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  month: {
+    attemptedRequests: number;
+    successfulRequests: number;
+    failedRequests: number;
+    abortedRequests: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  providerReportedQuota: AssistantRateLimitSnapshot | null;
+}
+
 export interface AssistantStreamUsageEvent {
   provider: AssistantProviderId;
   model: string;
@@ -65,10 +115,13 @@ export interface AssistantStreamUsageEvent {
 }
 
 export type AssistantProviderErrorCode =
+  | 'auth_required'
+  | 'usage_budget_exceeded'
   | 'provider_compliance_disabled'
   | 'provider_not_configured'
   | 'rate_limited'
   | 'invalid_request'
+  | 'stream_interrupted'
   | 'aborted'
   | 'offline'
   | 'provider_error';
@@ -95,17 +148,20 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
     mode: 'api-provider-architecture',
     textOnly: true,
     complianceGateActive: true,
+    requiresAuthForChat: true,
     activeProviderId: null,
     activeModel: null,
     providers: [
       {
         id: 'gemini',
         displayName: 'Google Gemini API',
+        implementationState: 'compliance_disabled',
         status: 'disabled_compliance',
         statusMessage:
           'Disabled pending compliance review. Google’s published Gemini API terms include age and audience restrictions that must be verified for student-facing use before activation.',
         serverKeyConfigured: false,
         supportsStreaming: true,
+        supportsStructuredArtifacts: true,
         quotaExposure: 'none',
         externalDashboardUrl: 'https://aistudio.google.com/usage',
         defaultModel: null,
@@ -116,11 +172,13 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
       {
         id: 'openai',
         displayName: 'OpenAI API',
+        implementationState: 'placeholder',
         status: 'not_configured',
         statusMessage:
-          'No server-side adapter enabled yet. Configure credentials strictly in server environment variables when ready.',
+          'Placeholder adapter only (no live implementation enabled). Configure credentials strictly in server environment variables when ready.',
         serverKeyConfigured: false,
         supportsStreaming: true,
+        supportsStructuredArtifacts: true,
         quotaExposure: 'headers',
         externalDashboardUrl: 'https://platform.openai.com/usage',
         defaultModel: null,
@@ -129,11 +187,13 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
       {
         id: 'anthropic',
         displayName: 'Anthropic API',
+        implementationState: 'placeholder',
         status: 'not_configured',
         statusMessage:
-          'No server-side adapter enabled yet. Configure credentials strictly in server environment variables when ready.',
+          'Placeholder adapter only (no live implementation enabled). Configure credentials strictly in server environment variables when ready.',
         serverKeyConfigured: false,
         supportsStreaming: true,
+        supportsStructuredArtifacts: true,
         quotaExposure: 'headers',
         externalDashboardUrl: 'https://console.anthropic.com/settings/usage',
         defaultModel: null,
@@ -142,11 +202,13 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
       {
         id: 'custom',
         displayName: 'Custom API Provider',
+        implementationState: 'placeholder',
         status: 'not_configured',
         statusMessage:
-          'Modular slot reserved for any compliant server-side API provider.',
+          'Placeholder slot reserved for any compliant server-side API provider.',
         serverKeyConfigured: false,
         supportsStreaming: true,
+        supportsStructuredArtifacts: true,
         quotaExposure: 'none',
         externalDashboardUrl: '',
         defaultModel: null,
@@ -184,15 +246,15 @@ export function parseSseBuffer(buffer: string): {
   return { events, remainder };
 }
 
-export async function fetchAssistantProviderStatus(): Promise<{
-  status: AssistantServerStatus;
-  reachable: boolean;
-}> {
+export async function fetchAssistantProviderStatus(
+  baseUrl = ''
+): Promise<{ status: AssistantServerStatus; reachable: boolean }> {
   try {
-    const res = await fetch('/api/assistant/status', {
+    const headers = await buildApiHeaders({ Accept: 'application/json' });
+    const res = await fetch(`${baseUrl}/api/assistant/status`, {
       method: 'GET',
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     if (!res.ok) {
       return { status: getFallbackProviderCatalog(), reachable: false };
@@ -207,28 +269,85 @@ export async function fetchAssistantProviderStatus(): Promise<{
   }
 }
 
+export async function fetchServerAssistantUsage(
+  baseUrl = '',
+  getHeaders?: () => Promise<Record<string, string>>
+): Promise<{ snapshot: ServerAssistantUsageSnapshot | null; error?: string }> {
+  try {
+    const headers = getHeaders
+      ? await getHeaders()
+      : await buildApiHeaders({ Accept: 'application/json' });
+    const res = await fetch(`${baseUrl}/api/assistant/usage`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers,
+    });
+    if (res.status === 401) {
+      return { snapshot: null, error: 'Sign in to view server-enforced AI usage.' };
+    }
+    if (!res.ok) {
+      return { snapshot: null, error: `Server returned HTTP ${res.status}.` };
+    }
+    const data = (await res.json()) as ServerAssistantUsageSnapshot;
+    return { snapshot: data };
+  } catch {
+    return { snapshot: null, error: 'Could not reach server usage endpoint.' };
+  }
+}
+
+function mapErrorCode(rawCode: string | undefined, status: number): AssistantProviderErrorCode {
+  if (
+    rawCode === 'auth_required' ||
+    rawCode === 'usage_budget_exceeded' ||
+    rawCode === 'provider_compliance_disabled' ||
+    rawCode === 'provider_not_configured' ||
+    rawCode === 'rate_limited' ||
+    rawCode === 'invalid_request' ||
+    rawCode === 'stream_interrupted'
+  ) {
+    return rawCode;
+  }
+  if (status === 401) return 'auth_required';
+  if (status === 403) return 'provider_compliance_disabled';
+  if (status === 429) return 'rate_limited';
+  if (status === 503) return 'provider_not_configured';
+  return 'provider_error';
+}
+
 export async function streamAssistantChat(params: {
   provider: AssistantProviderId;
   model: string;
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   instructions?: string;
+  artifactMode?: AssistantArtifactMode;
   signal?: AbortSignal;
+  baseUrl?: string;
+  getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
   onDelta: (text: string) => void;
+  onArtifact?: (artifact: StructuredArtifactPayload) => void;
   onUsage?: (usage: AssistantStreamUsageEvent) => void;
 }): Promise<void> {
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  const headers = params.getHeaders
+    ? await params.getHeaders(baseHeaders)
+    : await buildApiHeaders(baseHeaders);
+
   let res: Response;
   try {
-    res = await fetch('/api/assistant/chat/stream', {
+    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/chat/stream`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
+      headers,
       body: JSON.stringify({
         provider: params.provider,
         model: params.model,
         messages: params.messages,
         ...(params.instructions ? { instructions: params.instructions } : {}),
+        ...(params.artifactMode && params.artifactMode !== 'none'
+          ? { artifactMode: params.artifactMode }
+          : {}),
       }),
       cache: 'no-store',
       signal: params.signal,
@@ -244,33 +363,26 @@ export async function streamAssistantChat(params: {
   }
 
   if (!res.ok) {
-    let code: AssistantProviderErrorCode = 'provider_error';
+    let rawCode: string | undefined;
     let message = `Server returned HTTP ${res.status}.`;
     try {
       const json = (await res.json()) as { error?: { code?: string; message?: string } };
       if (json?.error?.message) message = json.error.message;
-      const rawCode = json?.error?.code;
-      if (
-        rawCode === 'provider_compliance_disabled' ||
-        rawCode === 'provider_not_configured' ||
-        rawCode === 'rate_limited' ||
-        rawCode === 'invalid_request'
-      ) {
-        code = rawCode;
-      }
+      rawCode = json?.error?.code;
     } catch {
       // ignore non-json error response
     }
-    throw new AssistantProviderError(code, message, res.status);
+    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
   }
 
   if (!res.body) {
-    throw new AssistantProviderError('provider_error', 'Assistant server returned an empty stream.');
+    throw new AssistantProviderError('stream_interrupted', 'Assistant server returned an empty stream.');
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedDone = false;
 
   try {
     while (true) {
@@ -290,6 +402,16 @@ export async function streamAssistantChat(params: {
           } catch {
             // ignore malformed delta
           }
+        } else if (ev.event === 'artifact' && params.onArtifact) {
+          try {
+            const raw = JSON.parse(ev.data);
+            const validated = validateStructuredArtifact(raw);
+            if (validated.ok) {
+              params.onArtifact(validated.payload);
+            }
+          } catch {
+            // ignore malformed artifact frame
+          }
         } else if (ev.event === 'usage' && params.onUsage) {
           try {
             params.onUsage(JSON.parse(ev.data) as AssistantStreamUsageEvent);
@@ -298,24 +420,41 @@ export async function streamAssistantChat(params: {
           }
         } else if (ev.event === 'error') {
           let message = 'Streaming interrupted.';
+          let code: AssistantProviderErrorCode = 'provider_error';
           try {
-            const payload = JSON.parse(ev.data) as { message?: string };
+            const payload = JSON.parse(ev.data) as { code?: string; message?: string };
             if (payload.message) message = payload.message;
+            code = mapErrorCode(payload.code, 502);
           } catch {
             message = ev.data;
           }
-          throw new AssistantProviderError('provider_error', message);
+          throw new AssistantProviderError(code, message);
         } else if (ev.event === 'done') {
+          receivedDone = true;
           return;
         }
       }
+    }
+
+    // Stream closed cleanly from transport layer WITHOUT an explicit `event: done`.
+    if (!receivedDone) {
+      if (params.signal?.aborted) {
+        throw new AssistantProviderError('aborted', 'Response stopped.');
+      }
+      throw new AssistantProviderError(
+        'stream_interrupted',
+        'The response stream ended unexpectedly before completion. Any partial text received has been kept.'
+      );
     }
   } catch (err) {
     if (err instanceof AssistantProviderError) throw err;
     if (err instanceof Error && err.name === 'AbortError') {
       throw new AssistantProviderError('aborted', 'Response stopped.');
     }
-    throw new AssistantProviderError('provider_error', 'Connection lost while streaming response.');
+    throw new AssistantProviderError(
+      'stream_interrupted',
+      'Connection lost while streaming response. Any partial text received has been kept.'
+    );
   } finally {
     reader.releaseLock();
   }

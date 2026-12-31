@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -24,6 +24,8 @@ import {
   appendNoteContent,
   buildNewNoteTopic,
   buildStudyFlashcards,
+  deduplicateFlashcardsAgainstExisting,
+  deduplicateMcqCardsAgainstExisting,
   replaceNoteContent,
 } from '../../lib/studywebAssistantTools';
 import { CloudQuizDeck, saveCloudDeck, updateCloudDeckFull } from '../../lib/liveQuizCloud';
@@ -91,6 +93,8 @@ function NoteArtifactCard({
   const [editing, setEditing] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const subjects = workspace.subjects || [];
   const selectedSubjectId = artifact.subjectId || subjects[0]?.id || '';
@@ -102,27 +106,45 @@ function NoteArtifactCard({
     (f) => !selectedSubjectId || f.subjectId === selectedSubjectId
   );
 
+  const runSaveGuard = (fn: () => void) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      fn();
+    } finally {
+      setTimeout(() => {
+        savingRef.current = false;
+        setSaving(false);
+      }, 250);
+    }
+  };
+
   const handleSaveNew = () => {
     setSaveError(null);
     if (!selectedSubjectId) {
       setSaveError('Create a subject in StudyWeb first before saving a note.');
       return;
     }
-    const newTopic = buildNewNoteTopic({
-      title: artifact.title,
-      subjectId: selectedSubjectId,
-      folderId: artifact.folderId,
-      markdown: artifact.markdown,
-    });
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: [...prev.topics, newTopic],
-      updatedAt: new Date().toISOString(),
-    }));
-    onChange({
-      ...artifact,
-      subjectId: selectedSubjectId,
-      saved: { action: 'created', topicId: newTopic.id, at: Date.now() },
+    runSaveGuard(() => {
+      const copyCount =
+        artifact.saved?.action === 'created' ? (artifact.saved.copyCount ?? 1) + 1 : 1;
+      const newTopic = buildNewNoteTopic({
+        title: copyCount > 1 ? `${artifact.title} (copy ${copyCount})` : artifact.title,
+        subjectId: selectedSubjectId,
+        folderId: artifact.folderId,
+        markdown: artifact.markdown,
+      });
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        topics: [...prev.topics, newTopic],
+        updatedAt: new Date().toISOString(),
+      }));
+      onChange({
+        ...artifact,
+        subjectId: selectedSubjectId,
+        saved: { action: 'created', topicId: newTopic.id, at: Date.now(), copyCount },
+      });
     });
   };
 
@@ -132,16 +154,18 @@ function NoteArtifactCard({
       setSaveError('Choose an existing note to add to.');
       return;
     }
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) =>
-        t.id === targetTopic.id ? appendNoteContent(t, artifact.markdown) : t
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
-    onChange({
-      ...artifact,
-      saved: { action: 'appended', topicId: targetTopic.id, at: Date.now() },
+    runSaveGuard(() => {
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        topics: prev.topics.map((t) =>
+          t.id === targetTopic.id ? appendNoteContent(t, artifact.markdown) : t
+        ),
+        updatedAt: new Date().toISOString(),
+      }));
+      onChange({
+        ...artifact,
+        saved: { action: 'appended', topicId: targetTopic.id, at: Date.now() },
+      });
     });
   };
 
@@ -151,17 +175,19 @@ function NoteArtifactCard({
       setSaveError('Choose an existing note to replace.');
       return;
     }
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      topics: prev.topics.map((t) =>
-        t.id === targetTopic.id ? replaceNoteContent(t, artifact.markdown) : t
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
-    setConfirmReplace(false);
-    onChange({
-      ...artifact,
-      saved: { action: 'replaced', topicId: targetTopic.id, at: Date.now() },
+    runSaveGuard(() => {
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        topics: prev.topics.map((t) =>
+          t.id === targetTopic.id ? replaceNoteContent(t, artifact.markdown) : t
+        ),
+        updatedAt: new Date().toISOString(),
+      }));
+      setConfirmReplace(false);
+      onChange({
+        ...artifact,
+        saved: { action: 'replaced', topicId: targetTopic.id, at: Date.now() },
+      });
     });
   };
 
@@ -303,24 +329,33 @@ function NoteArtifactCard({
             <button
               type="button"
               onClick={handleSaveNew}
-              className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
+              disabled={saving}
+              className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Save as new note</span>
+              <span>
+                {saving
+                  ? 'Saving…'
+                  : artifact.saved?.action === 'created'
+                    ? 'Save another copy'
+                    : 'Save as new note'}
+              </span>
             </button>
             <button
               type="button"
               onClick={handleAppend}
-              disabled={!targetTopic}
+              disabled={!targetTopic || saving}
               className="sd-btn gap-1.5 rounded-lg px-3 py-1.5 text-[12px] disabled:opacity-45"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add to existing</span>
+              <span>
+                {artifact.saved?.action === 'appended' ? 'Add further content' : 'Add to existing'}
+              </span>
             </button>
             <button
               type="button"
               onClick={() => setConfirmReplace(true)}
-              disabled={!targetTopic}
+              disabled={!targetTopic || saving}
               className="sd-btn gap-1.5 rounded-lg px-3 py-1.5 text-[12px] disabled:opacity-45"
             >
               <Replace className="h-3.5 w-3.5" aria-hidden="true" />
@@ -333,7 +368,9 @@ function NoteArtifactCard({
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {artifact.saved.action === 'created'
-                  ? 'Saved to Notes'
+                  ? (artifact.saved.copyCount ?? 1) > 1
+                    ? `Saved to Notes (${artifact.saved.copyCount} copies)`
+                    : 'Saved to Notes'
                   : artifact.saved.action === 'appended'
                     ? 'Added to note'
                     : 'Note updated'}
@@ -358,6 +395,9 @@ function FlashcardsArtifactCard({
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
 }) {
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveInfo, setSaveInfo] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const subjects = workspace.subjects || [];
   const selectedSubjectId = artifact.subjectId || subjects[0]?.id || '';
 
@@ -371,7 +411,9 @@ function FlashcardsArtifactCard({
   );
 
   const handleSave = () => {
+    if (savingRef.current) return;
     setSaveError(null);
+    setSaveInfo(null);
     if (!selectedSubjectId) {
       setSaveError('Create a subject first before saving flashcards.');
       return;
@@ -386,16 +428,40 @@ function FlashcardsArtifactCard({
       setSaveError('Add at least one card with both a question and answer.');
       return;
     }
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      flashcards: [...prev.flashcards, ...newCards],
-      updatedAt: new Date().toISOString(),
-    }));
-    onChange({
-      ...artifact,
-      subjectId: selectedSubjectId,
-      saved: { count: newCards.length, sectionName: artifact.deckName, at: Date.now() },
-    });
+
+    const { uniqueCards, skippedDuplicates } = deduplicateFlashcardsAgainstExisting(
+      workspace.flashcards || [],
+      newCards
+    );
+    if (uniqueCards.length === 0) {
+      setSaveInfo('All cards already exist in this deck.');
+      return;
+    }
+
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      onUpdateWorkspace((prev) => ({
+        ...prev,
+        flashcards: [...prev.flashcards, ...uniqueCards],
+        updatedAt: new Date().toISOString(),
+      }));
+      onChange({
+        ...artifact,
+        subjectId: selectedSubjectId,
+        saved: {
+          count: uniqueCards.length,
+          sectionName: artifact.deckName,
+          at: Date.now(),
+          ...(skippedDuplicates > 0 ? { skippedDuplicates } : {}),
+        },
+      });
+    } finally {
+      setTimeout(() => {
+        savingRef.current = false;
+        setSaving(false);
+      }, 250);
+    }
   };
 
   return (
@@ -511,15 +577,19 @@ function FlashcardsArtifactCard({
         </div>
 
         {saveError && <p className="text-[12px] text-[var(--bad)]">{saveError}</p>}
+        {saveInfo && <p className="text-[12px] text-[var(--mute)]">{saveInfo}</p>}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             onClick={handleSave}
-            className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
+            disabled={saving}
+            className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Save to Flashcards</span>
+            <span>
+              {saving ? 'Saving…' : artifact.saved ? 'Save new cards' : 'Save to Flashcards'}
+            </span>
           </button>
 
           {artifact.saved && (
@@ -528,6 +598,9 @@ function FlashcardsArtifactCard({
               <span>
                 Saved {artifact.saved.count} card{artifact.saved.count === 1 ? '' : 's'} to{' '}
                 {artifact.saved.sectionName}
+                {artifact.saved.skippedDuplicates
+                  ? ` (${artifact.saved.skippedDuplicates} duplicate${artifact.saved.skippedDuplicates === 1 ? '' : 's'} skipped)`
+                  : ''}
               </span>
             </span>
           )}
@@ -552,6 +625,8 @@ function McqArtifactCard({
 }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveInfo, setSaveInfo] = useState<string | null>(null);
+  const savingRef = useRef(false);
 
   const subjectOptions = Array.from(
     new Set([
@@ -561,54 +636,67 @@ function McqArtifactCard({
     ])
   ).filter(Boolean);
 
-  const handleSave = async () => {
-    setSaveError(null);
+  const buildIncomingCards = () => {
     const validQuestions = artifact.questions.filter(
       (q) => q.question.trim() && q.options.filter((o) => o.trim()).length >= 2
     );
-    if (validQuestions.length === 0) {
+    return validQuestions.map((q) => {
+      const cleanOpts = q.options.map((o) => o.trim()).filter(Boolean);
+      const safeIdx = Math.min(q.correctIndex, Math.max(0, cleanOpts.length - 1));
+      const answerBase = cleanOpts[safeIdx] || '';
+      const answer = q.explanation.trim()
+        ? `${answerBase}\n\n${q.explanation.trim()}`
+        : answerBase;
+      return {
+        question: q.question.trim(),
+        answer,
+        section: artifact.subject || 'General',
+        options: cleanOpts,
+        correctIndex: safeIdx,
+      };
+    });
+  };
+
+  const handleSave = async (forceNewCopy = false) => {
+    if (savingRef.current) return;
+    setSaveError(null);
+    setSaveInfo(null);
+    const incoming = buildIncomingCards();
+    if (incoming.length === 0) {
       setSaveError('Include at least one question with at least two options.');
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     try {
-      const incoming = validQuestions.map((q) => {
-        const cleanOpts = q.options.map((o) => o.trim()).filter(Boolean);
-        const safeIdx = Math.min(q.correctIndex, Math.max(0, cleanOpts.length - 1));
-        const answerBase = cleanOpts[safeIdx] || '';
-        const answer = q.explanation.trim()
-          ? `${answerBase}\n\n${q.explanation.trim()}`
-          : answerBase;
-        return {
-          question: q.question.trim(),
-          answer,
-          section: artifact.subject || 'General',
-          options: cleanOpts,
-          correctIndex: safeIdx,
-        };
-      });
-
-      if (artifact.targetDeckId) {
+      if (artifact.targetDeckId && !forceNewCopy) {
         const existingDeck = mcqDecks.find((d) => d.id === artifact.targetDeckId);
         const existingCards = existingDeck?.cards || [];
+        const { uniqueCards, skippedDuplicates } = deduplicateMcqCardsAgainstExisting(
+          existingCards,
+          incoming
+        );
+        if (uniqueCards.length === 0) {
+          setSaveInfo('All questions already exist in the selected MCQ deck.');
+          return;
+        }
         const updated = await updateCloudDeckFull(artifact.targetDeckId, {
-          cards: [...existingCards, ...incoming],
+          cards: [...existingCards, ...uniqueCards],
         });
         onChange({
           ...artifact,
           saved: {
             deckId: updated?.id || artifact.targetDeckId,
-            count: incoming.length,
+            count: uniqueCards.length,
             at: Date.now(),
+            ...(skippedDuplicates > 0 ? { skippedDuplicates } : {}),
           },
         });
       } else {
-        const created = await saveCloudDeck(
-          artifact.deckTitle || artifact.title || 'AI MCQ Set',
-          incoming,
-          artifact.subject || 'General'
-        );
+        const baseTitle = artifact.deckTitle || artifact.title || 'AI MCQ Set';
+        const title = forceNewCopy ? `${baseTitle} (copy)` : baseTitle;
+        const created = await saveCloudDeck(title, incoming, artifact.subject || 'General');
         onChange({
           ...artifact,
           targetDeckId: created.id,
@@ -619,6 +707,7 @@ function McqArtifactCard({
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Unable to save MCQ deck.');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -833,23 +922,46 @@ function McqArtifactCard({
         </div>
 
         {saveError && <p className="text-[12px] text-[var(--bad)]">{saveError}</p>}
+        {saveInfo && <p className="text-[12px] text-[var(--mute)]">{saveInfo}</p>}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={saving}
-            className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{saving ? 'Saving…' : 'Save to MCQs'}</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => handleSave(false)}
+              disabled={saving}
+              className="sd-btn sd-btn-pri gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {saving
+                  ? 'Saving…'
+                  : artifact.saved
+                    ? 'Add new questions'
+                    : 'Save to MCQs'}
+              </span>
+            </button>
+            {artifact.saved && (
+              <button
+                type="button"
+                onClick={() => handleSave(true)}
+                disabled={saving}
+                className="sd-btn gap-1.5 rounded-lg px-3 py-1.5 text-[12px] disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Save as new copy</span>
+              </button>
+            )}
+          </div>
 
           {artifact.saved && (
             <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--ok)]">
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 Saved {artifact.saved.count} question{artifact.saved.count === 1 ? '' : 's'} to MCQs
+                {artifact.saved.skippedDuplicates
+                  ? ` (${artifact.saved.skippedDuplicates} duplicate${artifact.saved.skippedDuplicates === 1 ? '' : 's'} skipped)`
+                  : ''}
               </span>
             </span>
           )}

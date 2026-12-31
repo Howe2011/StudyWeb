@@ -44,19 +44,24 @@ import {
   AssistantProviderError,
   AssistantServerStatus,
   fetchAssistantProviderStatus,
+  fetchServerAssistantUsage,
   getFallbackProviderCatalog,
+  ServerAssistantUsageSnapshot,
   streamAssistantChat,
 } from '../lib/assistantProviderClient';
+import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
 import {
   AssistantUsageLimits,
   AssistantUsageState,
   loadAssistantUsage,
+  recordAssistantAttempt,
   recordAssistantError,
   recordAssistantUsage,
   saveAssistantUsage,
   updateAssistantLimits,
 } from '../lib/assistantUsageStore';
 import {
+  artifactFromStructuredPayload,
   buildStudyWebContextCatalog,
   retrieveRelevantContext,
 } from '../lib/studywebAssistantTools';
@@ -121,6 +126,8 @@ export function AssistantView({
   const [serverStatus, setServerStatus] = useState<AssistantServerStatus>(() =>
     getFallbackProviderCatalog()
   );
+  const [serverUsage, setServerUsage] = useState<ServerAssistantUsageSnapshot | null>(null);
+  const [serverUsageError, setServerUsageError] = useState<string | undefined>(undefined);
   const [statusLoading, setStatusLoading] = useState(false);
   const [usage, setUsage] = useState<AssistantUsageState>(() => loadAssistantUsage(uid));
 
@@ -129,6 +136,7 @@ export function AssistantView({
 
   // Composer & editing state
   const [composer, setComposer] = useState('');
+  const [artifactMode, setArtifactMode] = useState<AssistantArtifactMode>('none');
   const [attachedRefs, setAttachedRefs] = useState<AssistantContextRef[]>([]);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgDraft, setEditingMsgDraft] = useState('');
@@ -165,16 +173,25 @@ export function AssistantView({
     }
   }, [activeId, conversations]);
 
-  // Fetch provider status + cached/cloud MCQ decks
+  // Fetch provider status + server-enforced usage + cached/cloud MCQ decks
+  const refreshServerUsage = useCallback(async () => {
+    const res = await fetchServerAssistantUsage();
+    setServerUsage(res.snapshot);
+    setServerUsageError(res.error);
+  }, []);
+
   const refreshProviderStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
-      const { status } = await fetchAssistantProviderStatus();
+      const [{ status }] = await Promise.all([
+        fetchAssistantProviderStatus(),
+        refreshServerUsage(),
+      ]);
       setServerStatus(status);
     } finally {
       setStatusLoading(false);
     }
-  }, []);
+  }, [refreshServerUsage]);
 
   const refreshMcqDecks = useCallback(() => {
     loadCloudDecks()
@@ -187,7 +204,7 @@ export function AssistantView({
   useEffect(() => {
     refreshProviderStatus();
     refreshMcqDecks();
-  }, [refreshProviderStatus, refreshMcqDecks]);
+  }, [refreshProviderStatus, refreshMcqDecks, uid]);
 
   // Abort active stream on unmount
   useEffect(() => {
@@ -398,6 +415,9 @@ export function AssistantView({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    // Count attempt immediately before contacting the server
+    setUsage((prev) => recordAssistantAttempt(prev, { provider: providerId }));
+
     try {
       await streamAssistantChat({
         provider: providerId,
@@ -405,12 +425,26 @@ export function AssistantView({
         messages: historyPayload,
         instructions:
           'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math.',
+        artifactMode,
         signal: controller.signal,
         onDelta: (delta) => {
           setConversations((prev) =>
             updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
               ...m,
               content: m.content + delta,
+            }))
+          );
+        },
+        onArtifact: (validatedPayload) => {
+          const defaultSubj = workspace.subjects?.[0];
+          const artifact = artifactFromStructuredPayload(validatedPayload, {
+            subjectId: defaultSubj?.id,
+            subjectName: defaultSubj?.name,
+          });
+          setConversations((prev) =>
+            updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+              ...m,
+              artifacts: [...(m.artifacts || []), artifact],
             }))
           );
         },
@@ -424,29 +458,40 @@ export function AssistantView({
               totalTokens: u.totalTokens,
               pricing: modelPricing,
               rateLimit: u.rateLimit,
+              countAttempt: false,
             })
           );
         },
       });
+      refreshServerUsage();
     } catch (err) {
       const code = err instanceof AssistantProviderError ? err.code : 'provider_error';
       const message =
         err instanceof Error ? err.message : 'Unable to complete the assistant request.';
-      if (code !== 'aborted') {
-        setUsage((prev) => recordAssistantError(prev, { provider: providerId, code, message }));
-      }
+      setUsage((prev) =>
+        recordAssistantError(prev, {
+          provider: providerId,
+          code,
+          message,
+          aborted: code === 'aborted',
+          countAttempt: false,
+        })
+      );
       setConversations((prev) =>
         updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
           ...m,
           error:
-            code === 'aborted' && !m.content
-              ? 'Response stopped before completion.'
-              : code === 'aborted'
-                ? undefined
+            code === 'aborted'
+              ? m.content
+                ? 'Response stopped — partial output kept.'
+                : 'Response stopped before completion.'
+              : code === 'stream_interrupted' && m.content
+                ? 'Stream ended unexpectedly — partial output kept.'
                 : message,
-          errorCode: code === 'aborted' && m.content ? undefined : code,
+          errorCode: code,
         }))
       );
+      refreshServerUsage();
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
@@ -979,21 +1024,35 @@ export function AssistantView({
                 aria-label="Message prompt"
                 className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--mute)] focus:outline-none"
               />
-              <div className="mt-1 flex items-center justify-between gap-2 px-1">
-                <button
-                  type="button"
-                  onClick={() => setContextPanelOpen(true)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
-                >
-                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>
-                    {attachedRefs.length > 0
-                      ? `${attachedRefs.length} context item${attachedRefs.length === 1 ? '' : 's'}`
-                      : suggestedRefs.length > 0
-                        ? `${suggestedRefs.length} relevant match${suggestedRefs.length === 1 ? '' : 'es'}`
-                        : 'Add context'}
-                  </span>
-                </button>
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 px-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setContextPanelOpen(true)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+                  >
+                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {attachedRefs.length > 0
+                        ? `${attachedRefs.length} context item${attachedRefs.length === 1 ? '' : 's'}`
+                        : suggestedRefs.length > 0
+                          ? `${suggestedRefs.length} relevant match${suggestedRefs.length === 1 ? '' : 'es'}`
+                          : 'Add context'}
+                    </span>
+                  </button>
+
+                  <select
+                    value={artifactMode}
+                    onChange={(e) => setArtifactMode(e.target.value as AssistantArtifactMode)}
+                    aria-label="Structured output mode"
+                    className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                  >
+                    <option value="none">Chat reply</option>
+                    <option value="note">Structured note</option>
+                    <option value="flashcards">Flashcard set</option>
+                    <option value="mcq">MCQ set</option>
+                  </select>
+                </div>
 
                 {isStreaming ? (
                   <button
@@ -1052,6 +1111,8 @@ export function AssistantView({
         <AssistantUsagePanel
           serverStatus={serverStatus}
           usage={usage}
+          serverUsage={serverUsage}
+          serverUsageError={serverUsageError}
           refreshing={statusLoading}
           onRefreshStatus={refreshProviderStatus}
           onUpdateLimits={handleUpdateLimits}

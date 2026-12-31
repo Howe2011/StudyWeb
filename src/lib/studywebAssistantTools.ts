@@ -18,6 +18,7 @@ import { extractPlainTextFromNote, migrateNoteToV2 } from './noteSchema';
 import { makeNoteId } from './noteFormat';
 import type { CloudQuizDeck } from './liveQuizCloud';
 import {
+  AssistantArtifact,
   AssistantContextRef,
   AssistantFlashcardDraft,
   AssistantFlashcardsArtifact,
@@ -27,6 +28,10 @@ import {
   clampContextExcerpt,
   makeAssistantId,
 } from './assistantStore';
+import {
+  StructuredArtifactPayload,
+  structuredNotePayloadToMarkdown,
+} from './assistantArtifactSchema';
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'about', 'what',
@@ -598,3 +603,108 @@ export function extractLocalSummaryAndTerms(plainText: string): {
     keyTerms,
   };
 }
+
+/**
+ * Convert a validated server-streamed StructuredArtifactPayload into an editable
+ * StudyWeb artifact preview. Never auto-saves.
+ */
+export function artifactFromStructuredPayload(
+  payload: StructuredArtifactPayload,
+  defaults?: { subjectId?: string; folderId?: string; subjectName?: string }
+): AssistantArtifact {
+  if (payload.type === 'note') {
+    return {
+      type: 'note',
+      id: makeAssistantId('art_note'),
+      title: payload.title,
+      ...(defaults?.subjectId ? { subjectId: defaults.subjectId } : {}),
+      ...(defaults?.folderId ? { folderId: defaults.folderId } : {}),
+      markdown: structuredNotePayloadToMarkdown(payload),
+    };
+  }
+  if (payload.type === 'flashcards') {
+    return {
+      type: 'flashcards',
+      id: makeAssistantId('art_fc'),
+      title: payload.title,
+      deckName: payload.deckName,
+      ...(defaults?.subjectId ? { subjectId: defaults.subjectId } : {}),
+      cards: payload.cards.map((c) => ({
+        id: makeAssistantId('fc'),
+        q: c.q,
+        a: c.a,
+      })),
+    };
+  }
+  return {
+    type: 'mcq',
+    id: makeAssistantId('art_mcq'),
+    title: payload.title,
+    deckTitle: payload.deckTitle,
+    subject: payload.subject || defaults?.subjectName || 'General',
+    questions: payload.questions.map((q) => ({
+      id: makeAssistantId('mcq'),
+      question: q.question,
+      options: q.options.length >= 4 ? q.options : [...q.options, ...Array(4 - q.options.length).fill('')],
+      correctIndex: q.correctIndex,
+      explanation: q.explanation,
+      difficulty: q.difficulty,
+    })),
+  };
+}
+
+function normalizeDedupKey(text: string): string {
+  return String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Deduplicate incoming StudyFlashcards against existing cards in the same
+ * subject + deck/section so repeated saves cannot create duplicate flashcards.
+ */
+export function deduplicateFlashcardsAgainstExisting(
+  existingCards: StudyFlashcard[],
+  incomingCards: StudyFlashcard[]
+): { uniqueCards: StudyFlashcard[]; skippedDuplicates: number } {
+  const existingKeys = new Set(
+    existingCards.map(
+      (c) =>
+        `${c.subjectId}::${normalizeDedupKey(c.sectionName)}::${normalizeDedupKey(c.q)}::${normalizeDedupKey(c.a)}`
+    )
+  );
+  const uniqueCards: StudyFlashcard[] = [];
+  let skippedDuplicates = 0;
+  for (const card of incomingCards) {
+    const key = `${card.subjectId}::${normalizeDedupKey(card.sectionName)}::${normalizeDedupKey(card.q)}::${normalizeDedupKey(card.a)}`;
+    if (existingKeys.has(key)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    existingKeys.add(key);
+    uniqueCards.push(card);
+  }
+  return { uniqueCards, skippedDuplicates };
+}
+
+/**
+ * Deduplicate incoming MCQ questions against existing cards in a target MCQ deck
+ * using normalized question text so deck updates never append duplicate questions.
+ */
+export function deduplicateMcqCardsAgainstExisting<T extends { question: string }>(
+  existingCards: Array<{ question: string }>,
+  incomingCards: T[]
+): { uniqueCards: T[]; skippedDuplicates: number } {
+  const existingQuestions = new Set(existingCards.map((c) => normalizeDedupKey(c.question)));
+  const uniqueCards: T[] = [];
+  let skippedDuplicates = 0;
+  for (const card of incomingCards) {
+    const key = normalizeDedupKey(card.question);
+    if (!key || existingQuestions.has(key)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    existingQuestions.add(key);
+    uniqueCards.push(card);
+  }
+  return { uniqueCards, skippedDuplicates };
+}
+
