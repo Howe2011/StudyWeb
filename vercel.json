@@ -1,4 +1,12 @@
 {
+  "functions": {
+    "api/assistant/chat/stream.ts": {
+      "maxDuration": 60
+    },
+    "api/assistant/models.ts": {
+      "maxDuration": 25
+    }
+  },
   "rewrites": [
     {
       "source": "/((?!api/|apps/|assets/|.*\\..*).*)",

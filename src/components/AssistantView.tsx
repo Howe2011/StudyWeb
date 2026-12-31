@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   BookOpen,
   Check,
+  ChevronDown,
   Copy,
   Layers,
   ListChecks,
@@ -15,11 +15,13 @@ import {
   RotateCcw,
   Search,
   SendHorizontal,
+  Settings,
   ShieldAlert,
   Sparkles,
   Square,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { WorkspaceData } from '../types';
 import {
@@ -41,13 +43,14 @@ import {
   updateMessageInConversation,
 } from '../lib/assistantStore';
 import {
+  AssistantModelOption,
   AssistantProviderError,
-  AssistantServerStatus,
-  fetchAssistantProviderStatus,
+  FALLBACK_GEMINI_MODELS,
+  fetchAvailableGeminiModelsClient,
   fetchServerAssistantUsage,
-  getFallbackProviderCatalog,
   ServerAssistantUsageSnapshot,
   streamAssistantChat,
+  testGeminiConnection,
 } from '../lib/assistantProviderClient';
 import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
 import {
@@ -65,12 +68,12 @@ import {
   buildStudyWebContextCatalog,
   retrieveRelevantContext,
 } from '../lib/studywebAssistantTools';
-import { useByokConfig } from '../lib/byokStore';
+import { saveByokConfig, useByokConfig } from '../lib/byokStore';
 import { CloudQuizDeck, loadCloudDecks, readCachedCloudDecks } from '../lib/liveQuizCloud';
 import { AssistantMarkdown } from './assistant/AssistantMarkdown';
 import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
 import { AssistantContextPanel } from './assistant/AssistantContextPanel';
-import { AssistantUsagePanel } from './assistant/AssistantUsagePanel';
+import { AssistantSettingsView } from './assistant/AssistantSettingsView';
 
 interface AssistantViewProps {
   workspace: WorkspaceData;
@@ -79,6 +82,12 @@ interface AssistantViewProps {
   onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
 }
 
+interface AssistantPreferences {
+  defaultModel: string;
+  defaultArtifactMode: AssistantArtifactMode;
+}
+
+const PREFS_STORAGE_PREFIX = 'studyweb_assistant_prefs_v1:';
 const MAX_HISTORY_MESSAGES = 36;
 const MAX_ATTACHED_ITEMS = 6;
 
@@ -105,6 +114,51 @@ const STARTER_PROMPTS = [
   },
 ];
 
+function loadPreferences(uid?: string | null): AssistantPreferences {
+  try {
+    const raw = globalThis.localStorage?.getItem(`${PREFS_STORAGE_PREFIX}${uid || 'guest'}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AssistantPreferences>;
+      const mode: AssistantArtifactMode =
+        parsed.defaultArtifactMode === 'note' ||
+        parsed.defaultArtifactMode === 'flashcards' ||
+        parsed.defaultArtifactMode === 'mcq'
+          ? parsed.defaultArtifactMode
+          : 'none';
+      const model =
+        typeof parsed.defaultModel === 'string' && parsed.defaultModel.trim()
+          ? parsed.defaultModel.trim()
+          : 'gemini-helium';
+      return { defaultModel: model, defaultArtifactMode: mode };
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return { defaultModel: 'gemini-helium', defaultArtifactMode: 'none' };
+}
+
+function savePreferences(prefs: AssistantPreferences, uid?: string | null): void {
+  try {
+    globalThis.localStorage?.setItem(`${PREFS_STORAGE_PREFIX}${uid || 'guest'}`, JSON.stringify(prefs));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function speedBadge(speed: AssistantModelOption['speed']): string {
+  if (speed === 'ultra-fast') return 'Ultra-fast';
+  if (speed === 'fast') return 'Fast';
+  if (speed === 'balanced') return 'Balanced';
+  return 'Deliberate';
+}
+
+function reasoningBadge(reasoning: AssistantModelOption['reasoning']): string {
+  if (reasoning === 'deep') return 'Deep';
+  if (reasoning === 'high') return 'High';
+  if (reasoning === 'balanced') return 'Balanced';
+  return 'Standard';
+}
+
 export function AssistantView({
   workspace,
   uid,
@@ -115,43 +169,45 @@ export function AssistantView({
     loadConversations(uid)
   );
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeArea, setActiveArea] = useState<'chat' | 'settings'>('chat');
   const [searchQuery, setSearchQuery] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  // Right-hand StudyWeb Integration Panel (collapsed by default so it never consumes space permanently)
+  // Optional collapsible context & manual draft drawer
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
-  const [usageModalOpen, setUsageModalOpen] = useState(false);
 
-  // Account-connected BYOK API key (website API key is NEVER used for AI Assistant)
+  // Preferences
+  const [prefs, setPrefs] = useState<AssistantPreferences>(() => loadPreferences(uid));
+
+  // Google Gemini BYOK state (website API key is NEVER used for AI Assistant)
   const byokConfig = useByokConfig();
-  const hasUserApi = Boolean(byokConfig && byokConfig.apiKey.trim());
-  const mappedProviderId =
-    byokConfig?.provider === 'gemini'
-      ? 'gemini'
-      : byokConfig?.provider === 'grok'
-        ? 'custom'
-        : byokConfig?.provider === 'openai-compatible'
-          ? 'openai'
-          : 'gemini';
-  const userApiLabel =
-    byokConfig?.provider === 'gemini'
-      ? 'Gemini (Your API)'
-      : byokConfig?.provider === 'grok'
-        ? 'Grok (Your API)'
-        : byokConfig?.provider === 'openai-compatible'
-          ? 'OpenAI-compatible (Your API)'
-          : '';
-  const userApiModel = byokConfig?.verifiedModel || byokConfig?.model || '';
-
-  // Provider architecture status & usage
-  const [serverStatus, setServerStatus] = useState<AssistantServerStatus>(() =>
-    getFallbackProviderCatalog()
+  const hasGeminiKey = Boolean(
+    byokConfig && byokConfig.provider === 'gemini' && byokConfig.apiKey.trim()
   );
-  const [selectedModel, setSelectedModel] = useState<string>('');
+  const hasOtherProviderKey = Boolean(
+    byokConfig && byokConfig.provider !== 'gemini' && byokConfig.apiKey.trim()
+  );
+
+  // Dynamic Gemini models & availability
+  const [models, setModels] = useState<AssistantModelOption[]>(FALLBACK_GEMINI_MODELS);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | undefined>(undefined);
+  const [modelsCheckedAt, setModelsCheckedAt] = useState<string | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [selectedModel, setSelectedModel] = useState<string>(() => prefs.defaultModel);
+
+  // Connection verification feedback (shown inside AI Settings)
+  const [connectionTesting, setConnectionTesting] = useState(false);
+  const [connectionFeedback, setConnectionFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  // Usage state
   const [serverUsage, setServerUsage] = useState<ServerAssistantUsageSnapshot | null>(null);
   const [serverUsageError, setServerUsageError] = useState<string | undefined>(undefined);
-  const [statusLoading, setStatusLoading] = useState(false);
+  const [usageRefreshing, setUsageRefreshing] = useState(false);
   const [usage, setUsage] = useState<AssistantUsageState>(() => loadAssistantUsage(uid));
 
   // Existing MCQ decks from StudyWeb's liveQuizCloud storage
@@ -159,7 +215,9 @@ export function AssistantView({
 
   // Composer & editing state
   const [composer, setComposer] = useState('');
-  const [artifactMode, setArtifactMode] = useState<AssistantArtifactMode>('none');
+  const [artifactMode, setArtifactMode] = useState<AssistantArtifactMode>(
+    () => prefs.defaultArtifactMode
+  );
   const [attachedRefs, setAttachedRefs] = useState<AssistantContextRef[]>([]);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgDraft, setEditingMsgDraft] = useState('');
@@ -169,16 +227,39 @@ export function AssistantView({
   const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Reload conversations & usage when account changes
+  // Close model menu on outside click or Escape
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [modelMenuOpen]);
+
+  // Reload account-scoped data when uid changes
   useEffect(() => {
     const loadedChats = loadConversations(uid);
+    const loadedPrefs = loadPreferences(uid);
     setConversations(loadedChats);
     setActiveId(loadedChats[0]?.id ?? null);
     setUsage(loadAssistantUsage(uid));
+    setPrefs(loadedPrefs);
+    setSelectedModel(loadedPrefs.defaultModel);
+    setArtifactMode(loadedPrefs.defaultArtifactMode);
   }, [uid]);
 
-  // Persist non-credential conversations locally (never spams Firebase)
   useEffect(() => {
     saveConversations(conversations, uid);
   }, [conversations, uid]);
@@ -187,7 +268,10 @@ export function AssistantView({
     saveAssistantUsage(usage, uid);
   }, [usage, uid]);
 
-  // Keep activeId valid
+  useEffect(() => {
+    savePreferences(prefs, uid);
+  }, [prefs, uid]);
+
   useEffect(() => {
     if (!activeId && conversations.length > 0) {
       setActiveId(conversations[0].id);
@@ -196,25 +280,86 @@ export function AssistantView({
     }
   }, [activeId, conversations]);
 
-  // Fetch provider status + server-enforced usage + cached/cloud MCQ decks
   const refreshServerUsage = useCallback(async () => {
-    const res = await fetchServerAssistantUsage();
-    setServerUsage(res.snapshot);
-    setServerUsageError(res.error);
+    setUsageRefreshing(true);
+    try {
+      const res = await fetchServerAssistantUsage();
+      setServerUsage(res.snapshot);
+      setServerUsageError(res.error);
+    } finally {
+      setUsageRefreshing(false);
+    }
   }, []);
 
-  const refreshProviderStatus = useCallback(async () => {
-    setStatusLoading(true);
-    try {
-      const [{ status }] = await Promise.all([
-        fetchAssistantProviderStatus(),
-        refreshServerUsage(),
-      ]);
-      setServerStatus(status);
-    } finally {
-      setStatusLoading(false);
+  const refreshModels = useCallback(async () => {
+    if (!hasGeminiKey || !byokConfig?.apiKey) {
+      setModels(FALLBACK_GEMINI_MODELS);
+      setModelsError(undefined);
+      setModelsCheckedAt(null);
+      return;
     }
-  }, [refreshServerUsage]);
+    setModelsLoading(true);
+    setModelsError(undefined);
+    try {
+      const data = await fetchAvailableGeminiModelsClient({
+        apiKey: byokConfig.apiKey,
+        preferredModel: selectedModel || prefs.defaultModel,
+      });
+      setModels(data.models);
+      setModelsCheckedAt(data.checkedAt);
+      if (data.defaultModel) {
+        const currentAvailable = data.models.some(
+          (m) => m.id === selectedModel && m.available
+        );
+        if (!currentAvailable) {
+          setSelectedModel(data.defaultModel);
+        }
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to check Gemini model availability.';
+      setModelsError(message);
+    } finally {
+      setModelsLoading(false);
+    }
+  }, [byokConfig?.apiKey, hasGeminiKey, prefs.defaultModel, selectedModel]);
+
+  const handleTestConnection = useCallback(
+    async (apiKey: string, preferredModel?: string) => {
+      setConnectionTesting(true);
+      setConnectionFeedback(null);
+      setModelsError(undefined);
+      try {
+        const res = await testGeminiConnection({ apiKey, preferredModel });
+        setModels(res.models);
+        setModelsCheckedAt(res.checkedAt);
+        const verifiedModel = res.verifiedModel || res.defaultModel || 'gemini-helium';
+        saveByokConfig({
+          provider: 'gemini',
+          apiKey: apiKey.trim(),
+          model: verifiedModel,
+          verifiedModel,
+        });
+        setSelectedModel(verifiedModel);
+        setPrefs((p) => ({ ...p, defaultModel: verifiedModel }));
+        setConnectionFeedback({
+          ok: true,
+          message:
+            res.message ||
+            `Connected and verified with ${verifiedModel}. Available models updated below.`,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Could not verify this Gemini API key. Check your key and try again.';
+        setConnectionFeedback({ ok: false, message });
+      } finally {
+        setConnectionTesting(false);
+      }
+    },
+    []
+  );
 
   const refreshMcqDecks = useCallback(() => {
     loadCloudDecks()
@@ -225,9 +370,26 @@ export function AssistantView({
   }, []);
 
   useEffect(() => {
-    refreshProviderStatus();
+    void refreshServerUsage();
     refreshMcqDecks();
-  }, [refreshProviderStatus, refreshMcqDecks, uid]);
+  }, [refreshServerUsage, refreshMcqDecks, uid]);
+
+  // Automatically probe model availability when a user connects a Gemini key
+  const lastProbedKeyRef = useRef<string>('');
+  useEffect(() => {
+    const key = hasGeminiKey && byokConfig?.apiKey ? byokConfig.apiKey.trim() : '';
+    if (!key) {
+      lastProbedKeyRef.current = '';
+      setModels(FALLBACK_GEMINI_MODELS);
+      setModelsCheckedAt(null);
+      setModelsError(undefined);
+      return;
+    }
+    if (key !== lastProbedKeyRef.current) {
+      lastProbedKeyRef.current = key;
+      void refreshModels();
+    }
+  }, [byokConfig?.apiKey, hasGeminiKey, refreshModels]);
 
   // Abort active stream on unmount
   useEffect(() => {
@@ -264,24 +426,20 @@ export function AssistantView({
     [contextCatalog, composer]
   );
 
-  const activeProvider = useMemo(
-    () => serverStatus.providers.find((p) => p.id === serverStatus.activeProviderId) ?? null,
-    [serverStatus]
+  const currentModelMeta = useMemo(
+    () =>
+      models.find((m) => m.id === selectedModel) ??
+      models.find((m) => m.available) ??
+      models[0] ??
+      FALLBACK_GEMINI_MODELS[0],
+    [models, selectedModel]
   );
 
-  // Sync selectedModel when server status arrives
   useEffect(() => {
-    if (!activeProvider) return;
-    const valid = activeProvider.availableModels.some((m) => m.id === selectedModel);
-    if (!valid) {
-      setSelectedModel(activeProvider.defaultModel || activeProvider.availableModels[0]?.id || '');
+    if (activeArea === 'chat') {
+      messagesEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
     }
-  }, [activeProvider, selectedModel]);
-
-  // Auto-scroll on message changes
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
-  }, [activeConversation?.messages.length, isStreaming]);
+  }, [activeArea, activeConversation?.messages.length, isStreaming]);
 
   const handleUpdateWorkspace = useCallback(
     (updater: (prev: WorkspaceData) => WorkspaceData) => {
@@ -301,12 +459,10 @@ export function AssistantView({
 
   const handleNewChat = () => {
     if (isStreaming) abortRef.current?.abort();
-    const chat = createConversation(
-      serverStatus.activeProviderId || 'gemini',
-      selectedModel || serverStatus.activeModel || ''
-    );
+    const chat = createConversation('gemini', selectedModel || prefs.defaultModel);
     setConversations((prev) => [chat, ...prev]);
     setActiveId(chat.id);
+    setActiveArea('chat');
     setAttachedRefs([]);
     setEditingMsgId(null);
     composerRef.current?.focus();
@@ -339,10 +495,7 @@ export function AssistantView({
     (artifact: AssistantArtifact, label: string) => {
       let targetId = activeId;
       if (!targetId || !conversations.some((c) => c.id === targetId)) {
-        const fresh = createConversation(
-          serverStatus.activeProviderId || 'gemini',
-          serverStatus.activeModel || ''
-        );
+        const fresh = createConversation('gemini', selectedModel || prefs.defaultModel);
         fresh.title = artifact.title;
         targetId = fresh.id;
         setConversations((prev) => [
@@ -356,6 +509,7 @@ export function AssistantView({
           ...prev,
         ]);
         setActiveId(targetId);
+        setActiveArea('chat');
         return;
       }
 
@@ -367,8 +521,9 @@ export function AssistantView({
         artifacts: [artifact],
       };
       setConversations((prev) => appendMessageToConversation(prev, targetId!, msg, false));
+      setActiveArea('chat');
     },
-    [activeId, conversations, serverStatus.activeModel, serverStatus.activeProviderId]
+    [activeId, conversations, prefs.defaultModel, selectedModel]
   );
 
   const sendPrompt = async (
@@ -380,21 +535,19 @@ export function AssistantView({
     }
   ) => {
     const cleanPrompt = promptText.trim();
-    if (!cleanPrompt || isStreaming || !hasUserApi || !byokConfig) return;
+    if (!cleanPrompt || isStreaming || !hasGeminiKey || !byokConfig) return;
 
     let base = opts?.baseConversations ?? conversations;
     let chatId = opts?.targetChatId ?? activeId;
-    const providerId = mappedProviderId;
-    const modelId = userApiModel || selectedModel || '';
+    const modelId = currentModelMeta?.id || selectedModel || 'gemini-helium';
 
     if (!chatId || !base.some((c) => c.id === chatId)) {
-      const fresh = createConversation(providerId, modelId);
+      const fresh = createConversation('gemini', modelId);
       base = [fresh, ...base];
       chatId = fresh.id;
       setActiveId(fresh.id);
     }
 
-    // Retrieve only relevant StudyWeb material if user didn't explicitly pick context
     const explicitRefs = opts?.contextOverride ?? attachedRefs;
     const autoRefs =
       explicitRefs.length > 0 ? explicitRefs : retrieveRelevantContext(contextCatalog, cleanPrompt, 3);
@@ -413,8 +566,8 @@ export function AssistantView({
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
-      provider: providerId,
-      model: modelId || undefined,
+      provider: 'gemini',
+      model: modelId,
     };
 
     const existingMsgs = base.find((c) => c.id === chatId)?.messages ?? [];
@@ -423,14 +576,13 @@ export function AssistantView({
       chatId,
       placeholder,
       false
-    ).map((c) => (c.id === chatId ? { ...c, provider: providerId, model: modelId } : c));
+    ).map((c) => (c.id === chatId ? { ...c, provider: 'gemini', model: modelId } : c));
 
     setConversations(nextList);
     setComposer('');
     if (!opts?.contextOverride) setAttachedRefs([]);
     setIsStreaming(true);
 
-    // Prepare bounded text-only message history
     const historyPayload = [...existingMsgs, userMsg]
       .filter((m) => !m.error && m.content.trim().length > 0)
       .slice(-MAX_HISTORY_MESSAGES)
@@ -446,23 +598,20 @@ export function AssistantView({
 
     const controller = new AbortController();
     abortRef.current = controller;
-
-    // Count attempt immediately before contacting the server
-    setUsage((prev) => recordAssistantAttempt(prev, { provider: providerId }));
+    setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini' }));
 
     try {
       await streamAssistantChat({
-        provider: providerId,
+        provider: 'gemini',
         model: modelId,
         messages: historyPayload,
         instructions:
           'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math.',
         artifactMode,
         userApi: {
-          provider: byokConfig.provider,
+          provider: 'gemini',
           apiKey: byokConfig.apiKey,
-          ...(byokConfig.baseUrl ? { baseUrl: byokConfig.baseUrl } : {}),
-          ...(byokConfig.model ? { model: byokConfig.model } : {}),
+          model: modelId,
           ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
         },
         signal: controller.signal,
@@ -488,10 +637,10 @@ export function AssistantView({
           );
         },
         onUsage: (u) => {
-          const modelPricing = activeProvider?.availableModels.find((m) => m.id === u.model) ?? null;
+          const modelPricing = models.find((m) => m.id === u.model) ?? null;
           setUsage((prev) =>
             recordAssistantUsage(prev, {
-              provider: u.provider,
+              provider: 'gemini',
               inputTokens: u.inputTokens,
               outputTokens: u.outputTokens,
               totalTokens: u.totalTokens,
@@ -502,14 +651,14 @@ export function AssistantView({
           );
         },
       });
-      refreshServerUsage();
+      void refreshServerUsage();
     } catch (err) {
       const code = err instanceof AssistantProviderError ? err.code : 'provider_error';
       const message =
         err instanceof Error ? err.message : 'Unable to complete the assistant request.';
       setUsage((prev) =>
         recordAssistantError(prev, {
-          provider: providerId,
+          provider: 'gemini',
           code,
           message,
           aborted: code === 'aborted',
@@ -530,7 +679,7 @@ export function AssistantView({
           errorCode: code,
         }))
       );
-      refreshServerUsage();
+      void refreshServerUsage();
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
@@ -542,7 +691,7 @@ export function AssistantView({
     const truncated = truncateConversationFromMessage(conversations, activeConversation.id, msg.id);
     setEditingMsgId(null);
     setEditingMsgDraft('');
-    sendPrompt(editingMsgDraft, {
+    void sendPrompt(editingMsgDraft, {
       contextOverride: msg.contextRefs,
       baseConversations: truncated,
       targetChatId: activeConversation.id,
@@ -562,7 +711,7 @@ export function AssistantView({
       activeConversation.id,
       prevUser.id
     );
-    sendPrompt(prevUser.content, {
+    void sendPrompt(prevUser.content, {
       contextOverride: prevUser.contextRefs,
       baseConversations: truncated,
       targetChatId: activeConversation.id,
@@ -587,13 +736,13 @@ export function AssistantView({
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      sendPrompt(composer);
+      void sendPrompt(composer);
     }
   };
 
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
-      {/* Area A: Conversation Sidebar */}
+      {/* Main Area 1: Chat Sidebar */}
       {sidebarOpen && (
         <aside className="flex w-[264px] shrink-0 flex-col border-r border-[var(--line)] bg-[var(--card)]">
           <div className="flex flex-col gap-2.5 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] p-3">
@@ -633,7 +782,7 @@ export function AssistantView({
                     {group.label}
                   </div>
                   {group.items.map((chat) => {
-                    const isActive = chat.id === activeId;
+                    const isActive = activeArea === 'chat' && chat.id === activeId;
                     const isRenaming = renamingId === chat.id;
                     return (
                       <div
@@ -662,7 +811,10 @@ export function AssistantView({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setActiveId(chat.id)}
+                            onClick={() => {
+                              setActiveId(chat.id);
+                              setActiveArea('chat');
+                            }}
                             className="min-w-0 flex-1 cursor-pointer text-left"
                           >
                             <div className="truncate text-[13px] font-medium leading-tight">
@@ -704,487 +856,597 @@ export function AssistantView({
           <div className="border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] p-3">
             <button
               type="button"
-              onClick={() => setUsageModalOpen(true)}
-              className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left transition-colors hover:border-[var(--e3)]"
+              onClick={() => setActiveArea((a) => (a === 'settings' ? 'chat' : 'settings'))}
+              className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${
+                activeArea === 'settings'
+                  ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_9%,var(--card))]'
+                  : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--e3)]'
+              }`}
             >
               <span
                 className="h-2.5 w-2.5 shrink-0 rounded-full"
-                style={{ backgroundColor: hasUserApi ? 'var(--ok)' : '#d97706' }}
+                style={{ backgroundColor: hasGeminiKey ? 'var(--ok)' : '#d97706' }}
                 aria-hidden="true"
               />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[12px] font-semibold text-[var(--ink)]">
-                  {hasUserApi ? userApiLabel : 'Unavailable'}
+                  AI Settings
                 </span>
                 <span className="block truncate text-[11px] text-[var(--mute)]">
-                  {hasUserApi
-                    ? `${userApiModel || 'Default model'} · Connected`
-                    : 'No API connected to account'}
+                  {hasGeminiKey ? 'Gemini connected' : 'No Gemini key connected'}
                 </span>
               </span>
-              <Activity className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+              <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
             </button>
           </div>
         </aside>
       )}
 
-      {/* Area B: Main Chat Area */}
-      <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg)]">
-        <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[color-mix(in_srgb,var(--line)_75%,transparent)] bg-[var(--card)] px-4">
-          <div className="flex min-w-0 items-center gap-2">
-            <Sparkles className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-            <h1 className="truncate text-[14px] font-semibold text-[var(--ink)]">
-              {activeConversation?.title || 'StudyWeb AI'}
-            </h1>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setUsageModalOpen(true)}
-              className="sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
-            >
-              <Activity className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-              <span className="hidden sm:inline">Usage &amp; Providers</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setContextPanelOpen((v) => !v)}
-              aria-label={contextPanelOpen ? 'Close StudyWeb panel' : 'Open StudyWeb panel'}
-              className={`sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium ${
-                contextPanelOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
-              }`}
-            >
-              {contextPanelOpen ? (
-                <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span className="hidden md:inline">StudyWeb Panel</span>
-            </button>
-          </div>
-        </header>
-
-        {/* Messages */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-          <div className="mx-auto flex w-full max-w-[780px] flex-col gap-6">
-            {(!activeConversation || activeConversation.messages.length === 0) && (
-              <div className="space-y-6 py-6 sm:py-10">
-                <div className="space-y-2 text-center">
-                  <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-[color-mix(in_srgb,var(--e3)_13%,var(--card))] text-[var(--e3)]">
-                    <Sparkles className="h-5 w-5" aria-hidden="true" />
-                  </div>
-                  <h2 className="text-[22px] font-bold tracking-tight text-[var(--ink)]">
-                    StudyWeb AI Workspace
-                  </h2>
-                  <p className="mx-auto max-w-[540px] text-[13.5px] leading-relaxed text-[var(--mute)]">
-                    Draft and preview structured notes, flashcards, and MCQs right alongside your
-                    existing subjects, topics, and decks — text-only and deeply integrated.
-                  </p>
-                </div>
-
-                {!hasUserApi && (
-                  <div className="mx-auto flex max-w-[640px] items-start gap-2.5 rounded-xl border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--card))] px-4 py-3 text-[12.5px]">
-                    <ShieldAlert
-                      className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]"
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1 text-[var(--mute)] leading-relaxed">
-                      <strong className="text-[var(--ink)]">
-                        AI Assistant is unavailable — no API key connected to your account.
-                      </strong>{' '}
-                      Connect your own Gemini, Grok, or OpenAI-compatible API key in{' '}
-                      <strong>Profile &amp; Vault</strong> to enable chat. The website&apos;s API
-                      key is never used for this workspace. You can still use the StudyWeb Panel to
-                      retrieve context and manually create, edit, and save Notes, Flashcards, and
-                      MCQs.
-                    </div>
-                  </div>
-                )}
-
-                <div className="mx-auto grid max-w-[640px] gap-2.5 sm:grid-cols-2">
-                  {STARTER_PROMPTS.map((item) => {
-                    const Icon = item.icon;
-                    return (
-                      <button
-                        key={item.label}
-                        type="button"
-                        onClick={() => {
-                          setComposer(item.text);
-                          composerRef.current?.focus();
-                        }}
-                        className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3.5 text-left transition-colors hover:border-[var(--e3)]"
-                      >
-                        <Icon
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e3)]"
-                          aria-hidden="true"
-                        />
-                        <span className="min-w-0">
-                          <span className="block text-[13px] font-semibold text-[var(--ink)]">
-                            {item.label}
-                          </span>
-                          <span className="mt-0.5 block text-[12px] text-[var(--mute)]">
-                            {item.text}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {activeConversation?.messages.map((msg, idx) => {
-              const isUser = msg.role === 'user';
-              const isEditingThis = editingMsgId === msg.id;
-              return (
-                <div
-                  key={msg.id}
-                  className={`flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
-                >
-                  {isUser ? (
-                    <div className="group max-w-[86%] space-y-1.5">
-                      {msg.contextRefs && msg.contextRefs.length > 0 && (
-                        <div className="flex flex-wrap justify-end gap-1.5">
-                          {msg.contextRefs.map((ref) => (
-                            <span
-                              key={`${ref.kind}:${ref.id}`}
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[11px] text-[var(--mute)]"
-                            >
-                              {ref.kind === 'note' ? (
-                                <BookOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              ) : ref.kind === 'flashcard_deck' ? (
-                                <Layers className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              ) : (
-                                <ListChecks className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              )}
-                              <span className="max-w-[180px] truncate">{ref.title}</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {isEditingThis ? (
-                        <div className="w-[min(540px,82vw)] space-y-2 rounded-2xl border border-[var(--e3)] bg-[var(--card)] p-3">
-                          <textarea
-                            rows={3}
-                            autoFocus
-                            value={editingMsgDraft}
-                            onChange={(e) => setEditingMsgDraft(e.target.value)}
-                            className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--ink)] focus:outline-none"
-                          />
-                          <div className="flex justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingMsgId(null);
-                                setEditingMsgDraft('');
-                              }}
-                              className="sd-btn rounded-lg px-2.5 py-1 text-[12px]"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleEditAndResend(msg)}
-                              className="sd-btn sd-btn-pri rounded-lg px-3 py-1 text-[12px] font-semibold"
-                            >
-                              Save &amp; resend
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="rounded-2xl rounded-br-md border border-[color-mix(in_srgb,var(--e3)_22%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--ink)] whitespace-pre-wrap break-words">
-                            {msg.content}
-                          </div>
-                          <div className="flex justify-end opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingMsgId(msg.id);
-                                setEditingMsgDraft(msg.content);
-                              }}
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
-                            >
-                              <Pencil className="h-3 w-3" aria-hidden="true" />
-                              <span>Edit &amp; resend</span>
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="w-full space-y-2">
-                      <div className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--mute)]">
-                        <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[color-mix(in_srgb,var(--e3)_14%,var(--card))] text-[var(--e3)]">
-                          <Sparkles className="h-3 w-3" aria-hidden="true" />
-                        </span>
-                        <span>StudyWeb AI</span>
-                        {msg.model && (
-                          <span className="font-mono text-[10.5px] opacity-80">{msg.model}</span>
-                        )}
-                      </div>
-
-                      {msg.content ? (
-                        <div className="pl-7">
-                          <AssistantMarkdown content={msg.content} />
-                        </div>
-                      ) : !msg.error && isStreaming && idx === activeConversation.messages.length - 1 ? (
-                        <div className="flex items-center gap-2 pl-7 text-[13px] text-[var(--mute)]">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          <span>Generating…</span>
-                        </div>
-                      ) : null}
-
-                      {msg.artifacts && msg.artifacts.length > 0 && (
-                        <div className="pl-7">
-                          {msg.artifacts.map((artifact) => (
-                            <AssistantArtifactPreview
-                              key={artifact.id}
-                              artifact={artifact}
-                              workspace={workspace}
-                              mcqDecks={mcqDecks}
-                              onChange={(next) => handleArtifactChange(msg.id, artifact.id, next)}
-                              onUpdateWorkspace={handleUpdateWorkspace}
-                              onMcqDecksChanged={refreshMcqDecks}
-                            />
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.error && (
-                        <div className="ml-7 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--card))] px-3.5 py-2.5 text-[12.5px]">
-                          <div className="flex min-w-0 flex-1 items-start gap-2">
-                            <AlertCircle
-                              className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]"
-                              aria-hidden="true"
-                            />
-                            <span className="leading-relaxed text-[var(--ink)]">{msg.error}</span>
-                          </div>
-                          {msg.errorCode === 'provider_compliance_disabled' ||
-                          msg.errorCode === 'provider_not_configured' ? (
-                            <button
-                              type="button"
-                              onClick={() => setUsageModalOpen(true)}
-                              className="sd-btn rounded-lg px-2.5 py-1 text-[11.5px]"
-                            >
-                              View providers
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleRegenerate(msg)}
-                              className="sd-btn gap-1 rounded-lg px-2.5 py-1 text-[11.5px]"
-                            >
-                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                              <span>Retry</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {msg.content && !isStreaming && !msg.artifacts?.length && (
-                        <div className="flex items-center gap-1 pl-7">
-                          <button
-                            type="button"
-                            onClick={() => handleCopy(msg.id, msg.content)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
-                          >
-                            {copiedMsgId === msg.id ? (
-                              <>
-                                <Check className="h-3 w-3 text-[var(--ok)]" aria-hidden="true" />
-                                <span>Copied</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" aria-hidden="true" />
-                                <span>Copy</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRegenerate(msg)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
-                          >
-                            <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                            <span>Regenerate</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-            <div ref={messagesEndRef} />
-          </div>
-        </div>
-
-        {/* Text-Only Composer */}
-        <div className="shrink-0 border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[var(--card)] px-4 py-3 sm:px-6">
-          <div className="mx-auto w-full max-w-[780px]">
-            {attachedRefs.length > 0 && (
-              <div className="mb-2 flex flex-wrap gap-1.5">
-                {attachedRefs.map((ref) => (
-                  <span
-                    key={`${ref.kind}:${ref.id}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11.5px] text-[var(--ink)]"
-                  >
-                    {ref.kind === 'note' ? (
-                      <BookOpen className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                    ) : ref.kind === 'flashcard_deck' ? (
-                      <Layers className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                    ) : (
-                      <ListChecks className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                    )}
-                    <span className="max-w-[180px] truncate">{ref.title}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleRef(ref)}
-                      aria-label={`Remove ${ref.title}`}
-                      className="cursor-pointer rounded text-[var(--mute)] hover:text-[var(--ink)]"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <div className="flex flex-col rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-2 transition-colors focus-within:border-[var(--e3)]">
-              <textarea
-                ref={composerRef}
-                rows={1}
-                value={composer}
-                onChange={(e) => setComposer(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                disabled={!hasUserApi}
-                placeholder={
-                  hasUserApi
-                    ? 'Ask about your notes, generate flashcards or MCQs, or revise a topic…'
-                    : 'Unavailable — connect your own API key in Profile & Vault to enable chat'
-                }
-                aria-label="Message prompt"
-                className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--mute)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-              />
-              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 px-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setContextPanelOpen(true)}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
-                  >
-                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      {attachedRefs.length > 0
-                        ? `${attachedRefs.length} context item${attachedRefs.length === 1 ? '' : 's'}`
-                        : suggestedRefs.length > 0
-                          ? `${suggestedRefs.length} relevant match${suggestedRefs.length === 1 ? '' : 'es'}`
-                          : 'Add context'}
-                    </span>
-                  </button>
-
-                  <select
-                    value={artifactMode}
-                    onChange={(e) => setArtifactMode(e.target.value as AssistantArtifactMode)}
-                    aria-label="Structured output mode"
-                    className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
-                  >
-                    <option value="none">Chat reply</option>
-                    <option value="note">Structured note</option>
-                    <option value="flashcards">Flashcard set</option>
-                    <option value="mcq">MCQ set</option>
-                  </select>
-
-                  {activeProvider && activeProvider.availableModels.length > 0 && (
-                    <select
-                      value={selectedModel || activeProvider.defaultModel || ''}
-                      onChange={(e) => setSelectedModel(e.target.value)}
-                      aria-label="AI model"
-                      className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
-                    >
-                      {activeProvider.availableModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-
-                {isStreaming ? (
-                  <button
-                    type="button"
-                    onClick={() => abortRef.current?.abort()}
-                    className="sd-btn gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--bad)]"
-                  >
-                    <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                    <span>Stop</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => sendPrompt(composer)}
-                    disabled={!hasUserApi || !composer.trim()}
-                    className="sd-btn sd-btn-pri gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <SendHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{hasUserApi ? 'Send' : 'Unavailable'}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--mute)]">
-              <span>Enter to send · Shift+Enter for new line</span>
-              <span>
-                {hasUserApi
-                  ? 'Using your connected account API key'
-                  : 'Disabled until you connect an API key in Profile & Vault'}
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Area C: Collapsible StudyWeb Integration Panel */}
-      {contextPanelOpen && (
-        <div className="fixed inset-y-0 right-0 z-40 flex sm:static sm:z-auto">
-          <AssistantContextPanel
-            workspace={workspace}
-            catalog={contextCatalog}
-            attachedRefs={attachedRefs}
-            suggestedRefs={suggestedRefs}
-            usage={usage}
-            onToggleRef={handleToggleRef}
-            onInsertArtifact={handleInsertArtifact}
-            onInsertPrompt={(text) => {
-              setComposer(text);
-              composerRef.current?.focus();
-            }}
-            onOpenUsageDashboard={() => setUsageModalOpen(true)}
-            onClose={() => setContextPanelOpen(false)}
-          />
-        </div>
-      )}
-
-      {/* Usage, Limits & Providers Dashboard */}
-      {usageModalOpen && (
-        <AssistantUsagePanel
-          serverStatus={serverStatus}
+      {/* Main Area 3: Dedicated AI Settings View */}
+      {activeArea === 'settings' ? (
+        <AssistantSettingsView
+          byokConfig={byokConfig}
+          hasGeminiKey={hasGeminiKey}
+          hasOtherProviderKey={hasOtherProviderKey}
+          models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          modelsCheckedAt={modelsCheckedAt}
+          connectionTesting={connectionTesting}
+          connectionFeedback={connectionFeedback}
           usage={usage}
           serverUsage={serverUsage}
           serverUsageError={serverUsageError}
-          userApiConnected={hasUserApi}
-          userApiProvider={userApiLabel}
-          userApiModel={userApiModel}
-          refreshing={statusLoading}
-          onRefreshStatus={refreshProviderStatus}
+          usageRefreshing={usageRefreshing}
+          defaultModel={prefs.defaultModel}
+          defaultArtifactMode={prefs.defaultArtifactMode}
+          onTestConnection={handleTestConnection}
+          onRefreshModels={refreshModels}
+          onRefreshUsage={() => void refreshServerUsage()}
           onUpdateLimits={handleUpdateLimits}
-          onClose={() => setUsageModalOpen(false)}
+          onChangeDefaultModel={(modelId) => {
+            setPrefs((p) => ({ ...p, defaultModel: modelId }));
+            setSelectedModel(modelId);
+          }}
+          onChangeDefaultArtifactMode={(mode) => {
+            setPrefs((p) => ({ ...p, defaultArtifactMode: mode }));
+            setArtifactMode(mode);
+          }}
+          onBackToChat={() => setActiveArea('chat')}
         />
+      ) : (
+        /* Main Area 2: Clean Chat Interface */
+        <>
+          <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg)]">
+            <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_75%,transparent)] bg-[var(--card)] px-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                {/* Clean Gemini Model Selector Popover */}
+                <div className="relative" ref={modelMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setModelMenuOpen((v) => !v)}
+                    aria-haspopup="listbox"
+                    aria-expanded={modelMenuOpen}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--ink)] transition-colors hover:border-[var(--e3)]"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                    <span className="max-w-[170px] truncate">
+                      {currentModelMeta?.label || 'Gemini Helium'}
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                  </button>
+
+                  {modelMenuOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Select Gemini model"
+                      className="absolute left-0 top-[calc(100%+6px)] z-40 w-[310px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl"
+                    >
+                      <div className="flex items-center justify-between border-b border-[color-mix(in_srgb,var(--line)_70%,transparent)] px-3 py-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                          Google Gemini models
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            setActiveArea('settings');
+                          }}
+                          className="cursor-pointer text-[11px] font-medium text-[var(--e3)] hover:underline"
+                        >
+                          Manage key
+                        </button>
+                      </div>
+                      <div className="max-h-[320px] overflow-y-auto p-1.5">
+                        {models.map((m) => {
+                          const isSelected = m.id === currentModelMeta?.id;
+                          const isDisabled = hasGeminiKey && !m.available;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              disabled={isDisabled}
+                              onClick={() => {
+                                setSelectedModel(m.id);
+                                setModelMenuOpen(false);
+                              }}
+                              className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
+                                  : isDisabled
+                                    ? 'cursor-not-allowed opacity-55'
+                                    : 'cursor-pointer hover:bg-[var(--bg)]'
+                              }`}
+                            >
+                              <span className="min-w-0 flex-1 space-y-0.5">
+                                <span className="flex items-center justify-between gap-2">
+                                  <span className="truncate text-[12.5px] font-semibold text-[var(--ink)]">
+                                    {m.label}
+                                  </span>
+                                  {isDisabled ? (
+                                    <span className="shrink-0 text-[10.5px] font-medium text-[#b45309] dark:text-[#f59e0b]">
+                                      Unavailable
+                                    </span>
+                                  ) : isSelected ? (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                  ) : null}
+                                </span>
+                                <span className="block text-[11px] leading-snug text-[var(--mute)]">
+                                  {m.description}
+                                </span>
+                                <span className="flex flex-wrap items-center gap-x-2.5 pt-0.5 text-[10.5px] text-[var(--mute)]">
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Zap className="h-2.5 w-2.5" aria-hidden="true" />
+                                    {speedBadge(m.speed)}
+                                  </span>
+                                  <span>{reasoningBadge(m.reasoning)} reasoning</span>
+                                  {m.supportsStructuredOutput && <span>Structured</span>}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {!hasGeminiKey && (
+                        <div className="border-t border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[var(--bg)] px-3 py-2 text-[11px] text-[var(--mute)]">
+                          Connect your Gemini API key in AI Settings to verify availability.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {activeConversation && activeConversation.title !== 'New conversation' && (
+                  <h1 className="hidden truncate text-[13.5px] font-medium text-[var(--mute)] sm:block">
+                    {activeConversation.title}
+                  </h1>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveArea('settings')}
+                  className="sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
+                >
+                  <Settings className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                  <span className="hidden sm:inline">Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setContextPanelOpen((v) => !v)}
+                  aria-label={contextPanelOpen ? 'Close study context panel' : 'Open study context panel'}
+                  className={`sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium ${
+                    contextPanelOpen ? 'border-[var(--e3)] text-[var(--e3)]' : ''
+                  }`}
+                >
+                  {contextPanelOpen ? (
+                    <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span className="hidden md:inline">Context</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Messages */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+              <div className="mx-auto flex w-full max-w-[780px] flex-col gap-6">
+                {(!activeConversation || activeConversation.messages.length === 0) && (
+                  <div className="space-y-6 py-6 sm:py-10">
+                    <div className="space-y-2 text-center">
+                      <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-[color-mix(in_srgb,var(--e3)_13%,var(--card))] text-[var(--e3)]">
+                        <Sparkles className="h-5 w-5" aria-hidden="true" />
+                      </div>
+                      <h2 className="text-[22px] font-bold tracking-tight text-[var(--ink)]">
+                        StudyWeb AI Workspace
+                      </h2>
+                      <p className="mx-auto max-w-[520px] text-[13.5px] leading-relaxed text-[var(--mute)]">
+                        Powered by your connected Google Gemini API key. Generate structured notes,
+                        flashcards, and MCQs right alongside your StudyWeb materials.
+                      </p>
+                    </div>
+
+                    {!hasGeminiKey && (
+                      <div className="mx-auto flex max-w-[640px] flex-wrap items-center justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--card))] px-4 py-3 text-[12.5px]">
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <ShieldAlert
+                            className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]"
+                            aria-hidden="true"
+                          />
+                          <div className="leading-relaxed text-[var(--mute)]">
+                            <strong className="text-[var(--ink)]">
+                              Connect your Google Gemini API key to start chatting.
+                            </strong>{' '}
+                            The website&apos;s API key is never used here. You can still attach
+                            StudyWeb context and create manual previews via the Context panel.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActiveArea('settings')}
+                          className="sd-btn sd-btn-pri shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
+                        >
+                          Open AI Settings
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="mx-auto grid max-w-[640px] gap-2.5 sm:grid-cols-2">
+                      {STARTER_PROMPTS.map((item) => {
+                        const Icon = item.icon;
+                        return (
+                          <button
+                            key={item.label}
+                            type="button"
+                            onClick={() => {
+                              setComposer(item.text);
+                              composerRef.current?.focus();
+                            }}
+                            className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--card)] p-3.5 text-left transition-colors hover:border-[var(--e3)]"
+                          >
+                            <Icon
+                              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e3)]"
+                              aria-hidden="true"
+                            />
+                            <span className="min-w-0">
+                              <span className="block text-[13px] font-semibold text-[var(--ink)]">
+                                {item.label}
+                              </span>
+                              <span className="mt-0.5 block text-[12px] text-[var(--mute)]">
+                                {item.text}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeConversation?.messages.map((msg, idx) => {
+                  const isUser = msg.role === 'user';
+                  const isEditingThis = editingMsgId === msg.id;
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                    >
+                      {isUser ? (
+                        <div className="group max-w-[86%] space-y-1.5">
+                          {msg.contextRefs && msg.contextRefs.length > 0 && (
+                            <div className="flex flex-wrap justify-end gap-1.5">
+                              {msg.contextRefs.map((ref) => (
+                                <span
+                                  key={`${ref.kind}:${ref.id}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[11px] text-[var(--mute)]"
+                                >
+                                  {ref.kind === 'note' ? (
+                                    <BookOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  ) : ref.kind === 'flashcard_deck' ? (
+                                    <Layers className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  ) : (
+                                    <ListChecks className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  )}
+                                  <span className="max-w-[180px] truncate">{ref.title}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {isEditingThis ? (
+                            <div className="w-[min(540px,82vw)] space-y-2 rounded-2xl border border-[var(--e3)] bg-[var(--card)] p-3">
+                              <textarea
+                                rows={3}
+                                autoFocus
+                                value={editingMsgDraft}
+                                onChange={(e) => setEditingMsgDraft(e.target.value)}
+                                className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--ink)] focus:outline-none"
+                              />
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgId(null);
+                                    setEditingMsgDraft('');
+                                  }}
+                                  className="sd-btn rounded-lg px-2.5 py-1 text-[12px]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditAndResend(msg)}
+                                  className="sd-btn sd-btn-pri rounded-lg px-3 py-1 text-[12px] font-semibold"
+                                >
+                                  Save &amp; resend
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="rounded-2xl rounded-br-md border border-[color-mix(in_srgb,var(--e3)_22%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--ink)] whitespace-pre-wrap break-words">
+                                {msg.content}
+                              </div>
+                              <div className="flex justify-end opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgId(msg.id);
+                                    setEditingMsgDraft(msg.content);
+                                  }}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+                                >
+                                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  <span>Edit &amp; resend</span>
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="w-full space-y-2">
+                          <div className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--mute)]">
+                            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[color-mix(in_srgb,var(--e3)_14%,var(--card))] text-[var(--e3)]">
+                              <Sparkles className="h-3 w-3" aria-hidden="true" />
+                            </span>
+                            <span>StudyWeb AI</span>
+                            {msg.model && (
+                              <span className="font-mono text-[10.5px] opacity-80">{msg.model}</span>
+                            )}
+                          </div>
+
+                          {msg.content ? (
+                            <div className="pl-7">
+                              <AssistantMarkdown content={msg.content} />
+                            </div>
+                          ) : !msg.error && isStreaming && idx === activeConversation.messages.length - 1 ? (
+                            <div className="flex items-center gap-2 pl-7 text-[13px] text-[var(--mute)]">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              <span>Generating…</span>
+                            </div>
+                          ) : null}
+
+                          {msg.artifacts && msg.artifacts.length > 0 && (
+                            <div className="pl-7">
+                              {msg.artifacts.map((artifact) => (
+                                <AssistantArtifactPreview
+                                  key={artifact.id}
+                                  artifact={artifact}
+                                  workspace={workspace}
+                                  mcqDecks={mcqDecks}
+                                  onChange={(next) => handleArtifactChange(msg.id, artifact.id, next)}
+                                  onUpdateWorkspace={handleUpdateWorkspace}
+                                  onMcqDecksChanged={refreshMcqDecks}
+                                />
+                              ))}
+                            </div>
+                          )}
+
+                          {msg.error && (
+                            <div className="ml-7 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--card))] px-3.5 py-2.5 text-[12.5px]">
+                              <div className="flex min-w-0 flex-1 items-start gap-2">
+                                <AlertCircle
+                                  className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706]"
+                                  aria-hidden="true"
+                                />
+                                <span className="leading-relaxed text-[var(--ink)]">{msg.error}</span>
+                              </div>
+                              {msg.errorCode === 'user_api_not_connected' ||
+                              msg.errorCode === 'user_api_invalid' ||
+                              msg.errorCode === 'invalid_model' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveArea('settings')}
+                                  className="sd-btn rounded-lg px-2.5 py-1 text-[11.5px]"
+                                >
+                                  AI Settings
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRegenerate(msg)}
+                                  className="sd-btn gap-1 rounded-lg px-2.5 py-1 text-[11.5px]"
+                                >
+                                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                  <span>Retry</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {msg.content && !isStreaming && !msg.artifacts?.length && (
+                            <div className="flex items-center gap-1 pl-7">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(msg.id, msg.content)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-[var(--ok)]" aria-hidden="true" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRegenerate(msg)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+                              >
+                                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                <span>Regenerate</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div ref={messagesEndRef} />
+              </div>
+            </div>
+
+            {/* Composer */}
+            <div className="shrink-0 border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[var(--card)] px-4 py-3 sm:px-6">
+              <div className="mx-auto w-full max-w-[780px]">
+                {attachedRefs.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {attachedRefs.map((ref) => (
+                      <span
+                        key={`${ref.kind}:${ref.id}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11.5px] text-[var(--ink)]"
+                      >
+                        {ref.kind === 'note' ? (
+                          <BookOpen className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                        ) : ref.kind === 'flashcard_deck' ? (
+                          <Layers className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                        ) : (
+                          <ListChecks className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
+                        )}
+                        <span className="max-w-[180px] truncate">{ref.title}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleRef(ref)}
+                          aria-label={`Remove ${ref.title}`}
+                          className="cursor-pointer rounded text-[var(--mute)] hover:text-[var(--ink)]"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-col rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-2 transition-colors focus-within:border-[var(--e3)]">
+                  <textarea
+                    ref={composerRef}
+                    rows={1}
+                    value={composer}
+                    onChange={(e) => setComposer(e.target.value)}
+                    onKeyDown={handleComposerKeyDown}
+                    disabled={!hasGeminiKey}
+                    placeholder={
+                      hasGeminiKey
+                        ? 'Ask about your notes, generate flashcards or MCQs, or revise a topic…'
+                        : 'Unavailable — connect your Google Gemini API key in AI Settings'
+                    }
+                    aria-label="Message prompt"
+                    className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--mute)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 px-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setContextPanelOpen(true)}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+                      >
+                        <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {attachedRefs.length > 0
+                            ? `${attachedRefs.length} context item${attachedRefs.length === 1 ? '' : 's'}`
+                            : suggestedRefs.length > 0
+                              ? `${suggestedRefs.length} relevant match${suggestedRefs.length === 1 ? '' : 'es'}`
+                              : 'Add context'}
+                        </span>
+                      </button>
+
+                      <select
+                        value={artifactMode}
+                        onChange={(e) => setArtifactMode(e.target.value as AssistantArtifactMode)}
+                        aria-label="Output mode"
+                        className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                      >
+                        <option value="none">Chat reply</option>
+                        <option value="note">Structured note</option>
+                        <option value="flashcards">Flashcard set</option>
+                        <option value="mcq">MCQ set</option>
+                      </select>
+                    </div>
+
+                    {isStreaming ? (
+                      <button
+                        type="button"
+                        onClick={() => abortRef.current?.abort()}
+                        className="sd-btn gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--bad)]"
+                      >
+                        <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        <span>Stop</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void sendPrompt(composer)}
+                        disabled={!hasGeminiKey || !composer.trim()}
+                        className="sd-btn sd-btn-pri gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <SendHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{hasGeminiKey ? 'Send' : 'Unavailable'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--mute)]">
+                  <span>Enter to send · Shift+Enter for new line</span>
+                  <span>
+                    {hasGeminiKey
+                      ? `Google Gemini · ${currentModelMeta?.label || selectedModel}`
+                      : 'No website API key used'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Optional Collapsible StudyWeb Context & Manual Draft Drawer */}
+          {contextPanelOpen && (
+            <div className="fixed inset-y-0 right-0 z-40 flex sm:static sm:z-auto">
+              <AssistantContextPanel
+                workspace={workspace}
+                catalog={contextCatalog}
+                attachedRefs={attachedRefs}
+                suggestedRefs={suggestedRefs}
+                onToggleRef={handleToggleRef}
+                onInsertArtifact={handleInsertArtifact}
+                onInsertPrompt={(text) => {
+                  setComposer(text);
+                  composerRef.current?.focus();
+                }}
+                onClose={() => setContextPanelOpen(false)}
+              />
+            </div>
+          )}
+        </>
       )}
     </div>
   );

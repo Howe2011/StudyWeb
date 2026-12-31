@@ -179,7 +179,7 @@ export function loadAssistantUsage(uid?: string | null): AssistantUsageState {
     const byProvider: Partial<Record<AssistantProviderId, AssistantUsageBucket>> = {};
     if (parsed.byProvider && typeof parsed.byProvider === 'object') {
       for (const [k, v] of Object.entries(parsed.byProvider)) {
-        if (k === 'gemini' || k === 'openai' || k === 'anthropic' || k === 'custom') {
+        if (k === 'gemini') {
           byProvider[k] = sanitizeBucket(v);
         }
       }
@@ -414,3 +414,35 @@ export function getUsageTotals(state: AssistantUsageState, now = new Date()) {
   }
   return { todayKey, monthKey, today, month, allTime };
 }
+
+export interface AssistantUsageHistoryItem extends AssistantUsageBucket {
+  date: string; // local YYYY-MM-DD
+}
+
+export function getUsageHistory(
+  state: AssistantUsageState,
+  days = 14
+): AssistantUsageHistoryItem[] {
+  return Object.entries(state.daily)
+    .filter(([date]) => /^\d{4}-\d{2}-\d{2}$/.test(date))
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, Math.max(1, days))
+    .map(([date, bucket]) => ({ date, ...bucket }));
+}
+
+export function getRemainingAllowance(
+  state: AssistantUsageState,
+  now = new Date()
+): {
+  dailyRequestsRemaining: number;
+  dailyTokensRemaining: number;
+  monthlyTokensRemaining: number;
+} {
+  const { today, month } = getUsageTotals(state, now);
+  return {
+    dailyRequestsRemaining: Math.max(0, state.limits.dailyRequestsLimit - today.attemptedRequests),
+    dailyTokensRemaining: Math.max(0, state.limits.dailyTokensLimit - today.totalTokens),
+    monthlyTokensRemaining: Math.max(0, state.limits.monthlyTokensLimit - month.totalTokens),
+  };
+}
+

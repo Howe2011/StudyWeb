@@ -1,12 +1,13 @@
 /**
- * Frontend client for StudyWeb's modular server-side AI provider layer.
+ * Frontend client for StudyWeb's Google Gemini-only AI Workspace backend.
  *
  * Security invariants:
- * - Never stores, reads, or transmits API keys in browser code, localStorage, or Firebase.
+ * - Never reads or relies on any website/server API key.
  * - Sends existing Firebase authentication headers via buildApiHeaders() on every request.
+ * - Passes the user's own connected Gemini API key ephemerally in request body only.
  * - Rejects incomplete SSE streams that terminate without an explicit `event: done`.
  * - Validates streamed structured artifacts through validateStructuredArtifact() before UI preview.
- * - Text-only assistant requests; zero fake/mock generation responses.
+ * - Provides clear error messages for HTTP 404, 401, 403, invalid key, rate limits, and network failures.
  */
 
 import { buildApiHeaders } from './apiAuthHeaders';
@@ -16,7 +17,7 @@ import {
   validateStructuredArtifact,
 } from './assistantArtifactSchema';
 
-export type AssistantProviderId = 'gemini' | 'openai' | 'anthropic' | 'custom';
+export type AssistantProviderId = 'gemini';
 
 export type AssistantProviderStatusState =
   | 'disabled_compliance'
@@ -31,9 +32,20 @@ export type AssistantImplementationState =
 
 export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
+export type ModelSpeedTier = 'ultra-fast' | 'fast' | 'balanced' | 'deliberate';
+export type ModelReasoningTier = 'standard' | 'balanced' | 'high' | 'deep';
+export type ModelAccessTier = 'free-and-paid' | 'paid';
+
 export interface AssistantModelOption {
   id: string;
   label: string;
+  description: string;
+  reasoning: ModelReasoningTier;
+  speed: ModelSpeedTier;
+  supportsStructuredOutput: boolean;
+  tier: ModelAccessTier;
+  available: boolean;
+  unavailableReason?: string;
   inputCostPerMillionUsd: number | null;
   outputCostPerMillionUsd: number | null;
 }
@@ -74,6 +86,20 @@ export interface AssistantRateLimitSnapshot {
   resetAt: string | null;
 }
 
+export interface ServerAssistantUsageBucket {
+  attemptedRequests: number;
+  successfulRequests: number;
+  failedRequests: number;
+  abortedRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface ServerAssistantUsageHistoryEntry extends ServerAssistantUsageBucket {
+  date: string;
+}
+
 export interface ServerAssistantUsageSnapshot {
   scope: 'server_enforced';
   persistenceNote: string;
@@ -86,24 +112,9 @@ export interface ServerAssistantUsageSnapshot {
   };
   dailyKey: string;
   monthlyKey: string;
-  today: {
-    attemptedRequests: number;
-    successfulRequests: number;
-    failedRequests: number;
-    abortedRequests: number;
-    inputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
-  };
-  month: {
-    attemptedRequests: number;
-    successfulRequests: number;
-    failedRequests: number;
-    abortedRequests: number;
-    inputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
-  };
+  today: ServerAssistantUsageBucket;
+  month: ServerAssistantUsageBucket;
+  history: ServerAssistantUsageHistoryEntry[];
   providerReportedQuota: AssistantRateLimitSnapshot | null;
 }
 
@@ -116,14 +127,27 @@ export interface AssistantStreamUsageEvent {
   rateLimit: AssistantRateLimitSnapshot | null;
 }
 
+export interface GeminiModelsResponse {
+  ok: boolean;
+  models: AssistantModelOption[];
+  defaultModel: string | null;
+  checkedAt: string;
+  verified?: boolean;
+  verifiedModel?: string | null;
+  message?: string;
+}
+
 export type AssistantProviderErrorCode =
   | 'auth_required'
   | 'user_api_not_connected'
+  | 'user_api_invalid'
   | 'usage_budget_exceeded'
   | 'provider_compliance_disabled'
   | 'provider_not_configured'
+  | 'invalid_model'
   | 'rate_limited'
   | 'invalid_request'
+  | 'endpoint_not_found'
   | 'stream_interrupted'
   | 'aborted'
   | 'offline'
@@ -146,6 +170,87 @@ export interface ParsedSseEvent {
   data: string;
 }
 
+export const FALLBACK_GEMINI_MODELS: AssistantModelOption[] = [
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    description: 'Balanced everyday study chat, drafting, and structured notes.',
+    reasoning: 'balanced',
+    speed: 'fast',
+    supportsStructuredOutput: true,
+    tier: 'free-and-paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    description: 'Ultra-fast replies for definitions, summaries, and flashcards.',
+    reasoning: 'standard',
+    speed: 'ultra-fast',
+    supportsStructuredOutput: true,
+    tier: 'free-and-paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    description: 'Strong multi-step reasoning for tougher revision questions and MCQs.',
+    reasoning: 'high',
+    speed: 'fast',
+    supportsStructuredOutput: true,
+    tier: 'free-and-paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    description: 'Advanced math, science, and coding reasoning (paid API key).',
+    reasoning: 'high',
+    speed: 'balanced',
+    supportsStructuredOutput: true,
+    tier: 'paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+  {
+    id: 'gemini-4-argon',
+    label: 'Gemini 4 Argon',
+    description: 'High-depth analytical synthesis across complex exam topics (paid API key).',
+    reasoning: 'deep',
+    speed: 'deliberate',
+    supportsStructuredOutput: true,
+    tier: 'paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
+    description: 'Deepest reasoning for demanding problems (paid API key).',
+    reasoning: 'deep',
+    speed: 'deliberate',
+    supportsStructuredOutput: true,
+    tier: 'paid',
+    available: false,
+    unavailableReason: 'Connect your Gemini API key to check availability.',
+    inputCostPerMillionUsd: null,
+    outputCostPerMillionUsd: null,
+  },
+];
+
 export function getFallbackProviderCatalog(): AssistantServerStatus {
   return {
     mode: 'user-byok-only',
@@ -154,8 +259,8 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
     requiresAuthForChat: true,
     requiresUserApiKey: true,
     usesWebsiteApiKey: false,
-    activeProviderId: null,
-    activeModel: null,
+    activeProviderId: 'gemini',
+    activeModel: 'gemini-helium',
     providers: [
       {
         id: 'gemini',
@@ -163,59 +268,16 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
         implementationState: 'implemented',
         status: 'not_configured',
         statusMessage:
-          'Uses only the API key connected to your StudyWeb account in Profile & Vault. The website API key is never used.',
+          'Connect your own Google Gemini API key in AI Settings. The website API key is never used.',
         serverKeyConfigured: false,
         supportsStreaming: true,
         supportsStructuredArtifacts: true,
         quotaExposure: 'none',
         externalDashboardUrl: 'https://aistudio.google.com/usage',
-        defaultModel: null,
-        availableModels: [],
-      },
-      {
-        id: 'openai',
-        displayName: 'OpenAI API',
-        implementationState: 'placeholder',
-        status: 'not_configured',
-        statusMessage:
-          'Placeholder adapter only (no live implementation enabled). Configure credentials strictly in server environment variables when ready.',
-        serverKeyConfigured: false,
-        supportsStreaming: true,
-        supportsStructuredArtifacts: true,
-        quotaExposure: 'headers',
-        externalDashboardUrl: 'https://platform.openai.com/usage',
-        defaultModel: null,
-        availableModels: [],
-      },
-      {
-        id: 'anthropic',
-        displayName: 'Anthropic API',
-        implementationState: 'placeholder',
-        status: 'not_configured',
-        statusMessage:
-          'Placeholder adapter only (no live implementation enabled). Configure credentials strictly in server environment variables when ready.',
-        serverKeyConfigured: false,
-        supportsStreaming: true,
-        supportsStructuredArtifacts: true,
-        quotaExposure: 'headers',
-        externalDashboardUrl: 'https://console.anthropic.com/settings/usage',
-        defaultModel: null,
-        availableModels: [],
-      },
-      {
-        id: 'custom',
-        displayName: 'Custom API Provider',
-        implementationState: 'placeholder',
-        status: 'not_configured',
-        statusMessage:
-          'Placeholder slot reserved for any compliant server-side API provider.',
-        serverKeyConfigured: false,
-        supportsStreaming: true,
-        supportsStructuredArtifacts: true,
-        quotaExposure: 'none',
-        externalDashboardUrl: '',
-        defaultModel: null,
-        availableModels: [],
+        defaultModel: 'gemini-helium',
+        availableModels: FALLBACK_GEMINI_MODELS,
+        complianceNote:
+          'Google Gemini API access follows Google’s eligibility and audience terms. Users supply and manage their own API key.',
       },
     ],
   };
@@ -249,9 +311,46 @@ export function parseSseBuffer(buffer: string): {
   return { events, remainder };
 }
 
+function formatHttpErrorMessage(status: number, endpointLabel: string): string {
+  if (status === 404) {
+    return `The ${endpointLabel} endpoint was not found (HTTP 404). Make sure the latest API routes are deployed and restart the server if running locally.`;
+  }
+  if (status === 401) {
+    return 'Sign in to your StudyWeb account to continue.';
+  }
+  if (status === 429) {
+    return 'Rate limit reached. Wait a moment and try again.';
+  }
+  return `Server returned HTTP ${status}.`;
+}
+
+function mapErrorCode(rawCode: string | undefined, status: number): AssistantProviderErrorCode {
+  if (
+    rawCode === 'auth_required' ||
+    rawCode === 'user_api_not_connected' ||
+    rawCode === 'user_api_invalid' ||
+    rawCode === 'usage_budget_exceeded' ||
+    rawCode === 'provider_compliance_disabled' ||
+    rawCode === 'provider_not_configured' ||
+    rawCode === 'invalid_model' ||
+    rawCode === 'rate_limited' ||
+    rawCode === 'invalid_request' ||
+    rawCode === 'endpoint_not_found' ||
+    rawCode === 'stream_interrupted'
+  ) {
+    return rawCode;
+  }
+  if (status === 404) return 'endpoint_not_found';
+  if (status === 401) return 'auth_required';
+  if (status === 403) return 'user_api_not_connected';
+  if (status === 429) return 'rate_limited';
+  if (status === 503) return 'provider_not_configured';
+  return 'provider_error';
+}
+
 export async function fetchAssistantProviderStatus(
   baseUrl = ''
-): Promise<{ status: AssistantServerStatus; reachable: boolean }> {
+): Promise<{ status: AssistantServerStatus; reachable: boolean; error?: string }> {
   try {
     const headers = await buildApiHeaders({ Accept: 'application/json' });
     const res = await fetch(`${baseUrl}/api/assistant/status`, {
@@ -260,15 +359,27 @@ export async function fetchAssistantProviderStatus(
       headers,
     });
     if (!res.ok) {
-      return { status: getFallbackProviderCatalog(), reachable: false };
+      return {
+        status: getFallbackProviderCatalog(),
+        reachable: false,
+        error: formatHttpErrorMessage(res.status, 'assistant status'),
+      };
     }
     const data = (await res.json()) as AssistantServerStatus;
     if (!data || !Array.isArray(data.providers)) {
-      return { status: getFallbackProviderCatalog(), reachable: false };
+      return {
+        status: getFallbackProviderCatalog(),
+        reachable: false,
+        error: 'Assistant status returned an unexpected response.',
+      };
     }
     return { status: data, reachable: true };
   } catch {
-    return { status: getFallbackProviderCatalog(), reachable: false };
+    return {
+      status: getFallbackProviderCatalog(),
+      reachable: false,
+      error: 'Could not reach the StudyWeb AI API. Your notes, flashcards, and MCQs still work offline.',
+    };
   }
 }
 
@@ -285,11 +396,15 @@ export async function fetchServerAssistantUsage(
       cache: 'no-store',
       headers,
     });
-    if (res.status === 401) {
-      return { snapshot: null, error: 'Sign in to view server-enforced AI usage.' };
-    }
     if (!res.ok) {
-      return { snapshot: null, error: `Server returned HTTP ${res.status}.` };
+      let message = formatHttpErrorMessage(res.status, 'AI usage');
+      try {
+        const json = (await res.json()) as { error?: { message?: string } };
+        if (json?.error?.message) message = json.error.message;
+      } catch {
+        // keep default message
+      }
+      return { snapshot: null, error: message };
     }
     const data = (await res.json()) as ServerAssistantUsageSnapshot;
     return { snapshot: data };
@@ -298,36 +413,88 @@ export async function fetchServerAssistantUsage(
   }
 }
 
-function mapErrorCode(rawCode: string | undefined, status: number): AssistantProviderErrorCode {
-  if (
-    rawCode === 'auth_required' ||
-    rawCode === 'user_api_not_connected' ||
-    rawCode === 'usage_budget_exceeded' ||
-    rawCode === 'provider_compliance_disabled' ||
-    rawCode === 'provider_not_configured' ||
-    rawCode === 'rate_limited' ||
-    rawCode === 'invalid_request' ||
-    rawCode === 'stream_interrupted'
-  ) {
-    return rawCode;
-  }
-  if (status === 401) return 'auth_required';
-  if (status === 403) return 'provider_compliance_disabled';
-  if (status === 429) return 'rate_limited';
-  if (status === 503) return 'provider_not_configured';
-  return 'provider_error';
-}
-
 export interface AssistantUserApiPayload {
-  provider: 'gemini' | 'grok' | 'openai-compatible';
+  provider: 'gemini';
   apiKey: string;
-  baseUrl?: string;
   model?: string;
   verifiedModel?: string;
 }
 
+export async function fetchAvailableGeminiModelsClient(params: {
+  apiKey: string;
+  preferredModel?: string;
+  verify?: boolean;
+  baseUrl?: string;
+  getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
+}): Promise<GeminiModelsResponse> {
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  const headers = params.getHeaders
+    ? await params.getHeaders(baseHeaders)
+    : await buildApiHeaders(baseHeaders);
+
+  let res: Response;
+  try {
+    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/models`, {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      body: JSON.stringify({
+        verify: params.verify === true,
+        ...(params.preferredModel ? { preferredModel: params.preferredModel } : {}),
+        byok: {
+          provider: 'gemini',
+          apiKey: params.apiKey.trim(),
+          ...(params.preferredModel ? { model: params.preferredModel } : {}),
+        },
+      }),
+    });
+  } catch {
+    throw new AssistantProviderError(
+      'offline',
+      'Could not reach the StudyWeb AI API to check Gemini models.'
+    );
+  }
+
+  if (!res.ok) {
+    let rawCode: string | undefined;
+    let message = formatHttpErrorMessage(res.status, 'Gemini model check');
+    try {
+      const json = (await res.json()) as { error?: { code?: string; message?: string } };
+      if (json?.error?.message) message = json.error.message;
+      rawCode = json?.error?.code;
+    } catch {
+      // keep formatted HTTP error
+    }
+    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+  }
+
+  const data = (await res.json()) as GeminiModelsResponse;
+  if (!data || !Array.isArray(data.models)) {
+    throw new AssistantProviderError(
+      'provider_error',
+      'Received an invalid model list from the server.'
+    );
+  }
+  return data;
+}
+
+export async function testGeminiConnection(params: {
+  apiKey: string;
+  preferredModel?: string;
+  baseUrl?: string;
+  getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
+}): Promise<GeminiModelsResponse> {
+  return fetchAvailableGeminiModelsClient({
+    ...params,
+    verify: true,
+  });
+}
+
 export async function streamAssistantChat(params: {
-  provider: AssistantProviderId;
+  provider?: AssistantProviderId;
   model: string;
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   instructions?: string;
@@ -354,7 +521,7 @@ export async function streamAssistantChat(params: {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        provider: params.provider,
+        provider: params.provider ?? 'gemini',
         model: params.model,
         messages: params.messages,
         ...(params.instructions ? { instructions: params.instructions } : {}),
@@ -378,13 +545,13 @@ export async function streamAssistantChat(params: {
 
   if (!res.ok) {
     let rawCode: string | undefined;
-    let message = `Server returned HTTP ${res.status}.`;
+    let message = formatHttpErrorMessage(res.status, 'AI chat');
     try {
       const json = (await res.json()) as { error?: { code?: string; message?: string } };
       if (json?.error?.message) message = json.error.message;
       rawCode = json?.error?.code;
     } catch {
-      // ignore non-json error response
+      // keep formatted HTTP error
     }
     throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
   }
@@ -450,7 +617,6 @@ export async function streamAssistantChat(params: {
       }
     }
 
-    // Stream closed cleanly from transport layer WITHOUT an explicit `event: done`.
     if (!receivedDone) {
       if (params.signal?.aborted) {
         throw new AssistantProviderError('aborted', 'Response stopped.');

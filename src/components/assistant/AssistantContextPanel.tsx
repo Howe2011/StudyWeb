@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   BookOpen,
   Check,
@@ -26,37 +25,27 @@ import {
   parseMcqsFromText,
   StudyWebContextCatalog,
 } from '../../lib/studywebAssistantTools';
-import {
-  AssistantUsageState,
-  computeUsageProgress,
-  getUsageTotals,
-} from '../../lib/assistantUsageStore';
-
 interface AssistantContextPanelProps {
   workspace: WorkspaceData;
   catalog: StudyWebContextCatalog;
   attachedRefs: AssistantContextRef[];
   suggestedRefs: AssistantContextRef[];
-  usage: AssistantUsageState;
   onToggleRef: (ref: AssistantContextRef) => void;
   onInsertArtifact: (artifact: AssistantArtifact, label: string) => void;
   onInsertPrompt: (prompt: string) => void;
-  onOpenUsageDashboard: () => void;
   onClose: () => void;
 }
 
-type PanelTab = 'context' | 'create' | 'usage';
+type PanelTab = 'context' | 'create';
 
 export function AssistantContextPanel({
   workspace,
   catalog,
   attachedRefs,
   suggestedRefs,
-  usage,
   onToggleRef,
   onInsertArtifact,
   onInsertPrompt,
-  onOpenUsageDashboard,
   onClose,
 }: AssistantContextPanelProps) {
   const [tab, setTab] = useState<PanelTab>('context');
@@ -70,7 +59,6 @@ export function AssistantContextPanel({
   const [draftError, setDraftError] = useState<string | null>(null);
 
   const weakCards = useMemo(() => getWeakFlashcardsSummary(workspace, 8), [workspace]);
-  const totals = getUsageTotals(usage);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -219,12 +207,11 @@ export function AssistantContextPanel({
       </div>
 
       {/* Panel Tabs */}
-      <div className="grid grid-cols-3 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] p-1.5 text-[12px]">
+      <div className="grid grid-cols-2 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] p-1.5 text-[12px]">
         {(
           [
             { id: 'context', label: 'Context' },
             { id: 'create', label: 'Create' },
-            { id: 'usage', label: 'Usage' },
           ] as Array<{ id: PanelTab; label: string }>
         ).map((t) => (
           <button
@@ -347,8 +334,8 @@ export function AssistantContextPanel({
           <div className="space-y-3">
             <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
               <strong className="text-[var(--ink)]">Manual draft creation:</strong> paste structured
-              text below to open an editable StudyWeb preview. Structured AI generation will emit
-              validated previews automatically once a compliant server provider is enabled.
+              text below to open an editable StudyWeb preview. Structured Gemini generation is also
+              available directly from the chat composer.
             </p>
 
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-1 text-[11.5px]">
@@ -430,48 +417,6 @@ export function AssistantContextPanel({
           </div>
         )}
 
-        {tab === 'usage' && (
-          <div className="space-y-3">
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-2">
-              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                Local / device only
-              </div>
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--mute)]">Attempted today</span>
-                <strong className="tabular-nums">
-                  {totals.today.attemptedRequests} / {usage.limits.dailyRequestsLimit}
-                </strong>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--line)_60%,var(--card))]">
-                <div
-                  className="h-full rounded-full bg-[var(--e3)]"
-                  style={{
-                    width: `${computeUsageProgress(totals.today.attemptedRequests, usage.limits.dailyRequestsLimit)}%`,
-                  }}
-                />
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-[var(--mute)]">
-                <span>{totals.today.successfulRequests} succeeded</span>
-                <span>{totals.today.failedRequests} failed · {totals.today.abortedRequests} stopped</span>
-              </div>
-              <div className="flex items-center justify-between text-[12px] pt-1">
-                <span className="text-[var(--mute)]">Monthly tokens</span>
-                <strong className="tabular-nums">
-                  {new Intl.NumberFormat().format(totals.month.totalTokens)}
-                </strong>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={onOpenUsageDashboard}
-              className="sd-btn w-full justify-center gap-1.5 rounded-lg py-2 text-[12px] font-medium"
-            >
-              <Activity className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
-              <span>Open full Usage &amp; Limits</span>
-            </button>
-          </div>
-        )}
       </div>
     </aside>
   );

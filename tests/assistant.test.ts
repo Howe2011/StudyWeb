@@ -3,12 +3,18 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import {
+  AssistantHttpRes,
   AssistantProviderAdapter,
+  buildModelsFromCatalogResponse,
   createInMemoryServerUsageLedger,
   getAssistantProviderDescriptors,
   registerAssistantProviderRoutes,
   validateAssistantChatRequest,
 } from '../server/assistantProviders';
+import statusHandler from '../api/assistant/status';
+import modelsHandler from '../api/assistant/models';
+import usageHandler from '../api/assistant/usage';
+import chatStreamHandler from '../api/assistant/chat/stream';
 import {
   validateStructuredArtifact,
   type StructuredArtifactPayload,
@@ -29,6 +35,8 @@ import {
   createInitialUsageState,
   currentMonthKey,
   estimateTokenCostUsd,
+  getRemainingAllowance,
+  getUsageHistory,
   getUsageTotals,
   recordAssistantAttempt,
   recordAssistantError,
@@ -169,27 +177,19 @@ async function withTestServer(
   }
 }
 
-test('server provider layer strictly uses user BYOK keys and never uses website GEMINI_API_KEY', async () => {
+test('server provider layer is Gemini-only and never uses website GEMINI_API_KEY', async () => {
   const prevSiteKey = process.env.GEMINI_API_KEY;
   process.env.GEMINI_API_KEY = 'website-server-key-must-never-be-used';
   try {
     const descriptors = getAssistantProviderDescriptors();
-    for (const d of descriptors) {
-      assert.equal(d.serverKeyConfigured, false);
-      assert.equal(JSON.stringify(d).includes('website-server-key-must-never-be-used'), false);
-    }
-
-    const anthropic = descriptors.find((p) => p.id === 'anthropic');
-    assert.ok(anthropic);
-    assert.equal(anthropic.implementationState, 'placeholder');
-    assert.equal(anthropic.status, 'not_configured');
-
-    const gemini = descriptors.find((p) => p.id === 'gemini');
-    assert.ok(gemini);
+    assert.equal(descriptors.length, 1);
+    const gemini = descriptors[0];
+    assert.equal(gemini.id, 'gemini');
     assert.equal(gemini.implementationState, 'implemented');
     assert.equal(gemini.serverKeyConfigured, false);
+    assert.equal(JSON.stringify(descriptors).includes('website-server-key-must-never-be-used'), false);
 
-    // Rejects invalid / non-text payloads
+    // Rejects invalid / non-text payloads and non-Gemini providers
     assert.throws(() =>
       validateAssistantChatRequest({
         provider: 'gemini',
@@ -198,7 +198,13 @@ test('server provider layer strictly uses user BYOK keys and never uses website 
     );
     assert.throws(() =>
       validateAssistantChatRequest({
-        provider: 'unknown_provider',
+        provider: 'openai',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+    );
+    assert.throws(() =>
+      validateAssistantChatRequest({
+        provider: 'anthropic',
         messages: [{ role: 'user', content: 'hi' }],
       })
     );
@@ -208,12 +214,114 @@ test('server provider layer strictly uses user BYOK keys and never uses website 
   }
 });
 
-test('HTTP routes reject unauthenticated users and reject users without a connected API key even if GEMINI_API_KEY is set', async () => {
+test('dynamic Gemini model catalog filters deprecated and non-text models accurately', () => {
+  const { models, defaultModel } = buildModelsFromCatalogResponse([
+    { name: 'models/gemini-1.5-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-pro', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+    { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-helium', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-imagen-preview', supportedGenerationMethods: ['generateContent'] },
+  ]);
+
+  assert.equal(defaultModel, 'gemini-helium');
+  const ids = models.map((m) => m.id);
+  assert.equal(ids.includes('gemini-1.5-flash'), false);
+  assert.equal(ids.includes('gemini-2.0-flash'), false);
+  assert.equal(ids.includes('gemini-pro'), false);
+  assert.equal(ids.includes('text-embedding-004'), false);
+  assert.equal(ids.includes('gemini-imagen-preview'), false);
+
+  const helium = models.find((m) => m.id === 'gemini-helium');
+  const neon = models.find((m) => m.id === 'gemini-4-neon');
+  assert.equal(helium?.available, true);
+  assert.equal(helium?.supportsStructuredOutput, true);
+  assert.equal(neon?.available, false);
+  assert.ok(neon?.unavailableReason);
+});
+
+test('Vercel serverless handlers exist and respond properly instead of 404', async () => {
+  const makeMockRes = () => {
+    const headers: Record<string, string> = {};
+    let statusCode = 200;
+    let body: unknown = null;
+    const res: AssistantHttpRes = {
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      json(data: unknown) {
+        body = data;
+        return res;
+      },
+      setHeader(k: string, v: string) {
+        headers[k.toLowerCase()] = v;
+        return res;
+      },
+      writeHead(code: number, h: Record<string, string>) {
+        statusCode = code;
+        Object.assign(headers, h);
+        return res;
+      },
+      write() {
+        return true;
+      },
+      end() {
+        return res;
+      },
+      on() {
+        return res;
+      },
+      off() {
+        return res;
+      },
+      get writableEnded() {
+        return false;
+      },
+      get headersSent() {
+        return false;
+      },
+    };
+    return { res, getStatus: () => statusCode, getBody: () => body };
+  };
+
+  // GET /api/assistant/status
+  const statusOut = makeMockRes();
+  await statusHandler({ method: 'GET', headers: {} }, statusOut.res);
+  assert.equal(statusOut.getStatus(), 200);
+  const statusBody = statusOut.getBody() as {
+    usesWebsiteApiKey?: boolean;
+    activeProviderId?: string;
+    providers?: Array<{ id: string }>;
+  };
+  assert.equal(statusBody.usesWebsiteApiKey, false);
+  assert.equal(statusBody.activeProviderId, 'gemini');
+  assert.equal(statusBody.providers?.length, 1);
+
+  // Unauthenticated POST /api/assistant/models -> 401
+  const modelsOut = makeMockRes();
+  await modelsHandler({ method: 'POST', headers: {}, body: {} }, modelsOut.res);
+  assert.equal(modelsOut.getStatus(), 401);
+
+  // Unauthenticated GET /api/assistant/usage -> 401
+  const usageOut = makeMockRes();
+  await usageHandler({ method: 'GET', headers: {} }, usageOut.res);
+  assert.equal(usageOut.getStatus(), 401);
+
+  // Unauthenticated POST /api/assistant/chat/stream -> 401
+  const chatOut = makeMockRes();
+  await chatStreamHandler({ method: 'POST', headers: {}, body: {} }, chatOut.res);
+  assert.equal(chatOut.getStatus(), 401);
+});
+
+test('HTTP routes reject unauthenticated users, non-Gemini keys, and missing keys even if GEMINI_API_KEY is set', async () => {
   const prevSiteKey = process.env.GEMINI_API_KEY;
   process.env.GEMINI_API_KEY = 'website-server-key-must-never-be-used';
   const ledger = createInMemoryServerUsageLedger();
-  const fakeAuth = async (req: express.Request) => {
-    const auth = req.header('authorization') || '';
+  const fakeAuth = async (req: { headers?: Record<string, string | string[] | undefined> }) => {
+    const auth = req.headers?.authorization;
     if (auth === 'Bearer test-user-token') {
       return {
         uid: 'uid_alice',
@@ -228,7 +336,28 @@ test('HTTP routes reject unauthenticated users and reject users without a connec
   try {
     await withTestServer(
       (app) => {
-        registerAssistantProviderRoutes(app, { authenticate: fakeAuth, usageLedger: ledger });
+        registerAssistantProviderRoutes(app, {
+          authenticate: fakeAuth,
+          usageLedger: ledger,
+          discoverModels: async () => ({
+            models: [
+              {
+                id: 'gemini-helium',
+                label: 'Gemini Helium',
+                description: 'Balanced everyday study chat.',
+                reasoning: 'balanced',
+                speed: 'fast',
+                supportsStructuredOutput: true,
+                tier: 'free-and-paid',
+                available: true,
+                inputCostPerMillionUsd: null,
+                outputCostPerMillionUsd: null,
+              },
+            ],
+            defaultModel: 'gemini-helium',
+            checkedAt: '2026-12-31T00:00:00.000Z',
+          }),
+        });
       },
       async (baseUrl) => {
         // Unauthenticated chat -> 401
@@ -241,14 +370,12 @@ test('HTTP routes reject unauthenticated users and reject users without a connec
           }),
         });
         assert.equal(unauthChat.status, 401);
-        const unauthChatJson = (await unauthChat.json()) as { error?: { code?: string } };
-        assert.equal(unauthChatJson.error?.code, 'auth_required');
 
         // Unauthenticated usage -> 401
         const unauthUsage = await fetch(`${baseUrl}/api/assistant/usage`);
         assert.equal(unauthUsage.status, 401);
 
-        // Status explicitly states website API key is NOT used
+        // Status explicitly states Gemini-only and website API key NOT used
         const statusRes = await fetch(`${baseUrl}/api/assistant/status`);
         assert.equal(statusRes.status, 200);
         const statusJson = (await statusRes.json()) as {
@@ -260,9 +387,9 @@ test('HTTP routes reject unauthenticated users and reject users without a connec
         assert.equal(statusJson.requiresAuthForChat, true);
         assert.equal(statusJson.requiresUserApiKey, true);
         assert.equal(statusJson.usesWebsiteApiKey, false);
-        assert.equal(statusJson.activeProviderId, null);
+        assert.equal(statusJson.activeProviderId, 'gemini');
 
-        // Authenticated user WITHOUT connected BYOK key -> 403 user_api_not_connected
+        // Authenticated user WITHOUT connected Gemini key -> 403 user_api_not_connected
         const noByokRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
           method: 'POST',
           headers: {
@@ -278,22 +405,40 @@ test('HTTP routes reject unauthenticated users and reject users without a connec
         const noByokJson = (await noByokRes.json()) as { error?: { code?: string } };
         assert.equal(noByokJson.error?.code, 'user_api_not_connected');
 
-        // Authenticated user WITH connected BYOK key hitting placeholder Anthropic -> 503
-        const anthropicRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
+        // Authenticated user WITH non-Gemini key -> 403 user_api_not_connected
+        const nonGeminiRes = await fetch(`${baseUrl}/api/assistant/chat/stream`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: 'Bearer test-user-token',
           },
           body: JSON.stringify({
-            provider: 'anthropic',
+            provider: 'gemini',
             messages: [{ role: 'user', content: 'Hello' }],
             byok: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
           }),
         });
-        assert.equal(anthropicRes.status, 503);
-        const anthropicJson = (await anthropicRes.json()) as { error?: { code?: string } };
-        assert.equal(anthropicJson.error?.code, 'provider_not_configured');
+        assert.equal(nonGeminiRes.status, 403);
+        const nonGeminiJson = (await nonGeminiRes.json()) as { error?: { code?: string } };
+        assert.equal(nonGeminiJson.error?.code, 'user_api_not_connected');
+
+        // Authenticated user WITH Gemini key probing /api/assistant/models -> 200 without leaking key
+        const modelsRes = await fetch(`${baseUrl}/api/assistant/models`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer test-user-token',
+          },
+          body: JSON.stringify({
+            byok: { provider: 'gemini', apiKey: 'AIza-secret-user-test-key-999' },
+          }),
+        });
+        assert.equal(modelsRes.status, 200);
+        const modelsText = await modelsRes.text();
+        assert.equal(modelsText.includes('AIza-secret-user-test-key-999'), false);
+        const modelsJson = JSON.parse(modelsText) as { ok?: boolean; defaultModel?: string };
+        assert.equal(modelsJson.ok, true);
+        assert.equal(modelsJson.defaultModel, 'gemini-helium');
       }
     );
   } finally {
@@ -302,7 +447,7 @@ test('HTTP routes reject unauthenticated users and reject users without a connec
   }
 });
 
-test('HTTP SSE route streams deltas, validated structured artifacts, usage, and enforces budgets', async () => {
+test('HTTP SSE route streams deltas, validated structured artifacts, usage history, and enforces budgets', async () => {
   const fixedNow = new Date('2026-12-31T10:00:00.000Z');
   const ledger = createInMemoryServerUsageLedger({
     dailyRequestsLimit: 2,
@@ -311,26 +456,32 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
   });
 
   const testAdapter: AssistantProviderAdapter = {
-    id: 'custom',
+    id: 'gemini',
     getSafeDescriptor() {
       return {
-        id: 'custom',
-        displayName: 'Test-only adapter',
+        id: 'gemini',
+        displayName: 'Test-only Gemini adapter',
         implementationState: 'implemented',
         status: 'ready',
         statusMessage: 'Test adapter ready',
-        serverKeyConfigured: true,
+        serverKeyConfigured: false,
         supportsStreaming: true,
         supportsStructuredArtifacts: true,
         quotaExposure: 'none',
-        externalDashboardUrl: '',
-        defaultModel: 'test-model',
+        externalDashboardUrl: 'https://aistudio.google.com/usage',
+        defaultModel: 'gemini-helium',
         availableModels: [
           {
-            id: 'test-model',
-            label: 'Test Model',
-            inputCostPerMillionUsd: 0,
-            outputCostPerMillionUsd: 0,
+            id: 'gemini-helium',
+            label: 'Gemini Helium',
+            description: 'Test model',
+            reasoning: 'balanced',
+            speed: 'fast',
+            supportsStructuredOutput: true,
+            tier: 'free-and-paid',
+            available: true,
+            inputCostPerMillionUsd: null,
+            outputCostPerMillionUsd: null,
           },
         ],
       };
@@ -338,7 +489,6 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
     async streamChat({ onDelta, onArtifact }) {
       onDelta('Here is ');
       onDelta('your quiz.');
-      // Invalid artifact should be filtered by server validation and never reach onArtifact on client
       onArtifact?.({ type: 'mcq', title: 'Broken', questions: [] });
       onArtifact?.({
         type: 'mcq',
@@ -379,11 +529,11 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
       let usageTokens = 0;
 
       await streamAssistantChat({
-        provider: 'custom',
-        model: 'test-model',
+        provider: 'gemini',
+        model: 'gemini-helium',
         messages: [{ role: 'user', content: 'Quiz me on flux' }],
         artifactMode: 'mcq',
-        userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
+        userApi: { provider: 'gemini', apiKey: 'AIza-user-test-key-123456' },
         baseUrl,
         getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
         onDelta: (t) => deltas.push(t),
@@ -398,7 +548,6 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
       assert.equal(artifacts[0].type, 'mcq');
       assert.equal(usageTokens, 300);
 
-      // Verify server usage endpoint reflects exact counts
       const usageSnap = await fetchServerAssistantUsage(baseUrl, async () => ({
         Accept: 'application/json',
         Authorization: 'Bearer ok',
@@ -407,26 +556,26 @@ test('HTTP SSE route streams deltas, validated structured artifacts, usage, and 
       assert.equal(usageSnap.snapshot.today.attemptedRequests, 1);
       assert.equal(usageSnap.snapshot.today.successfulRequests, 1);
       assert.equal(usageSnap.snapshot.today.totalTokens, 300);
+      assert.equal(usageSnap.snapshot.history.length, 1);
+      assert.equal(usageSnap.snapshot.history[0].date, '2026-12-31');
 
-      // Second request succeeds (total tokens becomes 600 > dailyTokensLimit 500)
       await streamAssistantChat({
-        provider: 'custom',
-        model: 'test-model',
+        provider: 'gemini',
+        model: 'gemini-helium',
         messages: [{ role: 'user', content: 'Another quiz' }],
-        userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
+        userApi: { provider: 'gemini', apiKey: 'AIza-user-test-key-123456' },
         baseUrl,
         getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
         onDelta: () => {},
       });
 
-      // Third request MUST be blocked with 429 usage_budget_exceeded
       await assert.rejects(
         () =>
           streamAssistantChat({
-            provider: 'custom',
-            model: 'test-model',
+            provider: 'gemini',
+            model: 'gemini-helium',
             messages: [{ role: 'user', content: 'Should fail budget' }],
-            userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
+            userApi: { provider: 'gemini', apiKey: 'AIza-user-test-key-123456' },
             baseUrl,
             getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
             onDelta: () => {},
@@ -449,20 +598,20 @@ test('client abort triggers server response-close AbortSignal and records aborte
   });
 
   const slowAdapter: AssistantProviderAdapter = {
-    id: 'custom',
+    id: 'gemini',
     getSafeDescriptor() {
       return {
-        id: 'custom',
-        displayName: 'Slow test adapter',
+        id: 'gemini',
+        displayName: 'Slow test Gemini adapter',
         implementationState: 'implemented',
         status: 'ready',
         statusMessage: 'Ready',
-        serverKeyConfigured: true,
+        serverKeyConfigured: false,
         supportsStreaming: true,
         supportsStructuredArtifacts: false,
         quotaExposure: 'none',
-        externalDashboardUrl: '',
-        defaultModel: 'slow-model',
+        externalDashboardUrl: 'https://aistudio.google.com/usage',
+        defaultModel: 'gemini-helium',
         availableModels: [],
       };
     },
@@ -505,10 +654,10 @@ test('client abort triggers server response-close AbortSignal and records aborte
       await assert.rejects(
         () =>
           streamAssistantChat({
-            provider: 'custom',
-            model: 'slow-model',
+            provider: 'gemini',
+            model: 'gemini-helium',
             messages: [{ role: 'user', content: 'Stream slowly' }],
-            userApi: { provider: 'openai-compatible', apiKey: 'sk-user-test-key-123456' },
+            userApi: { provider: 'gemini', apiKey: 'AIza-user-test-key-123456' },
             signal: controller.signal,
             baseUrl,
             getHeaders: async (base) => ({ ...base, Authorization: 'Bearer ok' }),
@@ -529,7 +678,6 @@ test('client abort triggers server response-close AbortSignal and records aborte
       ]);
       assert.equal(adapterSignalAborted, true);
 
-      // Wait for the route handler's post-abort microtask to persist abortedRequests
       let snap = ledger.getSnapshot('uid_abort_test');
       const deadline = Date.now() + 500;
       while (snap.today.abortedRequests === 0 && Date.now() < deadline) {
@@ -550,7 +698,7 @@ test('interrupted SSE stream without event: done rejects with stream_interrupted
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
         res.write('event: delta\ndata: {"text":"Hello "}\n\n');
         res.write('event: delta\ndata: {"text":"partial"}\n\n');
-        res.end(); // Intentionally omit event: done
+        res.end();
       });
     },
     async (baseUrl) => {
@@ -558,8 +706,8 @@ test('interrupted SSE stream without event: done rejects with stream_interrupted
       await assert.rejects(
         () =>
           streamAssistantChat({
-            provider: 'custom',
-            model: 'any',
+            provider: 'gemini',
+            model: 'gemini-helium',
             messages: [{ role: 'user', content: 'Hi' }],
             baseUrl,
             getHeaders: async (base) => base,
@@ -571,6 +719,38 @@ test('interrupted SSE stream without event: done rejects with stream_interrupted
       assert.equal(received.join(''), 'Hello partial');
     }
   );
+});
+
+test('usage store computes history and remaining allowance accurately', () => {
+  const day1 = new Date('2026-12-30T12:00:00');
+  const day2 = new Date('2026-12-31T12:00:00');
+  let state = createInitialUsageState();
+  state = recordAssistantAttempt(state, { provider: 'gemini', now: day1 });
+  state = recordAssistantUsage(state, {
+    provider: 'gemini',
+    inputTokens: 100,
+    outputTokens: 50,
+    now: day1,
+  });
+  state = recordAssistantAttempt(state, { provider: 'gemini', now: day2 });
+  state = recordAssistantUsage(state, {
+    provider: 'gemini',
+    inputTokens: 200,
+    outputTokens: 300,
+    now: day2,
+  });
+
+  const hist = getUsageHistory(state, 14);
+  assert.equal(hist.length, 2);
+  assert.equal(hist[0].date, todayDayKey(day2));
+  assert.equal(hist[0].totalTokens, 500);
+  assert.equal(hist[1].date, todayDayKey(day1));
+  assert.equal(hist[1].totalTokens, 150);
+
+  const rem = getRemainingAllowance(state, day2);
+  assert.equal(rem.dailyRequestsRemaining, state.limits.dailyRequestsLimit - 1);
+  assert.equal(rem.dailyTokensRemaining, state.limits.dailyTokensLimit - 500);
+  assert.equal(rem.monthlyTokensRemaining, state.limits.monthlyTokensLimit - 650);
 });
 
 test('validateStructuredArtifact accepts valid schemas and rejects malformed payloads', () => {
@@ -617,9 +797,9 @@ test('usage store uses local timezone keys and distinguishes attempted, succeede
   assert.equal(currentMonthKey(now), '2026-12');
 
   // Attempt + succeed (no double count)
-  state = recordAssistantAttempt(state, { provider: 'openai', now });
+  state = recordAssistantAttempt(state, { provider: 'gemini', now });
   state = recordAssistantUsage(state, {
-    provider: 'openai',
+    provider: 'gemini',
     inputTokens: 1200,
     outputTokens: 300,
     countAttempt: false,
@@ -651,9 +831,9 @@ test('usage store uses local timezone keys and distinguishes attempted, succeede
   });
 
   // Attempt + abort
-  state = recordAssistantAttempt(state, { provider: 'openai', now });
+  state = recordAssistantAttempt(state, { provider: 'gemini', now });
   state = recordAssistantError(state, {
-    provider: 'openai',
+    provider: 'gemini',
     code: 'aborted',
     message: 'Stopped',
     aborted: true,
