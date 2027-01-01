@@ -54,6 +54,10 @@ export interface AdaptiveMemoryRecord {
   questionPreview?: string;
   subjectName?: string;
   section?: string;
+  lastAttemptId?: string;
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
 }
 
 export interface AdaptiveOutcomeDelta {
@@ -166,6 +170,36 @@ export function makeAdaptiveItemKey(subjectName: string, section: string, questi
   const sec = (section || 'deck').trim().toLowerCase();
   const q = normalizeAdaptiveQuestion(question);
   return `${s}::${sec}::${q}`;
+}
+
+export function resolveCanonicalItemId(item: {
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  deckId?: string;
+  cardId?: string;
+}): string | undefined {
+  const explicit = item.learningItemId?.trim();
+  if (explicit) return explicit;
+  const deckId = (item.sourceMcqDeckId || item.deckId || '').trim();
+  const cardId = (item.sourceMcqCardId || item.cardId || '').trim();
+  if (deckId && cardId) return `li:${deckId}:${cardId}`;
+  return undefined;
+}
+
+export function makeCanonicalAdaptiveKey(item: {
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  deckId?: string;
+  cardId?: string;
+  subjectName?: string;
+  section?: string;
+  question: string;
+}): string {
+  const canonicalId = resolveCanonicalItemId(item);
+  if (canonicalId) return `item::${canonicalId}`;
+  return makeAdaptiveItemKey(item.subjectName || 'general', item.section || 'deck', item.question);
 }
 
 export function stageFromScore(score: number): AdaptiveStage {
@@ -473,9 +507,15 @@ export function resetAdaptiveDeckProgress(items: PracticeItemInput[]): void {
   const resets = loadAdaptiveResetMap();
   for (const item of items) {
     const { key } = findAdaptiveRecord(item, map);
-    const canonicalKey = makeAdaptiveItemKey(item.subjectName, item.section, item.question);
+    const canonicalId = resolveCanonicalItemId(item);
+    const canonicalIdKey = canonicalId ? `item::${canonicalId}` : '';
+    const pairKey =
+      item.sourceMcqDeckId?.trim() && item.sourceMcqCardId?.trim()
+        ? `item::li:${item.sourceMcqDeckId.trim()}:${item.sourceMcqCardId.trim()}`
+        : '';
+    const textKey = makeAdaptiveItemKey(item.subjectName, item.section, item.question);
     const legacyKey = makeLegacyAdaptiveItemKey(item.subjectName, item.section, item.question);
-    for (const k of [key, canonicalKey, legacyKey]) {
+    for (const k of [key, canonicalIdKey, pairKey, textKey, legacyKey]) {
       if (!k) continue;
       delete map[k];
       resets[k] = now;
@@ -523,8 +563,17 @@ export function updateAdaptiveRecord(
     subjectName?: string;
     section?: string;
     questionPreview?: string;
+    attemptId?: string;
+    learningItemId?: string;
+    sourceMcqDeckId?: string;
+    sourceMcqCardId?: string;
   }
 ): AdaptiveMemoryRecord {
+  // Idempotent guard: never double-count the exact same attempt event.
+  if (outcome.attemptId && prev && prev.lastAttemptId === outcome.attemptId) {
+    return prev;
+  }
+
   const now = outcome.nowMs ?? Date.now();
   const minSpacedMs = outcome.minSpacedOccasionMs ?? MIN_SPACED_OCCASION_MS;
   const baseDifficulty = prev?.difficulty ?? 0.45;
@@ -548,6 +597,22 @@ export function updateAdaptiveRecord(
       ? { questionPreview: outcome.questionPreview.slice(0, 180) }
       : prev?.questionPreview
       ? { questionPreview: prev.questionPreview }
+      : {}),
+    ...(outcome.attemptId ? { lastAttemptId: outcome.attemptId } : prev?.lastAttemptId ? { lastAttemptId: prev.lastAttemptId } : {}),
+    ...(outcome.learningItemId
+      ? { learningItemId: outcome.learningItemId }
+      : prev?.learningItemId
+      ? { learningItemId: prev.learningItemId }
+      : {}),
+    ...(outcome.sourceMcqDeckId
+      ? { sourceMcqDeckId: outcome.sourceMcqDeckId }
+      : prev?.sourceMcqDeckId
+      ? { sourceMcqDeckId: prev.sourceMcqDeckId }
+      : {}),
+    ...(outcome.sourceMcqCardId
+      ? { sourceMcqCardId: outcome.sourceMcqCardId }
+      : prev?.sourceMcqCardId
+      ? { sourceMcqCardId: prev.sourceMcqCardId }
       : {}),
   };
 
@@ -781,6 +846,8 @@ export function findAdaptiveRecordByText(
   let fallbackMatch: { key: string; rec: AdaptiveMemoryRecord } | null = null;
 
   for (const [k, rec] of Object.entries(memoryMap)) {
+    // Never match a canonical ID record (`item::...`) by question text tail.
+    if (k.startsWith('item::')) continue;
     const tail = extractNormalizedTail(k);
     if (tail !== normQ) continue;
     if (hasSpecificSubject && k.startsWith(prefix)) {
@@ -801,14 +868,143 @@ export function findAdaptiveRecordByText(
 }
 
 export function findAdaptiveRecord(
-  item: PracticeItemInput,
+  item: {
+    learningItemId?: string;
+    sourceMcqDeckId?: string;
+    sourceMcqCardId?: string;
+    deckId?: string;
+    cardId?: string;
+    subjectName?: string;
+    section?: string;
+    question: string;
+  },
   memoryMap: Record<string, AdaptiveMemoryRecord>
 ): { key: string; rec: AdaptiveMemoryRecord | undefined } {
+  const canonicalId = resolveCanonicalItemId(item);
+  if (canonicalId) {
+    const canonicalKey = `item::${canonicalId}`;
+    if (memoryMap[canonicalKey]) {
+      return { key: canonicalKey, rec: memoryMap[canonicalKey] };
+    }
+    // Also check explicit sourceMcqDeckId + sourceMcqCardId pair key in case caller supplied a custom learningItemId
+    const deckId = (item.sourceMcqDeckId || item.deckId || '').trim();
+    const cardId = (item.sourceMcqCardId || item.cardId || '').trim();
+    if (deckId && cardId) {
+      const pairKey = `item::li:${deckId}:${cardId}`;
+      if (pairKey !== canonicalKey && memoryMap[pairKey]) {
+        return { key: pairKey, rec: memoryMap[pairKey] };
+      }
+    }
+    // Legacy compatibility: exact subject+section+question match only (never cross-deck tail fallback
+    // when an item declares a canonical identity so unrelated decks with identical wording never collide).
+    const exactTextKey = makeAdaptiveItemKey(
+      item.subjectName || 'general',
+      item.section || 'deck',
+      item.question
+    );
+    if (memoryMap[exactTextKey]) {
+      return { key: canonicalKey, rec: memoryMap[exactTextKey] };
+    }
+    const legacyExactKey = makeLegacyAdaptiveItemKey(
+      item.subjectName || 'general',
+      item.section || 'deck',
+      item.question
+    );
+    if (memoryMap[legacyExactKey]) {
+      return { key: canonicalKey, rec: memoryMap[legacyExactKey] };
+    }
+    return { key: canonicalKey, rec: undefined };
+  }
+
   return findAdaptiveRecordByText(memoryMap, {
     subjectName: item.subjectName,
     section: item.section,
     question: item.question,
   });
+}
+
+/**
+ * Safely and idempotently migrates legacy text-keyed adaptive records to canonical `item::...` keys.
+ * - Migrates a legacy key ONLY when exactly one canonical item maps to that exact legacy key.
+ * - Leaves ambiguous keys (shared by 2+ items) untouched in place so progress is never wrongly merged.
+ * - Never deletes or resets records.
+ */
+export function migrateAdaptiveMemoryToCanonicalIds(
+  memoryMap: Record<string, AdaptiveMemoryRecord>,
+  items: Array<{
+    learningItemId?: string;
+    sourceMcqDeckId?: string;
+    sourceMcqCardId?: string;
+    deckId?: string;
+    cardId?: string;
+    subjectName?: string;
+    section?: string;
+    question: string;
+  }>
+): { map: Record<string, AdaptiveMemoryRecord>; migratedCount: number; skippedAmbiguousCount: number } {
+  const candidatesByLegacyKey = new Map<string, Set<string>>();
+  const metaByCanonicalKey = new Map<
+    string,
+    { learningItemId: string; sourceMcqDeckId?: string; sourceMcqCardId?: string }
+  >();
+
+  for (const item of items) {
+    const canonicalId = resolveCanonicalItemId(item);
+    if (!canonicalId) continue;
+    const canonicalKey = `item::${canonicalId}`;
+    metaByCanonicalKey.set(canonicalKey, {
+      learningItemId: canonicalId,
+      ...(item.sourceMcqDeckId || item.deckId
+        ? { sourceMcqDeckId: (item.sourceMcqDeckId || item.deckId || '').trim() }
+        : {}),
+      ...(item.sourceMcqCardId || item.cardId
+        ? { sourceMcqCardId: (item.sourceMcqCardId || item.cardId || '').trim() }
+        : {}),
+    });
+
+    const textKey = makeAdaptiveItemKey(
+      item.subjectName || 'general',
+      item.section || 'deck',
+      item.question
+    );
+    const legacyKey = makeLegacyAdaptiveItemKey(
+      item.subjectName || 'general',
+      item.section || 'deck',
+      item.question
+    );
+    for (const lk of new Set([textKey, legacyKey])) {
+      if (!candidatesByLegacyKey.has(lk)) candidatesByLegacyKey.set(lk, new Set());
+      candidatesByLegacyKey.get(lk)!.add(canonicalKey);
+    }
+  }
+
+  let migratedCount = 0;
+  let skippedAmbiguousCount = 0;
+  const next: Record<string, AdaptiveMemoryRecord> = { ...memoryMap };
+
+  for (const [legacyKey, canonicalSet] of candidatesByLegacyKey.entries()) {
+    const rec = next[legacyKey];
+    if (!rec || legacyKey.startsWith('item::')) continue;
+    if (canonicalSet.size !== 1) {
+      skippedAmbiguousCount += 1;
+      continue;
+    }
+    const [canonicalKey] = Array.from(canonicalSet);
+    const meta = metaByCanonicalKey.get(canonicalKey);
+    if (!next[canonicalKey]) {
+      next[canonicalKey] = {
+        ...rec,
+        key: canonicalKey,
+        ...(meta?.learningItemId ? { learningItemId: meta.learningItemId } : {}),
+        ...(meta?.sourceMcqDeckId ? { sourceMcqDeckId: meta.sourceMcqDeckId } : {}),
+        ...(meta?.sourceMcqCardId ? { sourceMcqCardId: meta.sourceMcqCardId } : {}),
+      };
+      delete next[legacyKey];
+      migratedCount += 1;
+    }
+  }
+
+  return { map: next, migratedCount, skippedAmbiguousCount };
 }
 
 /**
@@ -857,17 +1053,28 @@ export function syncFlashcardReviewToAdaptive(
     prevReps?: number;
     prevIntervalDays?: number;
     sameSessionRepeat?: boolean;
+    attemptId?: string;
     nowMs?: number;
     minSpacedOccasionMs?: number;
   }
 ): void {
   const section = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
   const map = loadAdaptiveMemoryMap();
-  const { key: targetKey, rec: prev } = findAdaptiveRecordByText(map, {
-    subjectName,
-    section,
-    question: card.q,
-  });
+  const { key: targetKey, rec: prev } = findAdaptiveRecord(
+    {
+      learningItemId: card.learningItemId,
+      sourceMcqDeckId: card.sourceMcqDeckId,
+      sourceMcqCardId: card.sourceMcqCardId,
+      subjectName,
+      section,
+      question: card.q,
+    },
+    map
+  );
+  if (opts?.attemptId && prev && prev.lastAttemptId === opts.attemptId) {
+    return;
+  }
+  const resolvedCanonicalId = resolveCanonicalItemId(card);
 
   const now = opts?.nowMs ?? Date.now();
   const minSpacedMs = opts?.minSpacedOccasionMs ?? MIN_SPACED_OCCASION_MS;
@@ -952,6 +1159,10 @@ export function syncFlashcardReviewToAdaptive(
     lastSeenAt: now,
     nextDueAt: rating === 1 ? now + 4 * 60 * 1000 : card.dueAt || now + stabilityHours * 3600000,
     avgLatencyMs: prev?.avgLatencyMs || 3500,
+    ...(opts?.attemptId ? { lastAttemptId: opts.attemptId } : prev?.lastAttemptId ? { lastAttemptId: prev.lastAttemptId } : {}),
+    ...(resolvedCanonicalId ? { learningItemId: resolvedCanonicalId } : prev?.learningItemId ? { learningItemId: prev.learningItemId } : {}),
+    ...(card.sourceMcqDeckId ? { sourceMcqDeckId: card.sourceMcqDeckId } : prev?.sourceMcqDeckId ? { sourceMcqDeckId: prev.sourceMcqDeckId } : {}),
+    ...(card.sourceMcqCardId ? { sourceMcqCardId: card.sourceMcqCardId } : prev?.sourceMcqCardId ? { sourceMcqCardId: prev.sourceMcqCardId } : {}),
   };
 
   saveAdaptiveMemoryMap(map);
@@ -965,6 +1176,12 @@ export function recordGlobalQuizOutcome(params: {
   question: string;
   subjectName?: string;
   section?: string;
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  deckId?: string;
+  cardId?: string;
+  attemptId?: string;
   correct: boolean;
   usedHint?: boolean;
   stageTested: AdaptiveStage;
@@ -979,11 +1196,19 @@ export function recordGlobalQuizOutcome(params: {
   nowMs?: number;
 }): AdaptiveOutcomeDelta {
   const map = loadAdaptiveMemoryMap();
-  const { key, rec: prev } = findAdaptiveRecordByText(map, {
-    subjectName: params.subjectName,
-    section: params.section,
-    question: params.question,
-  });
+  const { key, rec: prev } = findAdaptiveRecord(
+    {
+      learningItemId: params.learningItemId,
+      sourceMcqDeckId: params.sourceMcqDeckId,
+      sourceMcqCardId: params.sourceMcqCardId,
+      deckId: params.deckId,
+      cardId: params.cardId,
+      subjectName: params.subjectName,
+      section: params.section,
+      question: params.question,
+    },
+    map
+  );
   const prevScore = computeMasteryScore(prev, params.flashcardBox);
   const prevStage: AdaptiveStage = prev?.stage ?? stageFromScore(prevScore);
   const nextRec = updateAdaptiveRecord(prev, key, {
@@ -1002,6 +1227,10 @@ export function recordGlobalQuizOutcome(params: {
     subjectName: params.subjectName,
     section: params.section,
     questionPreview: stripInlineRichTags(params.question || ''),
+    attemptId: params.attemptId,
+    learningItemId: resolveCanonicalItemId(params),
+    sourceMcqDeckId: params.sourceMcqDeckId || params.deckId,
+    sourceMcqCardId: params.sourceMcqCardId || params.cardId,
   });
   map[key] = nextRec;
   saveAdaptiveMemoryMap(map);
@@ -1077,15 +1306,28 @@ export function resolveCardGlobalStage(params: {
   question: string;
   subjectName?: string;
   section?: string;
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  deckId?: string;
+  cardId?: string;
   flashcardBox?: 1 | 2 | 3 | 4 | 5;
   memoryMap?: Record<string, AdaptiveMemoryRecord>;
 }): { stage: AdaptiveStage; score: number; rec: AdaptiveMemoryRecord | undefined } {
   const map = params.memoryMap || loadAdaptiveMemoryMap();
-  const { rec } = findAdaptiveRecordByText(map, {
-    subjectName: params.subjectName,
-    section: params.section,
-    question: params.question,
-  });
+  const { rec } = findAdaptiveRecord(
+    {
+      learningItemId: params.learningItemId,
+      sourceMcqDeckId: params.sourceMcqDeckId,
+      sourceMcqCardId: params.sourceMcqCardId,
+      deckId: params.deckId,
+      cardId: params.cardId,
+      subjectName: params.subjectName,
+      section: params.section,
+      question: params.question,
+    },
+    map
+  );
   const score = computeMasteryScore(rec, params.flashcardBox);
   if (rec) {
     if (rec.stage === 1 && rec.lapses === 0 && (params.flashcardBox ?? 0) >= 3) {
@@ -1101,7 +1343,17 @@ export function resolveCardGlobalStage(params: {
  * learning items in the middle, and fresh mastered items last — with light shuffling
  * and section interleaving inside each tier so sessions stay varied.
  */
-export function rankCardsByAdaptivePriority<T extends { question: string; section?: string; cardId?: string }>(
+export function rankCardsByAdaptivePriority<
+  T extends {
+    question: string;
+    section?: string;
+    cardId?: string;
+    deckId?: string;
+    learningItemId?: string;
+    sourceMcqDeckId?: string;
+    sourceMcqCardId?: string;
+  }
+>(
   cards: T[],
   options?: {
     subjectName?: string;
@@ -1114,10 +1366,13 @@ export function rankCardsByAdaptivePriority<T extends { question: string; sectio
   const now = options?.nowMs ?? Date.now();
   const memoryMap = options?.memoryMap || loadAdaptiveMemoryMap();
   const fcById = new Map<string, StudyFlashcard>();
+  const fcByCanonicalId = new Map<string, StudyFlashcard>();
   const fcByNormQ = new Map<string, StudyFlashcard>();
   if (options?.flashcards) {
     for (const fc of options.flashcards) {
       fcById.set(fc.id, fc);
+      const cid = resolveCanonicalItemId(fc);
+      if (cid) fcByCanonicalId.set(cid, fc);
       const nq = normalizeAdaptiveQuestion(fc.q);
       if (nq && !fcByNormQ.has(nq)) fcByNormQ.set(nq, fc);
     }
@@ -1133,14 +1388,22 @@ export function rankCardsByAdaptivePriority<T extends { question: string; sectio
   // 6: Established mastered items not yet due
   const tiers: Array<Array<{ card: T; score: number; r: number }>> = [[], [], [], [], [], [], []];
   for (const card of cards) {
+    const cid = resolveCanonicalItemId(card);
     const fc =
       (card.cardId ? fcById.get(card.cardId) : undefined) ||
+      (cid ? fcByCanonicalId.get(cid) : undefined) ||
       fcByNormQ.get(normalizeAdaptiveQuestion(card.question));
-    const { rec } = findAdaptiveRecordByText(memoryMap, {
-      subjectName: options?.subjectName,
-      section: card.section,
-      question: card.question,
-    });
+    const { rec } = findAdaptiveRecord(
+      {
+        learningItemId: card.learningItemId || fc?.learningItemId,
+        sourceMcqDeckId: card.sourceMcqDeckId || card.deckId || fc?.sourceMcqDeckId,
+        sourceMcqCardId: card.sourceMcqCardId || card.cardId || fc?.sourceMcqCardId,
+        subjectName: options?.subjectName,
+        section: card.section,
+        question: card.question,
+      },
+      memoryMap
+    );
     const score = computeMasteryScore(rec, fc?.box);
     const stage = rec ? rec.stage : stageFromScore(score);
     const r = computeRetrievability(rec, now);

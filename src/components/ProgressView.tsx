@@ -6,7 +6,7 @@ import {
   AdaptiveMemoryRecord,
   AdaptiveStage,
   computeRetrievability,
-  findAdaptiveRecordByText,
+  findAdaptiveRecord,
   formatDueLabel,
   loadAdaptiveMemoryMap,
   normalizeAdaptiveQuestion,
@@ -548,12 +548,22 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
       answer: string;
       fc?: StudyFlashcard;
     }): MasteryItemRow => {
-      const { rec } = findAdaptiveRecordByText(memoryMap, {
-        subjectName: params.subjectName,
-        section: params.section,
-        question: params.question,
-      });
+      const canonicalIds = {
+        learningItemId: params.fc?.learningItemId,
+        sourceMcqDeckId: params.fc?.sourceMcqDeckId,
+        sourceMcqCardId: params.fc?.sourceMcqCardId,
+      };
+      const { rec } = findAdaptiveRecord(
+        {
+          ...canonicalIds,
+          subjectName: params.subjectName,
+          section: params.section,
+          question: params.question,
+        },
+        memoryMap
+      );
       const { stage, score } = resolveCardGlobalStage({
+        ...canonicalIds,
         question: params.question,
         subjectName: params.subjectName,
         section: params.section,
@@ -655,9 +665,21 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
       if (cardsLoaded) {
         for (const c of loadedCards) {
           const nq = normalizeAdaptiveQuestion(c.question);
+          const mcLid =
+            c.learningItemId?.trim() ||
+            (mcq.id && c.cardId ? `li:${mcq.id}:${c.cardId}` : '');
+          if (mcLid) seenNormQ.add(mcLid);
           if (nq) seenNormQ.add(nq);
           const fc =
-            (c.cardId ? fcById.get(c.cardId) : undefined) || (nq ? fcByNormQ.get(nq) : undefined);
+            (mcLid
+              ? matchedFcGroup?.cards.find((f) => f.learningItemId === mcLid)
+              : undefined) ||
+            (c.cardId
+              ? matchedFcGroup?.cards.find(
+                  (f) => f.sourceMcqDeckId === mcq.id && f.sourceMcqCardId === c.cardId
+                ) || fcById.get(c.cardId)
+              : undefined) ||
+            (nq ? fcByNormQ.get(nq) : undefined);
           items.push(
             buildItem({
               id: `${deckKey}::${c.id}`,
@@ -669,7 +691,24 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
               section: c.section || mcq.title,
               question: c.question,
               answer: c.answer,
-              fc,
+              fc:
+                fc ||
+                (mcLid
+                  ? ({
+                      id: '',
+                      subjectId: subjectId || '',
+                      sectionName: c.section || mcq.title,
+                      q: c.question,
+                      a: c.answer,
+                      box: 1,
+                      dueAt: 0,
+                      flagged: false,
+                      createdAt: '',
+                      learningItemId: mcLid,
+                      sourceMcqDeckId: mcq.id,
+                      sourceMcqCardId: c.cardId,
+                    } as StudyFlashcard)
+                  : undefined),
             })
           );
         }

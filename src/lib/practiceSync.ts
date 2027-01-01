@@ -21,11 +21,44 @@ export function getCanonicalLearningItemId(item: {
   return undefined;
 }
 
+export interface McqSyncCardAssignment {
+  index: number;
+  sourceMcqCardId: string;
+  learningItemId: string;
+}
+
+export interface SyncMcqToFlashcardsResult {
+  workspace: WorkspaceData;
+  addedCount: number;
+  updatedCount: number;
+  conflictCount: number;
+  subjectId: string;
+  cardAssignments: McqSyncCardAssignment[];
+}
+
+function hasUserDivergedFromSnapshot(fc: StudyFlashcard): boolean {
+  if (fc.userEdited) return true;
+  if (
+    fc.sourceQuestionSnapshot !== undefined &&
+    fc.sourceAnswerSnapshot !== undefined &&
+    (fc.q !== fc.sourceQuestionSnapshot || fc.a !== fc.sourceAnswerSnapshot)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Automatically converts saved or imported Multiple Choice Quiz questions into
  * linked Flashcards (Q = question prompt, A = correct answer) in the matching Subject and Deck.
- * Deduplicates by explicit IDs first (`learningItemId`, `sourceMcqDeckId` + `sourceMcqCardId`)
- * so unrelated decks that happen to share a title never overwrite or steal each other's cards.
+ *
+ * Guarantees:
+ * - Idempotent: repeated sync never duplicates cards.
+ * - Update-aware: editing MCQ question/answer updates linked flashcards unless manually diverged.
+ * - Identity-preserving: never uses array-index fallback IDs (`:q${i}`) or breaks `learningItemId`.
+ * - History-preserving: never resets SRS scheduling fields (`box`, `dueAt`, `ease`, `intervalDays`,
+ *   `reps`, `lapses`, `lastReviewedAt`, `flagged`, `createdAt`).
+ * - Safe with manual edits: marks `sourceSyncConflict` instead of clobbering user-edited cards.
  */
 export function syncMcqToFlashcards(
   prev: WorkspaceData,
@@ -43,7 +76,7 @@ export function syncMcqToFlashcards(
       correctIndex?: number;
     }>;
   }
-): { workspace: WorkspaceData; addedCount: number; subjectId: string } {
+): SyncMcqToFlashcardsResult {
   const rawSubj = (params.subjectName || '').trim();
   const isUncat = !rawSubj || rawSubj.toLowerCase() === 'uncategorized';
   const cleanSubjectName = isUncat ? '' : rawSubj;
@@ -74,19 +107,24 @@ export function syncMcqToFlashcards(
 
   const targetSubjId = isUncat ? '' : targetSubj!.id;
 
-  const existingByLearningItemId = new Set<string>();
-  const existingBySourcePair = new Set<string>();
-  const existingQuestionKeys = new Set<string>();
-  for (const fc of prev.flashcards) {
-    if (fc.learningItemId?.trim()) {
-      existingByLearningItemId.add(fc.learningItemId.trim());
+  const fcIndexByLearningItemId = new Map<string, number>();
+  const fcIndexBySourcePair = new Map<string, number>();
+  const fcIndexByLineageQuestion = new Map<string, number>();
+  const nextFlashcards = [...prev.flashcards];
+
+  for (let idx = 0; idx < nextFlashcards.length; idx += 1) {
+    const fc = nextFlashcards[idx];
+    const lid = fc.learningItemId?.trim();
+    if (lid) {
+      fcIndexByLearningItemId.set(lid, idx);
     }
-    if (fc.sourceMcqDeckId?.trim() && fc.sourceMcqCardId?.trim()) {
-      existingBySourcePair.add(`${fc.sourceMcqDeckId.trim()}::${fc.sourceMcqCardId.trim()}`);
+    const fcDeckId = fc.sourceMcqDeckId?.trim();
+    const fcCardId = fc.sourceMcqCardId?.trim();
+    if (fcDeckId && fcCardId) {
+      fcIndexBySourcePair.set(`${fcDeckId}::${fcCardId}`, idx);
     }
     // Only consider question-text match within the same deck lineage so two unrelated
     // decks sharing a title never collide or suppress derived cards.
-    const fcDeckId = fc.sourceMcqDeckId?.trim();
     const sameSubject = (fc.subjectId || '').trim() === targetSubjId;
     const sameSection =
       (fc.sectionName || 'Core Deck').trim().toLowerCase() === cleanDeckTitle.toLowerCase();
@@ -94,11 +132,16 @@ export function syncMcqToFlashcards(
       ? fcDeckId === cleanDeckId
       : !fcDeckId && sameSection;
     if (sameSubject && lineageCompatible && (cleanDeckId || sameSection)) {
-      existingQuestionKeys.add(fc.q.trim().toLowerCase());
+      fcIndexByLineageQuestion.set(fc.q.trim().toLowerCase(), idx);
     }
   }
 
   const created: StudyFlashcard[] = [];
+  const cardAssignments: McqSyncCardAssignment[] = [];
+  let updatedCount = 0;
+  let conflictCount = 0;
+  let existingModified = false;
+
   for (let i = 0; i < params.cards.length; i += 1) {
     const c = params.cards[i];
     const q = String(c.question || '').trim();
@@ -114,31 +157,119 @@ export function syncMcqToFlashcards(
     const a = resolvedCorrect;
     if (!q || !a) continue;
 
-    const sourceCardId = (c.cardId || c.id || '').trim() || undefined;
-    const learningItemId =
-      getCanonicalLearningItemId({
-        learningItemId: c.learningItemId,
-        sourceMcqDeckId: cleanDeckId,
-        sourceMcqCardId: sourceCardId,
-      }) || (cleanDeckId ? `li:${cleanDeckId}:q${i}` : undefined);
+    const providedCardId = (c.cardId || c.id || '').trim() || undefined;
+    const providedLearningId = c.learningItemId?.trim() || undefined;
 
-    if (learningItemId && existingByLearningItemId.has(learningItemId)) continue;
-    if (cleanDeckId && sourceCardId && existingBySourcePair.has(`${cleanDeckId}::${sourceCardId}`)) {
+    // 1. Find existing linked flashcard by explicit identity first.
+    let existingIdx: number | undefined;
+    if (providedLearningId && fcIndexByLearningItemId.has(providedLearningId)) {
+      existingIdx = fcIndexByLearningItemId.get(providedLearningId);
+    }
+    if (
+      existingIdx === undefined &&
+      cleanDeckId &&
+      providedCardId &&
+      fcIndexBySourcePair.has(`${cleanDeckId}::${providedCardId}`)
+    ) {
+      existingIdx = fcIndexBySourcePair.get(`${cleanDeckId}::${providedCardId}`);
+    }
+    const qKey = q.toLowerCase();
+    // Safe lineage text fallback ONLY when card lacks explicit IDs (legacy imports).
+    if (existingIdx === undefined && !providedLearningId && (!providedCardId || !cleanDeckId)) {
+      existingIdx = fcIndexByLineageQuestion.get(qKey);
+    }
+
+    if (existingIdx !== undefined) {
+      const existing = nextFlashcards[existingIdx];
+      const stableCardId = providedCardId || existing.sourceMcqCardId || makeId('mcqc');
+      const stableLearningId =
+        providedLearningId ||
+        existing.learningItemId ||
+        (cleanDeckId ? `li:${cleanDeckId}:${stableCardId}` : undefined);
+
+      if (stableLearningId) {
+        cardAssignments.push({
+          index: i,
+          sourceMcqCardId: stableCardId,
+          learningItemId: stableLearningId,
+        });
+      }
+
+      const contentChanged = existing.q !== q || existing.a !== a;
+      const wasDetached = Boolean(existing.sourceDetached || existing.sourceDeletedAt);
+      const missingLink = Boolean(
+        (cleanDeckId && !existing.sourceMcqDeckId) ||
+          (stableCardId && !existing.sourceMcqCardId) ||
+          (stableLearningId && !existing.learningItemId)
+      );
+      const missingSnapshot =
+        existing.sourceQuestionSnapshot === undefined ||
+        existing.sourceAnswerSnapshot === undefined;
+
+      if (!contentChanged && !wasDetached && !missingLink && !missingSnapshot && !existing.sourceSyncConflict) {
+        continue;
+      }
+
+      if (contentChanged && hasUserDivergedFromSnapshot(existing)) {
+        // Preserve manual user edits; record conflict & latest source snapshots safely.
+        nextFlashcards[existingIdx] = {
+          ...existing,
+          ...(stableLearningId ? { learningItemId: stableLearningId } : {}),
+          ...(cleanDeckId ? { sourceMcqDeckId: cleanDeckId } : {}),
+          ...(stableCardId ? { sourceMcqCardId: stableCardId } : {}),
+          sourceQuestionSnapshot: q,
+          sourceAnswerSnapshot: a,
+          sourceSyncConflict: true,
+          sourceDetached: false,
+          sourceDeletedAt: undefined,
+        };
+        conflictCount += 1;
+        existingModified = true;
+      } else {
+        // Safe update: propagate Q/A + link metadata without resetting SRS scheduling fields.
+        nextFlashcards[existingIdx] = {
+          ...existing,
+          q,
+          a,
+          ...(stableLearningId ? { learningItemId: stableLearningId } : {}),
+          ...(cleanDeckId ? { sourceMcqDeckId: cleanDeckId } : {}),
+          ...(stableCardId ? { sourceMcqCardId: stableCardId } : {}),
+          sourceQuestionSnapshot: q,
+          sourceAnswerSnapshot: a,
+          sourceSyncConflict: false,
+          sourceDetached: false,
+          sourceDeletedAt: undefined,
+        };
+        if (contentChanged) updatedCount += 1;
+        existingModified = true;
+      }
+
+      if (stableLearningId) fcIndexByLearningItemId.set(stableLearningId, existingIdx);
+      if (cleanDeckId && stableCardId) {
+        fcIndexBySourcePair.set(`${cleanDeckId}::${stableCardId}`, existingIdx);
+      }
+      fcIndexByLineageQuestion.set(qKey, existingIdx);
       continue;
     }
 
-    const qKey = q.toLowerCase();
-    // Skip text-duplicate only when lineage matches (same sourceMcqDeckId or both unlinked same deck)
-    if (!sourceCardId && existingQuestionKeys.has(qKey)) continue;
-    if (sourceCardId && !cleanDeckId && existingQuestionKeys.has(qKey)) continue;
+    // 2. Create a new derived flashcard with a stable non-index card ID & learningItemId.
+    const stableCardId = providedCardId || (cleanDeckId ? makeId('mcqc') : undefined);
+    const stableLearningId =
+      providedLearningId ||
+      getCanonicalLearningItemId({
+        sourceMcqDeckId: cleanDeckId,
+        sourceMcqCardId: stableCardId,
+      });
 
-    if (learningItemId) existingByLearningItemId.add(learningItemId);
-    if (cleanDeckId && sourceCardId) {
-      existingBySourcePair.add(`${cleanDeckId}::${sourceCardId}`);
+    if (stableCardId && stableLearningId) {
+      cardAssignments.push({
+        index: i,
+        sourceMcqCardId: stableCardId,
+        learningItemId: stableLearningId,
+      });
     }
-    existingQuestionKeys.add(qKey);
 
-    created.push({
+    const newCard: StudyFlashcard = {
       id: makeId('fc'),
       subjectId: targetSubjId,
       sectionName: cleanDeckTitle,
@@ -148,10 +279,20 @@ export function syncMcqToFlashcards(
       dueAt: nowTs,
       flagged: false,
       createdAt: nowIso,
-      ...(learningItemId ? { learningItemId } : {}),
+      ...(stableLearningId ? { learningItemId: stableLearningId } : {}),
       ...(cleanDeckId ? { sourceMcqDeckId: cleanDeckId } : {}),
-      ...(sourceCardId ? { sourceMcqCardId: sourceCardId } : {}),
-    });
+      ...(stableCardId ? { sourceMcqCardId: stableCardId } : {}),
+      ...(cleanDeckId ? { sourceQuestionSnapshot: q, sourceAnswerSnapshot: a } : {}),
+    };
+
+    const insertPos = created.length;
+    created.push(newCard);
+    // Track newly created cards against duplicates inside the same batch
+    if (stableLearningId) fcIndexByLearningItemId.set(stableLearningId, -1 - insertPos);
+    if (cleanDeckId && stableCardId) {
+      fcIndexBySourcePair.set(`${cleanDeckId}::${stableCardId}`, -1 - insertPos);
+    }
+    fcIndexByLineageQuestion.set(qKey, -1 - insertPos);
   }
 
   const nextMcqSubjects =
@@ -161,8 +302,20 @@ export function syncMcqToFlashcards(
       ? [...(prev.mcqSubjects || []), cleanSubjectName]
       : prev.mcqSubjects;
 
-  if (created.length === 0 && nextSubjects.length === prev.subjects.length && nextMcqSubjects === prev.mcqSubjects) {
-    return { workspace: prev, addedCount: 0, subjectId: targetSubjId };
+  if (
+    created.length === 0 &&
+    !existingModified &&
+    nextSubjects.length === prev.subjects.length &&
+    nextMcqSubjects === prev.mcqSubjects
+  ) {
+    return {
+      workspace: prev,
+      addedCount: 0,
+      updatedCount: 0,
+      conflictCount: 0,
+      subjectId: targetSubjId,
+      cardAssignments,
+    };
   }
 
   return {
@@ -170,11 +323,60 @@ export function syncMcqToFlashcards(
       ...prev,
       subjects: nextSubjects,
       ...(nextMcqSubjects !== prev.mcqSubjects ? { mcqSubjects: nextMcqSubjects } : {}),
-      flashcards: created.length > 0 ? [...created, ...prev.flashcards] : prev.flashcards,
+      flashcards:
+        created.length > 0
+          ? [...created, ...nextFlashcards]
+          : existingModified
+          ? nextFlashcards
+          : prev.flashcards,
       updatedAt: nowIso,
     },
     addedCount: created.length,
+    updatedCount,
+    conflictCount,
     subjectId: targetSubjId,
+    cardAssignments,
+  };
+}
+
+/**
+ * Non-destructively detaches linked flashcards when their source MCQ deck or specific source
+ * MCQ cards are deleted. Preserves all flashcards, SRS history, and adaptive identity.
+ */
+export function detachFlashcardsFromDeletedMcq(
+  prev: WorkspaceData,
+  deckId: string,
+  survivingCardIds?: string[]
+): { workspace: WorkspaceData; detachedCount: number } {
+  const cleanDeckId = (deckId || '').trim();
+  if (!cleanDeckId) return { workspace: prev, detachedCount: 0 };
+  const survivingSet =
+    Array.isArray(survivingCardIds) ? new Set(survivingCardIds.map((id) => id.trim()).filter(Boolean)) : null;
+  const nowIso = new Date().toISOString();
+  let detachedCount = 0;
+
+  const nextFlashcards = prev.flashcards.map((fc) => {
+    if ((fc.sourceMcqDeckId || '').trim() !== cleanDeckId) return fc;
+    if (survivingSet && fc.sourceMcqCardId && survivingSet.has(fc.sourceMcqCardId.trim())) {
+      return fc;
+    }
+    if (fc.sourceDetached) return fc;
+    detachedCount += 1;
+    return {
+      ...fc,
+      sourceDetached: true,
+      sourceDeletedAt: nowIso,
+    };
+  });
+
+  if (detachedCount === 0) return { workspace: prev, detachedCount: 0 };
+  return {
+    workspace: {
+      ...prev,
+      flashcards: nextFlashcards,
+      updatedAt: nowIso,
+    },
+    detachedCount,
   };
 }
 

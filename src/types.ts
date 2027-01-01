@@ -403,6 +403,13 @@ export interface StudyFlashcard {
   learningItemId?: string;
   sourceMcqDeckId?: string;
   sourceMcqCardId?: string;
+  // Snapshot of the last synced MCQ content so edits can propagate safely without clobbering manual card edits
+  sourceQuestionSnapshot?: string;
+  sourceAnswerSnapshot?: string;
+  userEdited?: boolean;
+  sourceDetached?: boolean;
+  sourceDeletedAt?: string;
+  sourceSyncConflict?: boolean;
 }
 
 export interface TodoStepItem {

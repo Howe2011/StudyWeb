@@ -42,9 +42,8 @@ import {
   ADAPTIVE_UPDATED_EVENT,
   AdaptiveMemoryRecord,
   AdaptiveStage,
-  findAdaptiveRecordByText,
+  findAdaptiveRecord,
   loadAdaptiveMemoryMap,
-  makeAdaptiveItemKey,
   PracticeItemInput,
   resetAdaptiveDeckProgress,
 } from '../lib/adaptivePractice';
@@ -64,6 +63,7 @@ import {
 import {
   dedupeExactCards,
   dedupeExactFlashcards,
+  detachFlashcardsFromDeletedMcq,
   syncMcqToFlashcards,
 } from '../lib/practiceSync';
 import {
@@ -268,6 +268,10 @@ function PracticeViewInner({
 
   const [fcExternalLaunch, setFcExternalLaunch] = useState<{
     subjectId: string;
+    deckKey?: string;
+    sourceMcqDeckId?: string;
+    cardIds?: string[];
+    initialItemId?: string;
     deckName?: string;
     deckNames?: string[];
     screen?: 'setup' | 'play' | 'manage';
@@ -386,6 +390,7 @@ function PracticeViewInner({
     items: PracticeItemInput[];
     entries: UnifiedDeckEntry[];
     style: StudySessionStyle;
+    initialItemId?: string;
   } | null>(null);
   const [loadingProgressiveKey, setLoadingProgressiveKey] = useState<string | null>(null);
   const [adaptiveMemoryTick, setAdaptiveMemoryTick] = useState(0);
@@ -435,15 +440,20 @@ function PracticeViewInner({
       let mastered = 0;
 
       for (const fc of entry.flashcards) {
-        const key = normQ(fc.q);
+        const key = fc.learningItemId || normQ(fc.q);
         if (key) seenQ.add(key);
-        const rec =
-          map[makeAdaptiveItemKey(entry.subjectName, entry.title, fc.q)] ||
-          findAdaptiveRecordByText(map, {
+        if (normQ(fc.q)) seenQ.add(normQ(fc.q));
+        const rec = findAdaptiveRecord(
+          {
+            learningItemId: fc.learningItemId,
+            sourceMcqDeckId: fc.sourceMcqDeckId,
+            sourceMcqCardId: fc.sourceMcqCardId,
             subjectName: entry.subjectName,
             section: entry.title,
             question: fc.q,
-          }).rec;
+          },
+          map
+        ).rec;
         if (rec ? rec.stage >= 4 : fc.box >= 4) mastered += 1;
       }
 
@@ -451,16 +461,26 @@ function PracticeViewInner({
         const cachedCards = getCachedCloudDeckCards(entry.mcqDeck.id);
         if (cachedCards && cachedCards.length > 0) {
           for (const mc of cachedCards) {
-            const key = normQ(mc.question);
-            if (!key || seenQ.has(key)) continue;
+            const mcLid =
+              mc.learningItemId?.trim() ||
+              (entry.mcqDeck.id && mc.cardId ? `li:${entry.mcqDeck.id}:${mc.cardId}` : '');
+            const key = mcLid || normQ(mc.question);
+            if (!key || seenQ.has(key) || (mcLid && seenQ.has(mcLid)) || seenQ.has(normQ(mc.question))) {
+              continue;
+            }
             seenQ.add(key);
-            const rec =
-              map[makeAdaptiveItemKey(entry.subjectName, entry.title, mc.question)] ||
-              findAdaptiveRecordByText(map, {
+            if (normQ(mc.question)) seenQ.add(normQ(mc.question));
+            const rec = findAdaptiveRecord(
+              {
+                learningItemId: mcLid || undefined,
+                sourceMcqDeckId: entry.mcqDeck.id,
+                sourceMcqCardId: mc.cardId,
                 subjectName: entry.subjectName,
                 section: mc.section || entry.title,
                 question: mc.question,
-              }).rec;
+              },
+              map
+            ).rec;
             if (rec && rec.stage >= 4) mastered += 1;
           }
         } else if (entry.flashcards.length === 0) {
@@ -1491,17 +1511,21 @@ function PracticeViewInner({
         return !cleanSubj || cleanSubj === 'uncategorized' ? '' : cleanSubj;
       };
       const entrySubjLower = entry.subjectId ? normSubj(entry.subjectName) : '';
-      onUpdateWorkspace((prev) => ({
-        ...prev,
-        flashcards: prev.flashcards.filter(
-          (c) =>
-            !(
-              c.subjectId === entry.subjectId &&
-              (((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() ===
-                entryTitleLower)
-            )
-        ),
-        deckGroups: (prev.deckGroups || []).map((g) =>
+      const entryCardIdSet = new Set(entry.flashcards.map((fc) => fc.id));
+      onUpdateWorkspace((prev) => {
+        let base = prev;
+        if (entry.mcqDeck) {
+          // Non-destructively detach any linked flashcards referencing this MCQ deck
+          // rather than wiping out flashcards or unrelated same-title decks.
+          base = detachFlashcardsFromDeletedMcq(base, entry.mcqDeck.id).workspace;
+        }
+        return {
+          ...base,
+          flashcards:
+            entry.mcqDeck && entry.flashcards.length === 0
+              ? base.flashcards
+              : base.flashcards.filter((c) => !entryCardIdSet.has(c.id)),
+          deckGroups: (base.deckGroups || []).map((g) =>
           g.subjectId === entry.subjectId
             ? {
                 ...g,
@@ -1511,7 +1535,7 @@ function PracticeViewInner({
               }
             : g
         ),
-        mcqFolders: (prev.mcqFolders || []).map((f) => {
+        mcqFolders: (base.mcqFolders || []).map((f) => {
           const fSubjLower = normSubj(f.subject);
           const nextIds = entry.mcqDeck
             ? (f.deckIds || []).filter((id) => id !== entry.mcqDeck!.id)
@@ -1530,7 +1554,8 @@ function PracticeViewInner({
           };
         }),
         updatedAt: new Date().toISOString(),
-      }));
+        };
+      });
       setSelectedDeckKeys((prev) => {
         if (!prev.has(entry.key)) return prev;
         const next = new Set(prev);
@@ -3190,15 +3215,15 @@ function PracticeViewInner({
           (s) => s.name.trim().toLowerCase() === targetSub.toLowerCase()
         );
         const hasExistingLinkedCards = Boolean(
-          subjObj &&
-            next.flashcards.some(
-              (fc) =>
-                fc.sourceMcqDeckId === deckId ||
-                (!fc.sourceMcqDeckId &&
-                  fc.subjectId === subjObj.id &&
-                  ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
-                    (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase()))
-            )
+          next.flashcards.some(
+            (fc) =>
+              fc.sourceMcqDeckId === deckId ||
+              (!fc.sourceMcqDeckId &&
+                subjObj &&
+                fc.subjectId === subjObj.id &&
+                ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
+                  (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase()))
+          )
         );
         if (!hasExistingLinkedCards) return next;
         const synced = syncMcqToFlashcards(next, {
@@ -3214,7 +3239,15 @@ function PracticeViewInner({
           })),
         });
         syncedCount = synced.addedCount;
-        return synced.workspace;
+        const survivingIds = validCards
+          .map((c) => c.id?.trim())
+          .filter((id): id is string => Boolean(id));
+        const detached = detachFlashcardsFromDeletedMcq(
+          synced.workspace,
+          deckId,
+          survivingIds
+        );
+        return detached.workspace;
       });
 
       setMcqDecks(readCachedCloudDecks());
@@ -3240,7 +3273,8 @@ function PracticeViewInner({
     entries: UnifiedDeckEntry[],
     sessionTitle: string,
     loadingKey: string,
-    styleOverride?: StudySessionStyle
+    styleOverride?: StudySessionStyle,
+    initialItemId?: string
   ) => {
     if (!entries.length || loadingProgressiveKey) return;
     setLoadingProgressiveKey(loadingKey);
@@ -3395,6 +3429,7 @@ function PracticeViewInner({
         items: collected,
         entries,
         style: styleOverride || sessionStyle,
+        ...(initialItemId ? { initialItemId } : {}),
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not open practice session.');
@@ -3403,11 +3438,11 @@ function PracticeViewInner({
     }
   };
 
-  // Handle resource-specific deep links (?tab=practice&mode=flashcards|mcq|mixed&deck=ID)
+  // Handle resource-specific deep links (?tab=practice&mode=flashcards|mcq|mixed&deck=ID&item=ID)
   const lastLaunchDeckNonceRef = useRef<number>(0);
   useEffect(() => {
     if (!launchDeckRequest || launchDeckRequest.nonce === lastLaunchDeckNonceRef.current) return;
-    const { deckId, mode: reqMode, subjectId: reqSubjId } = launchDeckRequest;
+    const { deckId, itemId: reqItemId, mode: reqMode, subjectId: reqSubjId } = launchDeckRequest;
     // Wait until MCQ decks finish initial fetch before failing a deckId lookup
     if (loadingMcqs && deckId && (reqMode === 'mcq' || reqMode === 'mixed' || reqMode === 'live')) {
       return;
@@ -3424,7 +3459,12 @@ function PracticeViewInner({
           (e) =>
             e.mcqDeck?.id === needle ||
             e.key === needle ||
-            e.flashcards.some((fc) => fc.id === needle || fc.sourceMcqDeckId === needle)
+            e.flashcards.some(
+              (fc) =>
+                fc.id === needle ||
+                fc.sourceMcqDeckId === needle ||
+                fc.learningItemId === needle
+            )
         );
         if (exact) return { subj, entry: exact };
       }
@@ -3450,13 +3490,17 @@ function PracticeViewInner({
         onSelectSubjectId(found.subj.id);
         setFcExternalLaunch({
           subjectId: found.entry.subjectId || UNCATEGORIZED_SUBJECT_ID,
+          deckKey: found.entry.key,
+          sourceMcqDeckId: found.entry.mcqDeck?.id,
+          cardIds: found.entry.flashcards.map((fc) => fc.id),
+          initialItemId: reqItemId || undefined,
           deckName: found.entry.title,
           deckNames: [found.entry.title],
           screen: 'play',
           nonce: Date.now(),
         });
         setMode('flashcards');
-        onActiveDeckChange?.(found.entry.mcqDeck?.id || found.entry.title);
+        onActiveDeckChange?.(found.entry.mcqDeck?.id || found.entry.key);
       } else if (reqMode === 'live' && found.entry.mcqDeck) {
         setLocalQuizLaunch({
           deckIds: [found.entry.mcqDeck.id],
@@ -3470,13 +3514,15 @@ function PracticeViewInner({
         setProgressiveSession(null);
         setMode('live');
       } else {
+        const targetStyle: StudySessionStyle = reqMode === 'mcq' ? 'mcq-only' : 'varied';
         onSelectSubjectId(found.subj.id);
         setMode('library');
         void handleStartProgressivePractice(
           [found.entry],
           found.entry.title,
           `deeplink:${found.entry.key}`,
-          'varied'
+          targetStyle,
+          reqItemId || undefined
         );
       }
       onConsumeLaunchDeck?.();
@@ -3562,9 +3608,13 @@ function PracticeViewInner({
     if (!entries.length) return;
     const subjId = entries[0].subjectId || UNCATEGORIZED_SUBJECT_ID;
     const names = entries.map((e) => e.title);
+    const cardIds = entries.flatMap((e) => e.flashcards.map((fc) => fc.id));
     setProgressiveSession(null);
     setFcExternalLaunch({
       subjectId: subjId,
+      deckKey: entries.length === 1 ? entries[0].key : undefined,
+      sourceMcqDeckId: entries.length === 1 ? entries[0].mcqDeck?.id : undefined,
+      cardIds,
       deckName: names.length === 1 ? names[0] : undefined,
       deckNames: names,
       screen: 'play',
@@ -3579,6 +3629,8 @@ function PracticeViewInner({
     } else {
       setFcExternalLaunch({
         subjectId: entry.subjectId || UNCATEGORIZED_SUBJECT_ID,
+        deckKey: entry.key,
+        cardIds: entry.flashcards.map((fc) => fc.id),
         deckName: entry.title,
         screen: 'manage',
         manageSubTab: 'browse',
@@ -4651,6 +4703,7 @@ function PracticeViewInner({
           isActive={Boolean(isActiveTab && mode === 'library' && progressiveSession)}
           subjectId={activeSubject?.isUncategorized ? undefined : activeSubject?.id}
           initialStyle={progressiveSession.style}
+          initialItemId={progressiveSession.initialItemId}
           onStyleChange={(st) => {
             setSessionStyle(st);
             setProgressiveSession((prev) => (prev ? { ...prev, style: st } : prev));

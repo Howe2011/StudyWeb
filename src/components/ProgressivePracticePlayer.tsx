@@ -119,6 +119,7 @@ interface ProgressivePracticePlayerProps {
   isActive?: boolean;
   subjectId?: string;
   initialStyle?: StudySessionStyle;
+  initialItemId?: string;
   onStyleChange?: (style: StudySessionStyle) => void;
   onRecordStudyMinute?: (
     sessionId: string,
@@ -196,6 +197,7 @@ export function ProgressivePracticePlayer({
   isActive = true,
   subjectId,
   initialStyle = 'varied',
+  initialItemId,
   onStyleChange,
   onRecordStudyMinute,
   onClose,
@@ -273,10 +275,12 @@ export function ProgressivePracticePlayer({
     return () => window.removeEventListener(ADAPTIVE_UPDATED_EVENT, onAdaptiveUpdated);
   }, []);
 
+  const [missingItemNotice, setMissingItemNotice] = useState<string | null>(null);
+
   const deckSignature = useMemo(() => {
     const idSummary = items.map((i) => i.id).sort().join(',');
-    return `${accountScope}::${subjectId || items[0]?.subjectId || 'subj'}::${title}::${idSummary}`;
-  }, [accountScope, title, subjectId, items]);
+    return `${accountScope}::${subjectId || items[0]?.subjectId || 'subj'}::${title}::${initialItemId || ''}::${idSummary}`;
+  }, [accountScope, title, subjectId, initialItemId, items]);
 
   const startNewWave = useCallback(
     (
@@ -298,6 +302,45 @@ export function ProgressivePracticePlayer({
         memoryMap: latestMap,
       });
 
+      const needle = (initialItemId || '').trim();
+      let finalQueue = plan.queue;
+      if (needle) {
+        const matchesItem = (it: PracticeItemInput) =>
+          it.id === needle ||
+          it.flashcardId === needle ||
+          it.learningItemId === needle ||
+          it.sourceMcqCardId === needle ||
+          `item::${it.learningItemId || ''}` === needle;
+        const targetItem = sourceItems.find(matchesItem);
+        if (!targetItem) {
+          setMissingItemNotice(
+            `The linked item ("${needle}") could not be found in this deck. It may have been deleted or moved.`
+          );
+          finalQueue = [];
+        } else {
+          setMissingItemNotice(null);
+          const qIdx = plan.queue.findIndex((entry) => matchesItem(entry.item));
+          if (qIdx > 0) {
+            finalQueue = [
+              plan.queue[qIdx],
+              ...plan.queue.slice(0, qIdx),
+              ...plan.queue.slice(qIdx + 1),
+            ];
+          } else if (qIdx === -1) {
+            // Item was outside adaptive wave (e.g. already mastered); build a single-item plan containing it first
+            const cramPlan = buildVariedStudySession([targetItem], {
+              style: resolvedStyle,
+              filterMode: 'cram',
+              waveSize: 1,
+              memoryMap: latestMap,
+            });
+            finalQueue = [...cramPlan.queue, ...plan.queue];
+          }
+        }
+      } else {
+        setMissingItemNotice(null);
+      }
+
       if (transitionTimerRef.current !== null) {
         window.clearTimeout(transitionTimerRef.current);
         transitionTimerRef.current = null;
@@ -308,13 +351,13 @@ export function ProgressivePracticePlayer({
       seenKeysInSessionRef.current = new Set();
       missedKeysAfterFeedbackRef.current = new Set();
 
-      setQueue(plan.queue);
-      setWaveTotalItems(plan.queue.length);
+      setQueue(finalQueue);
+      setWaveTotalItems(finalQueue.length);
       setCompletedStepCount(0);
       setGraduatedKeys(new Set());
       setLeveledUpKeys(new Set());
       setRemainingAfterWave(plan.remainingItemCount);
-      setWaveComplete(plan.queue.length === 0);
+      setWaveComplete(finalQueue.length === 0);
       setCompletedFormats({
         flashcard: 0,
         mcq: 0,
@@ -336,7 +379,7 @@ export function ProgressivePracticePlayer({
       setCardRenderNonce((n) => n + 1);
       cardStartTimeRef.current = Date.now();
     },
-    [items, sessionStyle, filterMode]
+    [items, sessionStyle, filterMode, initialItemId]
   );
 
   // Sync external initialStyle if changed before/between sessions
@@ -596,7 +639,14 @@ export function ProgressivePracticePlayer({
       const stageTested: AdaptiveStage = activeInputMode === 'blank' ? 2 : 1;
 
       const prevRec = memoryMap[currentEntry.key];
-      const nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
+      const attemptId = `${currentEntry.key}:a${currentEntry.attemptsInSession}:${cardStartTimeRef.current}`;
+      const outcomeFormatPre: PracticeOutcomeFormat =
+        currentEntry.format === 'monster'
+          ? currentEntry.monsterAttackFormat === 'blank'
+            ? 'blank'
+            : 'mcq'
+          : currentEntry.format;
+      let nextRec = updateAdaptiveRecord(prevRec, currentEntry.key, {
         correct: params.correct,
         usedHint: params.usedHint,
         stageTested,
@@ -611,7 +661,23 @@ export function ProgressivePracticePlayer({
         subjectName: currentEntry.item.subjectName,
         section: currentEntry.item.section,
         questionPreview: currentEntry.item.question,
+        attemptId,
+        learningItemId: currentEntry.item.learningItemId,
+        sourceMcqDeckId: currentEntry.item.sourceMcqDeckId,
+        sourceMcqCardId: currentEntry.item.sourceMcqCardId,
       });
+      if (
+        outcomeFormatPre === 'mcq' &&
+        params.correct &&
+        (prevRec?.reps ?? 0) === 0 &&
+        nextRec.stage >= 4
+      ) {
+        nextRec = {
+          ...nextRec,
+          stage: 2,
+          score: Math.min(nextRec.score ?? 50, 55),
+        };
+      }
 
       const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
       setMemoryMap(nextMap);
@@ -855,6 +921,10 @@ export function ProgressivePracticePlayer({
       subjectName: currentEntry.item.subjectName,
       section: currentEntry.item.section,
       questionPreview: currentEntry.item.question,
+      attemptId: `${currentEntry.key}:override:${cardStartTimeRef.current}`,
+      learningItemId: currentEntry.item.learningItemId,
+      sourceMcqDeckId: currentEntry.item.sourceMcqDeckId,
+      sourceMcqCardId: currentEntry.item.sourceMcqCardId,
     });
     const nextMap = { ...memoryMap, [currentEntry.key]: nextRec };
     setMemoryMap(nextMap);
@@ -1262,7 +1332,9 @@ export function ProgressivePracticePlayer({
             <CheckCircle2 className="sd-check-pop mx-auto h-10 w-10 text-[var(--ok)]" aria-hidden="true" />
             <div>
               <h3 className="font-display text-2xl font-extrabold text-[var(--ink)]">
-                {allMastered && !(waveTotalItems === 0 && sessionStyle === 'mcq-only')
+                {missingItemNotice
+                  ? 'Linked Item Not Found'
+                  : allMastered && !(waveTotalItems === 0 && sessionStyle === 'mcq-only')
                   ? 'All Concepts Mastered'
                   : waveTotalItems === 0 && sessionStyle === 'mcq-only'
                   ? 'No MCQ Questions Available'
@@ -1271,7 +1343,9 @@ export function ProgressivePracticePlayer({
                   : `${SESSION_STYLE_META[sessionStyle].label} Session Complete`}
               </h3>
               <p className="mt-1 text-xs text-[var(--mute)]">
-                {waveTotalItems === 0 && sessionStyle === 'mcq-only'
+                {missingItemNotice
+                  ? missingItemNotice
+                  : waveTotalItems === 0 && sessionStyle === 'mcq-only'
                   ? 'This selection does not contain authored MCQ questions with distractors yet. Switch to Varied to study these cards.'
                   : allMastered
                   ? `You've demonstrated recall across ${items.length === 1 ? 'this concept' : `all ${items.length} concepts`} in this deck.`

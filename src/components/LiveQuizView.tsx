@@ -994,6 +994,11 @@ function LiveQuizViewInner({
         question: q,
         subjectName,
         section: params.section || matchedFc?.sectionName || room?.deckTitle || 'Deck',
+        learningItemId: matchedFc?.learningItemId,
+        sourceMcqDeckId: matchedFc?.sourceMcqDeckId || room?.deckId,
+        sourceMcqCardId: matchedFc?.sourceMcqCardId || params.cardId,
+        deckId: room?.deckId,
+        cardId: params.cardId,
         correct: params.correct,
         stageTested: params.stageTested,
         latencyMs: Math.max(500, params.elapsedMs || 4500),
@@ -1011,10 +1016,19 @@ function LiveQuizViewInner({
         onUpdateWorkspace((prev: WorkspaceData) => {
           let changed = false;
           const nextFlashcards = prev.flashcards.map((fc: StudyFlashcard) => {
-            const matches =
-              (params.cardId && fc.id === params.cardId) ||
+            const matchesByExplicitId = Boolean(
+              (matchedFc && fc.id === matchedFc.id) ||
+                (params.cardId &&
+                  (fc.id === params.cardId ||
+                    (room?.deckId &&
+                      fc.sourceMcqDeckId === room.deckId &&
+                      fc.sourceMcqCardId === params.cardId)))
+            );
+            const matchesBySafeText =
+              !matchedFc &&
+              !fc.sourceMcqDeckId &&
               normalizeAdaptiveQuestion(fc.q) === normQ;
-            if (!matches) return fc;
+            if (!matchesByExplicitId && !matchesBySafeText) return fc;
             changed = true;
             const rating: 1 | 3 | 4 = !params.correct
               ? 1

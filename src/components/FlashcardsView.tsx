@@ -77,7 +77,7 @@ const FC_DRAG_MIME = 'application/x-studyweb-fc-drag';
 const normDeckName = (s: string | undefined | null) => (s || '').trim().toLowerCase();
 
 type FcDragItem =
-  | { type: 'deck'; subjectId: string; deckName: string }
+  | { type: 'deck'; subjectId: string; deckName: string; cardIds?: string[]; sourceMcqDeckId?: string }
   | { type: 'folder'; folderId: string; subjectId: string };
 
 interface FlashcardsViewProps {
@@ -101,6 +101,10 @@ interface FlashcardsViewProps {
   onConsumeLaunchTopic?: () => void;
   externalDeckLaunch?: {
     subjectId: string;
+    deckKey?: string;
+    sourceMcqDeckId?: string;
+    cardIds?: string[];
+    initialItemId?: string;
     deckName?: string;
     deckNames?: string[];
     screen?: 'setup' | 'play' | 'manage';
@@ -909,7 +913,15 @@ export function FlashcardsView({
           typeof parsed.subjectId === 'string' &&
           typeof parsed.deckName === 'string'
         ) {
-          return { type: 'deck', subjectId: parsed.subjectId, deckName: parsed.deckName };
+          return {
+            type: 'deck',
+            subjectId: parsed.subjectId,
+            deckName: parsed.deckName,
+            ...(Array.isArray(parsed.cardIds) ? { cardIds: parsed.cardIds } : {}),
+            ...(typeof parsed.sourceMcqDeckId === 'string'
+              ? { sourceMcqDeckId: parsed.sourceMcqDeckId }
+              : {}),
+          };
         }
         if (
           parsed.type === 'folder' &&
@@ -947,23 +959,32 @@ export function FlashcardsView({
   const handleMoveDeckToSubject = (
     sourceSubjectId: string,
     deckName: string,
-    targetSubjectId: string
+    targetSubjectId: string,
+    opts?: { cardIds?: string[]; sourceMcqDeckId?: string }
   ) => {
     if (!targetSubjectId || sourceSubjectId === targetSubjectId) return;
     const deckKey = normDeckName((deckName || '').trim() || 'Core Deck');
+    const explicitCardIds =
+      opts?.cardIds && opts.cardIds.length > 0 ? new Set(opts.cardIds) : null;
+    const explicitSourceDeckId = opts?.sourceMcqDeckId?.trim() || undefined;
     const targetSubj = subjById.get(targetSubjectId);
     onUpdateWorkspace((prev) => ({
       ...prev,
       flashcards: prev.flashcards.map((c) => {
-        const sec = (c.sectionName || 'Core Deck').trim() || 'Core Deck';
-        if (c.subjectId === sourceSubjectId && normDeckName(sec) === deckKey) {
+        const matchesExplicit = explicitCardIds
+          ? explicitCardIds.has(c.id)
+          : explicitSourceDeckId
+          ? c.sourceMcqDeckId === explicitSourceDeckId
+          : c.subjectId === sourceSubjectId &&
+            normDeckName((c.sectionName || 'Core Deck').trim() || 'Core Deck') === deckKey;
+        if (matchesExplicit) {
           const { topicId: _dropTopic, ...rest } = c;
           return { ...rest, subjectId: targetSubjectId };
         }
         return c;
       }),
       deckGroups: (prev.deckGroups || []).map((g) =>
-        g.subjectId === sourceSubjectId
+        g.subjectId === sourceSubjectId && !explicitSourceDeckId
           ? { ...g, sectionNames: g.sectionNames.filter((s) => normDeckName(s) !== deckKey) }
           : g
       ),
@@ -1426,14 +1447,43 @@ export function FlashcardsView({
     }
 
     if (externalDeckLaunch.screen === 'play') {
-      const matching = workspace.flashcards.filter(
-        (c) =>
-          (isUncategorizedSubjectId(targetSubjId)
-            ? !(c.subjectId || '').trim()
-            : !targetSubjId || c.subjectId === targetSubjId) &&
-          (nameSet.size === 0 || nameSet.has((c.sectionName || 'Core Deck').trim() || 'Core Deck'))
-      );
-      if (matching.length > 0) {
+      const explicitCardIdSet =
+        externalDeckLaunch.cardIds && externalDeckLaunch.cardIds.length > 0
+          ? new Set(externalDeckLaunch.cardIds)
+          : null;
+      const explicitSourceMcqDeckId = externalDeckLaunch.sourceMcqDeckId?.trim() || undefined;
+      const itemNeedle = externalDeckLaunch.initialItemId?.trim() || undefined;
+
+      const matching = explicitCardIdSet
+        ? workspace.flashcards.filter((c) => explicitCardIdSet.has(c.id))
+        : explicitSourceMcqDeckId
+        ? workspace.flashcards.filter((c) => c.sourceMcqDeckId === explicitSourceMcqDeckId)
+        : workspace.flashcards.filter(
+            (c) =>
+              (isUncategorizedSubjectId(targetSubjId)
+                ? !(c.subjectId || '').trim()
+                : !targetSubjId || c.subjectId === targetSubjId) &&
+              (nameSet.size === 0 || nameSet.has((c.sectionName || 'Core Deck').trim() || 'Core Deck'))
+          );
+
+      if (itemNeedle) {
+        const matchesItem = (c: StudyFlashcard) =>
+          c.id === itemNeedle ||
+          c.learningItemId === itemNeedle ||
+          c.sourceMcqCardId === itemNeedle ||
+          `item::${c.learningItemId || ''}` === itemNeedle;
+        const targetCard = matching.find(matchesItem);
+        if (!targetCard) {
+          setMoveFeedback(
+            `Could not find flashcard "${itemNeedle}" in this deck. It may have been deleted or moved.`
+          );
+          setScreen('setup');
+        } else {
+          const ordered = [targetCard, ...matching.filter((c) => c.id !== targetCard.id)];
+          setStudyAlgo('cram');
+          launchSession(ordered);
+        }
+      } else if (matching.length > 0) {
         const now = Date.now();
         const due = matching.filter((c) => c.dueAt <= now);
         if (externalDeckLaunch.algo === 'cram' || due.length === 0) {
@@ -1695,18 +1745,23 @@ export function FlashcardsView({
   const saveEditModal = (e: FormEvent) => {
     e.preventDefault();
     if (!editModalCardId || !editQ.trim() || !editA.trim()) return;
+    const nextQ = editQ.trim();
+    const nextA = editA.trim();
     onUpdateWorkspace((prev) => ({
       ...prev,
       flashcards: prev.flashcards.map((c) => {
         if (c.id !== editModalCardId) return c;
         const resolvedTopic = editTopicId ? prev.topics.find((t) => t.id === editTopicId) : undefined;
+        const textChanged = nextQ !== c.q || nextA !== c.a;
+        const isLinked = Boolean(c.learningItemId || c.sourceMcqDeckId || c.sourceMcqCardId);
         return {
           ...c,
-          q: editQ.trim(),
-          a: editA.trim(),
+          q: nextQ,
+          a: nextA,
           topicId: resolvedTopic ? resolvedTopic.id : undefined,
           subjectId: resolvedTopic ? resolvedTopic.subjectId : c.subjectId,
           sectionName: editSectionName.trim() || c.sectionName,
+          ...(textChanged && isLinked ? { userEdited: true, sourceSyncConflict: false } : {}),
         };
       }),
       updatedAt: new Date().toISOString(),
@@ -2611,7 +2666,10 @@ export function FlashcardsView({
                   clearFcDrag();
                   if (!dragged || dragged.subjectId === subj.id) return;
                   if (dragged.type === 'deck') {
-                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id);
+                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id, {
+                      cardIds: dragged.cardIds,
+                      sourceMcqDeckId: dragged.sourceMcqDeckId,
+                    });
                   } else {
                     handleMoveFolderToSubject(dragged.folderId, subj.id);
                   }
@@ -2753,7 +2811,10 @@ export function FlashcardsView({
                   clearFcDrag();
                   if (!dragged || dragged.subjectId === subj.id) return;
                   if (dragged.type === 'deck') {
-                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id);
+                    handleMoveDeckToSubject(dragged.subjectId, dragged.deckName, subj.id, {
+                      cardIds: dragged.cardIds,
+                      sourceMcqDeckId: dragged.sourceMcqDeckId,
+                    });
                   } else {
                     handleMoveFolderToSubject(dragged.folderId, subj.id);
                   }
@@ -3537,6 +3598,14 @@ export function FlashcardsView({
                                       type: 'deck',
                                       subjectId: b.subjectId,
                                       deckName: b.name,
+                                      cardIds: b.cards.map((c) => c.id),
+                                      ...(b.cards.length > 0 &&
+                                      b.cards[0].sourceMcqDeckId &&
+                                      b.cards.every(
+                                        (c) => c.sourceMcqDeckId === b.cards[0].sourceMcqDeckId
+                                      )
+                                        ? { sourceMcqDeckId: b.cards[0].sourceMcqDeckId }
+                                        : {}),
                                     },
                                     b.name
                                   );
@@ -5486,6 +5555,14 @@ export function FlashcardsView({
                                       type: 'deck',
                                       subjectId: sec.subjectId,
                                       deckName: sec.sectionName,
+                                      cardIds: sec.cards.map((c) => c.id),
+                                      ...(sec.cards.length > 0 &&
+                                      sec.cards[0].sourceMcqDeckId &&
+                                      sec.cards.every(
+                                        (c) => c.sourceMcqDeckId === sec.cards[0].sourceMcqDeckId
+                                      )
+                                        ? { sourceMcqDeckId: sec.cards[0].sourceMcqDeckId }
+                                        : {}),
                                     },
                                     sec.sectionName
                                   );

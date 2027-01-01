@@ -139,7 +139,11 @@ export function LibraryView({
       onNavigate('practice', {
         subjectId: resolvedSubjArg,
         topicId: item.topicId || undefined,
-        deckId: item.sourceMcqDeckId || item.flashcardSectionName || undefined,
+        deckId:
+          item.sourceMcqDeckId ||
+          (item.flashcardIds && item.flashcardIds.length > 0 ? item.flashcardIds[0] : undefined) ||
+          item.flashcardSectionName ||
+          undefined,
         practiceMode: 'flashcards',
       });
     } else {

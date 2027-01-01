@@ -2093,6 +2093,19 @@ function mergeTwoFlashcardsOnConflict(
   const srsWinner =
     (remoteCard.lastReviewedAt || 0) >= (localCard.lastReviewedAt || 0) ? remoteCard : localCard;
 
+  const linkSource =
+    localCard.learningItemId || localCard.sourceMcqDeckId ? localCard : remoteCard;
+  const userEdited = Boolean(
+    localCard.userEdited ||
+      remoteCard.userEdited ||
+      (localTextDiffers && localContentChanged && remoteContentChanged)
+  );
+  const sourceDetached = Boolean(localCard.sourceDetached || remoteCard.sourceDetached);
+  const sourceDeletedAt = localCard.sourceDeletedAt || remoteCard.sourceDeletedAt;
+  const sourceSyncConflict = Boolean(
+    localCard.sourceSyncConflict || remoteCard.sourceSyncConflict
+  );
+
   return {
     card: {
       ...srsWinner,
@@ -2102,6 +2115,23 @@ function mergeTwoFlashcardsOnConflict(
       topicId: textWinner.topicId,
       subjectId: textWinner.subjectId,
       flagged: Boolean(localCard.flagged || remoteCard.flagged),
+      ...(linkSource.learningItemId ? { learningItemId: linkSource.learningItemId } : {}),
+      ...(linkSource.sourceMcqDeckId ? { sourceMcqDeckId: linkSource.sourceMcqDeckId } : {}),
+      ...(linkSource.sourceMcqCardId ? { sourceMcqCardId: linkSource.sourceMcqCardId } : {}),
+      ...(textWinner.sourceQuestionSnapshot !== undefined
+        ? { sourceQuestionSnapshot: textWinner.sourceQuestionSnapshot }
+        : linkSource.sourceQuestionSnapshot !== undefined
+        ? { sourceQuestionSnapshot: linkSource.sourceQuestionSnapshot }
+        : {}),
+      ...(textWinner.sourceAnswerSnapshot !== undefined
+        ? { sourceAnswerSnapshot: textWinner.sourceAnswerSnapshot }
+        : linkSource.sourceAnswerSnapshot !== undefined
+        ? { sourceAnswerSnapshot: linkSource.sourceAnswerSnapshot }
+        : {}),
+      ...(userEdited ? { userEdited: true } : {}),
+      ...(sourceDetached ? { sourceDetached: true } : {}),
+      ...(sourceDeletedAt ? { sourceDeletedAt } : {}),
+      ...(sourceSyncConflict ? { sourceSyncConflict: true } : {}),
     },
     ...(localTextDiffers && localContentChanged && remoteContentChanged
       ? { conflictLabel: `Flashcard "${localCard.q.slice(0, 42)}"` }
