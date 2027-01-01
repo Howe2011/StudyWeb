@@ -1559,9 +1559,420 @@ export async function handleAssistantChatStream(
   }
 }
 
+const MAX_AGENT_TOOLS = 24;
+const MAX_AGENT_INPUT_STEPS = 80;
+const MAX_AGENT_INPUT_BYTES = 180_000;
+const ALLOWED_AGENT_STEP_TYPES = new Set([
+  'user_input',
+  'model_output',
+  'thought',
+  'function_call',
+  'function_result',
+]);
+const FORBIDDEN_AGENT_TOOL_PATTERN =
+  /(?:api[_-]?key|secret|credential|password|passphrase|token|encryption|decrypt|dek|kek|salt|auth|permission|role|admin|security|firewall|billing|delete|purge|wipe|bulk)/i;
+
+export interface AgentStepToolDeclaration {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: {
+    type: 'object';
+    properties: Record<string, unknown>;
+    required?: string[];
+  };
+}
+
+export interface AgentStepRunnerResult {
+  id?: string;
+  status?: string;
+  outputText: string;
+  steps: Array<Record<string, unknown>>;
+  functionCalls: Array<{
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  }>;
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+}
+
+export type AgentStepRunner = (params: {
+  userAiConfig: UserAiConfig;
+  model: string;
+  input: string | Array<Record<string, unknown>>;
+  systemInstruction?: string;
+  tools: AgentStepToolDeclaration[];
+  signal: AbortSignal;
+}) => Promise<AgentStepRunnerResult>;
+
+export function validateAssistantAgentStepRequest(body: unknown): {
+  model: string;
+  input: string | Array<Record<string, unknown>>;
+  systemInstruction?: string;
+  tools: AgentStepToolDeclaration[];
+} {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const rawProvider = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim() : 'gemini';
+  if (rawProvider !== 'gemini') {
+    throw Object.assign(new Error('StudyWeb AI Workspace supports Google Gemini only.'), {
+      statusCode: 400,
+      code: 'invalid_provider',
+    });
+  }
+
+  const model = typeof b.model === 'string' ? b.model.trim() : '';
+  if (model.length > 120 || (model && !/^[A-Za-z0-9._:/\-]+$/.test(model))) {
+    throw Object.assign(new Error('Invalid model identifier.'), {
+      statusCode: 400,
+      code: 'invalid_model',
+    });
+  }
+
+  const rawTools = Array.isArray(b.tools) ? b.tools : [];
+  if (rawTools.length > MAX_AGENT_TOOLS) {
+    throw Object.assign(new Error(`Too many tools declared (max ${MAX_AGENT_TOOLS}).`), {
+      statusCode: 400,
+      code: 'invalid_request',
+    });
+  }
+
+  const tools: AgentStepToolDeclaration[] = [];
+  for (const t of rawTools) {
+    if (!t || typeof t !== 'object') {
+      throw Object.assign(new Error('Invalid tool declaration.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    const item = t as Record<string, unknown>;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (item.type !== 'function' || !/^[a-z][a-z0-9_]{1,63}$/.test(name)) {
+      throw Object.assign(new Error('Tool declaration must be a valid snake_case function.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    if (FORBIDDEN_AGENT_TOOL_PATTERN.test(name)) {
+      throw Object.assign(new Error(`Tool "${name}" is blocked by security policy.`), {
+        statusCode: 403,
+        code: 'forbidden_tool',
+      });
+    }
+    const description =
+      typeof item.description === 'string' ? item.description.trim().slice(0, 1_200) : '';
+    const params = item.parameters as Record<string, unknown> | undefined;
+    if (!params || typeof params !== 'object' || params.type !== 'object' || !params.properties || typeof params.properties !== 'object') {
+      throw Object.assign(new Error(`Tool "${name}" parameters must be a JSON Schema object.`), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    tools.push({
+      type: 'function',
+      name,
+      description,
+      parameters: {
+        type: 'object',
+        properties: params.properties as Record<string, unknown>,
+        ...(Array.isArray(params.required)
+          ? { required: params.required.filter((r): r is string => typeof r === 'string') }
+          : {}),
+      },
+    });
+  }
+
+  let input: string | Array<Record<string, unknown>>;
+  if (typeof b.input === 'string') {
+    const clean = b.input.trim();
+    if (!clean) {
+      throw Object.assign(new Error('Agent input cannot be empty.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    if (clean.length > MAX_AGENT_INPUT_BYTES) {
+      throw Object.assign(new Error('Agent input exceeds maximum allowed size.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    input = clean;
+  } else if (Array.isArray(b.input) && b.input.length > 0) {
+    if (b.input.length > MAX_AGENT_INPUT_STEPS) {
+      throw Object.assign(new Error(`Agent turn exceeds maximum ${MAX_AGENT_INPUT_STEPS} steps.`), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    const steps: Array<Record<string, unknown>> = [];
+    for (const s of b.input) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) {
+        throw Object.assign(new Error('Invalid step entry in agent input.'), {
+          statusCode: 400,
+          code: 'invalid_request',
+        });
+      }
+      const stepObj = s as Record<string, unknown>;
+      if (typeof stepObj.type !== 'string' || !ALLOWED_AGENT_STEP_TYPES.has(stepObj.type)) {
+        throw Object.assign(new Error('Unsupported agent step type.'), {
+          statusCode: 400,
+          code: 'invalid_request',
+        });
+      }
+      steps.push(stepObj);
+    }
+    if (JSON.stringify(steps).length > MAX_AGENT_INPUT_BYTES) {
+      throw Object.assign(new Error('Agent conversation payload exceeds maximum allowed size.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    input = steps;
+  } else {
+    throw Object.assign(new Error('Agent input must be a non-empty string or step array.'), {
+      statusCode: 400,
+      code: 'invalid_request',
+    });
+  }
+
+  const systemInstruction =
+    typeof b.systemInstruction === 'string'
+      ? b.systemInstruction.trim().slice(0, MAX_INSTRUCTIONS_CHARS) || undefined
+      : undefined;
+
+  return { model, input, systemInstruction, tools };
+}
+
+async function runUserGeminiAgentStep(params: {
+  userAiConfig: UserAiConfig;
+  model: string;
+  input: string | Array<Record<string, unknown>>;
+  systemInstruction?: string;
+  tools: AgentStepToolDeclaration[];
+  signal: AbortSignal;
+}): Promise<AgentStepRunnerResult> {
+  const selectedModel = sanitizeUserGeminiModel(
+    params.model || params.userAiConfig.verifiedModel || params.userAiConfig.model
+  );
+  const ai = new GoogleGenAI({
+    apiKey: params.userAiConfig.apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  try {
+    // Stateless BYOK Interactions call (`store: false` — caller replays steps cleanly)
+    const interaction = await ai.interactions.create({
+      model: selectedModel,
+      input: params.input as unknown as Parameters<typeof ai.interactions.create>[0]['input'],
+      ...(params.systemInstruction ? { system_instruction: params.systemInstruction } : {}),
+      ...(params.tools.length > 0
+        ? {
+            tools: params.tools as unknown as Parameters<typeof ai.interactions.create>[0]['tools'],
+          }
+        : {}),
+      store: false,
+    });
+
+    const rawSteps = Array.isArray((interaction as { steps?: unknown }).steps)
+      ? ((interaction as { steps: Array<Record<string, unknown>> }).steps)
+      : [];
+
+    const functionCalls: AgentStepRunnerResult['functionCalls'] = [];
+    for (const step of rawSteps) {
+      if (step && step.type === 'function_call') {
+        const name = typeof step.name === 'string' ? step.name.trim() : '';
+        const id =
+          typeof step.id === 'string' && step.id.trim()
+            ? step.id.trim()
+            : `call_${functionCalls.length + 1}`;
+        const rawArgs = step.arguments;
+        const argsObj =
+          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+            ? (rawArgs as Record<string, unknown>)
+            : {};
+        if (name) {
+          functionCalls.push({ id, name, arguments: argsObj });
+        }
+      }
+    }
+
+    const u = ((interaction as { usage?: Record<string, unknown> }).usage || {}) as Record<
+      string,
+      unknown
+    >;
+    const inputTokens = readUsageNumber(u, ['total_input_tokens', 'input_tokens', 'prompt_tokens']);
+    const outputTokens = readUsageNumber(u, ['total_output_tokens', 'output_tokens', 'candidates_tokens']);
+    const totalTokens = readUsageNumber(u, ['total_tokens']) || inputTokens + outputTokens;
+
+    return {
+      id: typeof interaction.id === 'string' ? interaction.id : undefined,
+      status: typeof (interaction as { status?: unknown }).status === 'string'
+        ? (interaction as { status: string }).status
+        : undefined,
+      outputText: typeof interaction.output_text === 'string' ? interaction.output_text : '',
+      steps: rawSteps,
+      functionCalls,
+      usage: { inputTokens, outputTokens, totalTokens },
+    };
+  } catch (err) {
+    if (params.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      const abortErr = new Error('Response stopped.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const mapped = mapUserProviderError(err, 'Gemini');
+    throw Object.assign(new Error(mapped.message), {
+      statusCode: mapped.statusCode,
+      code: mapped.code,
+    });
+  }
+}
+
+export interface AssistantAgentRouteOptions extends AssistantRouteOptions {
+  runAgentStep?: AgentStepRunner;
+}
+
+/**
+ * POST /api/assistant/agent/step — stateless, authenticated, rate-limited, BYOK-only
+ * Gemini function-calling step endpoint. Never receives decrypted workspace state
+ * and never falls back to process.env.GEMINI_API_KEY.
+ */
+export async function handleAssistantAgentStep(
+  req: AssistantHttpReq,
+  res: AssistantHttpRes,
+  opts: AssistantAgentRouteOptions = {}
+): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    res.status(405).json({ error: { code: 'method_not_allowed', message: 'Method not allowed.' } });
+    return;
+  }
+  const { usageLedger, authFn, getNow, requireUserApiKey } = resolveOptions(opts);
+  const runAgentStep = opts.runAgentStep ?? runUserGeminiAgentStep;
+
+  let verifiedUser: VerifiedFirebaseUser | null = null;
+  let attemptRecorded = false;
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) abortController.abort();
+  };
+  res.on('close', onClose);
+
+  try {
+    verifiedUser = await authFn(req, { required: true });
+    if (!verifiedUser) {
+      res.status(401).json({
+        error: {
+          code: 'auth_required',
+          message: 'Sign in to your StudyWeb account to use the AI Assistant.',
+        },
+      });
+      return;
+    }
+
+    const rate = checkRateLimit('assistant-agent', `uid:${verifiedUser.uid}`, 30, 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: {
+          code: 'rate_limited',
+          message: `Rate limit reached. Wait ${rate.retryAfterSec}s before trying again.`,
+        },
+      });
+      return;
+    }
+
+    const payload = validateAssistantAgentStepRequest(req.body);
+    const userAiConfig = extractUserGeminiConfig(req.body, req.headers);
+    if (requireUserApiKey && !userAiConfig) {
+      res.status(403).json({
+        error: {
+          code: 'user_api_not_connected',
+          message:
+            'No Google Gemini API key is connected to your account. Add your Gemini API key in AI Settings. The website API key is not used.',
+        },
+      });
+      return;
+    }
+
+    const now = getNow();
+    const budget = usageLedger.checkBudget(verifiedUser.uid, now);
+    if (!budget.allowed) {
+      res.status(429).json({
+        error: {
+          code: 'usage_budget_exceeded',
+          reason: budget.reason,
+          message: budget.message || 'Server usage limit exceeded.',
+        },
+      });
+      return;
+    }
+
+    usageLedger.recordAttempt(verifiedUser.uid, now);
+    attemptRecorded = true;
+
+    const resolvedModel =
+      payload.model ||
+      userAiConfig?.verifiedModel ||
+      userAiConfig?.model ||
+      DEFAULT_GEMINI_MODEL;
+
+    const result = await runAgentStep({
+      userAiConfig: userAiConfig as UserAiConfig,
+      model: resolvedModel,
+      input: payload.input,
+      systemInstruction: payload.systemInstruction,
+      tools: payload.tools,
+      signal: abortController.signal,
+    });
+
+    usageLedger.recordSuccess(
+      verifiedUser.uid,
+      {
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        totalTokens: result.usage.totalTokens,
+        rateLimit: null,
+      },
+      getNow()
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ ok: true, model: resolvedModel, ...result });
+  } catch (err) {
+    if (err instanceof HttpSecurityError) {
+      res.status(err.status).json({
+        error: { code: err.status === 401 ? 'auth_required' : 'auth_error', message: err.message },
+      });
+      return;
+    }
+    const e = err as { statusCode?: number; code?: string; message?: string; name?: string };
+    const aborted = Boolean(abortController.signal.aborted || e?.name === 'AbortError');
+    if (verifiedUser && attemptRecorded) {
+      usageLedger.recordFailure(verifiedUser.uid, aborted, getNow());
+    }
+    if (aborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const statusCode =
+      e?.statusCode && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
+    const code = e?.code || 'provider_error';
+    const message = sanitizeErrorMessage(err, e?.message || 'Unable to complete agent step.');
+    if (!res.writableEnded && !res.headersSent) {
+      res.status(statusCode).json({ error: { code, message } });
+    }
+  } finally {
+    res.off('close', onClose);
+  }
+}
+
 export function registerAssistantProviderRoutes(
   app: Express,
-  opts: AssistantRouteOptions = {}
+  opts: AssistantAgentRouteOptions = {}
 ): void {
   app.get('/api/assistant/status', (req: Request, res: Response) => {
     void handleAssistantStatus(req, res, opts);
@@ -1574,5 +1985,8 @@ export function registerAssistantProviderRoutes(
   });
   app.post('/api/assistant/chat/stream', (req: Request, res: Response) => {
     void handleAssistantChatStream(req, res, opts);
+  });
+  app.post('/api/assistant/agent/step', (req: Request, res: Response) => {
+    void handleAssistantAgentStep(req, res, opts);
   });
 }

@@ -563,3 +563,101 @@ export async function streamAssistantChat(params: {
     reader.releaseLock();
   }
 }
+
+export interface AssistantAgentStepClientRequest {
+  model: string;
+  input: string | Array<Record<string, unknown>>;
+  systemInstruction?: string;
+  tools: Array<{
+    type: 'function';
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }>;
+  userApi: AssistantUserApiPayload;
+  signal?: AbortSignal;
+  baseUrl?: string;
+  getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
+}
+
+export interface AssistantAgentStepClientResponse {
+  ok: boolean;
+  model: string;
+  id?: string;
+  status?: string;
+  outputText: string;
+  steps: Array<Record<string, unknown>>;
+  functionCalls: Array<{
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  }>;
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+}
+
+export async function callAssistantAgentStep(
+  params: AssistantAgentStepClientRequest
+): Promise<AssistantAgentStepClientResponse> {
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  const headers = params.getHeaders
+    ? await params.getHeaders(baseHeaders)
+    : await buildApiHeaders(baseHeaders);
+
+  let res: Response;
+  try {
+    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/agent/step`, {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      signal: params.signal,
+      body: JSON.stringify({
+        provider: 'gemini',
+        model: params.model,
+        input: params.input,
+        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+        tools: params.tools,
+        byok: params.userApi,
+      }),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new AssistantProviderError('aborted', 'Response stopped.');
+    }
+    throw new AssistantProviderError(
+      'offline',
+      'Could not reach the StudyWeb agent endpoint. Your workspace tools still work locally.'
+    );
+  }
+
+  if (!res.ok) {
+    let rawCode: string | undefined;
+    let message = formatHttpErrorMessage(res.status, 'AI agent step');
+    try {
+      const json = (await res.json()) as { error?: { code?: string; message?: string } };
+      if (json?.error?.message) message = json.error.message;
+      rawCode = json?.error?.code;
+    } catch {
+      // keep default formatted error
+    }
+    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+  }
+
+  const data = (await res.json()) as AssistantAgentStepClientResponse;
+  return {
+    ok: true,
+    model: data.model || params.model,
+    id: data.id,
+    status: data.status,
+    outputText: typeof data.outputText === 'string' ? data.outputText : '',
+    steps: Array.isArray(data.steps) ? data.steps : [],
+    functionCalls: Array.isArray(data.functionCalls) ? data.functionCalls : [],
+    usage: data.usage || { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  };
+}

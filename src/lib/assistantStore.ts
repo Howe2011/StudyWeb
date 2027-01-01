@@ -8,17 +8,41 @@
  *   until the user explicitly saves an artifact.
  */
 
-export type AssistantContextKind = 'note' | 'topic' | 'subject' | 'flashcard_deck' | 'mcq_deck';
+import { isForbiddenAgentToolName } from './agent/permissions.ts';
+import type {
+  AgentActivityItem,
+  AgentActivityPhase,
+  AgentActionDiffItem,
+  AgentActionPreview,
+  AgentPendingAction,
+  AgentPendingActionStatus,
+} from './agent/types.ts';
+
+export type AssistantContextKind =
+  | 'note'
+  | 'topic'
+  | 'subject'
+  | 'section'
+  | 'flashcard_deck'
+  | 'mcq_deck';
+
+export type AssistantContextResourceType = 'note' | 'flashcard_deck' | 'mcq_deck';
 
 export interface AssistantContextRef {
   kind: AssistantContextKind;
-  id: string; // topicId, subjectId, deckKey, or cloud mcq deckId
+  id: string; // topicId, subjectId, section nodeId, deckKey, or cloud mcq deckId
   subjectId: string;
   subjectName: string;
   title: string;
   excerpt: string;
   heading?: string;
   itemCount?: number;
+  /** Exact canonical context-index resource keys (`note:<id>`, `flashcard_deck:<key>`, `mcq_deck:<id>`) for section/folder scopes. */
+  resourceKeys?: string[];
+  /** Optional resource-type scope filter for section/type selections. */
+  resourceTypes?: AssistantContextResourceType[];
+  /** Provenance label when referencing a folder/section from a specific store. */
+  folderSource?: 'note' | 'flashcard' | 'mcq';
 }
 
 export interface AssistantMessageTokenUsage {
@@ -30,12 +54,20 @@ export interface AssistantMessageTokenUsage {
   historyTokensEstimate?: number;
 }
 
+export interface AssistantCoverageByType {
+  note: { covered: number; total: number };
+  flashcard_deck: { covered: number; total: number };
+  mcq_deck: { covered: number; total: number };
+}
+
 export interface AssistantCoverageNotice {
   scope: 'workspace' | 'subject' | 'topic' | 'selected';
   subjectName?: string;
   coveredCount: number;
   totalCount: number;
   omittedTopicNames: string[];
+  omittedResourceKeys?: string[];
+  byType?: AssistantCoverageByType;
   summary: string;
   needsStagedReview: boolean;
 }
@@ -122,6 +154,8 @@ export interface AssistantMessage {
   artifacts?: AssistantArtifact[];
   tokenUsage?: AssistantMessageTokenUsage;
   coverageNotice?: AssistantCoverageNotice;
+  agentActivities?: AgentActivityItem[];
+  pendingActions?: AgentPendingAction[];
 }
 
 export interface AssistantConversation {
@@ -180,11 +214,25 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
     r.kind === 'flashcard_deck' ||
     r.kind === 'mcq_deck' ||
     r.kind === 'topic' ||
-    r.kind === 'subject'
+    r.kind === 'subject' ||
+    r.kind === 'section'
       ? r.kind
       : 'note';
   const id = typeof r.id === 'string' ? r.id : typeof r.topicId === 'string' ? r.topicId : '';
   if (!id || typeof r.title !== 'string') return null;
+  const resourceKeys = Array.isArray(r.resourceKeys)
+    ? r.resourceKeys.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 500)
+    : undefined;
+  const resourceTypes = Array.isArray(r.resourceTypes)
+    ? r.resourceTypes.filter(
+        (x): x is AssistantContextResourceType =>
+          x === 'note' || x === 'flashcard_deck' || x === 'mcq_deck'
+      )
+    : undefined;
+  const folderSource =
+    r.folderSource === 'note' || r.folderSource === 'flashcard' || r.folderSource === 'mcq'
+      ? r.folderSource
+      : undefined;
   return {
     kind,
     id,
@@ -194,6 +242,9 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
     excerpt: typeof r.excerpt === 'string' ? clampContextExcerpt(r.excerpt) : '',
     ...(typeof r.heading === 'string' && r.heading.trim() ? { heading: r.heading.slice(0, 200) } : {}),
     ...(typeof r.itemCount === 'number' ? { itemCount: r.itemCount } : {}),
+    ...(resourceKeys && resourceKeys.length > 0 ? { resourceKeys } : {}),
+    ...(resourceTypes && resourceTypes.length > 0 ? { resourceTypes } : {}),
+    ...(folderSource ? { folderSource } : {}),
   };
 }
 
@@ -318,6 +369,30 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
     m.coverageNotice && typeof m.coverageNotice === 'object'
       ? (m.coverageNotice as Record<string, unknown>)
       : null;
+  const rawByType =
+    rawCov?.byType && typeof rawCov.byType === 'object'
+      ? (rawCov.byType as Record<string, { covered?: unknown; total?: unknown }>)
+      : null;
+  const byType: AssistantCoverageByType | undefined =
+    rawByType && rawByType.note && rawByType.flashcard_deck && rawByType.mcq_deck
+      ? {
+          note: {
+            covered: Math.max(0, Math.round(Number(rawByType.note.covered) || 0)),
+            total: Math.max(0, Math.round(Number(rawByType.note.total) || 0)),
+          },
+          flashcard_deck: {
+            covered: Math.max(0, Math.round(Number(rawByType.flashcard_deck.covered) || 0)),
+            total: Math.max(0, Math.round(Number(rawByType.flashcard_deck.total) || 0)),
+          },
+          mcq_deck: {
+            covered: Math.max(0, Math.round(Number(rawByType.mcq_deck.covered) || 0)),
+            total: Math.max(0, Math.round(Number(rawByType.mcq_deck.total) || 0)),
+          },
+        }
+      : undefined;
+  const omittedResourceKeys = Array.isArray(rawCov?.omittedResourceKeys)
+    ? rawCov!.omittedResourceKeys.filter((x): x is string => typeof x === 'string').slice(0, 100)
+    : undefined;
   const coverageNotice =
     rawCov && typeof rawCov.summary === 'string'
       ? {
@@ -336,10 +411,155 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
           omittedTopicNames: Array.isArray(rawCov.omittedTopicNames)
             ? rawCov.omittedTopicNames.filter((x): x is string => typeof x === 'string').slice(0, 30)
             : [],
+          ...(omittedResourceKeys && omittedResourceKeys.length > 0 ? { omittedResourceKeys } : {}),
+          ...(byType ? { byType } : {}),
           summary: rawCov.summary.slice(0, 400),
           needsStagedReview: Boolean(rawCov.needsStagedReview),
         }
       : undefined;
+  const VALID_PHASES = new Set<AgentActivityPhase>([
+    'inspecting',
+    'searching',
+    'preparing',
+    'awaiting_approval',
+    'executing',
+    'verifying',
+    'completed',
+    'rejected',
+    'failed',
+  ]);
+  const agentActivities = Array.isArray(m.agentActivities)
+    ? m.agentActivities
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item): AgentActivityItem | null => {
+          if (typeof item.id !== 'string' || typeof item.label !== 'string') return null;
+          const phase = VALID_PHASES.has(item.phase as AgentActivityPhase)
+            ? (item.phase as AgentActivityPhase)
+            : 'inspecting';
+          return {
+            id: item.id.slice(0, 80),
+            phase,
+            label: item.label.slice(0, 220),
+            ...(typeof item.detail === 'string' && item.detail.trim()
+              ? { detail: item.detail.slice(0, 400) }
+              : {}),
+            timestamp: typeof item.timestamp === 'number' ? item.timestamp : Date.now(),
+          };
+        })
+        .filter((x): x is AgentActivityItem => Boolean(x))
+        .slice(0, 60)
+    : undefined;
+
+  const VALID_ACTION_STATUSES = new Set<AgentPendingActionStatus>([
+    'pending',
+    'approved',
+    'executing',
+    'executed',
+    'rejected',
+    'conflict',
+    'failed',
+  ]);
+  const pendingActions = Array.isArray(m.pendingActions)
+    ? m.pendingActions
+        .filter((rawA): rawA is Record<string, unknown> => Boolean(rawA && typeof rawA === 'object'))
+        .map((a): AgentPendingAction | null => {
+          if (
+            typeof a.actionId !== 'string' ||
+            typeof a.toolName !== 'string' ||
+            typeof a.argsHash !== 'string' ||
+            isForbiddenAgentToolName(a.toolName)
+          ) {
+            return null;
+          }
+          const permissionTier =
+            a.permissionTier === 'high_impact' ? 'high_impact' : 'ordinary_write';
+          const status: AgentPendingActionStatus = VALID_ACTION_STATUSES.has(
+            a.status as AgentPendingActionStatus
+          )
+            ? (a.status as AgentPendingActionStatus)
+            : 'pending';
+          // Never leave an interrupted executing action stuck on reload — mark failed safely.
+          const safeStatus: AgentPendingActionStatus = status === 'executing' ? 'failed' : status;
+          const rawPreview =
+            a.preview && typeof a.preview === 'object'
+              ? (a.preview as Record<string, unknown>)
+              : null;
+          if (!rawPreview || typeof rawPreview.title !== 'string') return null;
+          const resourceType =
+            rawPreview.resourceType === 'note' ||
+            rawPreview.resourceType === 'subject' ||
+            rawPreview.resourceType === 'note_folder' ||
+            rawPreview.resourceType === 'mcq_deck'
+              ? rawPreview.resourceType
+              : 'workspace';
+          const changes: AgentActionDiffItem[] = Array.isArray(rawPreview.changes)
+            ? rawPreview.changes
+                .filter((ch): ch is Record<string, unknown> => Boolean(ch && typeof ch === 'object'))
+                .map((ch) => ({
+                  label: typeof ch.label === 'string' ? ch.label.slice(0, 120) : 'Change',
+                  ...(typeof ch.before === 'string' ? { before: ch.before.slice(0, 2000) } : {}),
+                  after: typeof ch.after === 'string' ? ch.after.slice(0, 4000) : '',
+                }))
+                .slice(0, 12)
+            : [];
+          const warnings = Array.isArray(rawPreview.warnings)
+            ? rawPreview.warnings
+                .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+                .map((w) => w.slice(0, 280))
+                .slice(0, 6)
+            : undefined;
+          const preview: AgentActionPreview = {
+            title: rawPreview.title.slice(0, 160),
+            summary: typeof rawPreview.summary === 'string' ? rawPreview.summary.slice(0, 400) : '',
+            targetLabel:
+              typeof rawPreview.targetLabel === 'string'
+                ? rawPreview.targetLabel.slice(0, 200)
+                : 'Workspace',
+            resourceType,
+            ...(typeof rawPreview.resourceId === 'string' && rawPreview.resourceId
+              ? { resourceId: rawPreview.resourceId.slice(0, 140) }
+              : {}),
+            changes,
+            ...(warnings && warnings.length > 0 ? { warnings } : {}),
+            ...(rawPreview.destructive === true ? { destructive: true } : {}),
+          };
+          const validatedArgs =
+            a.validatedArgs && typeof a.validatedArgs === 'object' && !Array.isArray(a.validatedArgs)
+              ? (a.validatedArgs as Record<string, unknown>)
+              : {};
+          return {
+            actionId: a.actionId.slice(0, 100),
+            ...(typeof a.conversationId === 'string' ? { conversationId: a.conversationId.slice(0, 100) } : {}),
+            toolName: a.toolName.slice(0, 80),
+            permissionTier,
+            validatedArgs,
+            argsHash: a.argsHash.slice(0, 64),
+            ...(typeof a.expectedVersion === 'string' && a.expectedVersion
+              ? { expectedVersion: a.expectedVersion.slice(0, 120) }
+              : {}),
+            preview,
+            status: safeStatus,
+            createdAt: typeof a.createdAt === 'number' ? a.createdAt : Date.now(),
+            updatedAt: typeof a.updatedAt === 'number' ? a.updatedAt : Date.now(),
+            ...(typeof a.approvedAt === 'number' ? { approvedAt: a.approvedAt } : {}),
+            ...(typeof a.executedAt === 'number' ? { executedAt: a.executedAt } : {}),
+            ...(typeof a.resultSummary === 'string' && a.resultSummary
+              ? { resultSummary: a.resultSummary.slice(0, 300) }
+              : {}),
+            ...(typeof a.verificationMessage === 'string' && a.verificationMessage
+              ? { verificationMessage: a.verificationMessage.slice(0, 300) }
+              : {}),
+            ...(status === 'executing'
+              ? { error: 'Action was interrupted before finishing. Please retry if needed.' }
+              : typeof a.error === 'string' && a.error
+                ? { error: a.error.slice(0, 400) }
+                : {}),
+          };
+        })
+        .filter((x): x is AgentPendingAction => Boolean(x))
+        .slice(0, 20)
+    : undefined;
+
   return {
     id: m.id,
     role: m.role,
@@ -354,6 +574,8 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
     ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
     ...(tokenUsage ? { tokenUsage } : {}),
     ...(coverageNotice ? { coverageNotice } : {}),
+    ...(agentActivities && agentActivities.length > 0 ? { agentActivities } : {}),
+    ...(pendingActions && pendingActions.length > 0 ? { pendingActions } : {}),
   };
 }
 

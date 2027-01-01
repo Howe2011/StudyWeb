@@ -38,6 +38,7 @@ export type ContextAttachmentScope =
   | 'note'
   | 'topic'
   | 'subject'
+  | 'section'
   | 'flashcard_deck'
   | 'mcq_deck';
 
@@ -142,6 +143,12 @@ export interface ContextRetrievalOptions {
   includeSubjectOutline?: boolean;
 }
 
+export interface ResourceTypeCoverage {
+  covered: number;
+  total: number;
+  omittedNames: string[];
+}
+
 export interface ContextCoverageReport {
   scope: 'workspace' | 'subject' | 'topic' | 'selected';
   subjectId?: string;
@@ -149,11 +156,20 @@ export interface ContextCoverageReport {
   budgetProfile: ContextBudgetProfile;
   budgetTokens: number;
   usedEstimatedTokens: number;
+  outlineEstimatedTokens: number;
+  chunkEstimatedTokens: number;
   totalAvailableTopics: number;
   coveredTopicIds: string[];
   coveredTopicNames: string[];
   omittedTopicIds: string[];
   omittedTopicNames: string[];
+  omittedResourceKeys: string[];
+  byType: {
+    note: ResourceTypeCoverage;
+    flashcard_deck: ResourceTypeCoverage;
+    mcq_deck: ResourceTypeCoverage;
+  };
+  overlappingAttachmentsSkipped: number;
   truncated: boolean;
   needsStagedReview: boolean;
   duplicateChunksSkipped: number;
@@ -190,6 +206,10 @@ export interface IndexAttachmentSpec {
   subjectId?: string;
   subjectName?: string;
   title?: string;
+  /** Exact canonical resource keys (`note:<id>`, `flashcard_deck:<key>`, `mcq_deck:<id>`) for section/folder selections. */
+  resourceKeys?: string[];
+  /** Optional resource-type restriction for section/subject-type selections. */
+  resourceTypes?: IndexedResourceKind[];
 }
 
 export interface HistoryMessageLike {
@@ -837,16 +857,31 @@ export function updateStudyWebContextIndex(
     if (subjMeta && base.resources.has(key)) subjMeta.noteCount += 1;
   }
 
-  // 2. Flashcard decks grouped by (subjectId, sectionName)
-  const fcGroups = new Map<string, { subjectId: string; sectionName: string; cards: StudyFlashcard[] }>();
+  // 2. Flashcard decks grouped by (subjectId, explicit sourceMcqDeckId lineage OR lower sectionName)
+  // Matches `contentLibrary.ts` / `resourceHierarchy.ts` so same-title decks NEVER collide.
+  const fcGroups = new Map<
+    string,
+    { subjectId: string; sectionName: string; sourceMcqDeckId?: string; cards: StudyFlashcard[] }
+  >();
   for (const card of workspace.flashcards || []) {
+    const sid = card.subjectId || '';
     const sectionName = (card.sectionName || 'General').trim() || 'General';
-    const deckKey = `${card.subjectId}::${sectionName.toLowerCase()}`;
+    const linkedMcqId = card.sourceMcqDeckId?.trim() || undefined;
+    const deckKey = linkedMcqId
+      ? `${sid}::mcq:${linkedMcqId}`
+      : `${sid}::${sectionName.toLowerCase()}`;
     const existingGroup = fcGroups.get(deckKey);
     if (existingGroup) existingGroup.cards.push(card);
-    else fcGroups.set(deckKey, { subjectId: card.subjectId, sectionName, cards: [card] });
+    else {
+      fcGroups.set(deckKey, {
+        subjectId: sid,
+        sectionName,
+        ...(linkedMcqId ? { sourceMcqDeckId: linkedMcqId } : {}),
+        cards: [card],
+      });
+    }
 
-    const subjMeta = nextSubjects.get(card.subjectId);
+    const subjMeta = nextSubjects.get(sid);
     if (subjMeta) subjMeta.flashcardCount += 1;
   }
 
@@ -857,6 +892,7 @@ export function updateStudyWebContextIndex(
       JSON.stringify({
         subjName,
         sectionName: group.sectionName,
+        sourceMcqDeckId: group.sourceMcqDeckId || '',
         cards: group.cards.map((c) => [c.id, c.q, c.a]),
       })
     );
@@ -1232,6 +1268,13 @@ export function retrieveChunksFromIndex(
 // High-Level Context Bundle Builder (Supports Note / Multi-Note / Topic / Subject)
 // ---------------------------------------------------------------------------
 
+function formatChunkPassageBlock(chunk: ContextChunk): string {
+  const headingLabel = chunk.subheading
+    ? `${chunk.heading} › ${chunk.subheading}`
+    : chunk.heading;
+  return `[${chunk.sourceKind} | ${chunk.subjectName} | ${chunk.topicName} — ${headingLabel}]\n${chunk.content}`;
+}
+
 export function buildContextBundleForPrompt(params: {
   index: StudyWebContextIndex;
   query: string;
@@ -1246,24 +1289,94 @@ export function buildContextBundleForPrompt(params: {
     outputMode: params.outputMode,
     hasSubjectAttachment,
   });
-  const budgetTokens = params.budgetTokensOverride ?? CONTEXT_BUDGET_TOKENS[budgetProfile];
+  // ONE enforceable global context-token budget across ALL selected scopes combined
+  const budgetTokens = Math.max(
+    120,
+    params.budgetTokensOverride ?? CONTEXT_BUDGET_TOKENS[budgetProfile]
+  );
 
+  // -------------------------------------------------------------------------
+  // 1. Expand & deduplicate overlapping attachment scopes using canonical IDs
+  // -------------------------------------------------------------------------
   const subjectIds = new Set<string>();
   const topicIds = new Set<string>();
   const resourceKeys = new Set<string>();
+  const seenAttachmentKeys = new Set<string>();
+  let overlappingAttachmentsSkipped = 0;
 
   for (const att of attachments) {
     if (att.scope === 'subject') {
+      const k = `subject:${att.id}`;
+      if (seenAttachmentKeys.has(k)) {
+        overlappingAttachmentsSkipped += 1;
+        continue;
+      }
+      seenAttachmentKeys.add(k);
       subjectIds.add(att.id);
-    } else if (att.scope === 'topic') {
-      topicIds.add(att.id);
-    } else if (att.scope === 'note') {
-      resourceKeys.add(`note:${att.id}`);
-    } else if (att.scope === 'flashcard_deck') {
-      resourceKeys.add(`flashcard_deck:${att.id}`);
-    } else if (att.scope === 'mcq_deck') {
-      resourceKeys.add(`mcq_deck:${att.id}`);
     }
+  }
+
+  for (const att of attachments) {
+    if (att.scope === 'subject') continue;
+
+    // Normalize section / multi-resource attachments into exact resourceKeys
+    if (att.scope === 'section') {
+      const explicitKeys = att.resourceKeys || [];
+      const typeSet =
+        att.resourceTypes && att.resourceTypes.length > 0 ? new Set(att.resourceTypes) : null;
+      let addedAny = false;
+      for (const rk of explicitKeys) {
+        const resMeta = params.index.resources.get(rk);
+        if (!resMeta) continue;
+        if (typeSet && !typeSet.has(resMeta.kind)) continue;
+        if (subjectIds.has(resMeta.subjectId) || resourceKeys.has(rk)) {
+          overlappingAttachmentsSkipped += 1;
+          continue;
+        }
+        resourceKeys.add(rk);
+        addedAny = true;
+      }
+      if (!addedAny && explicitKeys.length > 0) {
+        // Every resource in this section was already covered by an attached subject or another scope
+        continue;
+      }
+      continue;
+    }
+
+    if (att.scope === 'topic') {
+      const attSubj = att.subjectId ?? params.index.resources.get(`note:${att.id}`)?.subjectId;
+      if (attSubj !== undefined && subjectIds.has(attSubj)) {
+        overlappingAttachmentsSkipped += 1;
+        continue;
+      }
+      if (topicIds.has(att.id)) {
+        overlappingAttachmentsSkipped += 1;
+        continue;
+      }
+      topicIds.add(att.id);
+      continue;
+    }
+
+    const rk =
+      att.scope === 'note'
+        ? `note:${att.id}`
+        : att.scope === 'flashcard_deck'
+          ? `flashcard_deck:${att.id}`
+          : `mcq_deck:${att.id}`;
+
+    // Skip exact duplicate or child already inside an attached entire subject!
+    const resMeta = params.index.resources.get(rk);
+    const ownerSubjId = resMeta?.subjectId ?? att.subjectId;
+    if (resourceKeys.has(rk) || (ownerSubjId !== undefined && subjectIds.has(ownerSubjId))) {
+      overlappingAttachmentsSkipped += 1;
+      continue;
+    }
+    // Check legacy noteId match if attached via topic
+    if (att.scope === 'note' && topicIds.has(att.id)) {
+      overlappingAttachmentsSkipped += 1;
+      continue;
+    }
+    resourceKeys.add(rk);
   }
 
   const scopeKind: ContextCoverageReport['scope'] = hasSubjectAttachment
@@ -1274,177 +1387,378 @@ export function buildContextBundleForPrompt(params: {
         ? 'selected'
         : 'workspace';
 
-  // Build subject outline when a subject is attached
-  let subjectOutline: string | undefined;
-  let allScopeTopics: Array<{ id: string; name: string }> = [];
-  let outlineTokens = 0;
+  // Build exact inventory of all resources in the user's selected scope (across ALL 3 types!)
+  const scopeResourcesMap = new Map<string, IndexedResourceMeta>();
+  if (attachments.length > 0) {
+    for (const sid of subjectIds) {
+      for (const r of params.index.resources.values()) {
+        if (r.subjectId === sid) scopeResourcesMap.set(r.key, r);
+      }
+    }
+    for (const tid of topicIds) {
+      for (const r of params.index.resources.values()) {
+        if (r.topicId === tid || (r.kind === 'note' && r.sourceId === tid)) {
+          scopeResourcesMap.set(r.key, r);
+        }
+      }
+    }
+    for (const rk of resourceKeys) {
+      const r = params.index.resources.get(rk);
+      if (r) scopeResourcesMap.set(r.key, r);
+    }
+  }
+
   let primarySubjectId: string | undefined;
   let primarySubjectName: string | undefined;
+  for (const sid of subjectIds) {
+    const sMeta = params.index.subjects.get(sid);
+    if (sMeta) {
+      primarySubjectId = sMeta.id;
+      primarySubjectName = sMeta.name;
+      break;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Build compact subject outline capped proportionally inside the budget
+  // -------------------------------------------------------------------------
+  let subjectOutline: string | undefined;
+  let outlineEstimatedTokens = 0;
 
   if (hasSubjectAttachment) {
+    const maxOutlineChars = Math.max(240, Math.floor(budgetTokens * 4 * 0.25));
     const outlineLines: string[] = [];
     for (const sid of subjectIds) {
       const sMeta = params.index.subjects.get(sid);
       if (!sMeta) continue;
-      if (!primarySubjectId) {
-        primarySubjectId = sMeta.id;
-        primarySubjectName = sMeta.name;
-      }
-      const topicResources = Array.from(params.index.resources.values()).filter(
-        (r) => r.subjectId === sid && r.kind === 'note'
+      const subjResources = Array.from(params.index.resources.values()).filter(
+        (r) => r.subjectId === sid
       );
-      for (const tr of topicResources) {
-        allScopeTopics.push({ id: tr.sourceId, name: tr.title });
+      const noteResources = subjResources.filter((r) => r.kind === 'note');
+      const fcCount = subjResources.filter((r) => r.kind === 'flashcard_deck').length;
+      const mcqCount = subjResources.filter((r) => r.kind === 'mcq_deck').length;
+      const header = `Subject outline: ${sMeta.name} (${noteResources.length} notes, ${fcCount} flashcard decks, ${mcqCount} MCQ decks)`;
+      const lines = [header];
+      let usedChars = header.length;
+      let listed = 0;
+      for (const r of noteResources) {
+        const hs = r.headings.slice(0, 2).join(', ');
+        const line = `- ${r.title}${hs ? ` (${hs})` : ''}`;
+        if (usedChars + line.length + 1 > maxOutlineChars && listed >= 2) {
+          lines.push(`- …and ${noteResources.length - listed} more notes`);
+          break;
+        }
+        lines.push(line);
+        usedChars += line.length + 1;
+        listed += 1;
       }
-      const topicSummary = topicResources
-        .map((r) => {
-          const hs = r.headings.slice(0, 4).join(', ');
-          return `- ${r.title}${hs ? ` (${hs})` : ''}`;
-        })
-        .join('\n');
-      outlineLines.push(
-        `Subject outline: ${sMeta.name} (${topicResources.length} notes, ${sMeta.flashcardCount} flashcards, ${sMeta.mcqDeckCount} MCQ decks)\n${topicSummary}`
-      );
+      outlineLines.push(lines.join('\n'));
     }
     if (outlineLines.length > 0) {
-      subjectOutline = outlineLines.join('\n\n');
-      outlineTokens = estimateTokens(subjectOutline);
+      const rawOutline = outlineLines.join('\n\n');
+      subjectOutline =
+        rawOutline.length > maxOutlineChars + 120
+          ? `${rawOutline.slice(0, maxOutlineChars).trim()}…`
+          : rawOutline;
+      outlineEstimatedTokens = estimateTokens(subjectOutline);
     }
   }
 
-  const chunkBudget = Math.max(300, budgetTokens - outlineTokens);
-  const maxChunks =
+  // Reserve space for potential coverage note trailer BEFORE selecting chunks
+  const reservedMetadataTokens = hasSubjectAttachment || scopeResourcesMap.size > 1
+    ? Math.min(120, Math.floor(budgetTokens * 0.16))
+    : 0;
+  const remainingChunkBudget = Math.max(80, budgetTokens - outlineEstimatedTokens - reservedMetadataTokens);
+
+  // -------------------------------------------------------------------------
+  // 3. Gather deduplicated candidate pool across ALL active scopes
+  // -------------------------------------------------------------------------
+  const queryTerms = Array.from(new Set(tokenizeText(params.query, true)));
+  const maxPoolChunks =
     budgetProfile === 'definition'
       ? 3
       : budgetProfile === 'broad-subject'
-        ? 18
+        ? 40
         : budgetProfile === 'chat'
-          ? 7
-          : 12;
+          ? 12
+          : 24;
 
-  // Resolve combined filter strictly when user explicitly attached items.
-  // If user attached a mix of a subject AND specific notes/decks, retrieve cleanly from both.
-  let retrieval: { results: RetrievedChunkResult[]; duplicateChunksSkipped: number; truncated: boolean };
-
+  const candidateScoreMap = new Map<string, RetrievedChunkResult>();
   if (attachments.length === 0) {
-    retrieval = retrieveChunksFromIndex(params.index, params.query, {
-      maxChunks,
-      budgetTokens: chunkBudget,
+    const res = retrieveChunksFromIndex(params.index, params.query, {
+      maxChunks: maxPoolChunks,
+      budgetTokens: Number.MAX_SAFE_INTEGER,
       coverageAware: true,
       minScore: 1.6,
     });
+    for (const r of res.results) candidateScoreMap.set(r.chunk.id, r);
   } else {
-    const matchedIds = new Set<string>();
-    const combinedResults: RetrievedChunkResult[] = [];
-    let dupSkipped = 0;
-    let truncated = false;
-
-    const buckets: Array<{ opts: ContextRetrievalOptions; budgetShare: number; maxShare: number }> = [];
+    const filterBuckets: ContextRetrievalOptions[] = [];
     if (subjectIds.size > 0) {
-      buckets.push({
-        opts: { subjectIds: Array.from(subjectIds), coverageAware: true },
-        budgetShare: resourceKeys.size > 0 || topicIds.size > 0 ? Math.floor(chunkBudget * 0.65) : chunkBudget,
-        maxShare: maxChunks,
-      });
+      filterBuckets.push({ subjectIds: Array.from(subjectIds), coverageAware: true });
     }
     if (topicIds.size > 0) {
-      buckets.push({
-        opts: { topicIds: Array.from(topicIds), coverageAware: true },
-        budgetShare: subjectIds.size > 0 ? Math.floor(chunkBudget * 0.35) : chunkBudget,
-        maxShare: maxChunks,
-      });
+      filterBuckets.push({ topicIds: Array.from(topicIds), coverageAware: true });
     }
     if (resourceKeys.size > 0) {
-      buckets.push({
-        opts: { resourceKeys: Array.from(resourceKeys), coverageAware: true },
-        budgetShare: subjectIds.size > 0 ? Math.floor(chunkBudget * 0.35) : chunkBudget,
-        maxShare: maxChunks,
-      });
+      filterBuckets.push({ resourceKeys: Array.from(resourceKeys), coverageAware: true });
     }
-
-    for (const bkt of buckets) {
+    for (const filterOpts of filterBuckets) {
       const res = retrieveChunksFromIndex(params.index, params.query, {
-        ...bkt.opts,
-        budgetTokens: Math.max(250, bkt.budgetShare),
-        maxChunks: bkt.maxShare,
+        ...filterOpts,
+        budgetTokens: Number.MAX_SAFE_INTEGER,
+        maxChunks: maxPoolChunks,
       });
-      dupSkipped += res.duplicateChunksSkipped;
-      if (res.truncated) truncated = true;
       for (const r of res.results) {
-        if (matchedIds.has(r.chunk.id)) continue;
-        matchedIds.add(r.chunk.id);
-        combinedResults.push(r);
-      }
-    }
-
-    retrieval = {
-      results: combinedResults,
-      duplicateChunksSkipped: dupSkipped,
-      truncated,
-    };
-  }
-
-  // Track topic coverage
-  const coveredTopicMap = new Map<string, string>();
-  for (const r of retrieval.results) {
-    const tId = r.chunk.topicId || r.chunk.sourceId;
-    if (!coveredTopicMap.has(tId)) coveredTopicMap.set(tId, r.chunk.topicName);
-  }
-
-  if (!hasSubjectAttachment && attachments.length > 0) {
-    for (const att of attachments) {
-      if (att.scope === 'note' || att.scope === 'topic') {
-        const res = params.index.resources.get(`note:${att.id}`);
-        if (res && !allScopeTopics.some((t) => t.id === res.sourceId)) {
-          allScopeTopics.push({ id: res.sourceId, name: res.title });
+        const prev = candidateScoreMap.get(r.chunk.id);
+        if (!prev || r.score > prev.score) {
+          candidateScoreMap.set(r.chunk.id, r);
         }
       }
     }
   }
 
-  const coveredTopicIds = Array.from(coveredTopicMap.keys());
-  const coveredTopicNames = Array.from(coveredTopicMap.values());
-  const omittedTopics = allScopeTopics.filter((t) => !coveredTopicMap.has(t.id));
-  const needsStagedReview = hasSubjectAttachment && omittedTopics.length > 0;
+  // -------------------------------------------------------------------------
+  // 4. ONE global, budget-enforcing, coverage-balanced selection pass
+  //    (prevents any single giant resource from hogging the shared budget!)
+  // -------------------------------------------------------------------------
+  const remaining = Array.from(candidateScoreMap.values()).sort(
+    (a, b) => b.score - a.score || a.chunk.id.localeCompare(b.chunk.id)
+  );
+  const distinctResourceCount = new Set(
+    remaining.map((r) => `${r.chunk.sourceKind}:${r.chunk.sourceId}`)
+  ).size;
+  const perResourceTokenCap =
+    distinctResourceCount >= 3
+      ? Math.max(220, Math.floor(remainingChunkBudget * 0.42))
+      : remainingChunkBudget;
 
-  // Format crisp, token-efficient context block
-  const blocks: string[] = [];
-  if (subjectOutline) {
-    blocks.push(subjectOutline);
-  }
-  if (retrieval.results.length > 0) {
-    const passageLines = retrieval.results.map(({ chunk }) => {
-      const headingLabel = chunk.subheading
-        ? `${chunk.heading} › ${chunk.subheading}`
-        : chunk.heading;
-      const meta = `[${chunk.sourceKind} | ${chunk.subjectName} | ${chunk.topicName} — ${headingLabel}]`;
-      return `${meta}\n${chunk.content}`;
-    });
-    blocks.push(passageLines.join('\n\n'));
+  const selected: RetrievedChunkResult[] = [];
+  const topicCounts = new Map<string, number>();
+  const resourceCounts = new Map<string, number>();
+  const resourceTokensUsed = new Map<string, number>();
+  const typeCounts = new Map<IndexedResourceKind, number>();
+  let chunkTokensUsed = 0;
+  let duplicateChunksSkipped = 0;
+  let truncated = false;
+
+  const maxFinalChunks =
+    budgetProfile === 'definition'
+      ? 3
+      : budgetProfile === 'broad-subject'
+        ? 24
+        : budgetProfile === 'chat'
+          ? 9
+          : 16;
+
+  while (selected.length < maxFinalChunks && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestAdjusted = -Infinity;
+
+    for (let i = 0; i < remaining.length; i += 1) {
+      const cand = remaining[i];
+      const topicKey = `${cand.chunk.subjectId}::${cand.chunk.topicId || cand.chunk.sourceId}`;
+      const resKey = `${cand.chunk.sourceKind}:${cand.chunk.sourceId}`;
+      const tCount = topicCounts.get(topicKey) || 0;
+      const rCount = resourceCounts.get(resKey) || 0;
+      const tyCount = typeCounts.get(cand.chunk.sourceKind) || 0;
+
+      let adjusted = cand.score;
+      // Coverage-aware boost for uncovered topics & resource types
+      if (tCount === 0) adjusted += queryTerms.length === 0 ? 12 : Math.max(1.8, cand.score * 0.5);
+      else adjusted *= 1 / (1 + tCount * 0.65);
+
+      if (distinctResourceCount >= 2 && tyCount === 0) {
+        adjusted += queryTerms.length === 0 ? 4 : 1.0;
+      }
+      if (rCount > 0) adjusted *= 0.85;
+
+      if (adjusted > bestAdjusted) {
+        bestAdjusted = adjusted;
+        bestIdx = i;
+      }
+    }
+
+    const [pick] = remaining.splice(bestIdx, 1);
+
+    // Near-duplicate check across ALL scopes BEFORE counting tokens
+    const isNearDuplicate = selected.some(
+      (s) =>
+        s.chunk.sourceKind === pick.chunk.sourceKind &&
+        computeJaccard(s.chunk.tf, pick.chunk.tf) >= 0.82
+    );
+    if (isNearDuplicate) {
+      duplicateChunksSkipped += 1;
+      continue;
+    }
+
+    const resKey = `${pick.chunk.sourceKind}:${pick.chunk.sourceId}`;
+    const passageText = formatChunkPassageBlock(pick.chunk);
+    const passageTokens = estimateTokens(passageText);
+    const prevResTokens = resourceTokensUsed.get(resKey) || 0;
+
+    // Enforce per-resource fairness cap if other distinct resources remain
+    if (
+      distinctResourceCount >= 3 &&
+      prevResTokens > 0 &&
+      prevResTokens + passageTokens > perResourceTokenCap &&
+      remaining.some((r) => !resourceCounts.has(`${r.chunk.sourceKind}:${r.chunk.sourceId}`))
+    ) {
+      truncated = true;
+      continue;
+    }
+
+    // Enforce ONE strict global budget check (always allow at least 1 chunk if nothing fits yet)
+    if (selected.length > 0 && chunkTokensUsed + passageTokens > remainingChunkBudget) {
+      truncated = true;
+      continue;
+    }
+
+    selected.push(pick);
+    chunkTokensUsed += passageTokens;
+    const topicKey = `${pick.chunk.subjectId}::${pick.chunk.topicId || pick.chunk.sourceId}`;
+    topicCounts.set(topicKey, (topicCounts.get(topicKey) || 0) + 1);
+    resourceCounts.set(resKey, (resourceCounts.get(resKey) || 0) + 1);
+    resourceTokensUsed.set(resKey, prevResTokens + passageTokens);
+    typeCounts.set(pick.chunk.sourceKind, (typeCounts.get(pick.chunk.sourceKind) || 0) + 1);
   }
 
-  if (needsStagedReview) {
-    const omittedNames = omittedTopics.slice(0, 8).map((t) => t.name).join(', ');
-    blocks.push(
-      `[Coverage note: Because this subject exceeds one request's token budget, passages above cover ${coveredTopicIds.length} of ${allScopeTopics.length} topics. Not yet included in full: ${omittedNames}${omittedTopics.length > 8 ? '…' : ''}. Mention this gap clearly if exhaustive coverage is requested, and offer a staged follow-up on the remaining topics.]`
+  if (remaining.length > 0) {
+    truncated = true;
+  }
+
+  // Final hard trim safety net accounting for outline + passages + coverage trailer
+  const assemblePromptBlock = (chosen: RetrievedChunkResult[], coverageTrailer?: string): string => {
+    const blocks: string[] = [];
+    if (subjectOutline) blocks.push(subjectOutline);
+    if (chosen.length > 0) {
+      blocks.push(chosen.map((r) => formatChunkPassageBlock(r.chunk)).join('\n\n'));
+    }
+    if (coverageTrailer) blocks.push(coverageTrailer);
+    return blocks.join('\n\n');
+  };
+
+  // Helper to compute exact type-aware coverage for a chosen set of chunks
+  const computeCoverageStats = (chosen: RetrievedChunkResult[]) => {
+    const coveredResKeys = new Set<string>();
+    const coveredTopicMap = new Map<string, string>();
+    for (const r of chosen) {
+      coveredResKeys.add(`${r.chunk.sourceKind}:${r.chunk.sourceId}`);
+      const tId = r.chunk.topicId || r.chunk.sourceId;
+      if (!coveredTopicMap.has(tId)) coveredTopicMap.set(tId, r.chunk.topicName);
+    }
+
+    const byType: ContextCoverageReport['byType'] = {
+      note: { covered: 0, total: 0, omittedNames: [] },
+      flashcard_deck: { covered: 0, total: 0, omittedNames: [] },
+      mcq_deck: { covered: 0, total: 0, omittedNames: [] },
+    };
+
+    const omittedResourceKeys: string[] = [];
+    const omittedTopicIds: string[] = [];
+    const omittedTopicNames: string[] = [];
+
+    if (scopeResourcesMap.size > 0) {
+      for (const meta of scopeResourcesMap.values()) {
+        const entry = byType[meta.kind];
+        entry.total += 1;
+        if (coveredResKeys.has(meta.key)) {
+          entry.covered += 1;
+        } else {
+          omittedResourceKeys.push(meta.key);
+          entry.omittedNames.push(meta.title);
+          if (meta.kind === 'note') {
+            omittedTopicIds.push(meta.sourceId);
+            omittedTopicNames.push(meta.title);
+          } else {
+            omittedTopicNames.push(meta.title);
+          }
+        }
+      }
+    } else {
+      for (const r of chosen) {
+        const meta = params.index.resources.get(`${r.chunk.sourceKind}:${r.chunk.sourceId}`);
+        if (!meta) continue;
+        byType[meta.kind].total += 1;
+        byType[meta.kind].covered += 1;
+      }
+    }
+
+    return {
+      coveredResKeys,
+      coveredTopicIds: Array.from(coveredTopicMap.keys()),
+      coveredTopicNames: Array.from(coveredTopicMap.values()),
+      omittedResourceKeys,
+      omittedTopicIds,
+      omittedTopicNames,
+      byType,
+    };
+  };
+
+  let finalSelected = [...selected];
+  let cov = computeCoverageStats(finalSelected);
+
+  const buildTrailer = (c: ReturnType<typeof computeCoverageStats>): string | undefined => {
+    const hasOmitted = c.omittedResourceKeys.length > 0 && (hasSubjectAttachment || scopeResourcesMap.size > 1);
+    if (!hasOmitted) return undefined;
+    const omittedSample = c.omittedTopicNames.slice(0, 6).join(', ');
+    const totalRes = scopeResourcesMap.size;
+    const coveredRes = totalRes - c.omittedResourceKeys.length;
+    return `[Coverage note: Token budget covered ${coveredRes}/${totalRes} selected resources (${c.byType.note.covered}/${c.byType.note.total} notes, ${c.byType.flashcard_deck.covered}/${c.byType.flashcard_deck.total} flashcard decks, ${c.byType.mcq_deck.covered}/${c.byType.mcq_deck.total} MCQ decks). Omitted: ${omittedSample}${c.omittedTopicNames.length > 6 ? '…' : ''}. Mention gaps if exhaustive coverage is requested.]`;
+  };
+
+  let trailer = buildTrailer(cov);
+  let promptBlock = assemblePromptBlock(finalSelected, trailer);
+  while (finalSelected.length > 1 && estimateTokens(promptBlock) > budgetTokens) {
+    finalSelected = finalSelected.slice(0, -1);
+    truncated = true;
+    cov = computeCoverageStats(finalSelected);
+    trailer = buildTrailer(cov);
+    promptBlock = assemblePromptBlock(finalSelected, trailer);
+  }
+
+  const usedEstimatedTokens = estimateTokens(promptBlock);
+  const chunkEstimatedTokens = finalSelected.reduce(
+    (sum, r) => sum + estimateTokens(formatChunkPassageBlock(r.chunk)),
+    0
+  );
+
+  const totalScopeResources = scopeResourcesMap.size || cov.coveredResKeys.size;
+  const coveredScopeResources =
+    scopeResourcesMap.size > 0
+      ? scopeResourcesMap.size - cov.omittedResourceKeys.length
+      : cov.coveredResKeys.size;
+  const needsStagedReview =
+    (hasSubjectAttachment || scopeResourcesMap.size > 1) && cov.omittedResourceKeys.length > 0;
+
+  const typeBreakdownParts: string[] = [];
+  if (cov.byType.note.total > 0) {
+    typeBreakdownParts.push(`${cov.byType.note.covered}/${cov.byType.note.total} notes`);
+  }
+  if (cov.byType.flashcard_deck.total > 0) {
+    typeBreakdownParts.push(
+      `${cov.byType.flashcard_deck.covered}/${cov.byType.flashcard_deck.total} flashcard decks`
     );
   }
-
-  const promptBlock = blocks.join('\n\n');
-  const usedEstimatedTokens = estimateTokens(promptBlock);
+  if (cov.byType.mcq_deck.total > 0) {
+    typeBreakdownParts.push(
+      `${cov.byType.mcq_deck.covered}/${cov.byType.mcq_deck.total} MCQ decks`
+    );
+  }
+  const typeSummary = typeBreakdownParts.length > 0 ? ` (${typeBreakdownParts.join(', ')})` : '';
 
   const summary =
-    allScopeTopics.length > 0 && hasSubjectAttachment
+    hasSubjectAttachment || (scopeResourcesMap.size > 1 && needsStagedReview)
       ? needsStagedReview
-        ? `Covered ${coveredTopicIds.length}/${allScopeTopics.length} topics (~${usedEstimatedTokens.toLocaleString()} est. tokens). ${omittedTopics.length} topic${omittedTopics.length === 1 ? '' : 's'} left for staged follow-up.`
-        : `Covered all ${allScopeTopics.length} topic${allScopeTopics.length === 1 ? '' : 's'} (~${usedEstimatedTokens.toLocaleString()} est. tokens).`
-      : retrieval.results.length > 0
-        ? `${retrieval.results.length} passage${retrieval.results.length === 1 ? '' : 's'} from ${coveredTopicIds.length} topic${coveredTopicIds.length === 1 ? '' : 's'} (~${usedEstimatedTokens.toLocaleString()} est. tokens)`
+        ? `Covered ${coveredScopeResources}/${totalScopeResources} resources${typeSummary} (~${usedEstimatedTokens.toLocaleString()} est. tokens). ${cov.omittedResourceKeys.length} omitted for staged follow-up.`
+        : `Covered all ${totalScopeResources} resource${totalScopeResources === 1 ? '' : 's'}${typeSummary} (~${usedEstimatedTokens.toLocaleString()} est. tokens).`
+      : finalSelected.length > 0
+        ? `${finalSelected.length} passage${finalSelected.length === 1 ? '' : 's'} from ${coveredScopeResources} resource${coveredScopeResources === 1 ? '' : 's'}${typeSummary} (~${usedEstimatedTokens.toLocaleString()} est. tokens)`
         : 'No matching StudyWeb context included.';
 
   // Build compact unique source attributions (no large duplicated excerpts!)
   const attrMap = new Map<string, BuiltContextBundle['attributions'][number]>();
-  for (const r of retrieval.results) {
+  for (const r of finalSelected) {
     const ch = r.chunk;
     const k = `${ch.sourceKind}:${ch.sourceId}`;
     if (!attrMap.has(k)) {
@@ -1463,7 +1777,7 @@ export function buildContextBundleForPrompt(params: {
 
   return {
     promptBlock,
-    chunks: retrieval.results,
+    chunks: finalSelected,
     subjectOutline,
     coverage: {
       scope: scopeKind,
@@ -1472,14 +1786,20 @@ export function buildContextBundleForPrompt(params: {
       budgetProfile,
       budgetTokens,
       usedEstimatedTokens,
-      totalAvailableTopics: allScopeTopics.length || coveredTopicIds.length,
-      coveredTopicIds,
-      coveredTopicNames,
-      omittedTopicIds: omittedTopics.map((t) => t.id),
-      omittedTopicNames: omittedTopics.map((t) => t.name),
-      truncated: retrieval.truncated,
+      outlineEstimatedTokens,
+      chunkEstimatedTokens,
+      totalAvailableTopics:
+        cov.byType.note.total > 0 ? cov.byType.note.total : totalScopeResources,
+      coveredTopicIds: cov.coveredTopicIds,
+      coveredTopicNames: cov.coveredTopicNames,
+      omittedTopicIds: cov.omittedTopicIds,
+      omittedTopicNames: cov.omittedTopicNames,
+      omittedResourceKeys: cov.omittedResourceKeys,
+      byType: cov.byType,
+      overlappingAttachmentsSkipped,
+      truncated,
       needsStagedReview,
-      duplicateChunksSkipped: retrieval.duplicateChunksSkipped,
+      duplicateChunksSkipped,
       summary,
     },
     estimatedTokens: usedEstimatedTokens,

@@ -2,16 +2,14 @@ import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
-  Check,
   FilePlus2,
   FolderOpen,
   Layers,
   ListChecks,
-  Search,
   Sparkles,
   X,
 } from 'lucide-react';
-import { WorkspaceData } from '../../types';
+import { QuizDeckSummary, WorkspaceData } from '../../types';
 import {
   AssistantArtifact,
   AssistantContextRef,
@@ -24,14 +22,19 @@ import {
   getWeakFlashcardsSummary,
   parseFlashcardsFromText,
   parseMcqsFromText,
-  StudyWebContextCatalog,
 } from '../../lib/studywebAssistantTools';
 import type { StudyWebContextIndex } from '../../lib/studywebContextIndex';
+import type { ResourceHierarchy } from '../../lib/resourceHierarchy';
+import {
+  findCoveringSubjectRef,
+  HierarchicalContextPicker,
+} from './HierarchicalContextPicker';
 
 interface AssistantContextPanelProps {
   workspace: WorkspaceData;
-  catalog: StudyWebContextCatalog;
+  mcqDecks: QuizDeckSummary[];
   contextIndex: StudyWebContextIndex;
+  hierarchy?: ResourceHierarchy;
   attachedRefs: AssistantContextRef[];
   suggestedRefs: AssistantContextRef[];
   onToggleRef: (ref: AssistantContextRef) => void;
@@ -45,8 +48,9 @@ type PanelTab = 'context' | 'create';
 
 export function AssistantContextPanel({
   workspace,
-  catalog,
+  mcqDecks,
   contextIndex,
+  hierarchy,
   attachedRefs,
   suggestedRefs,
   onToggleRef,
@@ -56,7 +60,6 @@ export function AssistantContextPanel({
   onClose,
 }: AssistantContextPanelProps) {
   const [tab, setTab] = useState<PanelTab>('context');
-  const [query, setQuery] = useState('');
 
   // Quick manual artifact builder (works offline / without any AI provider)
   const [draftKind, setDraftKind] = useState<'note' | 'flashcards' | 'mcq'>('note');
@@ -66,32 +69,6 @@ export function AssistantContextPanel({
   const [draftError, setDraftError] = useState<string | null>(null);
 
   const weakCards = useMemo(() => getWeakFlashcardsSummary(workspace, 8), [workspace]);
-
-  const subjectRefs = useMemo<AssistantContextRef[]>(() => {
-    return Array.from(contextIndex.subjects.values())
-      .map((s) => ({
-        kind: 'subject' as const,
-        id: s.id,
-        subjectId: s.id,
-        subjectName: s.name,
-        title: s.name,
-        excerpt: `${s.noteCount} note${s.noteCount === 1 ? '' : 's'}, ${s.flashcardCount} flashcard${s.flashcardCount === 1 ? '' : 's'}, ${s.mcqDeckCount} MCQ deck${s.mcqDeckCount === 1 ? '' : 's'}`,
-        itemCount: s.noteCount + s.flashcardCount + s.mcqDeckCount,
-      }))
-      .sort((a, b) => a.title.localeCompare(b.title));
-  }, [contextIndex]);
-
-  const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const match = (r: AssistantContextRef) =>
-      !q || r.title.toLowerCase().includes(q) || r.subjectName.toLowerCase().includes(q);
-    return {
-      subjects: subjectRefs.filter(match),
-      notes: catalog.notes.filter(match).slice(0, 30),
-      flashcards: catalog.flashcardDecks.filter(match).slice(0, 15),
-      mcqs: catalog.mcqDecks.filter(match).slice(0, 15),
-    };
-  }, [catalog, subjectRefs, query]);
 
   const handleBuildArtifact = () => {
     setDraftError(null);
@@ -154,28 +131,38 @@ export function AssistantContextPanel({
   const handleSummarizeAttached = () => {
     if (attachedRefs.length === 0) return;
     const parts: string[] = [];
+    const seenKeys = new Set<string>();
+    const appendResource = (key: string, fallbackTitle?: string, fallbackExcerpt?: string) => {
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      const res = contextIndex.resources.get(key);
+      if (res && res.chunkIds.length > 0) {
+        const joined = res.chunkIds
+          .slice(0, 4)
+          .map((id) => contextIndex.chunks.get(id)?.content || '')
+          .filter(Boolean)
+          .join('\n');
+        if (joined) parts.push(`## ${res.title}\n${joined}`);
+      } else if (fallbackExcerpt && fallbackTitle) {
+        parts.push(`## ${fallbackTitle}\n${fallbackExcerpt}`);
+      }
+    };
+
     for (const ref of attachedRefs) {
       if (ref.kind === 'subject') {
         const subjResources = Array.from(contextIndex.resources.values()).filter(
           (r) => r.subjectId === ref.id && r.kind === 'note'
         );
         for (const r of subjResources.slice(0, 6)) {
-          const firstChunk = r.chunkIds[0] ? contextIndex.chunks.get(r.chunkIds[0]) : null;
-          if (firstChunk) parts.push(`## ${r.title}\n${firstChunk.content}`);
+          appendResource(r.key);
+        }
+      } else if (ref.kind === 'section' && ref.resourceKeys && ref.resourceKeys.length > 0) {
+        for (const rk of ref.resourceKeys.slice(0, 8)) {
+          appendResource(rk);
         }
       } else {
         const fullKey = `${ref.kind === 'topic' ? 'note' : ref.kind}:${ref.id}`;
-        const res = contextIndex.resources.get(fullKey);
-        if (res && res.chunkIds.length > 0) {
-          const joined = res.chunkIds
-            .slice(0, 4)
-            .map((id) => contextIndex.chunks.get(id)?.content || '')
-            .filter(Boolean)
-            .join('\n');
-          parts.push(`## ${ref.title}\n${joined}`);
-        } else if (ref.excerpt) {
-          parts.push(`## ${ref.title}\n${ref.excerpt}`);
-        }
+        appendResource(fullKey, ref.title, ref.excerpt);
       }
     }
     const combined = parts.join('\n\n');
@@ -201,13 +188,76 @@ export function AssistantContextPanel({
     );
   };
 
-  const isAttached = (ref: AssistantContextRef) =>
-    attachedRefs.some((r) => r.kind === ref.kind && r.id === ref.id);
-
-  const renderRefRow = (item: AssistantContextRef, subtitle?: string) => {
-    const selected = isAttached(item);
+  const renderAttachedRow = (item: AssistantContextRef) => {
+    const parentSubj =
+      item.kind !== 'subject' ? findCoveringSubjectRef(attachedRefs, item.subjectId) : undefined;
     const Icon =
-      item.kind === 'subject'
+      item.kind === 'subject' || item.kind === 'section'
+        ? FolderOpen
+        : item.kind === 'note' || item.kind === 'topic'
+          ? BookOpen
+          : item.kind === 'flashcard_deck'
+            ? Layers
+            : ListChecks;
+    const sourceLabel =
+      item.folderSource === 'note'
+        ? 'Note folder'
+        : item.folderSource === 'flashcard'
+          ? 'Flashcard folder'
+          : item.folderSource === 'mcq'
+            ? 'MCQ folder'
+            : 'Folder';
+    const subtitleParts: string[] = [];
+    if (item.kind === 'subject') {
+      subtitleParts.push('Entire subject');
+      if (item.excerpt) subtitleParts.push(item.excerpt);
+    } else if (item.kind === 'section') {
+      subtitleParts.push(sourceLabel, item.subjectName);
+      if (item.resourceKeys) {
+        subtitleParts.push(`${item.resourceKeys.length} item${item.resourceKeys.length === 1 ? '' : 's'}`);
+      }
+    } else {
+      subtitleParts.push(item.subjectName);
+      if (typeof item.itemCount === 'number' && item.itemCount > 0) {
+        subtitleParts.push(`${item.itemCount}`);
+      }
+    }
+    if (parentSubj) subtitleParts.push(`via ${parentSubj.title}`);
+
+    return (
+      <div
+        key={`${item.kind}:${item.id}`}
+        className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] ${
+          parentSubj
+            ? 'bg-[color-mix(in_srgb,var(--line)_25%,transparent)] text-[var(--mute)]'
+            : 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--card))] text-[var(--ink)]'
+        }`}
+      >
+        <Icon
+          className={`h-3.5 w-3.5 shrink-0 ${parentSubj ? 'text-[var(--mute)]' : 'text-[var(--e3)]'}`}
+          aria-hidden="true"
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium">{item.title}</span>
+          <span className="block truncate text-[10.5px] text-[var(--mute)]">
+            {subtitleParts.join(' · ')}
+          </span>
+        </span>
+        <button
+          type="button"
+          onClick={() => onToggleRef(item)}
+          aria-label={`Remove ${item.title}`}
+          className="cursor-pointer rounded p-0.5 text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)]"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  };
+
+  const renderSuggestedRow = (item: AssistantContextRef) => {
+    const Icon =
+      item.kind === 'subject' || item.kind === 'section'
         ? FolderOpen
         : item.kind === 'note' || item.kind === 'topic'
           ? BookOpen
@@ -219,30 +269,22 @@ export function AssistantContextPanel({
         key={`${item.kind}:${item.id}`}
         type="button"
         onClick={() => onToggleRef(item)}
-        className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] transition-colors ${
-          selected
-            ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--ink)]'
-            : 'text-[var(--ink)] hover:bg-[var(--bg)]'
-        }`}
+        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--ink)] transition-colors hover:bg-[var(--bg)]"
       >
-        <Icon
-          className={`h-3.5 w-3.5 shrink-0 ${selected ? 'text-[var(--e3)]' : 'text-[var(--mute)]'}`}
-          aria-hidden="true"
-        />
+        <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{item.title}</span>
           <span className="block truncate text-[10.5px] text-[var(--mute)]">
-            {subtitle ||
-              `${item.subjectName}${typeof item.itemCount === 'number' ? ` · ${item.itemCount}` : ''}`}
+            {item.subjectName}
+            {typeof item.itemCount === 'number' ? ` · ${item.itemCount}` : ''}
           </span>
         </span>
-        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />}
       </button>
     );
   };
 
   return (
-    <aside className="flex h-full w-full shrink-0 flex-col border-l border-[var(--line)] bg-[var(--card)] sm:w-[308px]">
+    <aside className="flex h-full w-full shrink-0 flex-col border-l border-[var(--line)] bg-[var(--card)] sm:w-[320px]">
       <div className="flex h-13 shrink-0 items-center justify-between border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] px-3.5">
         <span className="text-[13px] font-semibold text-[var(--ink)]">Study context</span>
         <button
@@ -281,20 +323,6 @@ export function AssistantContextPanel({
       <div className="min-h-0 flex-1 overflow-y-auto p-3 text-[12.5px]">
         {tab === 'context' && (
           <div className="space-y-4">
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mute)]"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search subjects, notes, decks…"
-                className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] py-1.5 pl-8 pr-2.5 text-[12px] text-[var(--ink)] placeholder:text-[var(--mute)] focus:border-[var(--e3)] focus:outline-none"
-              />
-            </div>
-
             {attachedRefs.length > 0 && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
@@ -318,83 +346,38 @@ export function AssistantContextPanel({
                     )}
                   </div>
                 </div>
-                <div className="space-y-0.5">
-                  {attachedRefs.map((ref) =>
-                    renderRefRow(
-                      ref,
-                      ref.kind === 'subject'
-                        ? `Entire subject · ${ref.excerpt}`
-                        : ref.kind === 'topic'
-                          ? `Topic · ${ref.subjectName}`
-                          : undefined
-                    )
-                  )}
+                <div className="space-y-1">
+                  {attachedRefs.map((ref) => renderAttachedRow(ref))}
                 </div>
               </div>
             )}
 
-            {suggestedRefs.length > 0 && !query.trim() && (
+            {suggestedRefs.length > 0 && attachedRefs.length === 0 && (
               <div className="space-y-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
                   Suggested from draft
                 </div>
                 <div className="space-y-0.5">
-                  {suggestedRefs.map((r) => renderRefRow(r))}
+                  {suggestedRefs.map((r) => renderSuggestedRow(r))}
                 </div>
               </div>
             )}
 
-            {filteredItems.subjects.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                  Entire subjects ({filteredItems.subjects.length})
-                </div>
-                <div className="space-y-0.5">
-                  {filteredItems.subjects.map((s) => renderRefRow(s, s.excerpt))}
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                Notes &amp; topics ({filteredItems.notes.length})
-              </div>
-              {filteredItems.notes.length === 0 ? (
-                <p className="px-2 py-1 text-[11.5px] text-[var(--mute)]">No matching notes.</p>
-              ) : (
-                filteredItems.notes.map((r) => {
-                  const resMeta = contextIndex.resources.get(`note:${r.id}`);
-                  const estLabel = resMeta
-                    ? `${r.subjectName} · ~${resMeta.totalEstimatedTokens.toLocaleString()} tok`
-                    : r.subjectName;
-                  return renderRefRow(r, estLabel);
-                })
-              )}
-            </div>
-
-            {filteredItems.flashcards.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                  Flashcard decks ({filteredItems.flashcards.length})
-                </div>
-                {filteredItems.flashcards.map((r) => renderRefRow(r))}
-              </div>
-            )}
-
-            {filteredItems.mcqs.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                  MCQ decks ({filteredItems.mcqs.length})
-                </div>
-                {filteredItems.mcqs.map((r) => renderRefRow(r))}
-              </div>
-            )}
+            <HierarchicalContextPicker
+              workspace={workspace}
+              mcqDecks={mcqDecks}
+              contextIndex={contextIndex}
+              hierarchy={hierarchy}
+              attachedRefs={attachedRefs}
+              onToggleRef={onToggleRef}
+              variant="panel"
+            />
 
             <div className="border-t border-[color-mix(in_srgb,var(--line)_68%,transparent)] pt-3 text-[11px] leading-relaxed text-[var(--mute)]">
               Local index: {contextIndex.stats.resourceCount} item
               {contextIndex.stats.resourceCount === 1 ? '' : 's'} ·{' '}
               {contextIndex.stats.chunkCount} section chunk
-              {contextIndex.stats.chunkCount === 1 ? '' : 's'}. Searching and attaching use zero
+              {contextIndex.stats.chunkCount === 1 ? '' : 's'}. Browsing and attaching use zero
               API calls.
             </div>
 

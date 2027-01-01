@@ -50,12 +50,20 @@ import {
 import {
   AssistantModelOption,
   AssistantProviderError,
+  callAssistantAgentStep,
   fetchAvailableGeminiModelsClient,
   fetchServerAssistantUsage,
   ServerAssistantUsageSnapshot,
   streamAssistantChat,
   testGeminiConnection,
 } from '../lib/assistantProviderClient';
+import {
+  AgentModelStep,
+  AgentPendingAction,
+  createUserApprovalToken,
+  StudyWebAgentGateway,
+} from '../lib/agent';
+import { getStoredMcqBackendMode, updateMcqDeckMetaApi } from '../lib/mcqDeckApi';
 import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
 import {
   AssistantUsageLimits,
@@ -69,7 +77,6 @@ import {
 } from '../lib/assistantUsageStore';
 import {
   artifactFromStructuredPayload,
-  buildStudyWebContextCatalog,
 } from '../lib/studywebAssistantTools';
 import {
   buildContextBundleForPrompt,
@@ -78,12 +85,18 @@ import {
   getOrUpdateSharedContextIndex,
   IndexAttachmentSpec,
 } from '../lib/studywebContextIndex';
+import { buildResourceHierarchy } from '../lib/resourceHierarchy';
 import { saveByokConfig, useByokConfig } from '../lib/byokStore';
 import { CloudQuizDeck, loadCloudDecks, readCachedCloudDecks } from '../lib/liveQuizCloud';
 import { AssistantMarkdown } from './assistant/AssistantMarkdown';
 import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
 import { AssistantContextPanel } from './assistant/AssistantContextPanel';
 import { AssistantSettingsView } from './assistant/AssistantSettingsView';
+import { AgentActionCard, AgentActivityTrace } from './assistant/AgentActionCard';
+import {
+  findCoveringSubjectRef,
+  HierarchicalContextPicker,
+} from './assistant/HierarchicalContextPicker';
 import { AssistantLaunchContext } from '../app/navigation';
 
 interface AssistantViewProps {
@@ -103,7 +116,7 @@ interface AssistantPreferences {
 const PREFS_STORAGE_PREFIX = 'studyweb_assistant_prefs_v1:';
 const MAX_HISTORY_TURNS = 12;
 const MAX_HISTORY_TOKENS = 2_400;
-const MAX_ATTACHED_ITEMS = 8;
+const MAX_ATTACHED_ITEMS = 30;
 
 const OUTPUT_MODE_OPTIONS: ReadonlyArray<{
   value: AssistantArtifactMode;
@@ -195,11 +208,13 @@ function toAttachmentSpecs(refs: AssistantContextRef[]): IndexAttachmentSpec[] {
     subjectId: r.subjectId,
     subjectName: r.subjectName,
     title: r.title,
+    ...(r.resourceKeys && r.resourceKeys.length > 0 ? { resourceKeys: r.resourceKeys } : {}),
+    ...(r.resourceTypes && r.resourceTypes.length > 0 ? { resourceTypes: r.resourceTypes } : {}),
   }));
 }
 
 function contextIcon(kind: AssistantContextRef['kind']) {
-  if (kind === 'subject') return FolderOpen;
+  if (kind === 'subject' || kind === 'section') return FolderOpen;
   if (kind === 'flashcard_deck') return Layers;
   if (kind === 'mcq_deck') return ListChecks;
   return BookOpen;
@@ -230,7 +245,6 @@ export function AssistantView({
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   // Lightweight inline attachment popover from composer
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
-  const [attachQuery, setAttachQuery] = useState('');
 
   // Preferences
   const [prefs, setPrefs] = useState<AssistantPreferences>(() => loadPreferences(uid));
@@ -279,12 +293,19 @@ export function AssistantView({
   const [editingMsgDraft, setEditingMsgDraft] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<WorkspaceData>(workspace);
+  const mcqDecksRef = useRef<CloudQuizDeck[]>(mcqDecks);
+  workspaceRef.current = workspace;
+  mcqDecksRef.current = mcqDecks;
+  const gatewayRef = useRef<StudyWebAgentGateway | null>(null);
+  const gatewayUidRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     setLocalSidebarOpen(sidebarOpen);
@@ -527,25 +548,11 @@ export function AssistantView({
     [uid, workspace, mcqDecks]
   );
 
-  const contextCatalog = useMemo(
-    () => buildStudyWebContextCatalog(workspace, mcqDecks),
+  // Single shared derived hierarchy reused by both composer popover and right context drawer
+  const resourceHierarchy = useMemo(
+    () => buildResourceHierarchy(workspace, mcqDecks),
     [workspace, mcqDecks]
   );
-
-  // Subject entries for quick whole-subject attachment
-  const subjectRefs = useMemo<AssistantContextRef[]>(() => {
-    return Array.from(contextIndex.subjects.values())
-      .map((s) => ({
-        kind: 'subject' as const,
-        id: s.id,
-        subjectId: s.id,
-        subjectName: s.name,
-        title: s.name,
-        excerpt: `${s.noteCount} note${s.noteCount === 1 ? '' : 's'}, ${s.flashcardCount} flashcard${s.flashcardCount === 1 ? '' : 's'}, ${s.mcqDeckCount} MCQ deck${s.mcqDeckCount === 1 ? '' : 's'}`,
-        itemCount: s.noteCount + s.flashcardCount + s.mcqDeckCount,
-      }))
-      .sort((a, b) => a.title.localeCompare(b.title));
-  }, [contextIndex]);
 
   // Lightweight live preview of matched context & estimated input tokens (zero API calls)
   const draftContextPreview = useMemo(() => {
@@ -571,18 +578,6 @@ export function AssistantView({
       ...(typeof a.itemCount === 'number' ? { itemCount: a.itemCount } : {}),
     }));
   }, [draftContextPreview, attachedRefs.length]);
-
-  const attachPickerItems = useMemo(() => {
-    const q = attachQuery.trim().toLowerCase();
-    const match = (r: AssistantContextRef) =>
-      !q || r.title.toLowerCase().includes(q) || r.subjectName.toLowerCase().includes(q);
-    return {
-      subjects: subjectRefs.filter(match),
-      notes: contextCatalog.notes.filter(match).slice(0, 12),
-      flashcards: contextCatalog.flashcardDecks.filter(match).slice(0, 6),
-      mcqs: contextCatalog.mcqDecks.filter(match).slice(0, 6),
-    };
-  }, [attachQuery, subjectRefs, contextCatalog]);
 
   const liveAvailableModels = useMemo(() => models.filter((m) => m.available), [models]);
 
@@ -618,6 +613,114 @@ export function AssistantView({
       if (onUpdateWorkspace) onUpdateWorkspace(updater);
     },
     [onUpdateWorkspace]
+  );
+
+  // Maintain one central Agent Gateway instance per signed-in user with live state refs.
+  const ensureGateway = useCallback((): StudyWebAgentGateway => {
+    const renameMcqDeck = async (
+      deckId: string,
+      newTitle: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await updateMcqDeckMetaApi(getStoredMcqBackendMode(), deckId, { title: newTitle });
+        refreshMcqDecks();
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to rename MCQ deck.',
+        };
+      }
+    };
+    const access = {
+      getWorkspace: () => workspaceRef.current,
+      getMcqDecks: () => mcqDecksRef.current,
+      updateWorkspace: handleUpdateWorkspace,
+      renameMcqDeck,
+      uid,
+    };
+    if (!gatewayRef.current || gatewayUidRef.current !== uid) {
+      gatewayUidRef.current = uid;
+      gatewayRef.current = new StudyWebAgentGateway({ workspaceAccess: access });
+    } else {
+      gatewayRef.current.updateWorkspaceAccess(access);
+    }
+    return gatewayRef.current;
+  }, [handleUpdateWorkspace, refreshMcqDecks, uid]);
+
+  // Hydrate persisted pending actions safely after load/reload so approval remains hash-bound.
+  useEffect(() => {
+    const gateway = ensureGateway();
+    const persisted: AgentPendingAction[] = [];
+    for (const conv of conversations) {
+      for (const msg of conv.messages) {
+        if (msg.pendingActions) {
+          for (const act of msg.pendingActions) {
+            if (act.status === 'pending') persisted.push(act);
+          }
+        }
+      }
+    }
+    if (persisted.length > 0) {
+      gateway.permissions.hydratePendingActions(persisted);
+    }
+  }, [conversations, ensureGateway]);
+
+  const handleApproveAgentAction = useCallback(
+    async (messageId: string, action: AgentPendingAction) => {
+      if (!activeId || busyActionId) return;
+      const gateway = ensureGateway();
+      setBusyActionId(action.actionId);
+      setConversations((prev) =>
+        updateMessageInConversation(prev, activeId, messageId, (m) => ({
+          ...m,
+          pendingActions: (m.pendingActions || []).map((a) =>
+            a.actionId === action.actionId ? { ...a, status: 'executing' } : a
+          ),
+        }))
+      );
+      try {
+        const token = createUserApprovalToken(action);
+        const outcome = await gateway.approveAndExecute(action.actionId, token);
+        const updated = outcome.action;
+        setConversations((prev) =>
+          updateMessageInConversation(prev, activeId, messageId, (m) => ({
+            ...m,
+            pendingActions: (m.pendingActions || []).map((a) => {
+              if (a.actionId !== action.actionId) return a;
+              if (updated) return updated;
+              return {
+                ...a,
+                status: outcome.ok ? 'executed' : 'failed',
+                error: outcome.error,
+                updatedAt: Date.now(),
+              };
+            }),
+          }))
+        );
+      } finally {
+        setBusyActionId(null);
+      }
+    },
+    [activeId, busyActionId, ensureGateway]
+  );
+
+  const handleRejectAgentAction = useCallback(
+    (messageId: string, actionId: string) => {
+      if (!activeId) return;
+      const gateway = ensureGateway();
+      const rejected = gateway.rejectPendingAction(actionId);
+      setConversations((prev) =>
+        updateMessageInConversation(prev, activeId, messageId, (m) => ({
+          ...m,
+          pendingActions: (m.pendingActions || []).map((a) => {
+            if (a.actionId !== actionId) return a;
+            return rejected || { ...a, status: 'rejected', updatedAt: Date.now() };
+          }),
+        }))
+      );
+    },
+    [activeId, ensureGateway]
   );
 
   const handleToggleRef = useCallback((ref: AssistantContextRef) => {
@@ -749,6 +852,9 @@ export function AssistantView({
             title: r.title,
             excerpt: '',
             ...(typeof r.itemCount === 'number' ? { itemCount: r.itemCount } : {}),
+            ...(r.resourceKeys && r.resourceKeys.length > 0 ? { resourceKeys: r.resourceKeys } : {}),
+            ...(r.resourceTypes && r.resourceTypes.length > 0 ? { resourceTypes: r.resourceTypes } : {}),
+            ...(r.folderSource ? { folderSource: r.folderSource } : {}),
           }))
         : bundle.attributions.slice(0, 4).map((a) => ({
             kind: a.kind,
@@ -762,13 +868,32 @@ export function AssistantView({
           }));
 
     const coverageNotice: AssistantCoverageNotice | undefined =
-      bundle.coverage.needsStagedReview || bundle.coverage.scope === 'subject'
+      bundle.coverage.needsStagedReview ||
+      bundle.coverage.scope === 'subject' ||
+      bundle.coverage.omittedResourceKeys.length > 0
         ? {
             scope: bundle.coverage.scope,
             ...(bundle.coverage.subjectName ? { subjectName: bundle.coverage.subjectName } : {}),
             coveredCount: bundle.coverage.coveredTopicIds.length,
             totalCount: bundle.coverage.totalAvailableTopics,
             omittedTopicNames: bundle.coverage.omittedTopicNames,
+            ...(bundle.coverage.omittedResourceKeys.length > 0
+              ? { omittedResourceKeys: bundle.coverage.omittedResourceKeys }
+              : {}),
+            byType: {
+              note: {
+                covered: bundle.coverage.byType.note.covered,
+                total: bundle.coverage.byType.note.total,
+              },
+              flashcard_deck: {
+                covered: bundle.coverage.byType.flashcard_deck.covered,
+                total: bundle.coverage.byType.flashcard_deck.total,
+              },
+              mcq_deck: {
+                covered: bundle.coverage.byType.mcq_deck.covered,
+                total: bundle.coverage.byType.mcq_deck.total,
+              },
+            },
             summary: bundle.coverage.summary,
             needsStagedReview: bundle.coverage.needsStagedReview,
           }
@@ -823,82 +948,212 @@ export function AssistantView({
     setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini' }));
 
     try {
-      await streamAssistantChat({
-        provider: 'gemini',
-        model: modelId,
-        messages: packedHistory.messages,
-        instructions:
-          'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
-        artifactMode,
-        userApi: {
-          provider: 'gemini',
-          apiKey: byokConfig.apiKey,
+      const useAgentLoop = artifactMode === 'auto' || artifactMode === 'none';
+      if (useAgentLoop) {
+        const gateway = ensureGateway();
+        const priorTurns = packedHistory.messages.slice(0, -1);
+        const historyTranscript =
+          priorTurns.length > 0
+            ? priorTurns
+                .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+                .join('\n\n')
+            : undefined;
+        const userPromptForAgent = bundle.promptBlock
+          ? `${bundle.promptBlock}\n\nUser request:\n${cleanPrompt}`
+          : cleanPrompt;
+
+        const agentResult = await gateway.runAgentTurn({
           model: modelId,
-          ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
-        },
-        signal: controller.signal,
-        onDelta: (delta) => {
-          setConversations((prev) =>
-            updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-              ...m,
-              content: m.content + delta,
-            }))
-          );
-        },
-        onArtifact: (validatedPayload) => {
-          const fallbackSubjId =
-            explicitRefs[0]?.subjectId ||
-            bundle.attributions[0]?.subjectId ||
-            workspace.subjects?.[0]?.id;
-          const fallbackSubjName =
-            explicitRefs[0]?.subjectName ||
-            bundle.attributions[0]?.subjectName ||
-            workspace.subjects?.[0]?.name;
-          const artifact = artifactFromStructuredPayload(validatedPayload, {
-            subjectId: fallbackSubjId,
-            subjectName: fallbackSubjName,
-          });
-          setConversations((prev) =>
-            updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-              ...m,
-              artifacts: [...(m.artifacts || []), artifact],
-            }))
-          );
-        },
-        onUsage: (u) => {
-          const modelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? null;
+          userPrompt: userPromptForAgent,
+          historyTranscript,
+          conversationId: chatId,
+          includeWrites: artifactMode === 'auto',
+          signal: controller.signal,
+          systemInstruction: [
+            'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
+            'You can progressively inspect the workspace using your registered read tools: start with get_workspace_overview or search_resources, then inspect get_subject_structure, get_resource, or get_resource_relationships before making edits.',
+            'When a search returns truncated: true or omits items, state that honestly and narrow the search rather than claiming you checked everything.',
+            'When the user asks to create, append to, update, or rename a note/subject/folder/MCQ deck, propose the appropriate write tool — NEVER claim a change is saved until the user explicitly approves it in the preview card.',
+            'You have NO deletion, bulk-editing, credential, encryption, or security tools. Refuse politely if asked.',
+            'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
+          ].join(' '),
+          callModelStep: async (stepReq) => {
+            try {
+              const res = await callAssistantAgentStep({
+                model: stepReq.model,
+                input: stepReq.input as Array<Record<string, unknown>>,
+                systemInstruction: stepReq.systemInstruction,
+                tools: stepReq.tools.map((t) => ({
+                  type: 'function',
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.parameters as unknown as Record<string, unknown>,
+                })),
+                userApi: {
+                  provider: 'gemini',
+                  apiKey: byokConfig.apiKey,
+                  model: modelId,
+                  ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+                },
+                signal: stepReq.signal,
+              });
+              return {
+                id: res.id,
+                status: res.status,
+                outputText: res.outputText,
+                steps: res.steps as AgentModelStep[],
+                functionCalls: res.functionCalls,
+                usage: res.usage,
+              };
+            } catch (stepErr) {
+              if (stepErr instanceof Error && stepErr.name === 'AbortError') {
+                throw new AssistantProviderError('aborted', 'Response stopped.');
+              }
+              throw stepErr;
+            }
+          },
+          onActivity: (items) => {
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                agentActivities: items,
+              }))
+            );
+          },
+          onPendingAction: (action) => {
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                pendingActions: [...(m.pendingActions || []), action],
+              }))
+            );
+          },
+        });
+
+        const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+        setConversations((prev) =>
+          updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+            ...m,
+            content:
+              agentResult.finalText ||
+              (agentResult.pendingActions.length > 0
+                ? 'I prepared the proposed change below for your review.'
+                : ''),
+            ...(agentResult.activities.length > 0 ? { agentActivities: agentResult.activities } : {}),
+            ...(agentResult.pendingActions.length > 0 ? { pendingActions: agentResult.pendingActions } : {}),
+            ...(agentResult.usage.totalTokens > 0
+              ? {
+                  tokenUsage: {
+                    model: modelId,
+                    inputTokens: agentResult.usage.inputTokens,
+                    outputTokens: agentResult.usage.outputTokens,
+                    totalTokens: agentResult.usage.totalTokens,
+                    contextTokensEstimate: bundle.estimatedTokens,
+                    historyTokensEstimate: packedHistory.historyTokensEstimate,
+                  },
+                }
+              : {}),
+          }))
+        );
+        if (agentResult.usage.totalTokens > 0) {
           setUsage((prev) =>
             recordAssistantUsage(prev, {
               provider: 'gemini',
-              model: u.model,
-              inputTokens: u.inputTokens,
-              outputTokens: u.outputTokens,
-              totalTokens: u.totalTokens,
+              model: modelId,
+              inputTokens: agentResult.usage.inputTokens,
+              outputTokens: agentResult.usage.outputTokens,
+              totalTokens: agentResult.usage.totalTokens,
               contextTokensEstimate: bundle.estimatedTokens,
               historyTokensEstimate: packedHistory.historyTokensEstimate,
               pricing: modelMeta,
-              rateLimit: u.rateLimit,
               countAttempt: false,
             })
           );
-          setConversations((prev) =>
-            updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-              ...m,
-              tokenUsage: {
+        }
+        void refreshServerUsage();
+      } else {
+        await streamAssistantChat({
+          provider: 'gemini',
+          model: modelId,
+          messages: packedHistory.messages,
+          instructions:
+            'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
+          artifactMode,
+          userApi: {
+            provider: 'gemini',
+            apiKey: byokConfig.apiKey,
+            model: modelId,
+            ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+          },
+          signal: controller.signal,
+          onDelta: (delta) => {
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                content: m.content + delta,
+              }))
+            );
+          },
+          onArtifact: (validatedPayload) => {
+            const fallbackSubjId =
+              explicitRefs[0]?.subjectId ||
+              bundle.attributions[0]?.subjectId ||
+              workspace.subjects?.[0]?.id;
+            const fallbackSubjName =
+              explicitRefs[0]?.subjectName ||
+              bundle.attributions[0]?.subjectName ||
+              workspace.subjects?.[0]?.name;
+            const artifact = artifactFromStructuredPayload(validatedPayload, {
+              subjectId: fallbackSubjId,
+              subjectName: fallbackSubjName,
+            });
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                artifacts: [...(m.artifacts || []), artifact],
+              }))
+            );
+          },
+          onUsage: (u) => {
+            const modelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? null;
+            setUsage((prev) =>
+              recordAssistantUsage(prev, {
+                provider: 'gemini',
                 model: u.model,
                 inputTokens: u.inputTokens,
                 outputTokens: u.outputTokens,
                 totalTokens: u.totalTokens,
                 contextTokensEstimate: bundle.estimatedTokens,
                 historyTokensEstimate: packedHistory.historyTokensEstimate,
-              },
-            }))
-          );
-        },
-      });
-      void refreshServerUsage();
+                pricing: modelMeta,
+                rateLimit: u.rateLimit,
+                countAttempt: false,
+              })
+            );
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                tokenUsage: {
+                  model: u.model,
+                  inputTokens: u.inputTokens,
+                  outputTokens: u.outputTokens,
+                  totalTokens: u.totalTokens,
+                  contextTokensEstimate: bundle.estimatedTokens,
+                  historyTokensEstimate: packedHistory.historyTokensEstimate,
+                },
+              }))
+            );
+          },
+        });
+        void refreshServerUsage();
+      }
     } catch (err) {
-      const code = err instanceof AssistantProviderError ? err.code : 'provider_error';
+      const code =
+        err instanceof AssistantProviderError
+          ? err.code
+          : err instanceof Error && err.name === 'AbortError'
+            ? 'aborted'
+            : 'provider_error';
       const message =
         err instanceof Error ? err.message : 'Unable to complete the assistant request.';
       setUsage((prev) =>
@@ -964,33 +1219,59 @@ export function AssistantView({
   };
 
   const handleContinueStagedTopics = (notice: AssistantCoverageNotice) => {
-    if (notice.omittedTopicNames.length === 0) return;
-    const nextBatch = notice.omittedTopicNames.slice(0, 4);
-    const matchingTopicRefs: AssistantContextRef[] = [];
-    for (const name of nextBatch) {
-      for (const res of contextIndex.resources.values()) {
-        if (
-          res.kind === 'note' &&
-          res.title === name &&
-          (!notice.subjectName || res.subjectName === notice.subjectName)
-        ) {
-          matchingTopicRefs.push({
-            kind: 'note',
-            id: res.sourceId,
-            subjectId: res.subjectId,
-            subjectName: res.subjectName,
-            title: res.title,
-            excerpt: '',
-          });
-          break;
-        }
+    const nextRefs: AssistantContextRef[] = [];
+    const nextNames: string[] = [];
+
+    // Prefer exact canonical resourceKeys so same-title notes/decks never collide across subjects
+    if (notice.omittedResourceKeys && notice.omittedResourceKeys.length > 0) {
+      for (const rk of notice.omittedResourceKeys.slice(0, 4)) {
+        const res = contextIndex.resources.get(rk);
+        if (!res) continue;
+        nextRefs.push({
+          kind: res.kind,
+          id: res.sourceId,
+          subjectId: res.subjectId,
+          subjectName: res.subjectName,
+          title: res.title,
+          excerpt: '',
+          ...(typeof res.itemCount === 'number' ? { itemCount: res.itemCount } : {}),
+        });
+        nextNames.push(res.title);
       }
     }
-    if (matchingTopicRefs.length > 0) {
-      setAttachedRefs(matchingTopicRefs);
+
+    // Legacy fallback for persisted messages saved before omittedResourceKeys existed
+    if (nextRefs.length === 0 && notice.omittedTopicNames.length > 0) {
+      const nextBatch = notice.omittedTopicNames.slice(0, 4);
+      for (const name of nextBatch) {
+        for (const res of contextIndex.resources.values()) {
+          if (
+            res.kind === 'note' &&
+            res.title === name &&
+            (!notice.subjectName || res.subjectName === notice.subjectName)
+          ) {
+            nextRefs.push({
+              kind: 'note',
+              id: res.sourceId,
+              subjectId: res.subjectId,
+              subjectName: res.subjectName,
+              title: res.title,
+              excerpt: '',
+            });
+            nextNames.push(res.title);
+            break;
+          }
+        }
+      }
+      if (nextNames.length === 0) nextNames.push(...nextBatch);
+    }
+
+    if (nextNames.length === 0) return;
+    if (nextRefs.length > 0) {
+      setAttachedRefs(nextRefs);
     }
     setComposer(
-      `Now cover the next topics from ${notice.subjectName || 'this subject'}: ${nextBatch.join(', ')}.`
+      `Now cover the next items from ${notice.subjectName || 'my selection'}: ${nextNames.join(', ')}.`
     );
     composerRef.current?.focus();
   };
@@ -1569,16 +1850,27 @@ export function AssistantView({
                             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--line)_85%,transparent)] bg-[var(--card)] px-3 py-2 text-[11.5px] text-[var(--mute)]">
                               <span>{msg.coverageNotice.summary}</span>
                               {msg.coverageNotice.needsStagedReview &&
-                                msg.coverageNotice.omittedTopicNames.length > 0 && (
+                                ((msg.coverageNotice.omittedResourceKeys?.length ?? 0) > 0 ||
+                                  msg.coverageNotice.omittedTopicNames.length > 0) && (
                                   <button
                                     type="button"
                                     onClick={() => handleContinueStagedTopics(msg.coverageNotice!)}
                                     className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
                                   >
-                                    Review next topics
+                                    {(msg.coverageNotice.byType?.flashcard_deck.total ?? 0) > 0 ||
+                                    (msg.coverageNotice.byType?.mcq_deck.total ?? 0) > 0
+                                      ? 'Review next items'
+                                      : 'Review next topics'}
                                   </button>
                                 )}
                             </div>
+                          )}
+
+                          {msg.agentActivities && msg.agentActivities.length > 0 && (
+                            <AgentActivityTrace
+                              items={msg.agentActivities}
+                              isActive={isLastStreaming}
+                            />
                           )}
 
                           {msg.content ? (
@@ -1588,9 +1880,27 @@ export function AssistantView({
                           ) : !msg.error && isLastStreaming ? (
                             <div className="flex items-center gap-2 text-[13px] text-[var(--mute)]">
                               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                              <span>Thinking…</span>
+                              <span>
+                                {msg.agentActivities && msg.agentActivities.length > 0
+                                  ? `${msg.agentActivities[msg.agentActivities.length - 1].label}…`
+                                  : 'Thinking…'}
+                              </span>
                             </div>
                           ) : null}
+
+                          {msg.pendingActions && msg.pendingActions.length > 0 && (
+                            <div className="space-y-2.5">
+                              {msg.pendingActions.map((action) => (
+                                <AgentActionCard
+                                  key={action.actionId}
+                                  action={action}
+                                  busy={busyActionId === action.actionId}
+                                  onApprove={() => void handleApproveAgentAction(msg.id, action)}
+                                  onReject={() => handleRejectAgentAction(msg.id, action.actionId)}
+                                />
+                              ))}
+                            </div>
+                          )}
 
                           {msg.artifacts && msg.artifacts.length > 0 && (
                             <div className="space-y-3">
@@ -1700,18 +2010,38 @@ export function AssistantView({
             <div className="shrink-0 border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[var(--card)] px-3 py-3 sm:px-6">
               <div className="mx-auto w-full max-w-[760px]">
                 {attachedRefs.length > 0 && (
-                  <div className="mb-2 flex flex-wrap gap-1.5">
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
                     {attachedRefs.map((ref) => {
                       const Icon = contextIcon(ref.kind);
+                      const parentSubj =
+                        ref.kind !== 'subject'
+                          ? findCoveringSubjectRef(attachedRefs, ref.subjectId)
+                          : undefined;
+                      const label =
+                        ref.kind === 'subject'
+                          ? `Subject: ${ref.title}`
+                          : ref.kind === 'section' && ref.resourceKeys
+                            ? `${ref.title} (${ref.resourceKeys.length})`
+                            : ref.title;
                       return (
                         <span
                           key={`${ref.kind}:${ref.id}`}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-[11.5px] text-[var(--ink)]"
+                          title={
+                            parentSubj
+                              ? `Already included via ${parentSubj.title} — deduplicated automatically`
+                              : ref.subjectName
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] ${
+                            parentSubj
+                              ? 'border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[var(--bg)] text-[var(--mute)]'
+                              : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]'
+                          }`}
                         >
-                          <Icon className="h-3 w-3 text-[var(--e3)]" aria-hidden="true" />
-                          <span className="max-w-[190px] truncate">
-                            {ref.kind === 'subject' ? `Subject: ${ref.title}` : ref.title}
-                          </span>
+                          <Icon className="h-3 w-3 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                          <span className="max-w-[200px] truncate">{label}</span>
+                          {parentSubj && (
+                            <span className="text-[10px] opacity-80">via {parentSubj.title}</span>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleToggleRef(ref)}
@@ -1723,6 +2053,15 @@ export function AssistantView({
                         </span>
                       );
                     })}
+                    {attachedRefs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setAttachedRefs([])}
+                        className="cursor-pointer rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--mute)] hover:text-[var(--ink)]"
+                      >
+                        Clear all
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1764,121 +2103,17 @@ export function AssistantView({
                         </button>
 
                         {attachMenuOpen && (
-                          <div className="absolute bottom-[calc(100%+8px)] left-0 z-40 w-[300px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl">
-                            <div className="border-b border-[color-mix(in_srgb,var(--line)_70%,transparent)] p-2">
-                              <input
-                                type="search"
-                                autoFocus
-                                value={attachQuery}
-                                onChange={(e) => setAttachQuery(e.target.value)}
-                                placeholder="Attach subject, note, or deck…"
-                                className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-[12px] text-[var(--ink)] placeholder:text-[var(--mute)] focus:border-[var(--e3)] focus:outline-none"
+                          <div className="absolute bottom-[calc(100%+8px)] left-0 z-40 w-[340px] max-w-[92vw] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl">
+                            <div className="p-2.5">
+                              <HierarchicalContextPicker
+                                workspace={workspace}
+                                mcqDecks={mcqDecks}
+                                contextIndex={contextIndex}
+                                hierarchy={resourceHierarchy}
+                                attachedRefs={attachedRefs}
+                                onToggleRef={handleToggleRef}
+                                variant="compact"
                               />
-                            </div>
-                            <div className="max-h-[260px] space-y-2 overflow-y-auto p-2 text-[12px]">
-                              {attachPickerItems.subjects.length > 0 && (
-                                <div className="space-y-0.5">
-                                  <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--mute)]">
-                                    Entire subject
-                                  </div>
-                                  {attachPickerItems.subjects.map((s) => {
-                                    const selected = attachedRefs.some(
-                                      (r) => r.kind === s.kind && r.id === s.id
-                                    );
-                                    return (
-                                      <button
-                                        key={`${s.kind}:${s.id}`}
-                                        type="button"
-                                        onClick={() => handleToggleRef(s)}
-                                        className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left ${
-                                          selected
-                                            ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
-                                            : 'hover:bg-[var(--bg)]'
-                                        }`}
-                                      >
-                                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                        <span className="min-w-0 flex-1 truncate font-medium">
-                                          {s.title}
-                                        </span>
-                                        {selected && (
-                                          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                              {attachPickerItems.notes.length > 0 && (
-                                <div className="space-y-0.5">
-                                  <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--mute)]">
-                                    Notes &amp; topics
-                                  </div>
-                                  {attachPickerItems.notes.map((n) => {
-                                    const selected = attachedRefs.some(
-                                      (r) => r.kind === n.kind && r.id === n.id
-                                    );
-                                    return (
-                                      <button
-                                        key={`${n.kind}:${n.id}`}
-                                        type="button"
-                                        onClick={() => handleToggleRef(n)}
-                                        className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left ${
-                                          selected
-                                            ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
-                                            : 'hover:bg-[var(--bg)]'
-                                        }`}
-                                      >
-                                        <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
-                                        <span className="min-w-0 flex-1">
-                                          <span className="block truncate font-medium">{n.title}</span>
-                                          <span className="block truncate text-[10.5px] text-[var(--mute)]">
-                                            {n.subjectName}
-                                          </span>
-                                        </span>
-                                        {selected && (
-                                          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                              {(attachPickerItems.flashcards.length > 0 ||
-                                attachPickerItems.mcqs.length > 0) && (
-                                <div className="space-y-0.5">
-                                  <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--mute)]">
-                                    Decks
-                                  </div>
-                                  {[...attachPickerItems.flashcards, ...attachPickerItems.mcqs].map(
-                                    (d) => {
-                                      const selected = attachedRefs.some(
-                                        (r) => r.kind === d.kind && r.id === d.id
-                                      );
-                                      const Icon = contextIcon(d.kind);
-                                      return (
-                                        <button
-                                          key={`${d.kind}:${d.id}`}
-                                          type="button"
-                                          onClick={() => handleToggleRef(d)}
-                                          className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left ${
-                                            selected
-                                              ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
-                                              : 'hover:bg-[var(--bg)]'
-                                          }`}
-                                        >
-                                          <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--mute)]" aria-hidden="true" />
-                                          <span className="min-w-0 flex-1 truncate font-medium">
-                                            {d.title}
-                                          </span>
-                                          {selected && (
-                                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                          )}
-                                        </button>
-                                      );
-                                    }
-                                  )}
-                                </div>
-                              )}
                             </div>
                             <div className="flex items-center justify-between border-t border-[color-mix(in_srgb,var(--line)_70%,transparent)] px-3 py-1.5 text-[11px] text-[var(--mute)]">
                               <span>Zero API calls</span>
@@ -1961,8 +2196,9 @@ export function AssistantView({
             <div className="fixed inset-y-0 right-0 z-40 flex sm:static sm:z-auto">
               <AssistantContextPanel
                 workspace={workspace}
-                catalog={contextCatalog}
+                mcqDecks={mcqDecks}
                 contextIndex={contextIndex}
+                hierarchy={resourceHierarchy}
                 attachedRefs={attachedRefs}
                 suggestedRefs={suggestedRefs}
                 onToggleRef={handleToggleRef}
