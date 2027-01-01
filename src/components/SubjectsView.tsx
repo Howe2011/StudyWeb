@@ -62,6 +62,7 @@ import {
   notifyMcqDecksUpdated,
 } from '../lib/mcqDeckApi';
 import { SpecHierarchyPasteBox } from './SpecHierarchyPasteBox';
+import { SubjectResourcesPanel } from './SubjectResourcesPanel';
 import { SubjectTasksPanel } from './SubjectTasksPanel';
 import {
   StopwatchState,
@@ -92,7 +93,7 @@ interface SubjectsViewProps {
   sidebarOpen?: boolean;
 }
 
-type SubjectSectionTab = 'specification' | 'tasks';
+type SubjectSectionTab = 'specification' | 'resources' | 'tasks';
 type TopicConfFilter = 'all' | 'needs-work' | 0 | 1 | 2 | 3;
 type TopicGroupMode = 'tree' | 'confidence';
 
@@ -670,7 +671,7 @@ export function SubjectsView({
           mode,
         }));
         const linkedDecks = decks.filter(
-          (d) => ((d.subject || 'General').trim() || 'General').toLowerCase() === subjNameLower
+          (d) => (d.subject || '').trim().toLowerCase() === subjNameLower
         );
         if (linkedDecks.length > 0) {
           await Promise.all(
@@ -696,7 +697,7 @@ export function SubjectsView({
         : prev.mcqSubjects,
       mcqFolders: subjNameLower
         ? (prev.mcqFolders || []).filter(
-            (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() !== subjNameLower
+            (f) => (f.subject || '').trim().toLowerCase() !== subjNameLower
           )
         : prev.mcqFolders,
       sharedFlashcardRefs: (prev.sharedFlashcardRefs || []).filter((r) => r.subjectId !== subjId),
@@ -3051,6 +3052,7 @@ export function SubjectsView({
                       {(
                         [
                           ['specification', `Specification (${stats.leafTotal})`],
+                          ['resources', 'Resources'],
                           ['tasks', `Tasks (${stats.openTasks})`],
                         ] as const
                       ).map(([key, label]) => (
@@ -3178,7 +3180,18 @@ export function SubjectsView({
                     )}
                   </div>
 
-                  {activeSection === 'tasks' ? (
+                  {activeSection === 'resources' ? (
+                    <div className="p-3.5 sm:p-4">
+                      <SubjectResourcesPanel
+                        workspace={workspace}
+                        subject={subj}
+                        onOpenSubjectNotes={onOpenSubjectNotes}
+                        onOpenSubjectCards={onOpenSubjectCards}
+                        onOpenTopicCards={onOpenTopicCards}
+                        onNavigate={onNavigate}
+                      />
+                    </div>
+                  ) : activeSection === 'tasks' ? (
                     <SubjectTasksPanel
                       key={subj.id}
                       subject={subj}

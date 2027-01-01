@@ -1,8 +1,8 @@
 import {
   BookMarked,
   BookOpen,
-  CalendarDays,
   CheckSquare,
+  FolderKanban,
   Globe,
   Home,
   Layers,
@@ -14,6 +14,12 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import {
+  isNavDestinationActive,
+  NavDestinationMeta,
+  PRIMARY_NAV_DESTINATIONS,
+  SECONDARY_TOOL_DESTINATIONS,
+} from '../app/navigation';
 import { WorkspaceTab } from '../types';
 
 interface SidebarProps {
@@ -25,22 +31,18 @@ interface SidebarProps {
   onSelectTab: (tab: WorkspaceTab) => void;
 }
 
-const NAV_ITEMS: Array<{
-  id: WorkspaceTab;
-  label: string;
-  icon: typeof Home;
-}> = [
-  { id: 'home', label: 'Home', icon: Home },
-  { id: 'subjects', label: 'Subjects', icon: BookMarked },
-  { id: 'notes', label: 'Study Notes', icon: BookOpen },
-  { id: 'assistant', label: 'AI Assistant', icon: Sparkles },
-  { id: 'practice', label: 'Practice', icon: Layers },
-  { id: 'calendar', label: 'Calendar', icon: CalendarDays },
-  { id: 'planner', label: 'Planner', icon: CheckSquare },
-  { id: 'timer', label: 'Timer', icon: Timer },
-  { id: 'community', label: 'Community Share', icon: Globe },
-  { id: 'progress', label: 'Progress', icon: TrendingUp },
-];
+const DESTINATION_ICONS: Partial<Record<WorkspaceTab, typeof Home>> = {
+  home: Home,
+  subjects: BookMarked,
+  notes: BookOpen,
+  practice: Layers,
+  planner: CheckSquare,
+  progress: TrendingUp,
+  assistant: Sparkles,
+  library: FolderKanban,
+  timer: Timer,
+  community: Globe,
+};
 
 export function Sidebar({
   activeTab,
@@ -53,6 +55,24 @@ export function Sidebar({
   const handleSelect = (tab: WorkspaceTab) => {
     onSelectTab(tab);
     onCloseMobile();
+  };
+
+  const renderItem = (item: NavDestinationMeta, compact: boolean) => {
+    const Icon = DESTINATION_ICONS[item.id] || Home;
+    const isActive = isNavDestinationActive(item, activeTab);
+    return (
+      <button
+        key={item.id}
+        type="button"
+        title={item.label}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => handleSelect(item.id)}
+        className={`sd-nav-item ${compact ? 'justify-center px-0' : ''}`}
+      >
+        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+        {!compact && <span className="truncate">{item.label}</span>}
+      </button>
+    );
   };
 
   const navContent = (isMobileDrawer: boolean) => {
@@ -115,43 +135,32 @@ export function Sidebar({
             compact ? 'px-2' : 'px-3'
           }`}
         >
-          <div className="space-y-1">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const isActive =
-                item.id === 'practice'
-                  ? activeTab === 'practice' ||
-                    activeTab === 'flashcards' ||
-                    activeTab === 'mcq' ||
-                    activeTab === 'quiz'
-                  : activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  title={item.label}
-                  aria-current={isActive ? 'page' : undefined}
-                  onClick={() => handleSelect(item.id)}
-                  className={`sd-nav-item ${compact ? 'justify-center px-0' : ''}`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  {!compact && <span className="truncate">{item.label}</span>}
-                </button>
-              );
-            })}
+          <div className="space-y-4">
+            <div className="space-y-1">
+              {PRIMARY_NAV_DESTINATIONS.map((item) => renderItem(item, compact))}
+            </div>
+
+            <div className="space-y-1 border-t border-[color-mix(in_srgb,var(--line)_64%,transparent)] pt-3">
+              {!compact && (
+                <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-tight text-[var(--mute)]">
+                  Tools
+                </div>
+              )}
+              {SECONDARY_TOOL_DESTINATIONS.map((item) => renderItem(item, compact))}
+            </div>
           </div>
 
-          {/* Account & Data */}
+          {/* Account & Settings */}
           <div className="border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] pt-3">
             <button
               type="button"
-              title="Account & Data"
+              title="Account & Settings"
               aria-current={activeTab === 'vault' || activeTab === 'admin' ? 'page' : undefined}
               onClick={() => handleSelect('vault')}
               className={`sd-nav-item ${compact ? 'justify-center px-0' : ''}`}
             >
               <UserCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {!compact && <span className="truncate">Account &amp; Data</span>}
+              {!compact && <span className="truncate">Account &amp; Settings</span>}
             </button>
           </div>
         </nav>
@@ -165,7 +174,7 @@ export function Sidebar({
         aria-label="StudyWeb sidebar"
         data-collapsed={collapsed ? 'true' : undefined}
         className={`sd-sidebar hidden shrink-0 border-r border-[color-mix(in_srgb,var(--line)_72%,transparent)] lg:block ${
-          collapsed ? 'w-[64px]' : 'w-[228px]'
+          collapsed ? 'w-[64px]' : 'w-[224px]'
         } transition-[width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]`}
       >
         {navContent(false)}

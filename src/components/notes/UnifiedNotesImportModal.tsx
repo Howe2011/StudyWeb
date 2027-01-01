@@ -30,6 +30,7 @@ import {
   WorkspaceData,
 } from '../../types';
 import { getFolderBreadcrumbLabel } from '../../lib/notesExplorer';
+import { isUncategorizedSubjectId, normalizeSubjectRef } from '../../domain/resources';
 import { buildApiHeaders } from '../../lib/apiAuthHeaders';
 import { fileToOptimizedDataUrl } from '../../lib/imageUtils';
 import {
@@ -162,9 +163,11 @@ export function UnifiedNotesImportModal({
   const [insertPos, setInsertPos] = useState<BlockInsertPosition>(insertAfterBlockId ? 'cursor' : 'end');
   const [newTitle, setNewTitle] = useState('');
   const [targetSubjectId, setTargetSubjectId] = useState(
-    activeSubjectId && activeSubjectId !== 'ALL'
+    isUncategorizedSubjectId(activeSubjectId)
+      ? ''
+      : activeSubjectId && activeSubjectId !== 'ALL'
       ? activeSubjectId
-      : activeTopic?.subjectId || workspace.subjects[0]?.id || ''
+      : activeTopic?.subjectId ?? workspace.subjects[0]?.id ?? ''
   );
   const [targetFolderId, setTargetFolderId] = useState(defaultFolderId || '');
   const [confirmReplace, setConfirmReplace] = useState(false);
@@ -187,9 +190,11 @@ export function UnifiedNotesImportModal({
     setDestination(activeTopic ? 'insert' : 'new');
     setInsertPos(insertAfterBlockId ? 'cursor' : 'end');
     setTargetSubjectId(
-      activeSubjectId && activeSubjectId !== 'ALL'
+      isUncategorizedSubjectId(activeSubjectId)
+        ? ''
+        : activeSubjectId && activeSubjectId !== 'ALL'
         ? activeSubjectId
-        : activeTopic?.subjectId || workspace.subjects[0]?.id || ''
+        : activeTopic?.subjectId ?? workspace.subjects[0]?.id ?? ''
     );
     setTargetFolderId(defaultFolderId || '');
     setConfirmReplace(false);
@@ -448,12 +453,8 @@ export function UnifiedNotesImportModal({
 
     const subjId =
       destination === 'new'
-        ? targetSubjectId || workspace.subjects[0]?.id || ''
-        : activeTopic?.subjectId || targetSubjectId || workspace.subjects[0]?.id || '';
-    if (!subjId) {
-      setError('Create a subject first before saving notes.');
-      return;
-    }
+        ? normalizeSubjectRef(targetSubjectId)
+        : normalizeSubjectRef(activeTopic?.subjectId ?? targetSubjectId);
 
     const incomingNote = blocksToStructuredNote(finalBlocks, preview.note);
     let targetTopicId: string | undefined = activeTopic?.id;
@@ -1311,6 +1312,7 @@ export function UnifiedNotesImportModal({
                       }}
                       className="sd-input w-full text-sm"
                     >
+                      <option value="">Uncategorized (No subject)</option>
                       {workspace.subjects.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}

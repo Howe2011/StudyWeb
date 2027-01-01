@@ -115,13 +115,13 @@ import {
 import {
   NoteAccentColor,
   NoteBlockV2,
+  QuizDeckSummary,
   SharedStudyItem,
   StructuredNoteData,
   StudyFlashcard,
   StudyTopic,
   TimelineEventItem,
   WorkspaceData,
-  WorkspaceTab,
 } from '../types';
 import {
   FLOW_CAPTION_PREFIX,
@@ -157,7 +157,20 @@ import {
   NotesExplorerPrefs,
   saveNotesExplorerPrefs,
 } from '../lib/notesExplorer';
+import { AppNavigateFn } from '../app/navigation';
+import { clampContextExcerpt } from '../lib/assistantStore';
+import { readCachedCloudDecks } from '../lib/liveQuizCloud';
+import { fetchMcqDecksApi } from '../lib/mcqDeckApi';
+import { extractPlainTextFromNote } from '../lib/noteSchema';
 import { formatShortcut } from '../lib/platformShortcuts';
+import {
+  findPracticeDecksForTopic,
+  hasUncategorizedNotesOrFolders,
+  isUncategorizedSubjectId,
+  makeUncategorizedVirtualSubject,
+  normalizeSubjectRef,
+  UNCATEGORIZED_SUBJECT_ID,
+} from '../domain/resources';
 import { NotesShortcutsModal } from './notes/NotesShortcutsModal';
 import { UnifiedNotesImportModal } from './notes/UnifiedNotesImportModal';
 
@@ -178,7 +191,7 @@ interface NotesStudioViewProps {
   ) => Promise<{ ok: boolean; shareCode?: string; error?: string }>;
   onBrowseCommunityNotes?: () => void;
   onStudyTopicFlashcards?: (subjectId: string, topicId: string) => void;
-  onNavigate: (tab: WorkspaceTab) => void;
+  onNavigate: AppNavigateFn;
   sidebarOpen?: boolean;
   onEnsureSidebarOpen?: () => void;
   onToggleSidebar?: () => void;
@@ -325,23 +338,44 @@ export function NotesStudioView({
     }
   }, [userUid]);
 
+  const hasUncatNotes = useMemo(
+    () => hasUncategorizedNotesOrFolders(workspace),
+    [workspace]
+  );
+
   const activeSubject = useMemo(() => {
+    if (isUncategorizedSubjectId(selectedSubjectId)) {
+      return makeUncategorizedVirtualSubject();
+    }
     const byProp = workspace.subjects.find((s) => s.id === selectedSubjectId);
     if (byProp) return byProp;
+    if (
+      explorerPrefs.lastSubjectId &&
+      isUncategorizedSubjectId(explorerPrefs.lastSubjectId) &&
+      hasUncatNotes
+    ) {
+      return makeUncategorizedVirtualSubject();
+    }
     const byPref = explorerPrefs.lastSubjectId
       ? workspace.subjects.find((s) => s.id === explorerPrefs.lastSubjectId)
       : undefined;
-    return byPref || workspace.subjects[0] || null;
-  }, [workspace.subjects, selectedSubjectId, explorerPrefs.lastSubjectId]);
+    if (byPref) return byPref;
+    if (workspace.subjects[0]) return workspace.subjects[0];
+    return makeUncategorizedVirtualSubject();
+  }, [workspace.subjects, selectedSubjectId, explorerPrefs.lastSubjectId, hasUncatNotes]);
+
+  const activeSubjectExternalId = activeSubject.id || UNCATEGORIZED_SUBJECT_ID;
 
   const [activeMode, setActiveMode] = useState<'folder' | 'note'>(() => {
     if (initialTopicId) return 'note';
-    const sid = selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || '';
+    const sid =
+      selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || UNCATEGORIZED_SUBJECT_ID;
     const remembered = sid ? explorerPrefs.lastBySubject[sid] : undefined;
     return remembered?.kind === 'note' && remembered.id ? 'note' : 'folder';
   });
   const [activeFolderId, setActiveFolderId] = useState<string | null>(() => {
-    const sid = selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || '';
+    const sid =
+      selectedSubjectId || explorerPrefs.lastSubjectId || workspace.subjects[0]?.id || UNCATEGORIZED_SUBJECT_ID;
     const remembered = sid ? explorerPrefs.lastBySubject[sid] : undefined;
     return remembered?.kind === 'folder' ? remembered.id : null;
   });
@@ -664,10 +698,10 @@ export function NotesStudioView({
   }, [initialTopicId, activeSubject, workspace.topics, allFolders, hasTopicNotes]);
 
   useEffect(() => {
-    if (activeSubject && activeSubject.id !== selectedSubjectId) {
-      onSelectSubjectId(activeSubject.id);
+    if (activeSubject && activeSubjectExternalId !== selectedSubjectId) {
+      onSelectSubjectId(activeSubjectExternalId);
     }
-  }, [activeSubject, selectedSubjectId, onSelectSubjectId]);
+  }, [activeSubject, activeSubjectExternalId, selectedSubjectId, onSelectSubjectId]);
 
   const activeFolder = useMemo(() => {
     if (!activeFolderId || !activeSubject) return null;
@@ -712,27 +746,27 @@ export function NotesStudioView({
         activeMode === 'note' && activeTopic
           ? { kind: 'note' as const, id: activeTopic.id }
           : { kind: 'folder' as const, id: activeFolder?.id ?? null };
-      const existing = prev.lastBySubject[activeSubject.id];
+      const existing = prev.lastBySubject[activeSubjectExternalId];
       const expandedArr = Array.from(expandedFolderIds);
       const sameEntry = existing && existing.kind === entry.kind && existing.id === entry.id;
-      const sameSubj = prev.lastSubjectId === activeSubject.id;
+      const sameSubj = prev.lastSubjectId === activeSubjectExternalId;
       const prevExpanded = prev.expandedFolderIds || [];
       const sameExpanded =
         prevExpanded.length === expandedArr.length &&
         prevExpanded.every((id, i) => id === expandedArr[i]);
       if (sameEntry && sameSubj && sameExpanded) return prev;
       const next: NotesExplorerPrefs = {
-        lastSubjectId: activeSubject.id,
+        lastSubjectId: activeSubjectExternalId,
         lastBySubject: {
           ...prev.lastBySubject,
-          [activeSubject.id]: entry,
+          [activeSubjectExternalId]: entry,
         },
         expandedFolderIds: expandedArr,
       };
       saveNotesExplorerPrefs(next, userUid);
       return next;
     });
-  }, [activeSubject, activeMode, activeTopic, activeFolder, expandedFolderIds, userUid]);
+  }, [activeSubject, activeSubjectExternalId, activeMode, activeTopic, activeFolder, expandedFolderIds, userUid]);
 
   const activeTopicShare = useMemo(
     () => (activeTopic ? sharedNoteByTopicId?.get(activeTopic.id) || null : null),
@@ -1904,6 +1938,60 @@ export function NotesStudioView({
     });
   }, [workspace.flashcards, activeTopic, activeSubject, linkedFolderDeckNames]);
 
+  const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>(
+    () => readCachedCloudDecks() || []
+  );
+  useEffect(() => {
+    let alive = true;
+    const syncMcqs = () => {
+      void fetchMcqDecksApi()
+        .then((res) => {
+          if (alive) setMcqDecks(res.decks);
+        })
+        .catch(() => undefined);
+    };
+    syncMcqs();
+    window.addEventListener('studyweb:mcq-decks-updated', syncMcqs);
+    return () => {
+      alive = false;
+      window.removeEventListener('studyweb:mcq-decks-updated', syncMcqs);
+    };
+  }, []);
+
+  const activeTopicPracticeLinks = useMemo(() => {
+    if (!activeTopic) return null;
+    return findPracticeDecksForTopic(workspace, mcqDecks, activeTopic);
+  }, [workspace, mcqDecks, activeTopic]);
+
+  const linkedPracticeTotalCount =
+    (activeTopicPracticeLinks?.mcqDecks.length || 0) +
+    (activeTopicPracticeLinks?.flashcardDecks.length || 0);
+
+  const handleOpenLinkedPractice = useCallback(() => {
+    if (!activeSubject) return;
+    onNavigate('practice', {
+      subjectId: activeSubjectExternalId || activeSubject.id,
+      practiceMode: 'library',
+      ...(activeTopic ? { topicId: activeTopic.id } : {}),
+    });
+  }, [activeSubject, activeSubjectExternalId, activeTopic, onNavigate]);
+
+  const handleAskAiAboutActiveNote = useCallback(() => {
+    if (!activeTopic) return;
+    const plain = extractPlainTextFromNote(activeTopic.notes);
+    onNavigate('assistant', {
+      assistantContext: {
+        kind: 'note',
+        id: activeTopic.id,
+        subjectId: activeTopic.subjectId,
+        subjectName: activeSubject?.name || 'Notes',
+        title: activeTopic.name || 'Untitled note',
+        excerpt: clampContextExcerpt(plain),
+        prompt: `Help me revise "${activeTopic.name}" — summarize the key points or quiz me on it.`,
+      },
+    });
+  }, [activeTopic, activeSubject, onNavigate]);
+
   const handleToggleFolderLink = (folderId: string, shouldLink: boolean) => {
     if (!activeTopic || !activeSubject) return;
     onUpdateWorkspace((prev) => {
@@ -2228,14 +2316,17 @@ export function NotesStudioView({
   };
 
   const handleSwitchSubject = (subjectId: string) => {
-    if (!subjectId || subjectId === activeSubject?.id) return;
-    const remembered = explorerPrefs.lastBySubject[subjectId];
-    onSelectSubjectId(subjectId);
+    if (!subjectId) return;
+    const normalizedId = normalizeSubjectRef(subjectId);
+    const extId = normalizedId || UNCATEGORIZED_SUBJECT_ID;
+    if (normalizedId === activeSubject?.id) return;
+    const remembered = explorerPrefs.lastBySubject[extId];
+    onSelectSubjectId(extId);
     setSidebarSearch('');
     setViewMode('read');
     if (remembered?.kind === 'note' && remembered.id) {
       const exists = workspace.topics.some(
-        (t) => t.id === remembered.id && t.subjectId === subjectId && !t.taskOnly
+        (t) => t.id === remembered.id && t.subjectId === normalizedId && !t.taskOnly
       );
       if (exists) {
         setSelectedTopicId(remembered.id);
@@ -2258,7 +2349,7 @@ export function NotesStudioView({
     const validFolderId =
       remembered?.kind === 'folder' &&
       remembered.id &&
-      allFolders.some((f) => f.id === remembered.id && f.subjectId === subjectId)
+      allFolders.some((f) => f.id === remembered.id && f.subjectId === normalizedId)
         ? remembered.id
         : null;
     setActiveFolderId(validFolderId);
@@ -2284,10 +2375,11 @@ export function NotesStudioView({
   };
 
   const handleCreateNoteFromSidebar = (subjectId: string, folderId?: string | null) => {
+    const normalizedSubjId = normalizeSubjectRef(subjectId);
     const newId = makeId('topic');
     const created: StudyTopic = {
       id: newId,
-      subjectId,
+      subjectId: normalizedSubjId,
       noteFolderId: folderId || '',
       name: 'Untitled note',
       noteOnly: true,
@@ -2300,8 +2392,8 @@ export function NotesStudioView({
       topics: [...prev.topics, created],
       updatedAt: new Date().toISOString(),
     }));
-    if (subjectId !== activeSubject?.id) {
-      onSelectSubjectId(subjectId);
+    if (normalizedSubjId !== activeSubject?.id) {
+      onSelectSubjectId(normalizedSubjId || UNCATEGORIZED_SUBJECT_ID);
     }
     if (folderId) {
       setExpandedFolderIds((prev) => {
@@ -2319,6 +2411,7 @@ export function NotesStudioView({
   const handleCreateFolder = (subjectId: string, name: string, parentFolderId: string | null) => {
     const clean = name.trim();
     if (!clean) return;
+    const normalizedSubjId = normalizeSubjectRef(subjectId);
     const nowIso = new Date().toISOString();
     const folderId = makeFolderId();
     onUpdateWorkspace((prev) => ({
@@ -2327,7 +2420,7 @@ export function NotesStudioView({
         ...(prev.noteFolders || []),
         {
           id: folderId,
-          subjectId,
+          subjectId: normalizedSubjId,
           ...(parentFolderId ? { parentFolderId } : {}),
           name: clean,
           createdAt: nowIso,
@@ -2456,16 +2549,18 @@ export function NotesStudioView({
     targetSubjectId: string,
     targetFolderId: string | null
   ) => {
+    const normalizedTargetSubjId = normalizeSubjectRef(targetSubjectId);
+    const nextExternalSubjId = normalizedTargetSubjId || UNCATEGORIZED_SUBJECT_ID;
     if (item.kind === 'folder') {
-      handleMoveFolderDrop(item.id, targetFolderId, targetSubjectId, 'inside', null);
-      if (targetSubjectId !== activeSubject?.id && activeFolderId === item.id) {
-        onSelectSubjectId(targetSubjectId);
+      handleMoveFolderDrop(item.id, targetFolderId, normalizedTargetSubjId, 'inside', null);
+      if (normalizedTargetSubjId !== activeSubject?.id && activeFolderId === item.id) {
+        onSelectSubjectId(nextExternalSubjId);
       }
       showNotice(`Moved folder "${item.name}".`);
     } else {
-      handleMoveNoteDrop(item.id, targetFolderId, targetSubjectId, 'inside', null);
-      if (targetSubjectId !== activeSubject?.id && activeTopic?.id === item.id) {
-        onSelectSubjectId(targetSubjectId);
+      handleMoveNoteDrop(item.id, targetFolderId, normalizedTargetSubjId, 'inside', null);
+      if (normalizedTargetSubjId !== activeSubject?.id && activeTopic?.id === item.id) {
+        onSelectSubjectId(nextExternalSubjId);
       }
       showNotice(`Moved note "${item.name}".`);
     }
@@ -2477,8 +2572,9 @@ export function NotesStudioView({
 
   const handleSelectNoteFromWorkspace = (subjectId: string, topicId: string) => {
     const note = workspace.topics.find((t) => t.id === topicId);
-    if (subjectId !== activeSubject?.id) {
-      onSelectSubjectId(subjectId);
+    const normalizedSubjId = normalizeSubjectRef(subjectId);
+    if (normalizedSubjId !== activeSubject?.id) {
+      onSelectSubjectId(normalizedSubjId || UNCATEGORIZED_SUBJECT_ID);
     }
     if (note?.noteFolderId) {
       const path = getFolderPath(note.noteFolderId, allFolders);
@@ -2526,7 +2622,7 @@ export function NotesStudioView({
         {
           id: newId,
           name: clean,
-          examBoard: 'General',
+          examBoard: '',
           color,
           examDate: '',
           weight: 2,
@@ -3621,6 +3717,7 @@ export function NotesStudioView({
               activeHeadingId={activeHeadingId}
               linkedCardsCount={activeTopicLinkedCards.length}
               linkedDecksCount={linkedDecksCount + linkedFoldersCount}
+              linkedPracticeDecksCount={linkedPracticeTotalCount}
               isHistorySubject={isHistorySubject}
               recallMode={readRecallMode}
               focusMode={focusMode}
@@ -3649,11 +3746,13 @@ export function NotesStudioView({
               }}
               onStudyFlashcards={() => {
                 if (activeSubject && activeTopic && onStudyTopicFlashcards) {
-                  onStudyTopicFlashcards(activeSubject.id, activeTopic.id);
+                  onStudyTopicFlashcards(activeSubjectExternalId || activeSubject.id, activeTopic.id);
                 }
               }}
               onOpenLinkDecks={() => setLinkDecksModalOpen(true)}
               onMakeFlashcardsFromTerms={handleMakeFlashcardsFromTerms}
+              onOpenLinkedPractice={handleOpenLinkedPractice}
+              onAskAiAboutNote={handleAskAiAboutActiveNote}
               onOpenPresentMode={() => {
                 setPresentSlideIdx(0);
                 setPresentRecallMode('off');
@@ -3684,6 +3783,7 @@ export function NotesStudioView({
                 activeHeadingId={activeHeadingId}
                 linkedCardsCount={activeTopicLinkedCards.length}
                 linkedDecksCount={linkedDecksCount + linkedFoldersCount}
+                linkedPracticeDecksCount={linkedPracticeTotalCount}
                 isHistorySubject={isHistorySubject}
                 recallMode={readRecallMode}
                 focusMode={focusMode}
@@ -3719,7 +3819,7 @@ export function NotesStudioView({
                 onStudyFlashcards={() => {
                   setMobileToolsOpen(false);
                   if (activeSubject && activeTopic && onStudyTopicFlashcards) {
-                    onStudyTopicFlashcards(activeSubject.id, activeTopic.id);
+                    onStudyTopicFlashcards(activeSubjectExternalId || activeSubject.id, activeTopic.id);
                   }
                 }}
                 onOpenLinkDecks={() => {
@@ -3727,6 +3827,14 @@ export function NotesStudioView({
                   setLinkDecksModalOpen(true);
                 }}
                 onMakeFlashcardsFromTerms={handleMakeFlashcardsFromTerms}
+                onOpenLinkedPractice={() => {
+                  setMobileToolsOpen(false);
+                  handleOpenLinkedPractice();
+                }}
+                onAskAiAboutNote={() => {
+                  setMobileToolsOpen(false);
+                  handleAskAiAboutActiveNote();
+                }}
                 onOpenPresentMode={() => {
                   setMobileToolsOpen(false);
                   setPresentSlideIdx(0);
@@ -4629,7 +4737,7 @@ export function NotesStudioView({
           setImportDefaultFolderId(null);
         }}
         workspace={workspace}
-        activeSubjectId={activeSubject?.id || ''}
+        activeSubjectId={activeSubjectExternalId}
         activeTopic={activeMode === 'note' ? activeTopic : null}
         defaultFolderId={importDefaultFolderId ?? (activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null)}
         insertAfterBlockId={importAfterBlockId}
@@ -4654,16 +4762,14 @@ export function NotesStudioView({
         topics={workspace.topics}
         onSelectNote={handleSelectNoteFromWorkspace}
         onCreateNote={() => {
-          const sid = activeSubject?.id || workspace.subjects[0]?.id;
+          const sid = activeSubject ? activeSubject.id : workspace.subjects[0]?.id ?? '';
           const fid = activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null;
-          if (sid) handleCreateNoteFromSidebar(sid, fid);
+          handleCreateNoteFromSidebar(sid, fid);
         }}
         onCreateFolder={() => {
-          const sid = activeSubject?.id || workspace.subjects[0]?.id;
-          if (sid) {
-            const parentId = activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null;
-            handleCreateFolder(sid, 'New folder', parentId);
-          }
+          const sid = activeSubject ? activeSubject.id : workspace.subjects[0]?.id ?? '';
+          const parentId = activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null;
+          handleCreateFolder(sid, 'New folder', parentId);
         }}
         onOpenImport={() => {
           setImportDefaultFolderId(activeMode === 'folder' ? activeFolder?.id ?? null : activeTopic?.noteFolderId || null);

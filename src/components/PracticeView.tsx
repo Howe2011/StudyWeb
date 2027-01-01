@@ -102,6 +102,20 @@ import { extractExplicitHighlightSpans, stripInlineRichTags } from '../lib/inlin
 import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { SESSION_STYLE_META, StudySessionStyle } from '../lib/studySessionBuilder';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
+import type { AppNavigateFn } from '../app/navigation';
+import {
+  buildPracticeSubjectCatalog,
+  buildUnifiedDecksForSubjectOption,
+  filterUnifiedDecksByActivity,
+  isUncategorizedSubjectId,
+  PracticeActivityFilter,
+  SubjectOptionItem,
+  UNCATEGORIZED_SUBJECT_ID,
+  UNCATEGORIZED_SUBJECT_LABEL,
+  UnifiedDeckEntry,
+} from '../features/practice/practiceCatalog';
+import { deriveFlashcardSrsRating, PracticeOutcomeFormat } from '../domain/learning';
+import { resolveSourceNoteForDeck } from '../domain/resources';
 import {
   DeckSnapshot,
   McqFolderGroup,
@@ -168,32 +182,14 @@ interface PracticeViewProps {
   defaultNickname: string;
   initialMode?: PracticeSubMode;
   modeNonce?: number;
+  onModeChange?: (mode: PracticeSubMode) => void;
   isActiveTab?: boolean;
   pendingQuizLaunch?: QuizLaunchRequest | null;
   onConsumeQuizLaunch?: () => void;
-  onNavigate: (tab: WorkspaceTab) => void;
+  onNavigate: AppNavigateFn;
   onReturnToLastNotes?: () => void;
   sidebarOpen?: boolean;
   onLibrarySidebarActiveChange?: (active: boolean) => void;
-}
-
-interface UnifiedDeckEntry {
-  key: string;
-  title: string;
-  subjectId: string;
-  subjectName: string;
-  subjectColor: string;
-  flashcards: StudyFlashcard[];
-  dueCount: number;
-  masteredCount: number;
-  mcqDeck?: QuizDeckSummary;
-}
-
-interface SubjectOptionItem {
-  id: string;
-  name: string;
-  color: string;
-  isRegisteredSubject: boolean;
 }
 
 const SUBJECT_PALETTE = ['#2F5F8A', '#0D9488', '#D97706', '#9333EA', '#DC2626', '#2563EB'];
@@ -213,6 +209,7 @@ function PracticeViewInner({
   defaultNickname,
   initialMode = 'library',
   modeNonce = 0,
+  onModeChange,
   isActiveTab = true,
   pendingQuizLaunch,
   onConsumeQuizLaunch,
@@ -285,7 +282,10 @@ function PracticeViewInner({
 
   useEffect(() => {
     if (mode === 'live') setLiveMounted(true);
-  }, [mode]);
+    if (isActiveTab) {
+      onModeChange?.(mode);
+    }
+  }, [mode, isActiveTab, onModeChange]);
 
   // MCQ Decks backend state (seeded synchronously from local cache for instant render)
   const [mcqDecks, setMcqDecks] = useState<QuizDeckSummary[]>(() => readCachedCloudDecks());
@@ -364,6 +364,7 @@ function PracticeViewInner({
 
   // Library navigation, selection & search
   const [searchQuery, setSearchQuery] = useState('');
+  const [activityFilter, setActivityFilter] = useState<PracticeActivityFilter>('all');
   const [deckSortMode, setDeckSortMode] = useState<'default' | 'alpha' | 'due' | 'weakest' | 'size'>('default');
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [selectedDeckKeys, setSelectedDeckKeys] = useState<Set<string>>(new Set());
@@ -457,57 +458,39 @@ function PracticeViewInner({
   );
 
   useEffect(() => {
-    onLibrarySidebarActiveChange?.(mode === 'library' && !progressiveSession);
+    onLibrarySidebarActiveChange?.(!progressiveSession && mode !== 'live');
   }, [mode, progressiveSession, onLibrarySidebarActiveChange]);
 
-  // Unified Subject directory combining workspace.subjects + any extra MCQ subject names
-  const subjectCatalog = useMemo<SubjectOptionItem[]>(() => {
-    const byLower = new Map<string, SubjectOptionItem>();
-    for (const s of workspace.subjects) {
-      const name = s.name.trim() || 'General';
-      byLower.set(name.toLowerCase(), {
-        id: s.id,
-        name,
-        color: s.color || '#2F5F8A',
-        isRegisteredSubject: true,
-      });
-    }
-    const extraNames = [
-      ...(workspace.mcqSubjects || []),
-      ...mcqDecks.map((d) => (d.subject || 'General').trim() || 'General'),
-    ];
-    for (const raw of extraNames) {
-      const clean = raw.trim();
-      if (!clean) continue;
-      const key = clean.toLowerCase();
-      if (!byLower.has(key)) {
-        byLower.set(key, {
-          id: `__mcq_subj__:${clean}`,
-          name: clean,
-          color: SUBJECT_PALETTE[byLower.size % SUBJECT_PALETTE.length],
-          isRegisteredSubject: false,
-        });
-      }
-    }
-    return Array.from(byLower.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [workspace.subjects, workspace.mcqSubjects, mcqDecks]);
+  // Unified Subject directory combining workspace.subjects, extra MCQ subjects, and Uncategorized items
+  const subjectCatalog = useMemo<SubjectOptionItem[]>(
+    () =>
+      buildPracticeSubjectCatalog(
+        workspace.subjects,
+        workspace.mcqSubjects,
+        workspace.flashcards,
+        mcqDecks
+      ),
+    [workspace.subjects, workspace.mcqSubjects, workspace.flashcards, mcqDecks]
+  );
 
-  // Active dedicated subject
+  // Active dedicated subject (supports real subjects, MCQ-only virtual subjects, and Uncategorized)
   const activeSubject = useMemo<SubjectOptionItem | null>(() => {
     if (selectedSubjectId && selectedSubjectId !== 'ALL') {
       const byId = subjectCatalog.find((s) => s.id === selectedSubjectId);
       if (byId) return byId;
     }
     const withContent = subjectCatalog.find(
-      (s) =>
-        workspace.flashcards.some((c) => c.subjectId === s.id) ||
-        mcqDecks.some((d) => ((d.subject || 'General').trim() || 'General').toLowerCase() === s.name.toLowerCase())
+      (s) => buildUnifiedDecksForSubjectOption(s, workspace.flashcards, mcqDecks).length > 0
     );
     return withContent || subjectCatalog[0] || null;
   }, [subjectCatalog, selectedSubjectId, workspace.flashcards, mcqDecks]);
 
   useEffect(() => {
-    if (activeSubject?.isRegisteredSubject && selectedSubjectId !== activeSubject.id) {
+    if (
+      activeSubject &&
+      (activeSubject.isRegisteredSubject || activeSubject.isUncategorized) &&
+      selectedSubjectId !== activeSubject.id
+    ) {
       onSelectSubjectId(activeSubject.id);
     }
   }, [activeSubject, selectedSubjectId, onSelectSubjectId]);
@@ -518,7 +501,8 @@ function PracticeViewInner({
 
   const ensureWorkspaceSubjectId = useCallback(
     (subjNameRaw: string): string => {
-      const clean = (subjNameRaw || 'General').trim() || 'General';
+      const clean = (subjNameRaw || '').trim();
+      if (!clean || clean.toLowerCase() === 'uncategorized') return '';
       const existing = workspace.subjects.find(
         (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
       );
@@ -544,73 +528,16 @@ function PracticeViewInner({
     [workspace.subjects, onUpdateWorkspace]
   );
 
-  // Build unified decks inside the dedicated active subject
+  // Full sorted unified decks for the active subject
   const unifiedSubjectDecks = useMemo<UnifiedDeckEntry[]>(() => {
-    if (!activeSubject) return [];
-    const nowMs = Date.now();
-    const map = new Map<string, UnifiedDeckEntry>();
-
-    // 1. Flashcards belonging to this subject
-    for (const card of workspace.flashcards) {
-      if (card.subjectId !== activeSubject.id) continue;
-      const title = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
-      const normKey = title.toLowerCase();
-      let entry = map.get(normKey);
-      if (!entry) {
-        entry = {
-          key: `${activeSubject.id}:::${title}`,
-          title,
-          subjectId: activeSubject.id,
-          subjectName: activeSubject.name,
-          subjectColor: activeSubject.color,
-          flashcards: [],
-          dueCount: 0,
-          masteredCount: 0,
-        };
-        map.set(normKey, entry);
-      }
-      entry.flashcards.push(card);
-      if (card.dueAt <= nowMs) entry.dueCount += 1;
-      if (card.box >= 4) entry.masteredCount += 1;
-    }
-
-    // 2. Match or add MCQ sets belonging to this subject
-    for (const deck of mcqDecks) {
-      const deckSubj = ((deck.subject || 'General').trim() || 'General').toLowerCase();
-      if (deckSubj !== activeSubject.name.toLowerCase()) continue;
-      const title = deck.title.trim() || 'Untitled Quiz';
-      const normKey = title.toLowerCase();
-      const existing = map.get(normKey);
-      if (existing) {
-        existing.mcqDeck = deck;
-      } else {
-        map.set(normKey, {
-          key: `${activeSubject.id}:::${title}`,
-          title,
-          subjectId: activeSubject.id,
-          subjectName: activeSubject.name,
-          subjectColor: activeSubject.color,
-          flashcards: [],
-          dueCount: 0,
-          masteredCount: 0,
-          mcqDeck: deck,
-        });
-      }
-    }
-
-    let list = Array.from(map.values());
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      list = list.filter((e) => e.title.toLowerCase().includes(q));
-    }
-
+    const list = buildUnifiedDecksForSubjectOption(activeSubject, workspace.flashcards, mcqDecks);
     const computeMasteryRatio = (entry: UnifiedDeckEntry): number => {
       const count = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
       if (count === 0) return 0;
       return countMasteredForEntry(entry, adaptiveMapSnapshot) / count;
     };
 
-    list.sort((a, b) => {
+    return [...list].sort((a, b) => {
       if (deckSortMode === 'due') {
         if (b.dueCount !== a.dueCount) return b.dueCount - a.dueCount;
       } else if (deckSortMode === 'weakest') {
@@ -623,16 +550,23 @@ function PracticeViewInner({
       }
       return a.title.localeCompare(b.title);
     });
-    return list;
   }, [
     activeSubject,
     workspace.flashcards,
     mcqDecks,
-    searchQuery,
     deckSortMode,
     adaptiveMapSnapshot,
     countMasteredForEntry,
   ]);
+
+  const filteredSubjectDecks = useMemo<UnifiedDeckEntry[]>(
+    () =>
+      filterUnifiedDecksByActivity(unifiedSubjectDecks, {
+        query: searchQuery,
+        activityFilter,
+      }),
+    [unifiedSubjectDecks, searchQuery, activityFilter]
+  );
 
   // MCQ / Practice folders for active subject (strictly isolated from Flashcards deckGroups)
   const subjectFolderBundles = useMemo(() => {
@@ -644,18 +578,27 @@ function PracticeViewInner({
     }
 
     const activeSubjLower = activeSubject.name.trim().toLowerCase();
-    const mcqFolders = (workspace.mcqFolders || []).filter(
-      (f) => ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower
-    );
+    const mcqFolders = (workspace.mcqFolders || []).filter((f) => {
+      const fSubj = (f.subject || '').trim().toLowerCase();
+      if (activeSubject.isUncategorized) {
+        return fSubj === '' || fSubj === 'uncategorized';
+      }
+      return fSubj === activeSubjLower;
+    });
 
+    const isFiltered = Boolean(searchQuery.trim() || activityFilter !== 'all');
     const { bundles, unfoldered } = partitionDecksByMcqFolders(
       mcqFolders,
-      unifiedSubjectDecks,
+      filteredSubjectDecks,
       (d) => ({ key: d.key, title: d.title, mcqId: d.mcqDeck?.id })
     );
 
+    const visibleBundles = isFiltered
+      ? bundles.filter((b) => b.decks.length > 0)
+      : bundles;
+
     return {
-      folders: bundles.map(({ folder, decks }) => ({
+      folders: visibleBundles.map(({ folder, decks }) => ({
         id: folder.id,
         name: folder.name,
         source: 'mcq' as const,
@@ -663,7 +606,7 @@ function PracticeViewInner({
       })),
       unfoldered,
     };
-  }, [activeSubject, workspace.mcqFolders, unifiedSubjectDecks]);
+  }, [activeSubject, workspace.mcqFolders, filteredSubjectDecks, searchQuery, activityFilter]);
 
   interface PracticeFolderTreeNode {
     nodeKey: string;
@@ -741,14 +684,17 @@ function PracticeViewInner({
       const titles = new Set<string>();
       let cards = 0;
       let mcqs = 0;
+      const isUncat = Boolean(s.isUncategorized || isUncategorizedSubjectId(s.id));
       for (const c of workspace.flashcards) {
-        if (c.subjectId === s.id) {
+        const cSubjId = (c.subjectId || '').trim();
+        if (isUncat ? cSubjId === '' : cSubjId === s.id) {
           cards += 1;
           titles.add(((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase());
         }
       }
       for (const d of mcqDecks) {
-        if (((d.subject || 'General').trim() || 'General').toLowerCase() === s.name.toLowerCase()) {
+        const dSubj = (d.subject || '').trim().toLowerCase();
+        if (isUncat ? dSubj === '' : dSubj === s.name.trim().toLowerCase()) {
           mcqs += 1;
           titles.add(d.title.trim().toLowerCase());
         }
@@ -1143,12 +1089,15 @@ function PracticeViewInner({
     const cleanName = normalizeFolderPath(inlineNewFolderName);
     if (!cleanName) return;
 
-    const activeSubjLower = activeSubject.name.trim().toLowerCase();
-    const existing = (workspace.mcqFolders || []).find(
-      (f) =>
-        ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower &&
+    const folderSubjName = activeSubject.isUncategorized ? '' : activeSubject.name;
+    const activeSubjLower = folderSubjName.trim().toLowerCase();
+    const existing = (workspace.mcqFolders || []).find((f) => {
+      const fSubj = (f.subject || '').trim().toLowerCase();
+      return (
+        (activeSubject.isUncategorized ? fSubj === '' || fSubj === 'uncategorized' : fSubj === activeSubjLower) &&
         normalizeFolderPath(f.name).toLowerCase() === cleanName.toLowerCase()
-    );
+      );
+    });
     if (existing) {
       setInlineNewFolderOpen(false);
       setInlineNewFolderName('');
@@ -1164,7 +1113,7 @@ function PracticeViewInner({
     const folder: McqFolderGroup = {
       id: makeId('mfol'),
       name: cleanName,
-      subject: activeSubject.name,
+      subject: folderSubjName,
       deckIds: [],
       createdAt: new Date().toISOString(),
     };
@@ -1188,14 +1137,16 @@ function PracticeViewInner({
     if (!nextNorm || nextNorm.toLowerCase() === normalizeFolderPath(oldFullPath).toLowerCase()) {
       return;
     }
-    const resolvedSubjId = activeSubject.isRegisteredSubject
+    const resolvedSubjId = activeSubject.isUncategorized
+      ? ''
+      : activeSubject.isRegisteredSubject
       ? activeSubject.id
       : ensureWorkspaceSubjectId(activeSubject.name);
 
     onUpdateWorkspace((prev) =>
       renameFolderPathInWorkspace(prev, {
         subjectId: resolvedSubjId,
-        subjectName: activeSubject.name,
+        subjectName: activeSubject.isUncategorized ? '' : activeSubject.name,
         oldPath: oldFullPath,
         newPath: nextNorm,
       })
@@ -1205,7 +1156,9 @@ function PracticeViewInner({
 
   const handleNestFolder = (sourcePath: string, targetParentPath: string | null) => {
     if (!activeSubject) return;
-    const resolvedSubjId = activeSubject.isRegisteredSubject
+    const resolvedSubjId = activeSubject.isUncategorized
+      ? ''
+      : activeSubject.isRegisteredSubject
       ? activeSubject.id
       : ensureWorkspaceSubjectId(activeSubject.name);
     if (targetParentPath && isSameOrDescendantPath(targetParentPath, sourcePath)) {
@@ -1214,7 +1167,7 @@ function PracticeViewInner({
     onUpdateWorkspace((prev) =>
       nestFolderIntoTargetPath(prev, {
         subjectId: resolvedSubjId,
-        subjectName: activeSubject.name,
+        subjectName: activeSubject.isUncategorized ? '' : activeSubject.name,
         sourcePath,
         targetParentPath,
       })
@@ -1232,18 +1185,21 @@ function PracticeViewInner({
     const cleanChild = normalizeFolderPath(childNameRaw);
     if (!cleanChild) return;
     const fullPath = normalizeFolderPath(`${parentPath} / ${cleanChild}`);
-    const activeSubjLower = activeSubject.name.trim().toLowerCase();
+    const folderSubjName = activeSubject.isUncategorized ? '' : activeSubject.name;
+    const activeSubjLower = folderSubjName.trim().toLowerCase();
 
-    const existing = (workspace.mcqFolders || []).find(
-      (f) =>
-        ((f.subject || 'General').trim() || 'General').toLowerCase() === activeSubjLower &&
+    const existing = (workspace.mcqFolders || []).find((f) => {
+      const fSubj = (f.subject || '').trim().toLowerCase();
+      return (
+        (activeSubject.isUncategorized ? fSubj === '' || fSubj === 'uncategorized' : fSubj === activeSubjLower) &&
         normalizeFolderPath(f.name).toLowerCase() === fullPath.toLowerCase()
-    );
+      );
+    });
     if (!existing) {
       const folder: McqFolderGroup = {
         id: makeId('mfol'),
         name: fullPath,
-        subject: activeSubject.name,
+        subject: folderSubjName,
         deckIds: [],
         createdAt: new Date().toISOString(),
       };
@@ -1267,7 +1223,7 @@ function PracticeViewInner({
     setConfirmDeleteFolderKey(null);
     const normPathLower = normalizeFolderPath(node.fullPath).toLowerCase();
     const prefixLower = `${normPathLower} / `;
-    const activeSubjLower = activeSubject.name.trim().toLowerCase();
+    const activeSubjLower = activeSubject.isUncategorized ? '' : activeSubject.name.trim().toLowerCase();
 
     if (deleteDecksInside && node.allDecks.length > 0) {
       await handleMassDeleteEntries(node.allDecks, `folder "${node.segment}"`, {
@@ -1279,7 +1235,8 @@ function PracticeViewInner({
     onUpdateWorkspace((prev) => ({
       ...prev,
       mcqFolders: (prev.mcqFolders || []).filter((f) => {
-        const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+        const fSubjRaw = (f.subject || '').trim().toLowerCase();
+        const fSubjLower = fSubjRaw === 'uncategorized' ? '' : fSubjRaw;
         if (fSubjLower !== activeSubjLower) return true;
         const fLower = normalizeFolderPath(f.name).toLowerCase();
         return fLower !== normPathLower && !fLower.startsWith(prefixLower);
@@ -1298,21 +1255,24 @@ function PracticeViewInner({
   ) => {
     const destSubj = targetSubj || activeSubject;
     if (!destSubj) return;
-    const destSubjId = destSubj.isRegisteredSubject
+    const destSubjId = destSubj.isUncategorized
+      ? ''
+      : destSubj.isRegisteredSubject
       ? destSubj.id
       : ensureWorkspaceSubjectId(destSubj.name);
-    const sameSubject = destSubj.id === entry.subjectId;
+    const destSubjName = destSubj.isUncategorized ? '' : destSubj.name;
+    const sameSubject = destSubjId === (entry.subjectId || '');
 
     setErrorMsg(null);
     try {
       // 1. Move MCQ set if moving across subjects
       if (!sameSubject && entry.mcqDeck) {
         const nextMode = await updateMcqDeckMetaApi(backendMode, entry.mcqDeck.id, {
-          subject: destSubj.name,
+          subject: destSubjName,
         });
         if (nextMode !== backendMode) setBackendMode(nextMode);
         setMcqDecks((prev) =>
-          prev.map((d) => (d.id === entry.mcqDeck!.id ? { ...d, subject: destSubj.name } : d))
+          prev.map((d) => (d.id === entry.mcqDeck!.id ? { ...d, subject: destSubjName } : d))
         );
         setMcqRefreshNonce((n) => n + 1);
       }
@@ -1322,10 +1282,10 @@ function PracticeViewInner({
         assignDeckInWorkspaceFolders(prev, {
           entryTitle: entry.title,
           entrySubjectId: entry.subjectId,
-          entrySubjectName: entry.subjectName,
+          entrySubjectName: entry.subjectId ? entry.subjectName : '',
           entryMcqId: entry.mcqDeck?.id,
           destSubjectId: destSubjId,
-          destSubjectName: destSubj.name,
+          destSubjectName: destSubjName,
           targetFolderId,
           targetFolderPath,
         })
@@ -1352,10 +1312,14 @@ function PracticeViewInner({
     fromSubjName: string,
     destSubj: SubjectOptionItem
   ) => {
-    if (destSubj.id === fromSubjId) return;
-    const destSubjId = destSubj.isRegisteredSubject
+    const cleanFromId = isUncategorizedSubjectId(fromSubjId) ? '' : fromSubjId;
+    const destSubjId = destSubj.isUncategorized
+      ? ''
+      : destSubj.isRegisteredSubject
       ? destSubj.id
       : ensureWorkspaceSubjectId(destSubj.name);
+    if (destSubjId === cleanFromId) return;
+    const destSubjName = destSubj.isUncategorized ? '' : destSubj.name;
 
     const normPathLower = normalizeFolderPath(folderPath).toLowerCase();
     const prefixLower = `${normPathLower} / `;
@@ -1374,20 +1338,22 @@ function PracticeViewInner({
     try {
       let latestMode = backendMode;
       for (const mId of memberMcqIds) {
-        latestMode = await updateMcqDeckMetaApi(latestMode, mId, { subject: destSubj.name });
+        latestMode = await updateMcqDeckMetaApi(latestMode, mId, { subject: destSubjName });
       }
       if (latestMode !== backendMode) setBackendMode(latestMode);
       await refreshMcqDecks(latestMode);
       setMcqRefreshNonce((n) => n + 1);
 
-      const fromSubjLower = fromSubjName.trim().toLowerCase();
+      const fromSubjRawLower = fromSubjName.trim().toLowerCase();
+      const fromSubjLower =
+        cleanFromId === '' || fromSubjRawLower === 'uncategorized' ? '' : fromSubjRawLower;
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards:
           flashcardOnlyTitlesLower.size > 0
             ? prev.flashcards.map((c) => {
                 if (
-                  c.subjectId === fromSubjId &&
+                  (c.subjectId || '') === cleanFromId &&
                   flashcardOnlyTitlesLower.has(
                     ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase()
                   )
@@ -1400,7 +1366,7 @@ function PracticeViewInner({
         ...(flashcardOnlyTitlesLower.size > 0
           ? {
               deckGroups: (prev.deckGroups || []).map((g) => {
-                if (g.subjectId !== fromSubjId) return g;
+                if ((g.subjectId || '') !== cleanFromId) return g;
                 const without = g.sectionNames.filter(
                   (n) => !flashcardOnlyTitlesLower.has((n || '').trim().toLowerCase())
                 );
@@ -1411,11 +1377,12 @@ function PracticeViewInner({
             }
           : {}),
         mcqFolders: (prev.mcqFolders || []).map((f) => {
-          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          const fSubjRaw = (f.subject || '').trim().toLowerCase();
+          const fSubjLower = fSubjRaw === 'uncategorized' ? '' : fSubjRaw;
           if (fSubjLower !== fromSubjLower) return f;
           const fLower = normalizeFolderPath(f.name).toLowerCase();
           if (fLower === normPathLower || fLower.startsWith(prefixLower)) {
-            return { ...f, subject: destSubj.name };
+            return { ...f, subject: destSubjName };
           }
           return f;
         }),
@@ -1441,7 +1408,11 @@ function PracticeViewInner({
         setMcqRefreshNonce((n) => n + 1);
       }
 
-      const entrySubjLower = (entry.subjectName || 'General').trim().toLowerCase();
+      const normSubj = (v?: string | null) => {
+        const cleanSubj = (v || '').trim().toLowerCase();
+        return !cleanSubj || cleanSubj === 'uncategorized' ? '' : cleanSubj;
+      };
+      const entrySubjLower = entry.subjectId ? normSubj(entry.subjectName) : '';
       const oldTitleLower = entry.title.trim().toLowerCase();
       onUpdateWorkspace((prev) => ({
         ...prev,
@@ -1462,7 +1433,7 @@ function PracticeViewInner({
           };
         }),
         mcqFolders: (prev.mcqFolders || []).map((f) => {
-          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          const fSubjLower = normSubj(f.subject);
           if (fSubjLower !== entrySubjLower || !f.deckTitles?.length) return f;
           let touched = false;
           const seen = new Set<string>();
@@ -1498,7 +1469,11 @@ function PracticeViewInner({
         setMcqRefreshNonce((n) => n + 1);
       }
       const entryTitleLower = entry.title.trim().toLowerCase();
-      const entrySubjLower = (entry.subjectName || 'General').trim().toLowerCase();
+      const normSubj = (v?: string | null) => {
+        const cleanSubj = (v || '').trim().toLowerCase();
+        return !cleanSubj || cleanSubj === 'uncategorized' ? '' : cleanSubj;
+      };
+      const entrySubjLower = entry.subjectId ? normSubj(entry.subjectName) : '';
       onUpdateWorkspace((prev) => ({
         ...prev,
         flashcards: prev.flashcards.filter(
@@ -1520,7 +1495,7 @@ function PracticeViewInner({
             : g
         ),
         mcqFolders: (prev.mcqFolders || []).map((f) => {
-          const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+          const fSubjLower = normSubj(f.subject);
           const nextIds = entry.mcqDeck
             ? (f.deckIds || []).filter((id) => id !== entry.mcqDeck!.id)
             : f.deckIds || [];
@@ -1581,10 +1556,14 @@ function PracticeViewInner({
       const deletedTitleLowerSet = new Set(entries.map((e) => e.title.trim().toLowerCase()));
       const affectedSubjectIds = new Set(entries.map((e) => e.subjectId));
       const removePaths = opts?.removeFolderPaths || [];
-      const activeSubjLower = (activeSubject?.name || '').trim().toLowerCase();
+      const normSubj = (v?: string | null) => {
+        const cleanSubj = (v || '').trim().toLowerCase();
+        return !cleanSubj || cleanSubj === 'uncategorized' ? '' : cleanSubj;
+      };
+      const activeSubjLower = activeSubject?.isUncategorized ? '' : normSubj(activeSubject?.name);
 
       const affectedSubjectNamesLower = new Set(
-        entries.map((e) => (e.subjectName || 'General').trim().toLowerCase())
+        entries.map((e) => (e.subjectId ? normSubj(e.subjectName) : ''))
       );
 
       onUpdateWorkspace((prev) => ({
@@ -1606,13 +1585,13 @@ function PracticeViewInner({
         mcqFolders: (prev.mcqFolders || [])
           .filter((f) => {
             if (!removePaths.length) return true;
-            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            const fSubjLower = normSubj(f.subject);
             if (fSubjLower !== activeSubjLower) return true;
             const fLower = normalizeFolderPath(f.name).toLowerCase();
             return !removePaths.some((rp) => fLower === rp || fLower.startsWith(`${rp} / `));
           })
           .map((f) => {
-            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            const fSubjLower = normSubj(f.subject);
             const nextIds = (f.deckIds || []).filter((id) => !deletedMcqIds.has(id));
             const nextTitles =
               affectedSubjectNamesLower.has(fSubjLower) && f.deckTitles?.length
@@ -1656,10 +1635,11 @@ function PracticeViewInner({
     setDeckMenuKey(null);
     setErrorMsg(null);
     try {
+      const persistedSubjName = entry.subjectId ? entry.subjectName : '';
       const registry = buildSubjectImportRegistry(workspace, mcqDecks);
       const copyTitle = makeUniqueCopyName(
         `${entry.title} (Copy)`,
-        registry.getUsedDecksLower(entry.subjectName)
+        registry.getUsedDecksLower(persistedSubjName)
       );
 
       let newMcqId: string | undefined;
@@ -1667,7 +1647,7 @@ function PracticeViewInner({
         const cards = await loadMcqDeckCardsApi(backendMode, entry.mcqDeck.id);
         if (cards.length > 0) {
           const res = await persistMcqDeckApi(backendMode, copyTitle, {
-            subject: entry.subjectName,
+            subject: persistedSubjName,
             cards: cards.map((c) => ({
               question: c.question,
               answer: c.answer,
@@ -1711,10 +1691,10 @@ function PracticeViewInner({
           nextWs = assignDeckInWorkspaceFolders(nextWs, {
             entryTitle: copyTitle,
             entrySubjectId: entry.subjectId,
-            entrySubjectName: entry.subjectName,
+            entrySubjectName: persistedSubjName,
             entryMcqId: newMcqId,
             destSubjectId: entry.subjectId,
-            destSubjectName: entry.subjectName,
+            destSubjectName: persistedSubjName,
             targetFolderId: currentFolderId,
             targetFolderPath: currentFolderPath,
           });
@@ -1821,7 +1801,7 @@ function PracticeViewInner({
         for (const { entry, cards } of loaded) {
           if (!cards.length) continue;
           const res = syncMcqToFlashcards(ws, {
-            subjectName: entry.subjectName,
+            subjectName: entry.subjectId ? entry.subjectName : '',
             deckTitle: entry.title,
             cards: cards.map((c) => ({
               question: c.question,
@@ -1857,17 +1837,20 @@ function PracticeViewInner({
     setBatchBusy(true);
     setErrorMsg(null);
     try {
-      const destSubjId = destSubj.isRegisteredSubject
+      const destSubjId = destSubj.isUncategorized
+        ? ''
+        : destSubj.isRegisteredSubject
         ? destSubj.id
         : ensureWorkspaceSubjectId(destSubj.name);
+      const destSubjName = destSubj.isUncategorized ? '' : destSubj.name;
 
       const crossSubjectMcqs = entries.filter(
-        (e) => e.subjectId !== destSubj.id && Boolean(e.mcqDeck)
+        (e) => (e.subjectId || '') !== destSubjId && Boolean(e.mcqDeck)
       );
       if (crossSubjectMcqs.length > 0) {
         const modes = await Promise.all(
           crossSubjectMcqs.map((e) =>
-            updateMcqDeckMetaApi(backendMode, e.mcqDeck!.id, { subject: destSubj.name })
+            updateMcqDeckMetaApi(backendMode, e.mcqDeck!.id, { subject: destSubjName })
           )
         );
         const latest = modes[modes.length - 1];
@@ -1882,10 +1865,10 @@ function PracticeViewInner({
           ws = assignDeckInWorkspaceFolders(ws, {
             entryTitle: entry.title,
             entrySubjectId: entry.subjectId,
-            entrySubjectName: entry.subjectName,
+            entrySubjectName: entry.subjectId ? entry.subjectName : '',
             entryMcqId: entry.mcqDeck?.id,
             destSubjectId: destSubjId,
-            destSubjectName: destSubj.name,
+            destSubjectName: destSubjName,
             targetFolderId,
           });
         }
@@ -1925,7 +1908,7 @@ function PracticeViewInner({
       let addedCount = 0;
       onUpdateWorkspace((prev) => {
         const res = syncMcqToFlashcards(prev, {
-          subjectName: entry.subjectName,
+          subjectName: entry.subjectId ? entry.subjectName : '',
           deckTitle: entry.title,
           cards: mcqCards.map((c) => ({
             question: c.question,
@@ -2003,7 +1986,9 @@ function PracticeViewInner({
     newFolderName?: string,
     alreadyResolved = false
   ) => {
-    const cleanSubject = subjectName.trim() || 'General';
+    const rawSubject = subjectName.trim();
+    const isUncat = !rawSubject || rawSubject.toLowerCase() === 'uncategorized';
+    const cleanSubject = isUncat ? '' : rawSubject;
     let cleanTitle = title.trim();
     let cleanNewFol = (newFolderName || '').trim();
     if (!alreadyResolved) {
@@ -2020,23 +2005,25 @@ function PracticeViewInner({
       ...(rawText ? { rawText } : {}),
       cards: cards.map((c) => ({
         ...c,
-        section: cleanTitle || c.section || 'General',
+        section: cleanTitle || c.section || 'Core Deck',
       })),
     });
     if (savedMode !== backendMode) setBackendMode(savedMode);
 
     let syncedCount = 0;
-    let resolvedSubjId =
-      workspace.subjects.find(
-        (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
-      )?.id || '';
+    let resolvedSubjId = isUncat
+      ? UNCATEGORIZED_SUBJECT_ID
+      : workspace.subjects.find(
+          (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+        )?.id || '';
 
     onUpdateWorkspace((prev) => {
       let nextWorkspace = prev;
-      let nextSubjId =
-        prev.subjects.find(
-          (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
-        )?.id || '';
+      let nextSubjId = isUncat
+        ? ''
+        : prev.subjects.find(
+            (s) => s.name.trim().toLowerCase() === cleanSubject.toLowerCase()
+          )?.id || '';
       const nowIso = new Date().toISOString();
 
       if (shouldConvertToFlashcards) {
@@ -2053,7 +2040,7 @@ function PracticeViewInner({
         syncedCount = synced.addedCount;
         nextSubjId = synced.subjectId;
         nextWorkspace = synced.workspace;
-      } else if (!nextSubjId) {
+      } else if (!isUncat && !nextSubjId) {
         const createdSubj: StudySubject = {
           id: makeId('subj'),
           name: cleanSubject,
@@ -2070,7 +2057,9 @@ function PracticeViewInner({
         };
       }
 
-      if (nextSubjId) {
+      if (isUncat) {
+        resolvedSubjId = UNCATEGORIZED_SUBJECT_ID;
+      } else if (nextSubjId) {
         resolvedSubjId = nextSubjId;
       }
 
@@ -2137,6 +2126,7 @@ function PracticeViewInner({
       }
 
       const nextMcqSubjects =
+        !isUncat &&
         cleanSubject !== 'General' &&
         !(nextWorkspace.mcqSubjects || []).some(
           (s) => s.toLowerCase() === cleanSubject.toLowerCase()
@@ -2242,7 +2232,11 @@ function PracticeViewInner({
       setErrorMsg('Enter a name for the new folder.');
       return;
     }
-    const defaultSubjName = (fcDeckSubject || activeSubject?.name || 'General').trim() || 'General';
+    const rawSubjName = (
+      fcDeckSubject ||
+      (activeSubject && !activeSubject.isUncategorized ? activeSubject.name : '')
+    ).trim();
+    const defaultSubjName = rawSubjName.toLowerCase() === 'uncategorized' ? '' : rawSubjName;
     const defaultTitle = fcDeckTitle.trim();
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
@@ -2331,8 +2325,9 @@ function PracticeViewInner({
 
         onUpdateWorkspace((prev) => {
           let nextWorkspace = { ...prev, subjects: [...prev.subjects] };
-          const ensureSubjInWs = (nameRaw: string): StudySubject => {
-            const clean = (nameRaw || 'General').trim() || 'General';
+          const ensureSubjInWs = (nameRaw: string): StudySubject | null => {
+            const clean = (nameRaw || '').trim();
+            if (!clean || clean.toLowerCase() === 'uncategorized') return null;
             const existing = nextWorkspace.subjects.find(
               (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
             );
@@ -2353,10 +2348,12 @@ function PracticeViewInner({
           const touchedSubjects = new Set<string>();
           for (const sd of savedDecks) {
             const subj = ensureSubjInWs(sd.subject);
-            if (!primarySubjId) primarySubjId = subj.id;
-            touchedSubjects.add(subj.name);
+            const resolvedId = subj ? subj.id : UNCATEGORIZED_SUBJECT_ID;
+            const resolvedName = subj ? subj.name : '';
+            if (!primarySubjId) primarySubjId = resolvedId;
+            touchedSubjects.add(resolvedName || 'Uncategorized');
             const synced = syncMcqToFlashcards(nextWorkspace, {
-              subjectName: subj.name,
+              subjectName: resolvedName,
               deckTitle: sd.title,
               cards: sd.cards.map((c) => ({
                 question: c.question,
@@ -2387,9 +2384,12 @@ function PracticeViewInner({
             if (!sd.folder) continue;
             folderSet.add(sd.folder);
             const subj = ensureSubjInWs(sd.subject);
+            const resolvedSubjId = subj ? subj.id : '';
+            const resolvedSubjName = subj ? subj.name : '';
+            const resolvedSubjLower = resolvedSubjName.toLowerCase();
             const existingFcGroup = nextDeckGroups.find(
               (g) =>
-                g.subjectId === subj.id &&
+                g.subjectId === resolvedSubjId &&
                 (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
             );
             if (existingFcGroup) {
@@ -2408,18 +2408,20 @@ function PracticeViewInner({
               nextDeckGroups.push({
                 id: makeId('grp'),
                 name: sd.folder,
-                subjectId: subj.id,
+                subjectId: resolvedSubjId,
                 sectionNames: [sd.title],
                 createdAt: nowIso,
               });
             }
 
-            const existingMcqFol = nextMcqFolders.find(
-              (f) =>
-                ((f.subject || 'General').trim() || 'General').toLowerCase() ===
-                  subj.name.toLowerCase() &&
+            const existingMcqFol = nextMcqFolders.find((f) => {
+              const rawSubj = (f.subject || '').trim().toLowerCase();
+              const fSubjLower = !rawSubj || rawSubj === 'uncategorized' ? '' : rawSubj;
+              return (
+                fSubjLower === resolvedSubjLower &&
                 (f.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
-            );
+              );
+            });
             if (existingMcqFol) {
               nextMcqFolders = nextMcqFolders.map((f) =>
                 f.id === existingMcqFol.id
@@ -2430,7 +2432,7 @@ function PracticeViewInner({
               nextMcqFolders.push({
                 id: makeId('mcq_fol'),
                 name: sd.folder,
-                subject: subj.name,
+                subject: resolvedSubjName,
                 deckIds: [sd.id],
                 createdAt: nowIso,
               });
@@ -2640,8 +2642,9 @@ function PracticeViewInner({
 
     onUpdateWorkspace((prev) => {
       const nextSubjects = [...prev.subjects];
-      const ensureSubj = (nameRaw: string): StudySubject => {
-        const clean = (nameRaw || 'General').trim() || 'General';
+      const ensureSubj = (nameRaw: string): StudySubject | null => {
+        const clean = (nameRaw || '').trim();
+        if (!clean || clean.toLowerCase() === 'uncategorized') return null;
         const existing = nextSubjects.find(
           (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
         );
@@ -2660,7 +2663,7 @@ function PracticeViewInner({
       };
 
       const defaultSubj = ensureSubj(defaultSubjName);
-      primarySelectedSubjId = defaultSubj.id;
+      primarySelectedSubjId = defaultSubj ? defaultSubj.id : UNCATEGORIZED_SUBJECT_ID;
 
       let nextDeckGroups = [...(prev.deckGroups || [])];
       const newCards: StudyFlashcard[] = [];
@@ -2671,11 +2674,12 @@ function PracticeViewInner({
 
       resolvedCards.forEach((c, idx) => {
         const cardSubj = ensureSubj(c.subject || defaultSubjName);
-        if (!primarySelectedSubjId) primarySelectedSubjId = cardSubj.id;
+        const cardSubjId = cardSubj ? cardSubj.id : '';
+        if (!primarySelectedSubjId) primarySelectedSubjId = cardSubjId || UNCATEGORIZED_SUBJECT_ID;
         uniqueDecks.add(c.sectionName);
         newCards.push({
           id: makeId(`fc_${idx}`),
-          subjectId: cardSubj.id,
+          subjectId: cardSubjId,
           topicId: '',
           sectionName: c.sectionName,
           q: c.q,
@@ -2688,10 +2692,10 @@ function PracticeViewInner({
         const folName = (c.folder || '').trim();
         if (folName) {
           uniqueFolders.add(folName);
-          const fKey = `${cardSubj.id}:::${folName.toLowerCase()}`;
+          const fKey = `${cardSubjId}:::${folName.toLowerCase()}`;
           if (!folderDeckPairs.has(fKey)) {
             folderDeckPairs.set(fKey, {
-              subjectId: cardSubj.id,
+              subjectId: cardSubjId,
               folderName: folName,
               decks: new Set(),
             });
@@ -2768,7 +2772,8 @@ function PracticeViewInner({
     }
 
     const manualTitle = importTitle.trim();
-    const defaultSubj = importSubject.trim() || 'General';
+    const rawImportSubj = importSubject.trim();
+    const defaultSubj = rawImportSubj.toLowerCase() === 'uncategorized' ? '' : rawImportSubj;
     const selectedExistingFolderName =
       importFolderId && importFolderId !== '__new__'
         ? workspace.deckGroups?.find((g) => g.id === importFolderId)?.name ||
@@ -2869,8 +2874,9 @@ function PracticeViewInner({
         onUpdateWorkspace((prev) => {
           let nextWorkspace = { ...prev, subjects: [...prev.subjects] };
 
-          const ensureSubjInWs = (nameRaw: string): StudySubject => {
-            const clean = (nameRaw || 'General').trim() || 'General';
+          const ensureSubjInWs = (nameRaw: string): StudySubject | null => {
+            const clean = (nameRaw || '').trim();
+            if (!clean || clean.toLowerCase() === 'uncategorized') return null;
             const existing = nextWorkspace.subjects.find(
               (s) => s.name.trim().toLowerCase() === clean.toLowerCase()
             );
@@ -2891,12 +2897,12 @@ function PracticeViewInner({
           const touchedSubjects = new Set<string>();
           for (const sd of savedDecks) {
             const subj = ensureSubjInWs(sd.subject);
-            if (!primarySubjId) primarySubjId = subj.id;
-            touchedSubjects.add(subj.name);
+            if (!primarySubjId) primarySubjId = subj ? subj.id : UNCATEGORIZED_SUBJECT_ID;
+            if (subj) touchedSubjects.add(subj.name);
 
             if (autoConvertToFlashcards) {
               const synced = syncMcqToFlashcards(nextWorkspace, {
-                subjectName: subj.name,
+                subjectName: subj ? subj.name : '',
                 deckTitle: sd.title,
                 cards: sd.cards.map((c) => ({
                   question: c.question,
@@ -2917,11 +2923,13 @@ function PracticeViewInner({
             if (!sd.folder) continue;
             folderSet.add(sd.folder);
             const subj = ensureSubjInWs(sd.subject);
+            const subjIdForFol = subj ? subj.id : '';
+            const subjNameForFol = subj ? subj.name : '';
 
             if (autoConvertToFlashcards) {
               const existingFcGroup = nextDeckGroups.find(
                 (g) =>
-                  g.subjectId === subj.id &&
+                  (g.subjectId || '') === subjIdForFol &&
                   (g.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
               );
               if (existingFcGroup) {
@@ -2939,7 +2947,7 @@ function PracticeViewInner({
                 nextDeckGroups.push({
                   id: makeId('grp'),
                   name: sd.folder,
-                  subjectId: subj.id,
+                  subjectId: subjIdForFol,
                   sectionNames: [sd.title],
                   createdAt: nowIso,
                 });
@@ -2948,7 +2956,7 @@ function PracticeViewInner({
 
             const existingMcqFol = nextMcqFolders.find(
               (f) =>
-                ((f.subject || 'General').trim() || 'General').toLowerCase() === subj.name.toLowerCase() &&
+                ((f.subject || '').trim().toLowerCase() === subjNameForFol.toLowerCase()) &&
                 (f.name || '').trim().toLowerCase() === sd.folder.toLowerCase()
             );
             if (existingMcqFol) {
@@ -2961,7 +2969,7 @@ function PracticeViewInner({
               nextMcqFolders.push({
                 id: makeId('mcq_fol'),
                 name: sd.folder,
-                subject: subj.name,
+                subject: subjNameForFol,
                 deckIds: [sd.id],
                 createdAt: nowIso,
               });
@@ -3046,7 +3054,7 @@ function PracticeViewInner({
     setLoadingEditMcq(true);
     setEditingMcqDeck(deck);
     setEditMcqTitle(deck.title);
-    setEditMcqSubject((deck.subject || 'General').trim() || 'General');
+    setEditMcqSubject((deck.subject || '').trim());
     setErrorMsg(null);
     try {
       const cards = await loadMcqDeckCardsApi(backendMode, deck.id);
@@ -3103,8 +3111,9 @@ function PracticeViewInner({
     try {
       const deckId = editingMcqDeck.id;
       const oldTitle = editingMcqDeck.title;
-      const oldSubject = (editingMcqDeck.subject || 'General').trim() || 'General';
-      const targetSub = editMcqSubject.trim() || 'General';
+      const oldSubject = (editingMcqDeck.subject || '').trim();
+      const rawTargetSub = editMcqSubject.trim();
+      const targetSub = rawTargetSub.toLowerCase() === 'uncategorized' ? '' : rawTargetSub;
       const subjectChanged = targetSub.toLowerCase() !== oldSubject.toLowerCase();
       const { deck: updatedDeck, mode: savedMode, pendingSync } = await updateMcqDeckFullApi(
         backendMode,
@@ -3124,7 +3133,7 @@ function PracticeViewInner({
           const oldSubjLower = oldSubject.toLowerCase();
           const oldTitleLower = oldTitle.trim().toLowerCase();
           const nextMcqFolders = (prev.mcqFolders || []).map((f) => {
-            const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+            const fSubjLower = (f.subject || '').trim().toLowerCase();
             if (fSubjLower !== oldSubjLower) return f;
             const filteredIds = (f.deckIds || []).filter((id) => id !== deckId);
             const filteredTitles = (f.deckTitles || []).filter(
@@ -3139,6 +3148,7 @@ function PracticeViewInner({
             return { ...f, deckIds: filteredIds, deckTitles: filteredTitles };
           });
           const hasTargetSubject =
+            !targetSub ||
             targetSub.toLowerCase() === 'general' ||
             prev.subjects.some((s) => s.name.trim().toLowerCase() === targetSub.toLowerCase()) ||
             (prev.mcqSubjects || []).some((s) => s.trim().toLowerCase() === targetSub.toLowerCase());
@@ -3332,6 +3342,7 @@ function PracticeViewInner({
         mastered: boolean;
         stageAfter: AdaptiveStage;
         flashcardRating?: 1 | 2 | 3 | 4;
+        format?: PracticeOutcomeFormat;
       }
     ) => {
       setAdaptiveMemoryTick((n) => n + 1);
@@ -3358,8 +3369,13 @@ function PracticeViewInner({
           );
         }
         if (idx < 0) return prev;
-        const rating: 1 | 2 | 3 | 4 =
-          result.flashcardRating ?? (!result.passed ? 1 : result.mastered ? 4 : 3);
+        const rating = deriveFlashcardSrsRating({
+          format: result.format ?? 'flashcard',
+          passed: result.passed,
+          mastered: result.mastered,
+          explicitRating: result.flashcardRating,
+        });
+        if (rating === null) return prev;
         const updatedCard = applyFlashcardReview(prev.flashcards[idx], rating);
         const nextCards = [...prev.flashcards];
         nextCards[idx] = updatedCard;
@@ -3375,7 +3391,7 @@ function PracticeViewInner({
 
   const handleStudyFlashcardsEntries = (entries: UnifiedDeckEntry[]) => {
     if (!entries.length) return;
-    const subjId = entries[0].subjectId;
+    const subjId = entries[0].subjectId || UNCATEGORIZED_SUBJECT_ID;
     const names = entries.map((e) => e.title);
     setProgressiveSession(null);
     setFcExternalLaunch({
@@ -3393,7 +3409,7 @@ function PracticeViewInner({
       void handleOpenEditMcq(entry.mcqDeck);
     } else {
       setFcExternalLaunch({
-        subjectId: entry.subjectId,
+        subjectId: entry.subjectId || UNCATEGORIZED_SUBJECT_ID,
         deckName: entry.title,
         screen: 'manage',
         manageSubTab: 'browse',
@@ -3434,7 +3450,11 @@ function PracticeViewInner({
     const fcNames = entries
       .filter((e) => e.flashcards.length > 0)
       .map((e) => e.title);
-    const subjName = entries[0].subjectName || activeSubject?.name;
+    const subjName = entries[0].subjectId
+      ? entries[0].subjectName
+      : activeSubject && !activeSubject.isUncategorized
+      ? activeSubject.name
+      : '';
     const subjId = entries[0].subjectId || activeSubject?.id;
     handleLaunchLive(
       mcqIds,
@@ -3447,7 +3467,10 @@ function PracticeViewInner({
   };
 
   const openMcqCreatorModal = (defaultTab: 'builder' | 'flashcards' | 'paste' = 'builder') => {
-    const cleanSubj = activeSubject?.name || workspace.subjects[0]?.name || 'General';
+    const cleanSubj =
+      activeSubject && !activeSubject.isUncategorized
+        ? activeSubject.name
+        : workspace.subjects[0]?.name || '';
     setBuilderSubject(cleanSubj);
     setImportSubject(cleanSubj);
     setFcDeckSubject(cleanSubj);
@@ -3498,7 +3521,8 @@ function PracticeViewInner({
     setMergingDecks(true);
     setErrorMsg(null);
     try {
-      const cleanSubjName = (subjectSnapshot.name || 'General').trim() || 'General';
+      const isUncatTarget = Boolean(subjectSnapshot.isUncategorized);
+      const cleanSubjName = isUncatTarget ? '' : (subjectSnapshot.name || '').trim();
       const cleanSubjLower = cleanSubjName.toLowerCase();
       const sourceTitleSet = new Set(entries.map((d) => d.title.trim().toLowerCase()));
       const sourceMcqs = entries
@@ -3599,25 +3623,39 @@ function PracticeViewInner({
           : undefined;
 
       // 3. Apply flashcard + folder (both deckGroups & mcqFolders) updates atomically
-      const existingSubjMatch = workspace.subjects.find(
-        (s) =>
-          (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
-          s.name.trim().toLowerCase() === cleanSubjLower
-      );
-      const fallbackNewSubjId = existingSubjMatch ? existingSubjMatch.id : makeId('subj');
-      const needsRegisteredSubject = !existingSubjMatch && fcKeptCount > 0;
-      const resolvedSubjId = existingSubjMatch ? existingSubjMatch.id : fallbackNewSubjId;
+      const existingSubjMatch = isUncatTarget
+        ? undefined
+        : workspace.subjects.find(
+            (s) =>
+              (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
+              s.name.trim().toLowerCase() === cleanSubjLower
+          );
+      const fallbackNewSubjId = isUncatTarget
+        ? ''
+        : existingSubjMatch
+        ? existingSubjMatch.id
+        : makeId('subj');
+      const needsRegisteredSubject = !isUncatTarget && !existingSubjMatch && fcKeptCount > 0;
+      const resolvedSubjId = isUncatTarget
+        ? ''
+        : existingSubjMatch
+        ? existingSubjMatch.id
+        : fallbackNewSubjId;
 
       onUpdateWorkspace((prev) => {
         const nowIso = new Date().toISOString();
         let nextSubjects = prev.subjects;
         let targetSubjId = resolvedSubjId;
-        const foundInPrev = prev.subjects.find(
-          (s) =>
-            (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
-            s.name.trim().toLowerCase() === cleanSubjLower
-        );
-        if (foundInPrev) {
+        const foundInPrev = isUncatTarget
+          ? undefined
+          : prev.subjects.find(
+              (s) =>
+                (subjectSnapshot.isRegisteredSubject && s.id === subjectSnapshot.id) ||
+                s.name.trim().toLowerCase() === cleanSubjLower
+            );
+        if (isUncatTarget) {
+          targetSubjId = '';
+        } else if (foundInPrev) {
           targetSubjId = foundInPrev.id;
         } else if (fcKeptCount > 0) {
           const newSubj: StudySubject = {
@@ -3674,7 +3712,8 @@ function PracticeViewInner({
         const nextMcqFolders =
           sourceMcqIdSet.size > 0 || sourceCardIds.size > 0
             ? (prev.mcqFolders || []).map((f) => {
-                const fSubjLower = ((f.subject || 'General').trim() || 'General').toLowerCase();
+                const rawFSubj = (f.subject || '').trim().toLowerCase();
+                const fSubjLower = !rawFSubj || rawFSubj === 'uncategorized' ? '' : rawFSubj;
                 const deckIds = f.deckIds || [];
                 const deckTitles = f.deckTitles || [];
                 const hadIdMatch = deckIds.some((id) => sourceMcqIdSet.has(id));
@@ -3889,6 +3928,11 @@ function PracticeViewInner({
     const itemCount = Math.max(entry.flashcards.length, entry.mcqDeck?.cardCount || 0);
     const adaptiveMastered = countMasteredForEntry(entry, adaptiveMapSnapshot);
     const pct = itemCount > 0 ? Math.round((adaptiveMastered / itemCount) * 100) : 0;
+    const sourceNote = resolveSourceNoteForDeck(workspace, {
+      deckTitle: entry.title,
+      subjectId: entry.subjectId,
+      flashcards: entry.flashcards,
+    });
 
     if (renamingEntryKey === entry.key) {
       return (
@@ -4049,6 +4093,22 @@ function PracticeViewInner({
                     <Copy className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
                     <span>Duplicate Deck</span>
                   </button>
+                  {sourceNote && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeckMenuKey(null);
+                        onNavigate('notes', {
+                          subjectId: sourceNote.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                          topicId: sourceNote.id,
+                        });
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--e3)] hover:bg-[var(--bg)]"
+                    >
+                      <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Open Source Note</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -4201,10 +4261,10 @@ function PracticeViewInner({
                   <span className="shrink-0 text-[11px] text-[var(--mute)]">Subject:</span>
                   <select
                     aria-label={`Move ${entry.title} to subject`}
-                    value={entry.subjectId}
+                    value={entry.subjectId || UNCATEGORIZED_SUBJECT_ID}
                     onChange={(e) => {
                       const dest = subjectCatalog.find((s) => s.id === e.target.value);
-                      if (dest && dest.id !== entry.subjectId) {
+                      if (dest && dest.id !== (entry.subjectId || UNCATEGORIZED_SUBJECT_ID)) {
                         void assignEntryToFolder(entry, null, dest);
                         setQuickMoveEntryKey(null);
                       }
@@ -4280,6 +4340,22 @@ function PracticeViewInner({
               <span>Live</span>
             </button>
           )}
+          {sourceNote && (
+            <button
+              type="button"
+              onClick={() =>
+                onNavigate('notes', {
+                  subjectId: sourceNote.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                  topicId: sourceNote.id,
+                })
+              }
+              title={`Open linked note: ${sourceNote.name}`}
+              className="sd-btn px-2 py-1.5 text-xs text-[var(--mute)] hover:text-[var(--ink)] whitespace-nowrap"
+            >
+              <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Note</span>
+            </button>
+          )}
         </div>
       </div>
     );
@@ -4314,7 +4390,7 @@ function PracticeViewInner({
                 className="sd-seg-btn whitespace-nowrap"
               >
                 <FolderOpen className="mr-1 -mt-0.5 inline h-3.5 w-3.5" aria-hidden="true" />
-                Decks
+                Overview
               </button>
               <button
                 type="button"
@@ -4397,14 +4473,14 @@ function PracticeViewInner({
         </div>
       </div>
 
-      {/* Mode 1: Progressive Practice Player OR Unified Decks Library */}
+      {/* Mode 1: Progressive Practice Player OR Unified Practice Workspace (Overview + Flashcards sharing one sidebar) */}
       {mode === 'library' && progressiveSession ? (
         <Suspense fallback={<PracticePlayerFallback label="Loading practice session…" />}>
         <LazyProgressivePracticePlayer
           title={progressiveSession.title}
           items={progressiveSession.items}
           isActive={Boolean(isActiveTab && mode === 'library' && progressiveSession)}
-          subjectId={activeSubject?.id}
+          subjectId={activeSubject?.isUncategorized ? undefined : activeSubject?.id}
           initialStyle={progressiveSession.style}
           onStyleChange={(st) => {
             setSessionStyle(st);
@@ -4413,7 +4489,7 @@ function PracticeViewInner({
           onRecordStudyMinute={(sessionId, minutes, meta) => {
             onUpdateWorkspace((prev) =>
               upsertActiveStudyMinute(prev, sessionId, minutes, {
-                subjectId: meta.subjectId || activeSubject?.id,
+                subjectId: meta.subjectId || (activeSubject?.isUncategorized ? undefined : activeSubject?.id),
                 kind: 'recall',
                 note: meta.note,
               })
@@ -4428,7 +4504,7 @@ function PracticeViewInner({
           onSyncItemMastery={handleSyncAdaptiveItemMastery}
         />
         </Suspense>
-      ) : mode === 'library' && (
+      ) : (mode === 'library' || mode === 'flashcards') && (
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
           <div className="mx-auto max-w-7xl space-y-4">
             {errorMsg && (
@@ -4462,7 +4538,7 @@ function PracticeViewInner({
             )}
 
             <div className="flex flex-col lg:flex-row lg:items-start">
-              {/* Smooth Drop-In Subject Sidebar (toggled by TopBar three-line button) */}
+              {/* Shared Subject Sidebar across Overview & Flashcards */}
               <aside
                 aria-hidden={!sidebarOpen}
                 className={`grid shrink-0 transition-[grid-template-rows,width,opacity,transform,margin] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] lg:block lg:overflow-hidden ${
@@ -4497,7 +4573,7 @@ function PracticeViewInner({
                       const dropKey = `subj:${s.id}`;
                       const isDrop = dropTargetKey === dropKey;
 
-                      if (renamingSubjectId === s.id) {
+                      if (!s.isUncategorized && renamingSubjectId === s.id) {
                         return (
                           <form
                             key={s.id}
@@ -4568,7 +4644,9 @@ function PracticeViewInner({
                           <button
                             type="button"
                             onClick={() => {
-                              const resolvedId = s.isRegisteredSubject
+                              const resolvedId = s.isUncategorized
+                                ? UNCATEGORIZED_SUBJECT_ID
+                                : s.isRegisteredSubject
                                 ? s.id
                                 : ensureWorkspaceSubjectId(s.name);
                               onSelectSubjectId(resolvedId);
@@ -4589,37 +4667,39 @@ function PracticeViewInner({
                               {stats.decks}
                             </span>
                           </button>
-                          <div className="flex shrink-0 items-center pr-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRenamingSubjectId(s.id);
-                                setRenameSubjectDraft(s.name);
-                              }}
-                              title={`Rename ${s.name}`}
-                              aria-label={`Rename ${s.name}`}
-                              className={`cursor-pointer rounded p-1 transition-opacity ${
-                                isActive
-                                  ? 'text-[var(--bg)]/80 opacity-85 hover:opacity-100'
-                                  : 'text-[var(--mute)] opacity-0 group-hover:opacity-100 focus:opacity-100'
-                              }`}
-                            >
-                              <Pencil className="h-3 w-3" aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteSubject(s)}
-                              title={`Delete ${s.name}`}
-                              aria-label={`Delete ${s.name}`}
-                              className={`cursor-pointer rounded p-1 transition-opacity ${
-                                isActive
-                                  ? 'text-[var(--bg)]/80 opacity-85 hover:text-[var(--bad)] hover:opacity-100'
-                                  : 'text-[var(--mute)] opacity-0 hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100'
-                              }`}
-                            >
-                              <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            </button>
-                          </div>
+                          {!s.isUncategorized && (
+                            <div className="flex shrink-0 items-center pr-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingSubjectId(s.id);
+                                  setRenameSubjectDraft(s.name);
+                                }}
+                                title={`Rename ${s.name}`}
+                                aria-label={`Rename ${s.name}`}
+                                className={`cursor-pointer rounded p-1 transition-opacity ${
+                                  isActive
+                                    ? 'text-[var(--bg)]/80 opacity-85 hover:opacity-100'
+                                    : 'text-[var(--mute)] opacity-0 group-hover:opacity-100 focus:opacity-100'
+                                }`}
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSubject(s)}
+                                title={`Delete ${s.name}`}
+                                aria-label={`Delete ${s.name}`}
+                                className={`cursor-pointer rounded p-1 transition-opacity ${
+                                  isActive
+                                    ? 'text-[var(--bg)]/80 opacity-85 hover:text-[var(--bad)] hover:opacity-100'
+                                    : 'text-[var(--mute)] opacity-0 hover:text-[var(--bad)] group-hover:opacity-100 focus:opacity-100'
+                                }`}
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -4628,7 +4708,53 @@ function PracticeViewInner({
                 </div>
               </aside>
 
-              {/* Dedicated Subject Decks & Folders Workspace */}
+              {/* Right Pane: Flashcards Studio OR Unified Practice Overview */}
+              {mode === 'flashcards' ? (
+                <div className="min-w-0 flex-1">
+                  <Suspense fallback={<PracticePlayerFallback label="Loading flashcards…" />}>
+                  <MemoFlashcardsView
+                    workspace={workspace}
+                    selectedSubjectId={selectedSubjectId}
+                    onSelectSubjectId={onSelectSubjectId}
+                    onUpdateWorkspace={onUpdateWorkspace}
+                    onOpenImport={onOpenImport}
+                    onShareDeck={onShareDeck}
+                    getExistingDeckShare={getExistingDeckShare}
+                    onPublishDeckChanges={onPublishDeckChanges}
+                    launchTopicFilter={launchTopicFilter}
+                    onConsumeLaunchTopic={onConsumeLaunchTopic}
+                    externalDeckLaunch={fcExternalLaunch}
+                    onConsumeExternalDeckLaunch={handleConsumeExternalFcLaunch}
+                    onMcqDeckCreated={handleMcqDeckCreatedFromFc}
+                    onLaunchProgressive={(sectionNames, label) => {
+                      const matching = unifiedSubjectDecks.filter((d) =>
+                        sectionNames.includes(d.title)
+                      );
+                      const targets = matching.length > 0 ? matching : unifiedSubjectDecks;
+                      setMode('library');
+                      void handleStartProgressivePractice(targets, label || 'Practice', '__fc_bridge__');
+                    }}
+                    onLaunchLiveArena={(sectionNames, subjectName, subjectId) => {
+                      const matching = unifiedSubjectDecks.filter((d) =>
+                        sectionNames.includes(d.title)
+                      );
+                      const mcqIds = matching.map((d) => d.mcqDeck?.id).filter(Boolean) as string[];
+                      handleLaunchLive(
+                        mcqIds,
+                        'classic',
+                        subjectName || (activeSubject?.isUncategorized ? '' : activeSubject?.name),
+                        sectionNames,
+                        subjectId || (activeSubject?.isUncategorized ? '' : activeSubject?.id),
+                        mcqIds.length > 0 && mcqIds.length === matching.length ? 'custom' : 'flashcards'
+                      );
+                    }}
+                    embedded
+                    isActiveTab={Boolean(isActiveTab && mode === 'flashcards')}
+                    onNavigate={handleNavigateFromFlashcards}
+                  />
+                  </Suspense>
+                </div>
+              ) : (
               <div className="min-w-0 flex-1 space-y-5">
                 {/* Subject Bar + Search + Quick Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
@@ -4647,7 +4773,7 @@ function PracticeViewInner({
                       {unifiedSubjectDecks.length} deck{unifiedSubjectDecks.length === 1 ? '' : 's'}
                       {loadingMcqs ? ' · loading…' : ''}
                     </span>
-                    {activeSubject && (
+                    {activeSubject && !activeSubject.isUncategorized && (
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteSubject(activeSubject)}
@@ -4775,7 +4901,7 @@ function PracticeViewInner({
                   </div>
                 </div>
 
-                {/* Useful Subject Study Strip OR Contextual Batch Action Bar */}
+                {/* Activity Launchers & Summary OR Contextual Batch Action Bar */}
                 {selectedDeckEntries.length > 0 ? (
                   <div className="space-y-2.5 rounded-xl border border-[var(--e3)]/45 bg-[color-mix(in_srgb,var(--e3)_7%,var(--card))] px-4 py-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5000,68 +5126,186 @@ function PracticeViewInner({
                     )}
                   </div>
                 ) : unifiedSubjectDecks.length > 0 && activeSubjectSummary.totalItems > 0 ? (
-                  <div className="sd-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <div className="space-y-1">
-                      <div className="font-mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--mute)] tabular-nums">
-                        <span className="font-semibold text-[var(--ink)]">
-                          {activeSubjectSummary.pct}% mastered
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{activeSubjectSummary.totalDue} due</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{activeSubjectSummary.totalItems} items</span>
-                      </div>
-                      <p className="text-[11px] text-[var(--mute)]">
-                        {SESSION_STYLE_META[sessionStyle].shortDesc}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="sd-seg" role="group" aria-label="Session style">
-                        {(['varied', 'deep', 'challenge', 'mcq-only'] as StudySessionStyle[]).map((styleId) => {
-                          const meta = SESSION_STYLE_META[styleId];
-                          return (
-                            <button
-                              key={styleId}
-                              type="button"
-                              aria-pressed={sessionStyle === styleId}
-                              title={meta.shortDesc}
-                              onClick={() => setSessionStyle(styleId)}
-                              className="sd-seg-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
-                            >
-                              {meta.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={loadingProgressiveKey === '__subject__'}
-                        onClick={() =>
-                          void handleStartProgressivePractice(
-                            activeSubjectSummary.dueOrWeakEntries,
-                            `${activeSubject?.name || 'Subject'} Review`,
-                            '__subject__'
-                          )
-                        }
-                        className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
-                      >
-                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>
-                          {activeSubjectSummary.totalDue > 0
-                            ? `Practice Due (${activeSubjectSummary.totalDue})`
-                            : 'Start Practice'}
-                        </span>
-                      </button>
-                      {workspace.flashcards.some((c) => c.subjectId === activeSubject?.id) && (
+                  <div className="space-y-3">
+                    {/* Practice Mode Launchers + Subject Mastery Summary */}
+                    <div className="sd-card space-y-3 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="font-mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--mute)] tabular-nums">
+                            <span className="font-semibold text-[var(--ink)]">
+                              {activeSubjectSummary.pct}% mastered
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{activeSubjectSummary.totalDue} due</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{activeSubjectSummary.totalItems} items</span>
+                          </div>
+                          <p className="text-[11px] text-[var(--mute)]">
+                            Launch a focused session in {activeSubject?.name || 'this subject'} or pick specific decks below.
+                          </p>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => handleStudyFlashcardsEntries(unifiedSubjectDecks.filter((d) => d.flashcards.length > 0))}
-                          className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                          disabled={loadingProgressiveKey === '__subject__'}
+                          onClick={() =>
+                            void handleStartProgressivePractice(
+                              activeSubjectSummary.dueOrWeakEntries,
+                              `${activeSubject?.name || 'Subject'} Review`,
+                              '__subject__'
+                            )
+                          }
+                          className="sd-btn-pri px-3.5 py-1.5 text-xs whitespace-nowrap"
                         >
-                          <Layers className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
-                          <span>Flashcards</span>
+                          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {activeSubjectSummary.totalDue > 0
+                              ? `Practice Due (${activeSubjectSummary.totalDue})`
+                              : 'Start Practice'}
+                          </span>
                         </button>
-                      )}
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+                        <button
+                          type="button"
+                          disabled={loadingProgressiveKey === '__mode_mixed__'}
+                          onClick={() =>
+                            void handleStartProgressivePractice(
+                              activeSubjectSummary.dueOrWeakEntries,
+                              `${activeSubject?.name || 'Subject'} · Mixed Practice`,
+                              '__mode_mixed__',
+                              'varied'
+                            )
+                          }
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--e3)] hover:bg-[var(--card)]"
+                        >
+                          <Brain className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-[var(--ink)]">
+                              Mixed Practice
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--mute)]">
+                              Adaptive varied recall
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProgressiveSession(null);
+                            setMode('flashcards');
+                          }}
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--e3)] hover:bg-[var(--card)]"
+                        >
+                          <Layers className="h-4 w-4 shrink-0 text-[var(--e2)]" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-[var(--ink)]">
+                              Flashcards
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--mute)]">
+                              Spaced repetition flip
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={loadingProgressiveKey === '__mode_mcq__'}
+                          onClick={() =>
+                            void handleStartProgressivePractice(
+                              activeSubjectSummary.dueOrWeakEntries,
+                              `${activeSubject?.name || 'Subject'} · MCQ Quiz`,
+                              '__mode_mcq__',
+                              'mcq-only'
+                            )
+                          }
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--e3)] hover:bg-[var(--card)]"
+                        >
+                          <ListChecks className="h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-[var(--ink)]">
+                              MCQ Quiz
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--mute)]">
+                              Multiple choice drill
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={loadingProgressiveKey === '__mode_recall__'}
+                          onClick={() =>
+                            void handleStartProgressivePractice(
+                              activeSubjectSummary.dueOrWeakEntries,
+                              `${activeSubject?.name || 'Subject'} · Recall & Cloze`,
+                              '__mode_recall__',
+                              'deep'
+                            )
+                          }
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--e3)] hover:bg-[var(--card)]"
+                        >
+                          <Edit3 className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-[var(--ink)]">
+                              Recall &amp; Cloze
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--mute)]">
+                              Fill-in-blank &amp; typing
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleLaunchLiveForEntries(unifiedSubjectDecks, 'classic')}
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--e3)] hover:bg-[var(--card)]"
+                        >
+                          <Gamepad2 className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-[var(--ink)]">
+                              Live Arena
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--mute)]">
+                              Classic &amp; Monster Brawl
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Activity Filter Pills */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="sd-seg" role="group" aria-label="Filter decks by activity type">
+                        {(
+                          [
+                            { id: 'all', label: `All (${unifiedSubjectDecks.length})` },
+                            {
+                              id: 'flashcards',
+                              label: `Flashcards (${unifiedSubjectDecks.filter((d) => d.flashcards.length > 0).length})`,
+                            },
+                            {
+                              id: 'mcq',
+                              label: `MCQs (${unifiedSubjectDecks.filter((d) => Boolean(d.mcqDeck)).length})`,
+                            },
+                            {
+                              id: 'due',
+                              label: `Due (${unifiedSubjectDecks.filter((d) => d.dueCount > 0).length})`,
+                            },
+                          ] as const
+                        ).map((pill) => (
+                          <button
+                            key={pill.id}
+                            type="button"
+                            aria-pressed={activityFilter === pill.id}
+                            onClick={() => setActivityFilter(pill.id)}
+                            className="sd-seg-btn px-3 py-1 text-[11px] whitespace-nowrap"
+                          >
+                            {pill.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 ) : null}
@@ -5169,7 +5413,7 @@ function PracticeViewInner({
                                   source: folder?.source,
                                   fullPath: node.fullPath,
                                   subjectId: activeSubject.id,
-                                  subjectName: activeSubject.name,
+                                  subjectName: activeSubject.isUncategorized ? '' : activeSubject.name,
                                 },
                                 node.fullPath
                               );
@@ -5613,59 +5857,30 @@ function PracticeViewInner({
                         </div>
                       );
                     })()}
+                    {/* Empty state when activity filter or search yields no matches */}
+                    {filteredSubjectDecks.length === 0 && (searchQuery.trim() || activityFilter !== 'all') && (
+                      <div className="sd-card flex flex-wrap items-center justify-between gap-3 p-5 text-xs">
+                        <span className="text-[var(--mute)]">
+                          No decks match your current filter in {activeSubject?.name || 'this subject'}.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setActivityFilter('all');
+                          }}
+                          className="sd-btn px-3 py-1 text-xs"
+                        >
+                          Show all decks
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Mode 2: Flashcards Studio (Synced with Decks & Live Arena) */}
-      {mode === 'flashcards' && (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <Suspense fallback={<PracticePlayerFallback label="Loading flashcards…" />}>
-          <MemoFlashcardsView
-            workspace={workspace}
-            selectedSubjectId={selectedSubjectId}
-            onSelectSubjectId={onSelectSubjectId}
-            onUpdateWorkspace={onUpdateWorkspace}
-            onOpenImport={onOpenImport}
-            onShareDeck={onShareDeck}
-            getExistingDeckShare={getExistingDeckShare}
-            onPublishDeckChanges={onPublishDeckChanges}
-            launchTopicFilter={launchTopicFilter}
-            onConsumeLaunchTopic={onConsumeLaunchTopic}
-            externalDeckLaunch={fcExternalLaunch}
-            onConsumeExternalDeckLaunch={handleConsumeExternalFcLaunch}
-            onMcqDeckCreated={handleMcqDeckCreatedFromFc}
-            onLaunchProgressive={(sectionNames, label) => {
-              const matching = unifiedSubjectDecks.filter((d) =>
-                sectionNames.includes(d.title)
-              );
-              const targets = matching.length > 0 ? matching : unifiedSubjectDecks;
-              setMode('library');
-              void handleStartProgressivePractice(targets, label || 'Practice', '__fc_bridge__');
-            }}
-            onLaunchLiveArena={(sectionNames, subjectName, subjectId) => {
-              const matching = unifiedSubjectDecks.filter((d) =>
-                sectionNames.includes(d.title)
-              );
-              const mcqIds = matching.map((d) => d.mcqDeck?.id).filter(Boolean) as string[];
-              handleLaunchLive(
-                mcqIds,
-                'classic',
-                subjectName || activeSubject?.name,
-                sectionNames,
-                subjectId || activeSubject?.id,
-                mcqIds.length > 0 && mcqIds.length === matching.length ? 'custom' : 'flashcards'
-              );
-            }}
-            embedded
-            isActiveTab={Boolean(isActiveTab && mode === 'flashcards')}
-            onNavigate={handleNavigateFromFlashcards}
-          />
-          </Suspense>
         </div>
       )}
 
@@ -5804,14 +6019,14 @@ function PracticeViewInner({
                         }}
                         className="sd-input mt-1 text-xs"
                       >
-                        {subjectCatalog.map((s) => (
-                          <option key={s.id} value={s.name}>
-                            {s.name}
-                          </option>
-                        ))}
-                        {!subjectCatalog.some((s) => s.name === 'General') && (
-                          <option value="General">General</option>
-                        )}
+                        {subjectCatalog
+                          .filter((s) => !s.isUncategorized)
+                          .map((s) => (
+                            <option key={s.id} value={s.name}>
+                              {s.name}
+                            </option>
+                          ))}
+                        <option value="">{UNCATEGORIZED_SUBJECT_LABEL}</option>
                       </select>
                     </label>
                   </div>
@@ -5821,9 +6036,7 @@ function PracticeViewInner({
                     const subjLower = builderSubject.trim().toLowerCase();
                     const availFolders = (workspace.mcqFolders || [])
                       .filter(
-                        (mf) =>
-                          ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
-                          subjLower
+                        (mf) => (mf.subject || '').trim().toLowerCase() === subjLower
                       )
                       .map((f) => ({ id: f.id, name: f.name }));
                     return (
@@ -6053,14 +6266,14 @@ function PracticeViewInner({
                         }}
                         className="sd-input mt-1 text-xs"
                       >
-                        {subjectCatalog.map((s) => (
-                          <option key={s.id} value={s.name}>
-                            {s.name}
-                          </option>
-                        ))}
-                        {!subjectCatalog.some((s) => s.name === 'General') && (
-                          <option value="General">General</option>
-                        )}
+                        {subjectCatalog
+                          .filter((s) => !s.isUncategorized)
+                          .map((s) => (
+                            <option key={s.id} value={s.name}>
+                              {s.name}
+                            </option>
+                          ))}
+                        <option value="">{UNCATEGORIZED_SUBJECT_LABEL}</option>
                       </select>
                     </label>
                   </div>
@@ -6241,14 +6454,14 @@ function PracticeViewInner({
                         }}
                         className="sd-input mt-1 text-xs"
                       >
-                        {subjectCatalog.map((s) => (
-                          <option key={s.id} value={s.name}>
-                            {s.name}
-                          </option>
-                        ))}
-                        {!subjectCatalog.some((s) => s.name === 'General') && (
-                          <option value="General">General</option>
-                        )}
+                        {subjectCatalog
+                          .filter((s) => !s.isUncategorized)
+                          .map((s) => (
+                            <option key={s.id} value={s.name}>
+                              {s.name}
+                            </option>
+                          ))}
+                        <option value="">{UNCATEGORIZED_SUBJECT_LABEL}</option>
                       </select>
                     </label>
                   </div>
@@ -6257,9 +6470,7 @@ function PracticeViewInner({
                     const subjLower = importSubject.trim().toLowerCase();
                     const availFolders = (workspace.mcqFolders || [])
                       .filter(
-                        (mf) =>
-                          ((mf.subject || 'General').trim() || 'General').toLowerCase() ===
-                          subjLower
+                        (mf) => (mf.subject || '').trim().toLowerCase() === subjLower
                       )
                       .map((f) => ({ id: f.id, name: f.name }));
                     return (
@@ -6529,14 +6740,17 @@ function PracticeViewInner({
                         className="sd-input mt-1 text-xs"
                       >
                         {editMcqSubject &&
-                          !subjectCatalog.some((s) => s.name === editMcqSubject) && (
+                          !subjectCatalog.some((s) => !s.isUncategorized && s.name === editMcqSubject) && (
                             <option value={editMcqSubject}>{editMcqSubject}</option>
                           )}
-                        {subjectCatalog.map((s) => (
-                          <option key={s.id} value={s.name}>
-                            {s.name}
-                          </option>
-                        ))}
+                        {subjectCatalog
+                          .filter((s) => !s.isUncategorized)
+                          .map((s) => (
+                            <option key={s.id} value={s.name}>
+                              {s.name}
+                            </option>
+                          ))}
+                        <option value="">{UNCATEGORIZED_SUBJECT_LABEL}</option>
                       </select>
                     </label>
                   </div>

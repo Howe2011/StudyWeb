@@ -75,10 +75,14 @@ import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
 import { AssistantContextPanel } from './assistant/AssistantContextPanel';
 import { AssistantSettingsView } from './assistant/AssistantSettingsView';
 
+import { AssistantLaunchContext } from '../app/navigation';
+
 interface AssistantViewProps {
   workspace: WorkspaceData;
   uid?: string | null;
   sidebarOpen?: boolean;
+  initialContext?: AssistantLaunchContext | null;
+  onConsumeInitialContext?: () => void;
   onUpdateWorkspace?: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
 }
 
@@ -163,6 +167,8 @@ export function AssistantView({
   workspace,
   uid,
   sidebarOpen = true,
+  initialContext,
+  onConsumeInitialContext,
   onUpdateWorkspace,
 }: AssistantViewProps) {
   const [conversations, setConversations] = useState<AssistantConversation[]>(() =>
@@ -279,6 +285,30 @@ export function AssistantView({
       setActiveId(conversations[0]?.id ?? null);
     }
   }, [activeId, conversations]);
+
+  useEffect(() => {
+    if (!initialContext) return;
+    setActiveArea('chat');
+    setAttachedRefs((prev) => {
+      if (prev.some((r) => r.kind === initialContext.kind && r.id === initialContext.id)) {
+        return prev;
+      }
+      const ref: AssistantContextRef = {
+        kind: initialContext.kind,
+        id: initialContext.id,
+        subjectId: initialContext.subjectId,
+        subjectName: initialContext.subjectName,
+        title: initialContext.title,
+        excerpt: initialContext.excerpt,
+      };
+      return [ref, ...prev].slice(0, MAX_ATTACHED_ITEMS);
+    });
+    if (initialContext.prompt) {
+      setComposer((prev) => (prev.trim() ? prev : initialContext.prompt || ''));
+    }
+    setContextPanelOpen(true);
+    onConsumeInitialContext?.();
+  }, [initialContext, onConsumeInitialContext]);
 
   const refreshServerUsage = useCallback(async () => {
     setUsageRefreshing(true);

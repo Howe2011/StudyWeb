@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   BookOpen,
+  Brain,
   Calendar,
   ChevronDown,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   Play,
   Presentation,
   RotateCcw,
+  Sparkles,
   Tag,
   X,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ interface NotesContextualPanelProps {
   activeHeadingId: string | null;
   linkedCardsCount: number;
   linkedDecksCount: number;
+  linkedPracticeDecksCount?: number;
   isHistorySubject: boolean;
   recallMode: 'off' | 'answers' | 'terms';
   focusMode?: boolean;
@@ -47,6 +50,8 @@ interface NotesContextualPanelProps {
   onStudyFlashcards: () => void;
   onOpenLinkDecks: () => void;
   onMakeFlashcardsFromTerms: () => void;
+  onOpenLinkedPractice?: () => void;
+  onAskAiAboutNote?: () => void;
   onOpenPresentMode: () => void;
   onOpenTimeline?: () => void;
   onClose?: () => void;
@@ -122,6 +127,7 @@ export function NotesContextualPanel({
   activeHeadingId,
   linkedCardsCount,
   linkedDecksCount,
+  linkedPracticeDecksCount = 0,
   isHistorySubject,
   recallMode,
   focusMode = false,
@@ -136,6 +142,8 @@ export function NotesContextualPanel({
   onStudyFlashcards,
   onOpenLinkDecks,
   onMakeFlashcardsFromTerms,
+  onOpenLinkedPractice,
+  onAskAiAboutNote,
   onOpenPresentMode,
   onOpenTimeline,
   onClose,
@@ -482,6 +490,23 @@ export function NotesContextualPanel({
                     <span className="font-mono-num text-[var(--mute)]">{linkedDecksCount}</span>
                   )}
                 </button>
+                {onOpenLinkedPractice && (
+                  <button
+                    type="button"
+                    onClick={onOpenLinkedPractice}
+                    className="sd-btn w-full justify-between px-3 py-2 text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Brain className="h-3.5 w-3.5 text-[var(--e3)]" />
+                      <span>Open Practice &amp; MCQs</span>
+                    </span>
+                    {linkedPracticeDecksCount > 0 && (
+                      <span className="font-mono-num text-[var(--mute)]">
+                        {linkedPracticeDecksCount}
+                      </span>
+                    )}
+                  </button>
+                )}
                 {(topic.notes?.keyTerms?.length || 0) > 0 && (
                   <button
                     type="button"
@@ -490,6 +515,16 @@ export function NotesContextualPanel({
                   >
                     <BookOpen className="h-3.5 w-3.5 text-[var(--e3)]" />
                     <span>Create Cards from Key Terms ({topic.notes.keyTerms.length})</span>
+                  </button>
+                )}
+                {onAskAiAboutNote && (
+                  <button
+                    type="button"
+                    onClick={onAskAiAboutNote}
+                    className="sd-btn w-full justify-start gap-2 px-3 py-2 text-xs"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--e2)]" />
+                    <span>Ask AI About This Note</span>
                   </button>
                 )}
               </div>

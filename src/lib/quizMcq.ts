@@ -1,4 +1,4 @@
-import { fastLocalQuizCheck, normalizeForFastCheck } from './quizGrader';
+import { fastLocalQuizCheck, normalizeForFastCheck } from './quizGrader.ts';
 
 export type QuizGameMode = 'classic' | 'monster-brawl';
 export type QuizQuestionFormat = 'typed' | 'mcq' | 'adaptive';

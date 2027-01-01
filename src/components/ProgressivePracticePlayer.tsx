@@ -34,6 +34,7 @@ import {
   saveAdaptiveMemoryMap,
   updateAdaptiveRecord,
 } from '../lib/adaptivePractice';
+import { deriveFlashcardSrsRating, PracticeOutcomeFormat } from '../domain/learning';
 import { stripInlineRichTags, renderRichInline } from '../lib/inlineRichText';
 import { MONSTER_ARCHETYPES } from '../lib/monsterAssets';
 import { isMcqSelectionCorrect, shuffleMcqChoices } from '../lib/quizMcq';
@@ -43,6 +44,7 @@ import {
   describeNextQueueStep,
   pickRecoveryFormatForEntry,
   SESSION_STYLE_META,
+  shouldKeepEntryInSessionQueue,
   StudyActivityFormat,
   StudySessionEntry,
   StudySessionStyle,
@@ -134,6 +136,7 @@ interface ProgressivePracticePlayerProps {
       mastered: boolean;
       stageAfter: AdaptiveStage;
       flashcardRating?: 1 | 2 | 3 | 4;
+      format?: PracticeOutcomeFormat;
     }
   ) => void;
 }
@@ -625,32 +628,63 @@ export function ProgressivePracticePlayer({
       let detail = '';
 
       const nextStep = describeNextQueueStep(queue, nextAction, sessionStyle);
+      const willRetryInSession = shouldKeepEntryInSessionQueue(
+        currentEntry,
+        nextAction,
+        Math.max(0, queue.length - 1)
+      );
+
+      const outcomeFormat: PracticeOutcomeFormat =
+        currentEntry.format === 'monster'
+          ? currentEntry.monsterAttackFormat === 'blank'
+            ? 'blank'
+            : 'mcq'
+          : currentEntry.format;
+      const derivedRating =
+        deriveFlashcardSrsRating({
+          format: outcomeFormat,
+          source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
+          passed: params.correct,
+          mastered: nextAction === 'graduate',
+          usedHint: params.usedHint,
+          sameSessionRepeat: alreadySeenInSession,
+          afterFeedback,
+          explicitRating: params.flashcardRating,
+        }) ?? undefined;
 
       if (!params.correct) {
         headline =
           currentEntry.format === 'monster'
             ? 'Monster Blocked Your Strike'
             : currentEntry.format === 'flashcard'
-            ? 'Marked for Quick Re-Recall'
+            ? willRetryInSession
+              ? 'Marked for One Quick Re-Check'
+              : 'Saved for Your Next Session'
             : 'Not quite';
-        detail = `Re-queued with spacing · Up next: ${nextStep.label}.`;
+        detail = willRetryInSession
+          ? `We'll bring this back once later in this round · Up next: ${nextStep.label}.`
+          : nextStep.isRoundComplete
+          ? 'Saved to review again next session — round complete.'
+          : `Saved to review again next session · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: false,
           mastered: false,
           stageAfter: nextRec.stage,
-          flashcardRating: params.flashcardRating ?? 1,
+          flashcardRating: derivedRating ?? 1,
+          format: outcomeFormat,
         });
       } else if (nextAction === 'hold') {
         headline =
           params.flashcardRating === 2 ? 'Saved · Hard Rating' : 'Correct with Hint';
         detail = nextStep.isRoundComplete
-          ? 'Final check re-queued in this round to confirm without hints.'
-          : `Revisit queued · Up next: ${nextStep.label}.`;
+          ? 'Scheduled for an earlier future review — round complete!'
+          : `Scheduled for an earlier future review · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
           stageAfter: nextRec.stage,
-          flashcardRating: params.flashcardRating,
+          flashcardRating: derivedRating,
+          format: outcomeFormat,
         });
       } else if (nextAction === 'graduate') {
         headline =
@@ -658,34 +692,31 @@ export function ProgressivePracticePlayer({
             ? 'Monster Defeated · Concept Mastered'
             : 'Concept Mastered';
         detail = nextStep.isRoundComplete
-          ? 'Strong recall across multiple steps — round complete!'
+          ? 'Strong recall across spaced checks — round complete!'
           : `Scheduled for long-term review · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: true,
           stageAfter: 4,
-          flashcardRating: params.flashcardRating ?? 4,
+          flashcardRating: derivedRating,
+          format: outcomeFormat,
         });
       } else {
         headline =
           currentEntry.format === 'monster'
             ? 'Direct Strike · Concept Advanced'
-            : currentEntry.isFollowUpVerification
-            ? 'Verified Across Formats'
             : nextStep.isRoundComplete
             ? 'Progress Saved · Final Card Complete'
             : `Progress Saved · Next: ${nextStep.label}`;
-        detail =
-          currentEntry.missedInSession && currentEntry.attemptsInSession < 4
-            ? `Good recovery! Scheduled one more spaced pass · Up next: ${nextStep.label}.`
-            : nextStep.isRoundComplete
-            ? 'Adaptive mastery updated across flashcards and quizzes.'
-            : `Adaptive mastery updated · Up next: ${nextStep.label}.`;
+        detail = nextStep.isRoundComplete
+          ? 'Adaptive mastery updated across flashcards and quizzes.'
+          : `Adaptive mastery updated · Up next: ${nextStep.label}.`;
         onSyncItemMastery?.(currentEntry.item, {
           passed: true,
           mastered: false,
           stageAfter: nextRec.stage,
-          flashcardRating: params.flashcardRating ?? 3,
+          flashcardRating: derivedRating,
+          format: outcomeFormat,
         });
       }
 
@@ -737,10 +768,11 @@ export function ProgressivePracticePlayer({
     if (!currentEntry || !feedback || isTransitioningRef.current) return;
     studyTracker.pingActivity();
     const rest = queue.slice(1);
-    const needsReverifyAfterLapse =
-      feedback.nextAction === 'promote' &&
-      currentEntry.missedInSession &&
-      currentEntry.attemptsInSession < 4;
+    const keepInQueue = shouldKeepEntryInSessionQueue(
+      currentEntry,
+      feedback.nextAction,
+      rest.length
+    );
 
     const nextStepPreview = describeNextQueueStep(queue, feedback.nextAction, sessionStyle);
     const isActivitySwitch =
@@ -748,20 +780,19 @@ export function ProgressivePracticePlayer({
       (nextStepPreview.nextFormat !== null && nextStepPreview.nextFormat !== currentEntry.format);
 
     runStageTransition(isActivitySwitch, () => {
-      if (
-        feedback.nextAction === 'graduate' ||
-        (feedback.nextAction === 'promote' && !needsReverifyAfterLapse)
-      ) {
+      if (!keepInQueue) {
         setCompletedStepCount((n) => n + 1);
         setCompletedFormats((prev) => ({
           ...prev,
           [currentEntry.format]: (prev[currentEntry.format] || 0) + 1,
         }));
-        setLeveledUpKeys((prev) => {
-          const next = new Set(prev);
-          next.add(currentEntry.key);
-          return next;
-        });
+        if (feedback.nextAction === 'graduate' || feedback.nextAction === 'promote') {
+          setLeveledUpKeys((prev) => {
+            const next = new Set(prev);
+            next.add(currentEntry.key);
+            return next;
+          });
+        }
         if (feedback.nextAction === 'graduate') {
           setGraduatedKeys((prev) => {
             const next = new Set(prev);
@@ -794,10 +825,10 @@ export function ProgressivePracticePlayer({
             ? shuffleMcqChoices(currentEntry.mcqChoices, currentEntry.mcqChoices)
             : currentEntry.mcqChoices,
         attemptsInSession: currentEntry.attemptsInSession + 1,
-        missedInSession: feedback.nextAction === 'demote',
+        missedInSession: true,
       };
 
-      const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, feedback.nextAction === 'demote');
+      const nextQueue = reinsertWithMicroSpacing(rest, updatedItem, true);
       setQueue(nextQueue);
     });
   }, [currentEntry, feedback, queue, sessionStyle, studyTracker, runStageTransition]);
@@ -844,10 +875,28 @@ export function ProgressivePracticePlayer({
       : 'promote';
     const nextStep = describeNextQueueStep(queue, nextAction, sessionStyle);
 
+    const overrideFormat: PracticeOutcomeFormat =
+      currentEntry.format === 'monster'
+        ? currentEntry.monsterAttackFormat === 'blank'
+          ? 'blank'
+          : 'mcq'
+        : currentEntry.format;
+    const overrideRating =
+      deriveFlashcardSrsRating({
+        format: overrideFormat,
+        source: currentEntry.format === 'monster' ? 'monster-brawl' : 'practice',
+        passed: true,
+        mastered: isGrad,
+        usedHint: feedback.usedHint,
+        sameSessionRepeat: alreadySeenInSession,
+      }) ?? undefined;
+
     onSyncItemMastery?.(currentEntry.item, {
       passed: true,
       mastered: isGrad,
       stageAfter: nextRec.stage,
+      flashcardRating: overrideRating,
+      format: overrideFormat,
     });
 
     setFeedback({

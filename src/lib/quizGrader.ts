@@ -1,4 +1,4 @@
-import { stripInlineRichTags } from './inlineRichText';
+import { stripInlineRichTags } from './inlineTextUtils.ts';
 
 const STOP_WORDS = new Set([
   'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'is',

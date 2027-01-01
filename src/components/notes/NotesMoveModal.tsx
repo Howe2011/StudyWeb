@@ -37,7 +37,7 @@ export function NotesMoveModal({
 
   useEffect(() => {
     if (open && item) {
-      setTargetSubjectId(item.currentSubjectId || subjects[0]?.id || '');
+      setTargetSubjectId(item.currentSubjectId || '');
       setTargetFolderId(item.currentFolderId || '');
     }
   }, [open, item, subjects]);
@@ -52,10 +52,10 @@ export function NotesMoveModal({
   }, [open, onClose]);
 
   const validFolders = useMemo(() => {
-    if (!item || !targetSubjectId) return [];
+    if (!item) return [];
     return folders
       .filter((f) => {
-        if (f.subjectId !== targetSubjectId) return false;
+        if ((f.subjectId || '') !== targetSubjectId) return false;
         if (item.kind === 'folder') {
           return canMoveFolderInto(folders, item.id, f.id);
         }
@@ -70,9 +70,12 @@ export function NotesMoveModal({
 
   if (!open || !item) return null;
 
-  const targetSubject = subjects.find((s) => s.id === targetSubjectId);
+  const targetSubject = targetSubjectId
+    ? subjects.find((s) => s.id === targetSubjectId)
+    : undefined;
+  const targetSubjectLabel = targetSubject?.name || 'Uncategorized';
   const unchanged =
-    targetSubjectId === item.currentSubjectId &&
+    targetSubjectId === (item.currentSubjectId || '') &&
     (targetFolderId || null) === (item.currentFolderId || null);
 
   return (
@@ -115,6 +118,7 @@ export function NotesMoveModal({
               }}
               className="sd-input w-full py-2 text-xs"
             >
+              <option value="">Uncategorized (No subject)</option>
               {subjects.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -131,7 +135,7 @@ export function NotesMoveModal({
               className="sd-input w-full py-2 text-xs"
             >
               <option value="">
-                Root of {targetSubject?.name || 'subject'}
+                Root of {targetSubjectLabel}
               </option>
               {validFolders.map(({ folder, label }) => (
                 <option key={folder.id} value={folder.id}>
@@ -145,12 +149,12 @@ export function NotesMoveModal({
             <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2 text-[11.5px] text-[var(--mute)]">
               <span
                 className="h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: targetSubject?.color || 'var(--e3)' }}
+                style={{ backgroundColor: targetSubject?.color || '#64748B' }}
                 aria-hidden="true"
               />
               <Folder className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                {targetSubject?.name || 'Subject'}
+                {targetSubjectLabel}
                 {targetFolderId
                   ? ` / ${getFolderBreadcrumbLabel(targetFolderId, folders)}`
                   : ' (top level)'}
@@ -174,7 +178,7 @@ export function NotesMoveModal({
           </button>
           <button
             type="button"
-            disabled={!targetSubjectId || unchanged}
+            disabled={unchanged}
             onClick={() => {
               onConfirmMove(item, targetSubjectId, targetFolderId || null);
               onClose();

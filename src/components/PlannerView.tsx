@@ -1,6 +1,8 @@
 import { FormEvent, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
+  Brain,
   CalendarDays,
   CalendarPlus,
   Check,
@@ -15,6 +17,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import type { AppNavigateFn } from '../app/navigation';
+import { getVisibleNoteTopics, normalizeSubjectRef, UNCATEGORIZED_SUBJECT_ID } from '../domain/resources';
 import {
   EXAM_GROUP_STYLE,
   isExamOrTestTask,
@@ -38,6 +42,7 @@ interface PlannerViewProps {
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   onStartStudySession?: (subjectName?: string) => void;
   onOpenCalendar?: (dateIso?: string) => void;
+  onNavigate?: AppNavigateFn;
   sidebarOpen?: boolean;
 }
 
@@ -216,8 +221,10 @@ export function PlannerView({
   onUpdateWorkspace,
   onStartStudySession,
   onOpenCalendar,
+  onNavigate,
   sidebarOpen = true,
 }: PlannerViewProps) {
+  const linkableNotes = useMemo(() => getVisibleNoteTopics(workspace), [workspace]);
   const todayStr = useMemo(() => getLocalTodayIso(), []);
   const plannerGroups = useMemo(
     () => normalizePlannerGroups(workspace.plannerGroups),
@@ -1722,6 +1729,31 @@ export function PlannerView({
                                   </select>
                                 </label>
                                 <label className="text-[11px] font-semibold text-[var(--mute)]">
+                                  Linked Note
+                                  <select
+                                    value={td.topicId || ''}
+                                    onChange={(e) =>
+                                      handleUpdateTask(td.id, {
+                                        topicId: e.target.value || undefined,
+                                      })
+                                    }
+                                    className="sd-input mt-1 py-1 text-xs"
+                                  >
+                                    <option value="">None</option>
+                                    {linkableNotes
+                                      .filter(
+                                        (n) =>
+                                          !td.subjectId ||
+                                          normalizeSubjectRef(n.subjectId) === td.subjectId
+                                      )
+                                      .map((n) => (
+                                        <option key={n.id} value={n.id}>
+                                          {n.name}
+                                        </option>
+                                      ))}
+                                  </select>
+                                </label>
+                                <label className="text-[11px] font-semibold text-[var(--mute)]">
                                   Priority
                                   <select
                                     value={td.priority}
@@ -1849,6 +1881,44 @@ export function PlannerView({
                                     <Play className="h-3.5 w-3.5" aria-hidden="true" />
                                     <span>Start study session</span>
                                   </button>
+                                  {onNavigate &&
+                                    td.topicId &&
+                                    linkableNotes.some((n) => n.id === td.topicId) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const note = linkableNotes.find(
+                                            (n) => n.id === td.topicId
+                                          );
+                                          if (!note) return;
+                                          onNavigate('notes', {
+                                            subjectId:
+                                              note.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                                            topicId: note.id,
+                                          });
+                                        }}
+                                        className="sd-btn px-3 py-1.5 text-[13px]"
+                                      >
+                                        <BookOpen className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                                        <span>Open Note</span>
+                                      </button>
+                                    )}
+                                  {onNavigate && (td.subjectId || td.topicId) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onNavigate('practice', {
+                                          subjectId: td.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                                          practiceMode: 'library',
+                                          ...(td.topicId ? { topicId: td.topicId } : {}),
+                                        })
+                                      }
+                                      className="sd-btn px-3 py-1.5 text-[13px]"
+                                    >
+                                      <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                                      <span>Practice</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => openScheduleModal(td)}

@@ -7,6 +7,7 @@ export type AppModule = 'revision' | 'planner';
 export type WorkspaceTab =
   | 'home'
   | 'subjects'
+  | 'library'
   | 'notes'
   | 'practice'
   | 'flashcards'

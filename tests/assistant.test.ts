@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import {
@@ -981,3 +983,71 @@ test('parseSseBuffer handles incremental stream events cleanly', () => {
   assert.equal(second.events[0].event, 'usage');
   assert.equal(second.events[1].event, 'done');
 });
+
+test('all server and Vercel API endpoints have explicit .ts relative ESM imports with no .tsx dependencies', () => {
+  const rootDir = process.cwd();
+  const entryFiles = [
+    'api/assistant/chat/stream.ts',
+    'api/assistant/status.ts',
+    'api/assistant/usage.ts',
+    'api/assistant/models.ts',
+    'api/ai/autoformat.ts',
+    'api/ai/test-key.ts',
+    'api/import/url.ts',
+    'api/quiz/grade.ts',
+    'api/quiz/grade-batch.ts',
+    'server.ts',
+    'server/assistantProviders.ts',
+    'server/aiRouter.ts',
+    'server/security.ts',
+    'server/quizDb.ts',
+    'server/quizEngine.ts',
+    'server/webImport.ts',
+  ];
+
+  const visited = new Set<string>();
+  const issues: string[] = [];
+
+  const resolveRelative = (fromFile: string, spec: string): string => {
+    const absRaw = path.resolve(rootDir, path.dirname(fromFile), spec);
+    for (const candidate of [absRaw, `${absRaw}.ts`, `${absRaw}.tsx`, `${absRaw}.js`, `${absRaw}.mjs`]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return path.relative(rootDir, candidate);
+      }
+    }
+    return `MISSING:${path.relative(rootDir, absRaw)}`;
+  };
+
+  const walk = (relFile: string) => {
+    if (visited.has(relFile) || relFile.startsWith('MISSING:')) return;
+    visited.add(relFile);
+    const fullPath = path.resolve(rootDir, relFile);
+    if (!fs.existsSync(fullPath)) return;
+    const content = fs.readFileSync(fullPath, 'utf8');
+    const importRegex =
+      /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]|import\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = importRegex.exec(content)) !== null) {
+      const spec = match[1] || match[2];
+      const target = resolveRelative(relFile, spec);
+      if (target.startsWith('MISSING:')) {
+        issues.push(`${relFile} imports missing module ${spec}`);
+        continue;
+      }
+      if (path.extname(spec) !== '.ts') {
+        issues.push(`${relFile} has non-.ts relative import "${spec}" -> ${target}`);
+      }
+      if (target.endsWith('.tsx')) {
+        issues.push(`${relFile} pulls TSX module "${spec}" -> ${target}`);
+      }
+      walk(target);
+    }
+  };
+
+  for (const entry of entryFiles) {
+    walk(entry);
+  }
+
+  assert.deepEqual(issues, []);
+});
+

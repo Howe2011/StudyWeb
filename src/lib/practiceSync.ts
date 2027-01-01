@@ -17,17 +17,21 @@ export function syncMcqToFlashcards(
     cards: Array<{ question: string; answer: string; options?: string[]; correctIndex?: number }>;
   }
 ): { workspace: WorkspaceData; addedCount: number; subjectId: string } {
-  const cleanSubjectName = (params.subjectName || 'General').trim() || 'General';
+  const rawSubj = (params.subjectName || '').trim();
+  const isUncat = !rawSubj || rawSubj.toLowerCase() === 'uncategorized';
+  const cleanSubjectName = isUncat ? '' : rawSubj;
   const cleanDeckTitle = (params.deckTitle || 'Imported Quiz').trim() || 'Imported Quiz';
   const nowIso = new Date().toISOString();
   const nowTs = Date.now();
 
-  let targetSubj: StudySubject | undefined = prev.subjects.find(
-    (s) => s.name.trim().toLowerCase() === cleanSubjectName.toLowerCase()
-  );
+  let targetSubj: StudySubject | undefined = isUncat
+    ? undefined
+    : prev.subjects.find(
+        (s) => s.name.trim().toLowerCase() === cleanSubjectName.toLowerCase()
+      );
   const nextSubjects = [...prev.subjects];
 
-  if (!targetSubj) {
+  if (!isUncat && !targetSubj) {
     targetSubj = {
       id: makeId('subj'),
       name: cleanSubjectName,
@@ -40,12 +44,12 @@ export function syncMcqToFlashcards(
     nextSubjects.push(targetSubj);
   }
 
-  const targetSubjId = targetSubj.id;
+  const targetSubjId = isUncat ? '' : targetSubj!.id;
   const existingQuestionKeys = new Set(
     prev.flashcards
       .filter(
         (fc) =>
-          fc.subjectId === targetSubjId &&
+          (fc.subjectId || '').trim() === targetSubjId &&
           (fc.sectionName || 'Core Deck').trim().toLowerCase() === cleanDeckTitle.toLowerCase()
       )
       .map((fc) => fc.q.trim().toLowerCase())
@@ -82,6 +86,7 @@ export function syncMcqToFlashcards(
   }
 
   const nextMcqSubjects =
+    !isUncat &&
     cleanSubjectName !== 'General' &&
     !(prev.mcqSubjects || []).some((s) => s.toLowerCase() === cleanSubjectName.toLowerCase())
       ? [...(prev.mcqSubjects || []), cleanSubjectName]

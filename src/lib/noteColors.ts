@@ -1,5 +1,5 @@
-import { NoteAccentColor, NotePartRole } from '../types';
-import { countRightArrows } from './noteSymbols';
+import type { NoteAccentColor, NotePartRole } from '../types.ts';
+import { countRightArrows } from './noteSymbols.ts';
 
 export interface NoteColorOption {
   id: NoteAccentColor;

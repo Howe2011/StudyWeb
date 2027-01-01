@@ -56,31 +56,25 @@ import {
   makeId,
   UnifiedExamItem,
 } from '../lib/workspaceStore';
+import type { AppNavigateFn } from '../app/navigation';
+import {
+  getVisibleNoteTopics,
+  UNCATEGORIZED_SUBJECT_ID,
+  UNCATEGORIZED_SUBJECT_LABEL,
+} from '../domain/resources';
 import {
   CalendarStudyBlock,
   HomeWidgetId,
   HomeWidgetLayoutItem,
   LiveTimerState,
-  PlannerSubTab,
   TodoTaskItem,
   WorkspaceData,
-  WorkspaceTab,
 } from '../types';
 
 interface HomeDashboardViewProps {
   workspace: WorkspaceData;
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
-  onNavigate: (
-    tab: WorkspaceTab,
-    opts?: {
-      subjectId?: string;
-      topicId?: string;
-      plannerTab?: PlannerSubTab;
-      openQuickAdd?: boolean;
-      communityTypeFilter?: 'all' | 'notes' | 'flashcards' | 'subject';
-      shareCode?: string;
-    }
-  ) => void;
+  onNavigate: AppNavigateFn;
   onOpenImport: () => void;
   liveTimer: LiveTimerState;
   timerRemainingSec: number;
@@ -523,6 +517,44 @@ export function HomeDashboardView({
     () => getUnifiedExamsForWorkspace(workspace.subjects, workspace.calendarBlocks),
     [workspace.subjects, workspace.calendarBlocks]
   );
+
+  const focusSummary = useMemo(() => {
+    const nowTs = Date.now();
+    const notes = getVisibleNoteTopics(workspace);
+    const latestNote =
+      notes.length > 0
+        ? [...notes].sort((a, b) =>
+            (b.notes.updatedAt || b.createdAt || '').localeCompare(
+              a.notes.updatedAt || a.createdAt || ''
+            )
+          )[0]
+        : null;
+    const dueCardCount = workspace.flashcards.filter((c) => c.dueAt <= nowTs).length;
+    const openTodos = workspace.todos.filter((t) => !t.subjectOnly && !t.done);
+    const openTodayCount = openTodos.filter(
+      (t) => (t.dueDate && t.dueDate <= todayStr) || t.addedToday === todayStr
+    ).length;
+    const overdueCount = openTodos.filter((t) => t.dueDate && t.dueDate < todayStr).length;
+    const nextExamItem = unifiedExams.find((ex) => ex.date >= todayStr) || null;
+    const nextExamDays = nextExamItem
+      ? Math.max(
+          0,
+          Math.round(
+            (new Date(`${nextExamItem.date}T12:00:00`).getTime() -
+              new Date(`${todayStr}T12:00:00`).getTime()) /
+              86400000
+          )
+        )
+      : null;
+    return {
+      latestNote,
+      dueCardCount,
+      openTodayCount,
+      overdueCount,
+      nextExamItem,
+      nextExamDays,
+    };
+  }, [workspace, todayStr, unifiedExams]);
 
   const examsByDate = useMemo(() => {
     const map = new Map<string, UnifiedExamItem[]>();
@@ -1152,7 +1184,8 @@ export function HomeDashboardView({
     if (targetCard) {
       const updated = applyFlashcardReview(targetCard, rating);
       const subjName =
-        workspace.subjects.find((s) => s.id === updated.subjectId)?.name || 'General';
+        workspace.subjects.find((s) => s.id === updated.subjectId)?.name ||
+        UNCATEGORIZED_SUBJECT_LABEL;
       syncFlashcardReviewToAdaptive(updated, subjName, rating, {
         prevLastReviewedAt: targetCard.lastReviewedAt,
         prevReps: targetCard.reps,
@@ -4555,6 +4588,129 @@ export function HomeDashboardView({
             </button>
           </div>
         </div>
+
+        {/* Focused Daily Launchpad ("What should I focus on today?") */}
+        <section
+          aria-label="What should I focus on today"
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              if (focusSummary.latestNote) {
+                onNavigate('notes', {
+                  subjectId: focusSummary.latestNote.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                  topicId: focusSummary.latestNote.id,
+                });
+              } else {
+                onNavigate('notes');
+              }
+            }}
+            className="sd-card flex cursor-pointer items-start justify-between gap-3 p-4 text-left transition-colors hover:border-[var(--e3)]"
+          >
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Continue Notes
+              </div>
+              <div className="mt-1 truncate font-display text-sm font-bold text-[var(--ink)]">
+                {focusSummary.latestNote ? focusSummary.latestNote.name : 'Open Notes Studio'}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                {focusSummary.latestNote ? 'Pick up where you left off' : 'Write or import a note'}
+              </div>
+            </div>
+            <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onNavigate('practice', {
+                practiceMode: focusSummary.dueCardCount > 0 ? 'flashcards' : 'library',
+              })
+            }
+            className="sd-card flex cursor-pointer items-start justify-between gap-3 p-4 text-left transition-colors hover:border-[var(--e3)]"
+          >
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Review Queue
+              </div>
+              <div className="mt-1 font-display text-sm font-bold text-[var(--ink)] font-mono-num">
+                {focusSummary.dueCardCount > 0
+                  ? `${focusSummary.dueCardCount} due now`
+                  : 'All caught up'}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--mute)]">
+                {focusSummary.dueCardCount > 0
+                  ? 'Start Flashcards review'
+                  : 'Practice MCQs or decks'}
+              </div>
+            </div>
+            <Layers className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('planner', { plannerTab: 'todo' })}
+            className="sd-card flex cursor-pointer items-start justify-between gap-3 p-4 text-left transition-colors hover:border-[var(--e3)]"
+          >
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Today&apos;s Tasks
+              </div>
+              <div className="mt-1 font-display text-sm font-bold text-[var(--ink)] font-mono-num">
+                {focusSummary.openTodayCount > 0
+                  ? `${focusSummary.openTodayCount} open`
+                  : 'No tasks due'}
+              </div>
+              <div
+                className={`mt-0.5 text-[11px] ${
+                  focusSummary.overdueCount > 0 ? 'font-semibold text-[var(--bad)]' : 'text-[var(--mute)]'
+                }`}
+              >
+                {focusSummary.overdueCount > 0
+                  ? `${focusSummary.overdueCount} overdue · open Planner`
+                  : 'Plan or schedule work'}
+              </div>
+            </div>
+            <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e2)]" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              focusSummary.nextExamItem
+                ? onNavigate('calendar', { dateIso: focusSummary.nextExamItem.date })
+                : onNavigate('subjects')
+            }
+            className="sd-card flex cursor-pointer items-start justify-between gap-3 p-4 text-left transition-colors hover:border-[var(--e3)]"
+          >
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                Next Exam
+              </div>
+              <div className="mt-1 truncate font-display text-sm font-bold text-[var(--ink)]">
+                {focusSummary.nextExamItem
+                  ? focusSummary.nextExamItem.title
+                  : 'No exam scheduled'}
+              </div>
+              <div
+                className={`mt-0.5 text-[11px] font-mono-num ${
+                  focusSummary.nextExamDays !== null && focusSummary.nextExamDays <= 7
+                    ? 'font-semibold text-[var(--bad)]'
+                    : 'text-[var(--mute)]'
+                }`}
+              >
+                {focusSummary.nextExamDays !== null
+                  ? focusSummary.nextExamDays === 0
+                    ? 'Today'
+                    : `In ${focusSummary.nextExamDays} day${focusSummary.nextExamDays === 1 ? '' : 's'}`
+                  : 'Set dates in Subjects'}
+              </div>
+            </div>
+            <CalendarDays className="mt-0.5 h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+          </button>
+        </section>
 
         {/* Interactive Widget Customizer Tray with Categories */}
         {customizeOpen && (

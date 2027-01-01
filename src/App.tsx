@@ -10,8 +10,17 @@ import {
 import { auth, googleProvider } from './firebase';
 import { AppLaunchScreen } from './components/AppLaunchScreen';
 import type { CommunityTypeFilter } from './components/CommunityView';
+import {
+  AssistantLaunchContext,
+  buildSearchFromNavigation,
+  NavigateOptions,
+  parseNavigationFromSearch,
+  resolveNavigationTarget,
+} from './app/navigation';
+import { UNCATEGORIZED_SUBJECT_ID } from './features/practice/practiceCatalog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingStopwatchTab } from './components/FloatingStopwatchTab';
+import { GlobalQuickSearch } from './components/GlobalQuickSearch';
 import { HomeDashboardView } from './components/HomeDashboardView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import type { PracticeSubMode } from './components/PracticeView';
@@ -136,6 +145,9 @@ const LazyUniversalImportModal = lazy(() =>
 const LazySubjectsView = lazy(() =>
   import('./components/SubjectsView').then((m) => ({ default: m.SubjectsView }))
 );
+const LazyLibraryView = lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
+);
 const LazyNotesStudioView = lazy(() =>
   import('./components/NotesStudioView').then((m) => ({ default: m.NotesStudioView }))
 );
@@ -183,6 +195,7 @@ const MemoSidebar = memo(Sidebar);
 const MemoTopBar = memo(TopBar);
 const MemoHomeDashboardView = memo(HomeDashboardView);
 const MemoSubjectsView = memo(LazySubjectsView);
+const MemoLibraryView = memo(LazyLibraryView);
 const MemoNotesStudioView = memo(LazyNotesStudioView);
 const MemoCalendarView = memo(LazyCalendarView);
 const MemoPlannerView = memo(LazyPlannerView);
@@ -416,22 +429,32 @@ function loadInitialPageSidebarsCollapsed(): Record<PageSidebarKey, boolean> {
 }
 
 export default function App() {
-  const [initialShareCode, setInitialShareCode] = useState<string | null>(() =>
-    readInitialShareCode()
+  const [initialRoute] = useState(() =>
+    typeof window !== 'undefined'
+      ? parseNavigationFromSearch(window.location.search)
+      : { hasExplicitRoute: false, activeTab: 'home' as WorkspaceTab, practiceMode: 'library' as PracticeSubMode }
   );
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() =>
-    readInitialShareCode() ? 'community' : 'home'
+  const [initialShareCode, setInitialShareCode] = useState<string | null>(
+    () => initialRoute.shareCode || readInitialShareCode()
   );
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => initialRoute.activeTab);
   const [practiceMounted, setPracticeMounted] = useState<boolean>(() => {
     try {
-      return Boolean(sessionStorage.getItem('studydeck_live_quiz_session'));
+      return (
+        initialRoute.activeTab === 'practice' ||
+        Boolean(sessionStorage.getItem('studydeck_live_quiz_session'))
+      );
     } catch {
-      return false;
+      return initialRoute.activeTab === 'practice';
     }
   });
-  const [practiceMode, setPracticeMode] = useState<PracticeSubMode>('library');
+  const [practiceMode, setPracticeMode] = useState<PracticeSubMode>(
+    () => initialRoute.practiceMode
+  );
   const [practiceModeNonce, setPracticeModeNonce] = useState(0);
-  const [calendarFocusDate, setCalendarFocusDate] = useState<string | null>(null);
+  const [calendarFocusDate, setCalendarFocusDate] = useState<string | null>(
+    () => initialRoute.dateIso || null
+  );
   const [pendingQuizLaunch, setPendingQuizLaunch] = useState<QuizLaunchRequest | null>(null);
   useEffect(() => {
     if (
@@ -443,16 +466,48 @@ export default function App() {
       setPracticeMounted(true);
     }
   }, [activeTab]);
-  const [plannerSubTab, setPlannerSubTab] = useState<PlannerSubTab>('todo');
-  const [vaultSection, setVaultSection] = useState<VaultSection>('account');
+  const [plannerSubTab, setPlannerSubTab] = useState<PlannerSubTab>(
+    () => initialRoute.plannerSubTab || 'todo'
+  );
+  const [vaultSection, setVaultSection] = useState<VaultSection>(
+    () => initialRoute.vaultSection || 'account'
+  );
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const [workspace, setWorkspace] = useState<WorkspaceData>(
     () => migrateLegacyBrowserStorage().workspace
   );
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(
-    () => workspace.subjects[0]?.id || ''
-  );
-  const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
+  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(() => {
+    if (
+      initialRoute.subjectId &&
+      workspace.subjects.some((s) => s.id === initialRoute.subjectId)
+    ) {
+      return initialRoute.subjectId;
+    }
+    return workspace.subjects[0]?.id || '';
+  });
+  const [selectedTopicId, setSelectedTopicId] = useState<string | null>(() => {
+    if (
+      initialRoute.topicId &&
+      workspace.topics.some((t) => t.id === initialRoute.topicId)
+    ) {
+      return initialRoute.topicId;
+    }
+    return null;
+  });
+  const suppressHistoryPushRef = useRef<boolean>(false);
+  const hasInitializedHistoryRef = useRef<boolean>(false);
   const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
   selectedSubjectIdRef.current = selectedSubjectId;
   const lastNotesLocationRef = useRef<{ subjectId: string; topicId: string | null }>((() => {
@@ -477,6 +532,8 @@ export default function App() {
     autoStart: boolean;
     nonce: number;
   } | null>(null);
+  const [pendingAssistantContext, setPendingAssistantContext] =
+    useState<AssistantLaunchContext | null>(null);
   const [communityTypeFilter, setCommunityTypeFilter] = useState<CommunityTypeFilter | null>(null);
   const [openQuickAddSignal, setOpenQuickAddSignal] = useState(false);
 
@@ -758,16 +815,18 @@ export default function App() {
     return 'Opening workspace…';
   }, [bootReady, fontsReady, authResolved, cloudSettled]);
 
-  // Keep selectedSubjectId valid (preserve 'ALL' for All Subjects view in Flashcards)
+  // Keep selectedSubjectId valid (preserve 'ALL', Uncategorized, and MCQ-only virtual subject scopes)
   useEffect(() => {
+    const isSpecialScope =
+      selectedSubjectId === 'ALL' ||
+      selectedSubjectId === UNCATEGORIZED_SUBJECT_ID ||
+      selectedSubjectId.startsWith('__mcq_subj__:');
+    if (isSpecialScope) return;
     if (workspace.subjects.length === 0) {
-      if (selectedSubjectId && selectedSubjectId !== 'ALL') setSelectedSubjectId('');
+      if (selectedSubjectId) setSelectedSubjectId('');
       return;
     }
-    if (
-      selectedSubjectId !== 'ALL' &&
-      !workspace.subjects.some((s) => s.id === selectedSubjectId)
-    ) {
+    if (!workspace.subjects.some((s) => s.id === selectedSubjectId)) {
       setSelectedSubjectId(workspace.subjects[0].id);
     }
   }, [workspace.subjects, selectedSubjectId]);
@@ -3064,102 +3123,108 @@ export default function App() {
     });
   }, [activeSidebarPageKey]);
 
-  const handleNavigate = useCallback(
-    (
-      tab: WorkspaceTab,
-      opts?: {
-        subjectId?: string;
-        topicId?: string;
-        startTopicFlashcards?: boolean;
-        plannerTab?: PlannerSubTab | 'timer';
-        vaultSection?: VaultSection;
-        openQuickAdd?: boolean;
-        communityTypeFilter?: CommunityTypeFilter;
-        shareCode?: string;
-        dateIso?: string;
-      }
-    ) => {
-      if (opts?.subjectId) {
-        setSelectedSubjectId(opts.subjectId);
-        const matched = latestWorkspaceRef.current.subjects.find((s) => s.id === opts.subjectId);
-        if (matched && tab === 'timer') {
-          setTimerSubject(matched.name);
-        }
-      }
-      if (opts?.topicId) {
-        setSelectedTopicId(opts.topicId);
-        if (tab === 'flashcards' || tab === 'practice') {
-          setFlashcardTopicLaunch({
-            topicId: opts.topicId,
-            autoStart: Boolean(opts.startTopicFlashcards),
-            nonce: Date.now(),
-          });
-        }
-      } else if (tab === 'notes' && !opts?.topicId) {
-        setSelectedTopicId(null);
-      }
+  const handleNavigate = useCallback((tab: WorkspaceTab, opts?: NavigateOptions) => {
+    const resolved = resolveNavigationTarget(tab, opts);
 
-      if (opts?.communityTypeFilter) setCommunityTypeFilter(opts.communityTypeFilter);
-      if (opts?.shareCode) setInitialShareCode(opts.shareCode.trim().toUpperCase());
-      if (opts?.vaultSection) setVaultSection(opts.vaultSection);
-
-      if (opts?.plannerTab) {
-        if (opts.plannerTab === 'calendar') {
-          setCalendarFocusDate(opts?.dateIso || null);
-          setActiveTab('calendar');
-          return;
-        }
-        if (opts.plannerTab === 'timer') {
-          setActiveTab('timer');
-          return;
-        }
-        setPlannerSubTab(opts.plannerTab);
+    if (resolved.subjectId) {
+      setSelectedSubjectId(resolved.subjectId);
+      const matched = latestWorkspaceRef.current.subjects.find((s) => s.id === resolved.subjectId);
+      if (matched && resolved.activeTab === 'timer') {
+        setTimerSubject(matched.name);
       }
-      if (opts?.openQuickAdd) setOpenQuickAddSignal(true);
-      else if (tab !== 'subjects') setOpenQuickAddSignal(false);
+    }
 
-      if (tab === 'admin') {
-        setVaultSection('admin');
-        setActiveTab('vault');
-        return;
+    if (resolved.topicId) {
+      setSelectedTopicId(resolved.topicId);
+      if (resolved.activeTab === 'practice') {
+        setFlashcardTopicLaunch({
+          topicId: resolved.topicId,
+          autoStart: Boolean(resolved.startTopicFlashcards),
+          nonce: Date.now(),
+        });
       }
-      if (tab === 'vault' && !opts?.vaultSection) {
-        setVaultSection('account');
-      }
+    } else if (resolved.clearTopicSelection) {
+      setSelectedTopicId(null);
+    }
 
-      if (tab === 'calendar') {
-        setCalendarFocusDate(opts?.dateIso || null);
-      }
+    if (resolved.communityTypeFilter) setCommunityTypeFilter(resolved.communityTypeFilter);
+    if (resolved.shareCode) setInitialShareCode(resolved.shareCode);
+    if (resolved.assistantContext) setPendingAssistantContext(resolved.assistantContext);
+    if (resolved.vaultSection) setVaultSection(resolved.vaultSection);
+    if (resolved.plannerSubTab) setPlannerSubTab(resolved.plannerSubTab);
+    if (resolved.dateIso !== undefined) setCalendarFocusDate(resolved.dateIso);
 
-      if (tab === 'practice') {
-        setPracticeMode('library');
+    if (resolved.openQuickAdd) setOpenQuickAddSignal(true);
+    else if (resolved.clearQuickAdd) setOpenQuickAddSignal(false);
+
+    if (resolved.activeTab === 'practice') {
+      setPracticeMode(resolved.practiceMode || 'library');
+      setPracticeModeNonce((n) => n + 1);
+    }
+
+    setActiveTab(resolved.activeTab);
+  }, []);
+
+  // Synchronize URL query parameters & support browser Back/Forward
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseNavigationFromSearch(window.location.search);
+      suppressHistoryPushRef.current = true;
+      if (parsed.subjectId) setSelectedSubjectId(parsed.subjectId);
+      setSelectedTopicId(parsed.topicId ?? null);
+      setCalendarFocusDate(parsed.dateIso ?? null);
+      if (parsed.plannerSubTab) setPlannerSubTab(parsed.plannerSubTab);
+      if (parsed.vaultSection) setVaultSection(parsed.vaultSection);
+      setInitialShareCode(parsed.shareCode ?? null);
+      if (parsed.activeTab === 'practice') {
+        setPracticeMode(parsed.practiceMode);
         setPracticeModeNonce((n) => n + 1);
-        setActiveTab('practice');
-        return;
       }
-      if (tab === 'flashcards') {
-        setPracticeMode('flashcards');
-        setPracticeModeNonce((n) => n + 1);
-        setActiveTab('practice');
-        return;
-      }
-      if (tab === 'mcq') {
-        setPracticeMode('library');
-        setPracticeModeNonce((n) => n + 1);
-        setActiveTab('practice');
-        return;
-      }
-      if (tab === 'quiz') {
-        setPracticeMode('live');
-        setPracticeModeNonce((n) => n + 1);
-        setActiveTab('practice');
-        return;
-      }
+      setActiveTab(parsed.activeTab);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
-      setActiveTab(tab);
-    },
-    []
-  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const nextSearch = buildSearchFromNavigation({
+      activeTab,
+      practiceMode,
+      selectedSubjectId,
+      selectedTopicId,
+      calendarFocusDate,
+      vaultSection,
+      shareCode: initialShareCode,
+    });
+    const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+
+    if (!hasInitializedHistoryRef.current) {
+      hasInitializedHistoryRef.current = true;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
+      return;
+    }
+
+    if (suppressHistoryPushRef.current) {
+      suppressHistoryPushRef.current = false;
+      return;
+    }
+
+    if (nextUrl !== currentUrl) {
+      window.history.pushState(null, '', nextUrl);
+    }
+  }, [
+    activeTab,
+    practiceMode,
+    selectedSubjectId,
+    selectedTopicId,
+    calendarFocusDate,
+    vaultSection,
+    initialShareCode,
+  ]);
 
   const timerRunningRef = useRef(timerRunning);
   timerRunningRef.current = timerRunning;
@@ -3167,6 +3232,8 @@ export default function App() {
   const handleOpenMobileSidebar = useCallback(() => setMobileSidebarOpen(true), []);
   const handleOpenImportModal = useCallback(() => setImportModalOpen(true), []);
   const handleCloseImportModal = useCallback(() => setImportModalOpen(false), []);
+  const handleOpenQuickSearch = useCallback(() => setQuickSearchOpen(true), []);
+  const handleCloseQuickSearch = useCallback(() => setQuickSearchOpen(false), []);
   const handleToggleCustomize = useCallback(() => setCustomizeOpen((v) => !v), []);
   const handleOpenCustomizeModal = useCallback(() => setCustomizeOpen(true), []);
   const handleCloseCustomizeModal = useCallback(() => setCustomizeOpen(false), []);
@@ -3308,6 +3375,7 @@ export default function App() {
           pageSidebarOpen={pageSidebarOpen}
           onTogglePageSidebar={handleTogglePageSidebar}
           onOpenImport={handleOpenImportModal}
+          onOpenQuickSearch={handleOpenQuickSearch}
           firebaseUser={firebaseUser}
           account={account}
           profile={profile}
@@ -3394,6 +3462,15 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'library' && (
+            <MemoLibraryView
+              workspace={workspace}
+              onUpdateWorkspace={updateWorkspace}
+              onNavigate={handleNavigate}
+              onOpenImport={handleOpenImportModal}
+            />
+          )}
+
           {activeTab === 'notes' && (
             <MemoNotesStudioView
               workspace={workspace}
@@ -3426,6 +3503,7 @@ export default function App() {
               sidebarOpen={!pageSidebarsCollapsed.calendar}
               onOpenPlanner={handleOpenPlanner}
               onStartSession={handleStartCalendarSession}
+              onNavigate={handleNavigate}
             />
           )}
 
@@ -3436,6 +3514,7 @@ export default function App() {
               sidebarOpen={!pageSidebarsCollapsed.planner}
               onOpenCalendar={handleOpenCalendar}
               onStartStudySession={handleStartPlannerSession}
+              onNavigate={handleNavigate}
             />
           )}
 
@@ -3530,6 +3609,8 @@ export default function App() {
               workspace={workspace}
               uid={firebaseUser?.uid ?? null}
               sidebarOpen={pageSidebarOpen}
+              initialContext={pendingAssistantContext}
+              onConsumeInitialContext={() => setPendingAssistantContext(null)}
               onUpdateWorkspace={updateWorkspace}
             />
           )}
@@ -3606,6 +3687,7 @@ export default function App() {
                   defaultNickname={accountDisplayName}
                   initialMode={practiceMode}
                   modeNonce={practiceModeNonce}
+                  onModeChange={setPracticeMode}
                   isActiveTab={activeTab === 'practice'}
                   pendingQuizLaunch={pendingQuizLaunch}
                   onConsumeQuizLaunch={handleConsumeQuizLaunch}
@@ -3881,6 +3963,14 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <GlobalQuickSearch
+        open={quickSearchOpen}
+        workspace={workspace}
+        onClose={handleCloseQuickSearch}
+        onNavigate={handleNavigate}
+        onOpenImport={handleOpenImportModal}
+      />
 
       <MemoMobileBottomNav activeTab={activeTab} onSelectTab={handleNavigate} />
 

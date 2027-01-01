@@ -7,7 +7,7 @@
  * canonical symbols StudyDeck parses and renders, while protecting URLs, HTML tags, and code spans.
  */
 
-import { isLikelyCurrency, isValidInlineMath } from './latexRenderer';
+import { isLikelyCurrency, isValidInlineMath } from './mathGuards.ts';
 
 export const BULLET_GLYPH_CLASS = '[-*•▪▫◦‣●○■□◆◇❖⁃∙▸▹►▻➢➣–—]';
 export const SUB_BULLET_GLYPH_CLASS = '[↳└├]';

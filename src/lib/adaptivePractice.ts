@@ -2,10 +2,10 @@ import {
   cleanPlainPreservingSpaces,
   extractExplicitHighlightSpans,
   stripInlineRichTags,
-} from './inlineRichText';
-import { buildMcqChoices, cryptoRandomInt, cryptoShuffle } from './quizMcq';
-import { smartSemanticFallbackCheck, stemToken } from './quizGrader';
-import type { StudyFlashcard } from '../types';
+} from './inlineTextUtils.ts';
+import { buildMcqChoices, cryptoRandomInt, cryptoShuffle } from './quizMcq.ts';
+import { smartSemanticFallbackCheck, stemToken } from './quizGrader.ts';
+import type { StudyFlashcard } from '../types.ts';
 
 export type AdaptiveStage = 1 | 2 | 3 | 4;
 // Stage 1 = Recognition (Multiple Choice)
@@ -1628,12 +1628,14 @@ export function reinsertWithMicroSpacing<T extends AdaptiveQueueItem>(
   updatedCard: T,
   wasWrong: boolean
 ): T[] {
-  if (restQueue.length === 0) return [updatedCard];
+  // Never create duplicate entries for the same concept key inside the active queue.
+  const dedupedRest = restQueue.filter((entry) => entry.key !== updatedCard.key);
+  if (dedupedRest.length === 0) return [updatedCard];
   const targetOffset = wasWrong
-    ? Math.min(3, Math.max(1, restQueue.length >= 4 ? 3 : 2))
-    : Math.min(5, Math.max(2, restQueue.length >= 6 ? 5 : 4));
-  const insertIdx = Math.min(restQueue.length, Math.max(1, targetOffset));
-  const next = [...restQueue];
+    ? Math.min(3, Math.max(1, dedupedRest.length >= 4 ? 3 : 2))
+    : Math.min(5, Math.max(2, dedupedRest.length >= 6 ? 5 : 4));
+  const insertIdx = Math.min(dedupedRest.length, Math.max(1, targetOffset));
+  const next = [...dedupedRest];
   next.splice(insertIdx, 0, updatedCard);
   return next;
 }

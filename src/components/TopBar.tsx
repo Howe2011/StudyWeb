@@ -11,6 +11,7 @@ import {
   Moon,
   Palette,
   RefreshCw,
+  Search,
   Shield,
   ShieldCheck,
   Sun,
@@ -19,6 +20,7 @@ import {
   Upload,
   User as UserIcon,
 } from 'lucide-react';
+import { AppNavigateFn, WORKSPACE_TAB_LABELS } from '../app/navigation';
 import { getDeviceInfo } from '../lib/device';
 import { BOOTSTRAP_ADMIN_EMAIL } from '../lib/syncService';
 import { PWAInstallButton } from './PwaControls';
@@ -37,12 +39,13 @@ interface TopBarProps {
   activeTab: WorkspaceTab;
   plannerSubTab?: PlannerSubTab;
   selectedSubjectName?: string;
-  onSelectTab: (tab: WorkspaceTab, opts?: { plannerTab?: PlannerSubTab }) => void;
+  onSelectTab: AppNavigateFn;
   onOpenMobileSidebar: () => void;
   hasPageSidebar?: boolean;
   pageSidebarOpen?: boolean;
   onTogglePageSidebar?: () => void;
   onOpenImport?: () => void;
+  onOpenQuickSearch?: () => void;
   firebaseUser: User | null;
   account: UserAccountDoc | null;
   profile: DecryptedProfile | null;
@@ -61,23 +64,7 @@ interface TopBarProps {
   onSignOut: () => Promise<void>;
 }
 
-const TAB_LABELS: Record<WorkspaceTab, string> = {
-  home: 'Home',
-  subjects: 'Subjects',
-  notes: 'Study Notes',
-  practice: 'Practice',
-  flashcards: 'Practice',
-  mcq: 'Practice',
-  calendar: 'Calendar',
-  planner: 'Planner',
-  timer: 'Focus Timer',
-  community: 'Community Share',
-  quiz: 'Practice',
-  progress: 'Progress',
-  assistant: 'AI Assistant',
-  vault: 'Account & Data',
-  admin: 'Admin',
-};
+const TAB_LABELS = WORKSPACE_TAB_LABELS;
 
 const PLANNER_SUBTAB_LABELS: Record<PlannerSubTab, string> = {
   calendar: 'To-Do List',
@@ -103,6 +90,7 @@ export function TopBar({
   pageSidebarOpen = false,
   onTogglePageSidebar,
   onOpenImport,
+  onOpenQuickSearch,
   firebaseUser,
   account,
   profile,
@@ -226,6 +214,22 @@ export function TopBar({
         )}
 
         <PWAInstallButton />
+
+        {onOpenQuickSearch && (
+          <button
+            type="button"
+            onClick={onOpenQuickSearch}
+            title="Search everything (Ctrl/⌘K)"
+            aria-label="Search everything"
+            className="sd-btn inline-flex h-9 w-9 p-0 text-xs whitespace-nowrap md:w-auto md:px-2.5"
+          >
+            <Search className="h-4 w-4 text-[var(--mute)] md:h-3.5 md:w-3.5" aria-hidden="true" />
+            <span className="hidden text-[var(--mute)] md:inline">Search</span>
+            <kbd className="font-mono-num ml-1 hidden rounded border border-[var(--line)] bg-[var(--bg)] px-1 py-0.5 text-[10px] font-medium text-[var(--mute)] lg:inline">
+              ⌘K
+            </kbd>
+          </button>
+        )}
 
         {onOpenImport && (
           <button

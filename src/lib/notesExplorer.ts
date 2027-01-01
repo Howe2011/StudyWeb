@@ -202,12 +202,21 @@ export function sanitizeNoteFolders(
   const seen = new Set<string>();
   const deduped: NoteFolder[] = [];
   for (const raw of folders) {
-    if (!raw || typeof raw !== 'object' || !raw.id || !raw.subjectId) continue;
-    if (validSubjectIds && validSubjectIds.size > 0 && !validSubjectIds.has(raw.subjectId)) continue;
+    if (!raw || typeof raw !== 'object' || !raw.id) continue;
+    const cleanSubjId = typeof raw.subjectId === 'string' ? raw.subjectId.trim() : '';
+    if (
+      validSubjectIds &&
+      validSubjectIds.size > 0 &&
+      cleanSubjId !== '' &&
+      !validSubjectIds.has(cleanSubjId)
+    ) {
+      continue;
+    }
     if (seen.has(raw.id)) continue;
     seen.add(raw.id);
     deduped.push({
       ...raw,
+      subjectId: cleanSubjId,
       name: String(raw.name || 'Untitled folder').trim() || 'Untitled folder',
       parentFolderId:
         typeof raw.parentFolderId === 'string' && raw.parentFolderId.trim()

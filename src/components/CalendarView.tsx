@@ -1,6 +1,8 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
+  Brain,
   CalendarDays,
   Check,
   ChevronLeft,
@@ -14,6 +16,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { AppNavigateFn } from '../app/navigation';
+import { getVisibleNoteTopics, normalizeSubjectRef, UNCATEGORIZED_SUBJECT_ID } from '../domain/resources';
 import {
   isExamCalendarBlock,
   isExamOrTestTask,
@@ -36,6 +40,7 @@ interface CalendarViewProps {
   onUpdateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   onStartSession: (subjectName: string) => void;
   onOpenPlanner?: () => void;
+  onNavigate?: AppNavigateFn;
   focusDate?: string | null;
   sidebarOpen?: boolean;
 }
@@ -108,6 +113,7 @@ export function CalendarView({
   onUpdateWorkspace,
   onStartSession,
   onOpenPlanner,
+  onNavigate,
   focusDate,
   sidebarOpen = true,
 }: CalendarViewProps) {
@@ -120,6 +126,8 @@ export function CalendarView({
       setRefDate(focusDate);
     }
   }, [focusDate]);
+
+  const linkableNotes = useMemo(() => getVisibleNoteTopics(workspace), [workspace]);
 
   // Active modals / popovers & integrated sidebar state
   const [quickAddOpen, setQuickAddOpen] = useState(false);
@@ -2604,8 +2612,34 @@ export function CalendarView({
                     </select>
                   </label>
 
+                  <label className="text-xs font-semibold text-[var(--mute)]">
+                    Linked Note
+                    <select
+                      value={editingBlock.topicId || ''}
+                      onChange={(e) =>
+                        handlePatchBlock(editingBlock.id, {
+                          topicId: e.target.value || undefined,
+                        })
+                      }
+                      className="sd-input mt-1 text-xs"
+                    >
+                      <option value="">None</option>
+                      {linkableNotes
+                        .filter(
+                          (n) =>
+                            !editingBlock.subjectId ||
+                            normalizeSubjectRef(n.subjectId) === editingBlock.subjectId
+                        )
+                        .map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+
                   {editingBlock.kind !== 'exam' && (
-                    <label className="text-xs font-semibold text-[var(--mute)]">
+                    <label className="text-xs font-semibold text-[var(--mute)] sm:col-span-2">
                       Group &amp; Color
                       <select
                         value={editingBlock.groupId || ''}
@@ -2723,7 +2757,48 @@ export function CalendarView({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onNavigate &&
+                  editingBlock.topicId &&
+                  linkableNotes.some((n) => n.id === editingBlock.topicId) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const note = linkableNotes.find((n) => n.id === editingBlock.topicId);
+                        if (!note) return;
+                        setEditingBlockId(null);
+                        onNavigate('notes', {
+                          subjectId: note.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                          topicId: note.id,
+                        });
+                      }}
+                      className="sd-btn px-2.5 py-1.5 text-xs"
+                    >
+                      <BookOpen className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>Note</span>
+                    </button>
+                  )}
+                {onNavigate &&
+                  editingBlock.kind !== 'busy' &&
+                  (editingBlock.subjectId || editingBlock.topicId) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const subjId = editingBlock.subjectId || UNCATEGORIZED_SUBJECT_ID;
+                        const tId = editingBlock.topicId;
+                        setEditingBlockId(null);
+                        onNavigate('practice', {
+                          subjectId: subjId,
+                          practiceMode: 'library',
+                          ...(tId ? { topicId: tId } : {}),
+                        });
+                      }}
+                      className="sd-btn px-2.5 py-1.5 text-xs"
+                    >
+                      <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>Practice</span>
+                    </button>
+                  )}
                 {editingBlock.kind !== 'busy' && editingBlock.kind !== 'exam' && (
                   <>
                     <button
@@ -2973,6 +3048,30 @@ export function CalendarView({
                   </select>
                 </label>
               </div>
+
+              <label className="block text-xs font-semibold text-[var(--mute)]">
+                Linked Note
+                <select
+                  value={editingTodo.topicId || ''}
+                  onChange={(e) =>
+                    handleUpdateTodo(editingTodo.id, { topicId: e.target.value || undefined })
+                  }
+                  className="sd-input mt-1 text-xs"
+                >
+                  <option value="">None</option>
+                  {linkableNotes
+                    .filter(
+                      (n) =>
+                        !editingTodo.subjectId ||
+                        normalizeSubjectRef(n.subjectId) === editingTodo.subjectId
+                    )
+                    .map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
@@ -2988,7 +3087,46 @@ export function CalendarView({
                 <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Pin as Time Block</span>
               </button>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onNavigate &&
+                  editingTodo.topicId &&
+                  linkableNotes.some((n) => n.id === editingTodo.topicId) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const note = linkableNotes.find((n) => n.id === editingTodo.topicId);
+                        if (!note) return;
+                        setEditingTodoId(null);
+                        onNavigate('notes', {
+                          subjectId: note.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                          topicId: note.id,
+                        });
+                      }}
+                      className="sd-btn px-2.5 py-1.5 text-xs"
+                    >
+                      <BookOpen className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>Note</span>
+                    </button>
+                  )}
+                {onNavigate && (editingTodo.subjectId || editingTodo.topicId) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const subjId = editingTodo.subjectId || UNCATEGORIZED_SUBJECT_ID;
+                      const tId = editingTodo.topicId;
+                      setEditingTodoId(null);
+                      onNavigate('practice', {
+                        subjectId: subjId,
+                        practiceMode: 'library',
+                        ...(tId ? { topicId: tId } : {}),
+                      });
+                    }}
+                    className="sd-btn px-2.5 py-1.5 text-xs"
+                  >
+                    <Brain className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>Practice</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleToggleTodo(editingTodo.id)}

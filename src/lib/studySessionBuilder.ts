@@ -17,6 +17,12 @@ import { buildMcqChoices, cryptoShuffle } from './quizMcq';
 
 export type StudySessionStyle = 'varied' | 'deep' | 'challenge' | 'mcq-only';
 
+/** Maximum total attempts allowed for a single item inside one sitting (1 initial + 1 spaced retry). */
+export const MAX_SESSION_ATTEMPTS_PER_ITEM = 2;
+
+/** Maximum times a missed flashcard can be re-queued inside the same flashcard round. */
+export const MAX_FLASHCARD_SESSION_RETRIES = 1;
+
 export type StudyActivityFormat =
   | 'flashcard'
   | 'mcq'
@@ -95,6 +101,81 @@ function cleanPlainText(raw: string): string {
   return stripInlineRichTags(String(raw || ''))
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const CONCEPT_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'what', 'which', 'when',
+  'where', 'who', 'whom', 'whose', 'why', 'how', 'are', 'was', 'were', 'been',
+  'being', 'have', 'has', 'had', 'does', 'did', 'into', 'about', 'over', 'after',
+  'before', 'between', 'under', 'than', 'then', 'they', 'them', 'their', 'your',
+  'our', 'its', 'can', 'could', 'would', 'should', 'will', 'define', 'explain',
+  'describe', 'state', 'name', 'give', 'list', 'identify', 'meaning', 'term',
+]);
+
+export function normalizeConceptStemTokens(raw: string): string[] {
+  const cleaned = cleanPlainText(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return [];
+  return cleaned
+    .split(' ')
+    .filter((tok) => tok.length >= 2 && !CONCEPT_STOP_WORDS.has(tok));
+}
+
+function tokenJaccardSimilarity(a: string[], b: string[]): number {
+  if (a.length === 0 || b.length === 0) return 0;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let intersection = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) intersection += 1;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+/**
+ * Detects whether two study items test essentially the same question/concept so a single
+ * session never asks near-identical cards back-to-back or in the same sitting.
+ */
+export function areNearDuplicateConcepts(
+  a: Pick<PracticeItemInput, 'question' | 'answer'>,
+  b: Pick<PracticeItemInput, 'question' | 'answer'>
+): boolean {
+  const qA = cleanPlainText(a.question).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const qB = cleanPlainText(b.question).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!qA || !qB) return false;
+  if (qA === qB) return true;
+
+  const ansA = cleanPlainText(a.answer).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const ansB = cleanPlainText(b.answer).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+  const qTokensA = normalizeConceptStemTokens(a.question);
+  const qTokensB = normalizeConceptStemTokens(b.question);
+  const qSim = tokenJaccardSimilarity(qTokensA, qTokensB);
+
+  const aTokensA = normalizeConceptStemTokens(a.answer);
+  const aTokensB = normalizeConceptStemTokens(b.answer);
+  const aSim = tokenJaccardSimilarity(aTokensA, aTokensB);
+
+  // Near-identical question stems testing the exact same answer (e.g. "What is X?" vs "Explain what X is")
+  if (qTokensA.length >= 3 && qTokensB.length >= 3 && qSim >= 0.8 && (ansA === ansB || aSim >= 0.5)) {
+    return true;
+  }
+
+  // Same exact short concept prompt with nearly identical wording
+  if (qTokensA.length >= 4 && qTokensB.length >= 4 && qSim >= 0.9) {
+    return true;
+  }
+
+  // Different phrasing with identical substantive answer and substantial stem overlap
+  if (ansA && ansA === ansB && qTokensA.length >= 3 && qTokensB.length >= 3 && qSim >= 0.65) {
+    return true;
+  }
+
+  return false;
 }
 
 export function detectSupportedFormats(params: {
@@ -207,11 +288,13 @@ function interleaveSections<T extends { item: PracticeItemInput }>(list: T[]): T
   if (list.length <= 2) return list;
   const buckets = new Map<string, T[]>();
   for (const entry of list) {
-    const key = (entry.item.section || 'General').trim().toLowerCase();
+    const subj = (entry.item.subjectName || '').trim().toLowerCase();
+    const sec = (entry.item.section || 'General').trim().toLowerCase();
+    const key = subj ? `${subj}::${sec}` : sec;
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key)!.push(entry);
   }
-  // Shuffle section bucket order as well so repeated sessions do not start from the same section
+  // Shuffle subject+section bucket order as well so repeated sessions do not start from the same group
   const queues = cryptoShuffle(Array.from(buckets.values()));
   const out: T[] = [];
   while (queues.some((q) => q.length > 0)) {
@@ -336,13 +419,19 @@ export function buildVariedStudySession(
   let masteredCount = 0;
   const availableFormatSet = new Set<StudyActivityFormat>();
   const seenKeys = new Set<string>();
+  const acceptedConceptItems: Array<Pick<PracticeItemInput, 'question' | 'answer'>> = [];
 
   const candidates: CandidateMeta[] = [];
   allItems.forEach((item, rawIdx) => {
     const { key, rec } = findAdaptiveRecord(item, memoryMap);
-    // Guarantee no duplicate item appears inside the candidate pool for the same session
+    // Guarantee no exact duplicate item appears inside the candidate pool for the same session
     if (seenKeys.has(key)) return;
+    // Also filter out near-duplicate cards testing essentially the same question/concept
+    if (acceptedConceptItems.some((existing) => areNearDuplicateConcepts(existing, item))) {
+      return;
+    }
     seenKeys.add(key);
+    acceptedConceptItems.push({ question: item.question, answer: item.answer });
 
     const stage = resolveCurrentStage(item, memoryMap);
     const score = computeMasteryScore(rec, item.flashcardBox);
@@ -600,59 +689,9 @@ export function buildVariedStudySession(
     });
   });
 
-  // For Deep Understanding: schedule cross-format verification passes for top 2..3 weakest multi-format items
-  if (style === 'deep' && queue.length >= 2) {
-    const baseEntries = [...queue];
-    const followUpCandidates = baseEntries.filter(
-      (entry) => entry.supportedFormats.filter((f) => f !== 'monster').length >= 2
-    );
-    const maxFollowUps = Math.min(3, Math.max(1, Math.floor(baseEntries.length / 2)), followUpCandidates.length);
-    const chosenFollowUps = followUpCandidates.slice(0, maxFollowUps);
-
-    chosenFollowUps.forEach((orig, fIdx) => {
-      const nonMonsterFormats: StudyActivityFormat[] = orig.supportedFormats.filter(
-        (f): f is StudyActivityFormat => f !== 'monster'
-      );
-      const altCandidates: StudyActivityFormat[] = nonMonsterFormats.filter(
-        (f) => f !== orig.format
-      );
-      if (altCandidates.length === 0) return;
-
-      const altOrder: StudyActivityFormat[] = ['blank', 'mcq', 'flashcard'];
-      const preferredAlt = altOrder.find((f) => altCandidates.includes(f)) || altCandidates[0];
-
-      const origPos = queue.findIndex((q) => q.key === orig.key && !q.isFollowUpVerification);
-      const minInsertPos = origPos >= 0 ? Math.min(queue.length, origPos + 3 + fIdx) : queue.length;
-      let insertPos = Math.min(queue.length, minInsertPos);
-      while (
-        insertPos < queue.length &&
-        (queue[insertPos - 1]?.format === preferredAlt || queue[insertPos]?.format === preferredAlt)
-      ) {
-        insertPos += 1;
-      }
-
-      const prevFmt = queue[insertPos - 1]?.format ?? null;
-      const nextFmt = queue[insertPos]?.format ?? null;
-      const finalAlt =
-        preferredAlt !== prevFmt && preferredAlt !== nextFmt
-          ? preferredAlt
-          : altCandidates.find((f) => f !== prevFmt && f !== nextFmt) ||
-            altCandidates.find((f) => f !== prevFmt) ||
-            preferredAlt;
-
-      const verifyStage: AdaptiveStage = finalAlt === 'blank' ? 2 : 1;
-
-      queue.splice(insertPos, 0, {
-        ...orig,
-        mcqChoices: finalAlt === 'mcq' ? cryptoShuffle(orig.mcqChoices) : orig.mcqChoices,
-        sessionStage: verifyStage,
-        format: finalAlt,
-        isFollowUpVerification: true,
-        attemptsInSession: 0,
-        missedInSession: false,
-      });
-    });
-  }
+  // Deep Understanding now targets weaker/lapsed concepts with stronger active-recall formats
+  // WITHOUT duplicating the same card back into the same sitting. Each concept appears once
+  // initially and can be re-queued at most once if answered incorrectly.
 
   // Final anti-repetition smoothing pass (skipped for pure mcq-only)
   if (style !== 'mcq-only') {
@@ -730,6 +769,24 @@ export interface NextQueueStepInfo {
 }
 
 /**
+ * Single source of truth determining whether a completed card stays in the current session queue.
+ * - Any card recalled correctly (promote / graduate) or rated Hard / hinted (hold) exits immediately
+ *   and relies on spaced repetition across future sessions rather than repeating in-session.
+ * - A missed card (demote) gets at most one spaced retry inside the same sitting, and never
+ *   loops immediately back-to-back when no other cards remain in the queue.
+ */
+export function shouldKeepEntryInSessionQueue(
+  entry: Pick<StudySessionEntry, 'attemptsInSession'>,
+  nextAction: 'promote' | 'hold' | 'demote' | 'graduate',
+  remainingQueueLength: number
+): boolean {
+  if (nextAction !== 'demote') return false;
+  if (entry.attemptsInSession >= MAX_SESSION_ATTEMPTS_PER_ITEM - 1) return false;
+  if (remainingQueueLength <= 0) return false;
+  return true;
+}
+
+/**
  * Computes the exact next card / activity the player will display after pressing Continue,
  * matching handleAdvanceNext + reinsertWithMicroSpacing 1:1.
  */
@@ -752,13 +809,11 @@ export function describeNextQueueStep(
     };
   }
 
-  const needsReverifyAfterLapse =
-    nextAction === 'promote' &&
-    currentEntry.missedInSession &&
-    currentEntry.attemptsInSession < 4;
-
-  const staysInQueue =
-    nextAction === 'demote' || nextAction === 'hold' || needsReverifyAfterLapse;
+  const staysInQueue = shouldKeepEntryInSessionQueue(
+    currentEntry,
+    nextAction,
+    Math.max(0, queue.length - 1)
+  );
 
   if (!staysInQueue) {
     return { isRoundComplete: true, nextFormat: null, label: 'Round Complete' };

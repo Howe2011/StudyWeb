@@ -53,6 +53,11 @@ import { dedupeExactFlashcards } from '../lib/practiceSync';
 import { formatStudyDurationShort, useActiveStudyTracker } from '../lib/useActiveStudyTracker';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
 import {
+  isUncategorizedSubjectId,
+  UNCATEGORIZED_SUBJECT_ID,
+  UNCATEGORIZED_SUBJECT_LABEL,
+} from '../features/practice/practiceCatalog';
+import {
   DeckGroup,
   SharedStudyItem,
   StudyFlashcard,
@@ -305,6 +310,7 @@ export function FlashcardsView({
   const gradeSeqRef = useRef<number>(0);
   const stepTimerRef = useRef<number | null>(null);
   const ratingInFlightRef = useRef<boolean>(false);
+  const retryCountsRef = useRef<Map<string, number>>(new Map());
   const [animPhase, setAnimPhase] = useState<'in' | 'in-l' | 'in-r' | 'out-l' | 'out-r' | 'idle'>('in');
   const [busy, setBusy] = useState<boolean>(false);
 
@@ -522,18 +528,41 @@ export function FlashcardsView({
     [workspace.subjects]
   );
 
-  // Resolve a single dedicated subject (never 'ALL' so only one subject is visible at once)
+  // Resolve a single dedicated subject (or explicit Uncategorized scope)
   const effectiveSubjectId = useMemo(() => {
+    if (selectedSubjectId === UNCATEGORIZED_SUBJECT_ID) {
+      return UNCATEGORIZED_SUBJECT_ID;
+    }
     if (selectedSubjectId && selectedSubjectId !== 'ALL' && subjById.has(selectedSubjectId)) {
       return selectedSubjectId;
     }
     const withCards = sortedSubjects.find((s) =>
       workspace.flashcards.some((c) => c.subjectId === s.id)
     );
-    return withCards?.id || sortedSubjects[0]?.id || '';
+    if (withCards) return withCards.id;
+    if (sortedSubjects[0]) return sortedSubjects[0].id;
+    if (workspace.flashcards.some((c) => !(c.subjectId || '').trim())) {
+      return UNCATEGORIZED_SUBJECT_ID;
+    }
+    return '';
   }, [selectedSubjectId, subjById, sortedSubjects, workspace.flashcards]);
 
-  const activeSubjectObj = effectiveSubjectId ? subjById.get(effectiveSubjectId) : undefined;
+  const isUncategorizedActive = isUncategorizedSubjectId(effectiveSubjectId);
+
+  const activeSubjectObj = useMemo(() => {
+    if (isUncategorizedActive) {
+      return {
+        id: UNCATEGORIZED_SUBJECT_ID,
+        name: UNCATEGORIZED_SUBJECT_LABEL,
+        examBoard: '',
+        color: '#64748B',
+        examDate: '',
+        weight: 1,
+        createdAt: '',
+      };
+    }
+    return effectiveSubjectId ? subjById.get(effectiveSubjectId) : undefined;
+  }, [isUncategorizedActive, effectiveSubjectId, subjById]);
 
   useEffect(() => {
     if (effectiveSubjectId && selectedSubjectId !== effectiveSubjectId) {
@@ -612,25 +641,33 @@ export function FlashcardsView({
 
   const subjectCards = useMemo(() => {
     if (!effectiveSubjectId) return [];
+    if (isUncategorizedActive) {
+      return workspace.flashcards.filter((c) => !(c.subjectId || '').trim());
+    }
     return workspace.flashcards.filter((c) => c.subjectId === effectiveSubjectId);
-  }, [workspace.flashcards, effectiveSubjectId]);
+  }, [workspace.flashcards, effectiveSubjectId, isUncategorizedActive]);
 
   const subjectTopicsList = useMemo(() => {
-    if (!effectiveSubjectId) return [];
+    if (!effectiveSubjectId || isUncategorizedActive) return [];
     return workspace.topics.filter((t) => t.subjectId === effectiveSubjectId);
-  }, [workspace.topics, effectiveSubjectId]);
+  }, [workspace.topics, effectiveSubjectId, isUncategorizedActive]);
 
   const addSubjectTopicsList = useMemo(() => {
     const activeAddSubj = effectiveSubjectId || addSubjectId || workspace.subjects[0]?.id || '';
-    if (!activeAddSubj) return [];
+    if (!activeAddSubj || isUncategorizedSubjectId(activeAddSubj)) return [];
     return workspace.topics.filter((t) => t.subjectId === activeAddSubj);
   }, [workspace.topics, workspace.subjects, effectiveSubjectId, addSubjectId]);
 
   const subjectDeckSuggestions = useMemo(() => {
     const activeSubj = effectiveSubjectId || addSubjectId || '';
+    const isUncat = isUncategorizedSubjectId(activeSubj);
     const set = new Set<string>();
     workspace.flashcards.forEach((c) => {
-      if (activeSubj && c.subjectId !== activeSubj) return;
+      if (isUncat) {
+        if ((c.subjectId || '').trim()) return;
+      } else if (activeSubj && c.subjectId !== activeSubj) {
+        return;
+      }
       const sec = (c.sectionName || '').trim();
       if (sec) set.add(sec);
     });
@@ -640,8 +677,11 @@ export function FlashcardsView({
   const activeSubjectDeckGroups = useMemo(() => {
     const all = workspace.deckGroups || [];
     if (!effectiveSubjectId) return [];
+    if (isUncategorizedActive) {
+      return all.filter((g) => !(g.subjectId || '').trim());
+    }
     return all.filter((g) => g.subjectId === effectiveSubjectId);
-  }, [workspace.deckGroups, effectiveSubjectId]);
+  }, [workspace.deckGroups, effectiveSubjectId, isUncategorizedActive]);
 
   const handleOpenCreateFolder = (presetSubjectId?: string) => {
     const sId =
@@ -658,13 +698,14 @@ export function FlashcardsView({
   const handleQuickCreateFolder = (e: FormEvent) => {
     e.preventDefault();
     const cleanName = inlineNewFolderName.trim();
-    const targetSubjId =
+    const rawTargetSubjId =
       inlineNewFolderSubjectId ||
       effectiveSubjectId ||
       (selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
         : workspace.subjects[0]?.id || '');
-    if (!cleanName || !targetSubjId) return;
+    if (!cleanName || !rawTargetSubjId) return;
+    const targetSubjId = isUncategorizedSubjectId(rawTargetSubjId) ? '' : rawTargetSubjId;
 
     const newId = makeId('grp');
     onUpdateWorkspace((prev) => ({
@@ -1110,8 +1151,8 @@ export function FlashcardsView({
           key,
           name: secName,
           subjectId: c.subjectId,
-          subjectName: s?.name || 'General',
-          color: s?.color || '#2F5F8A',
+          subjectName: s?.name || UNCATEGORIZED_SUBJECT_LABEL,
+          color: s?.color || '#64748B',
           linkedTopicNames: t ? [t.name] : [],
           cards: [c],
         });
@@ -1241,7 +1282,14 @@ export function FlashcardsView({
   const launchSession = useCallback(
     (cards: StudyFlashcard[]) => {
       if (cards.length === 0) return;
-      let ids = cards.map((c) => c.id);
+      const seenCardIds = new Set<string>();
+      const uniqueCards = cards.filter((c) => {
+        if (!c?.id || seenCardIds.has(c.id)) return false;
+        seenCardIds.add(c.id);
+        return true;
+      });
+      if (uniqueCards.length === 0) return;
+      let ids = uniqueCards.map((c) => c.id);
       if (optShuffle) {
         ids = shuffleIds(ids);
       } else if (studyAlgo === 'smart') {
@@ -1256,7 +1304,7 @@ export function FlashcardsView({
           const flagWeight = c.flagged ? 0.6 : 0;
           return overdueRatio * 2.2 + lapseWeight + easePenalty + boxWeight + flagWeight;
         };
-        const sorted = [...cards].sort((a, b) => urgencyOf(b) - urgencyOf(a));
+        const sorted = [...uniqueCards].sort((a, b) => urgencyOf(b) - urgencyOf(a));
         ids = sorted.map((c) => c.id);
       }
       if (sessionLimit > 0) {
@@ -1272,6 +1320,7 @@ export function FlashcardsView({
       setGoodCount(0);
       setEasyCount(0);
       setAgainIds([]);
+      retryCountsRef.current.clear();
       setHasPausedSession(false);
       resetCardFaceForCurrent();
       setAnimPhase('in');
@@ -1345,6 +1394,7 @@ export function FlashcardsView({
     setSelectedTopicFilter('ALL');
 
     const targetSubjId = externalDeckLaunch.subjectId || effectiveSubjectId;
+    const rawCardSubjId = isUncategorizedSubjectId(targetSubjId) ? '' : targetSubjId;
     const rawNames =
       externalDeckLaunch.deckNames && externalDeckLaunch.deckNames.length > 0
         ? externalDeckLaunch.deckNames.map((n) => n.trim()).filter(Boolean)
@@ -1357,7 +1407,7 @@ export function FlashcardsView({
       if (externalDeckLaunch.subjectId && externalDeckLaunch.subjectId !== effectiveSubjectId) {
         skipNextAutoClearRef.current = true;
       }
-      setSelectedSections(rawNames.map((n) => `${targetSubjId}:::${n}`));
+      setSelectedSections(rawNames.map((n) => `${rawCardSubjId}:::${n}`));
       if (rawNames.length === 1) {
         setManageSectionFilter(rawNames[0]);
         setNewSec(rawNames[0]);
@@ -1378,7 +1428,9 @@ export function FlashcardsView({
     if (externalDeckLaunch.screen === 'play') {
       const matching = workspace.flashcards.filter(
         (c) =>
-          (!targetSubjId || c.subjectId === targetSubjId) &&
+          (isUncategorizedSubjectId(targetSubjId)
+            ? !(c.subjectId || '').trim()
+            : !targetSubjId || c.subjectId === targetSubjId) &&
           (nameSet.size === 0 || nameSet.has((c.sectionName || 'Core Deck').trim() || 'Core Deck'))
       );
       if (matching.length > 0) {
@@ -1535,31 +1587,40 @@ export function FlashcardsView({
       }));
 
       const finishRate = () => {
-        setQueue((prevQueue) => {
-          const rest = prevQueue.slice(1);
-          if (rating === 1) {
-            const insertIdx = Math.min(3, rest.length);
-            const nextQ = [...rest];
-            nextQ.splice(insertIdx, 0, currentCard.id);
-            return nextQ;
-          }
-          if (rest.length === 0) {
-            setHasPausedSession(false);
-            setScreen('summary');
-          }
-          return rest;
-        });
+        const priorRetries = retryCountsRef.current.get(currentCard.id) || 0;
+        const rest = queue.slice(1).filter((id) => id !== currentCard.id);
+        // Cap "Again" re-queues to at most 1 per card per sitting and never back-to-back on the last card
+        const willRequeue = rating === 1 && priorRetries < 1 && rest.length > 0;
+        const roundFinished = !willRequeue && rest.length === 0;
+
+        if (willRequeue) {
+          retryCountsRef.current.set(currentCard.id, priorRetries + 1);
+          const insertIdx = Math.min(3, Math.max(1, rest.length));
+          const nextQ = [...rest];
+          nextQ.splice(insertIdx, 0, currentCard.id);
+          setQueue(nextQ);
+        } else {
+          setQueue(rest);
+        }
 
         if (rating === 1) {
           setAgainIds((prev) => (prev.includes(currentCard.id) ? prev : [...prev, currentCard.id]));
+          if (!willRequeue) {
+            setDoneCount((d) => d + 1);
+          }
         } else {
           setDoneCount((d) => d + 1);
           if (rating === 4) setEasyCount((e) => e + 1);
           else setGoodCount((g) => g + 1);
         }
 
+        if (roundFinished) {
+          setHasPausedSession(false);
+          setScreen('summary');
+        }
+
         resetCardFaceForCurrent();
-        setAnimPhase(rating === 1 ? 'in-r' : 'in');
+        setAnimPhase(willRequeue ? 'in-r' : 'in');
         ratingInFlightRef.current = false;
         setBusy(false);
       };
@@ -1576,7 +1637,7 @@ export function FlashcardsView({
         finishRate();
       }, 170);
     },
-    [screen, seenAnswer, busy, currentCard, subjById, onUpdateWorkspace, resetCardFaceForCurrent, studyTracker]
+    [screen, seenAnswer, busy, currentCard, queue, againIds, subjById, onUpdateWorkspace, resetCardFaceForCurrent, studyTracker]
   );
 
   // Keyboard shortcuts matching original revision.html
@@ -1657,37 +1718,29 @@ export function FlashcardsView({
     prev: WorkspaceData,
     fallbackSubjId: string
   ): { nextSubjs: WorkspaceData['subjects']; subjId: string } => {
+    if (isUncategorizedSubjectId(fallbackSubjId) || fallbackSubjId === '') {
+      return { nextSubjs: prev.subjects, subjId: '' };
+    }
     if (fallbackSubjId && prev.subjects.some((s) => s.id === fallbackSubjId)) {
       return { nextSubjs: prev.subjects, subjId: fallbackSubjId };
     }
     if (prev.subjects.length > 0) {
       return { nextSubjs: prev.subjects, subjId: prev.subjects[0].id };
     }
-    const createdId = fallbackSubjId || makeId('subj');
-    return {
-      subjId: createdId,
-      nextSubjs: [
-        ...prev.subjects,
-        {
-          id: createdId,
-          name: 'General',
-          examBoard: 'Revision',
-          color: '#2F5F8A',
-          examDate: '',
-          weight: 2,
-          createdAt: new Date().toISOString(),
-        },
-      ],
-    };
+    return { nextSubjs: prev.subjects, subjId: '' };
   };
 
   const handleAddSingleCard = (e: FormEvent) => {
     e.preventDefault();
     if (!newQ.trim() || !newA.trim()) return;
     const requestedSubjId =
-      selectedSubjectId && selectedSubjectId !== 'ALL'
+      selectedSubjectId === UNCATEGORIZED_SUBJECT_ID
+        ? ''
+        : selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
-        : addSubjectId || workspace.subjects[0]?.id || makeId('subj');
+        : addSubjectId === UNCATEGORIZED_SUBJECT_ID
+        ? ''
+        : addSubjectId || workspace.subjects[0]?.id || '';
 
     onUpdateWorkspace((prev) => {
       const linkedTopic = newTopicId ? prev.topics.find((t) => t.id === newTopicId) : undefined;
@@ -1726,9 +1779,13 @@ export function FlashcardsView({
       .filter(Boolean);
     if (!lines.length) return;
     const requestedSubjId =
-      selectedSubjectId && selectedSubjectId !== 'ALL'
+      selectedSubjectId === UNCATEGORIZED_SUBJECT_ID
+        ? ''
+        : selectedSubjectId && selectedSubjectId !== 'ALL'
         ? selectedSubjectId
-        : addSubjectId || workspace.subjects[0]?.id || makeId('subj');
+        : addSubjectId === UNCATEGORIZED_SUBJECT_ID
+        ? ''
+        : addSubjectId || workspace.subjects[0]?.id || '';
 
     const splitOnce = (line: string, sep: string): [string, string] | null => {
       const idx = line.indexOf(sep);
@@ -1927,8 +1984,8 @@ export function FlashcardsView({
       if (!sGroup) {
         sGroup = {
           subjectId: c.subjectId,
-          subjectName: s?.name || 'General',
-          color: s?.color || '#2F5F8A',
+          subjectName: s?.name || UNCATEGORIZED_SUBJECT_LABEL,
+          color: s?.color || '#64748B',
           totalCards: 0,
           dueCards: 0,
           sections: new Map(),
@@ -1981,8 +2038,12 @@ export function FlashcardsView({
     const subjectIds = new Set<string>(manageGroupedTree.map((sg) => sg.subjectId));
     if (showEmptyFolders) {
       allGroups.forEach((g) => {
-        if (effectiveSubjectId && g.subjectId !== effectiveSubjectId) {
-          return;
+        if (effectiveSubjectId) {
+          if (isUncategorizedActive) {
+            if ((g.subjectId || '').trim()) return;
+          } else if (g.subjectId !== effectiveSubjectId) {
+            return;
+          }
         }
         if (manageFolderFilter !== 'ALL' && g.id !== manageFolderFilter) return;
         subjectIds.add(g.subjectId);
@@ -2051,8 +2112,8 @@ export function FlashcardsView({
 
       result.push({
         subjectId: subjId,
-        subjectName: existingSg?.subjectName || subjObj?.name || 'General',
-        color: existingSg?.color || subjObj?.color || '#2F5F8A',
+        subjectName: existingSg?.subjectName || subjObj?.name || UNCATEGORIZED_SUBJECT_LABEL,
+        color: existingSg?.color || subjObj?.color || '#64748B',
         totalCards: existingSg?.totalCards || 0,
         dueCards: existingSg?.dueCards || 0,
         allSectionsCount: sectionList.length,
@@ -2067,7 +2128,8 @@ export function FlashcardsView({
     manageGroupedTree,
     workspace.deckGroups,
     subjById,
-    selectedSubjectId,
+    effectiveSubjectId,
+    isUncategorizedActive,
     manageSearch,
     manageSectionFilter,
     manageTopicFilter,
@@ -2205,7 +2267,7 @@ export function FlashcardsView({
         map.set(key, {
           key,
           subjectId: c.subjectId,
-          subjectName: subjById.get(c.subjectId)?.name || 'General',
+          subjectName: subjById.get(c.subjectId)?.name || UNCATEGORIZED_SUBJECT_LABEL,
           sectionName: sec,
           cards: [c],
         });
@@ -2787,11 +2849,15 @@ export function FlashcardsView({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-[var(--bg)]">
+    <div className={embedded ? 'bg-[var(--bg)]' : 'h-full overflow-y-auto bg-[var(--bg)]'}>
       <div
-        className={`mx-auto space-y-5 px-4 py-6 sm:px-6 ${
-          isWideWorkspace ? 'max-w-7xl' : 'max-w-4xl'
-        }`}
+        className={
+          embedded
+            ? 'space-y-5'
+            : `mx-auto space-y-5 px-4 py-6 sm:px-6 ${
+                isWideWorkspace ? 'max-w-7xl' : 'max-w-4xl'
+              }`
+        }
       >
         {/* SETUP SCREEN (2-Pane Subject Directory + Dedicated Subject Decks & Options) */}
         {screen === 'setup' && (
@@ -2941,22 +3007,17 @@ export function FlashcardsView({
 
             {embedded && (
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line)] pb-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    aria-label="Active subject"
-                    value={effectiveSubjectId}
-                    onChange={(e) => {
-                      onSelectSubjectId(e.target.value);
-                      setSelectedTopicFilter('ALL');
-                    }}
-                    className="sd-input w-auto max-w-[220px] py-1.5 text-xs font-bold"
-                  >
-                    {sortedSubjects.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
-                      </option>
-                    ))}
-                  </select>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {activeSubjectObj && (
+                    <span
+                      className="h-3 w-3 shrink-0 rounded-full"
+                      style={{ backgroundColor: activeSubjectObj.color || '#64748B' }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <h2 className="font-display text-xl font-extrabold text-[var(--ink)]">
+                    {activeSubjectObj?.name || UNCATEGORIZED_SUBJECT_LABEL}
+                  </h2>
                   <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
                     {sectionBuckets.length} deck{sectionBuckets.length === 1 ? '' : 's'} ·{' '}
                     {subjectCards.length} card{subjectCards.length === 1 ? '' : 's'}
@@ -2988,6 +3049,14 @@ export function FlashcardsView({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => handleOpenCreateFolder(effectiveSubjectId)}
+                    className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                    <span>+ Folder</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setManageSubTab('add');
                       setScreen('manage');
@@ -3008,13 +3077,24 @@ export function FlashcardsView({
                     <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Manage Cards</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('mcq')}
-                    className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap shrink-0"
-                  >
-                    <span>Decks Hub →</span>
-                  </button>
+                  {subjectCards.length > 0 && effectiveSubjectId && !isUncategorizedActive && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onShareDeck(
+                          effectiveSubjectId,
+                          'ALL',
+                          selectedTopicFilter !== 'ALL' && selectedTopicFilter !== '__unlinked__'
+                            ? selectedTopicFilter
+                            : 'ALL'
+                        )
+                      }
+                      className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+                    >
+                      <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Share</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -4777,22 +4857,17 @@ export function FlashcardsView({
                     <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                   </button>
                   {embedded ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        aria-label="Active subject"
-                        value={effectiveSubjectId}
-                        onChange={(e) => {
-                          onSelectSubjectId(e.target.value);
-                          setSelectedTopicFilter('ALL');
-                        }}
-                        className="sd-input w-auto max-w-[220px] py-1.5 text-xs font-bold"
-                      >
-                        {sortedSubjects.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({workspace.flashcards.filter((c) => c.subjectId === s.id).length})
-                          </option>
-                        ))}
-                      </select>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {activeSubjectObj && (
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: activeSubjectObj.color || '#64748B' }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <h2 className="font-display text-lg font-extrabold text-[var(--ink)]">
+                        {activeSubjectObj?.name || UNCATEGORIZED_SUBJECT_LABEL} — Cards &amp; Folders
+                      </h2>
                       <span className="font-mono-num text-xs text-[var(--mute)] tabular-nums">
                         {subjectCards.length} cards
                       </span>
@@ -4905,10 +4980,11 @@ export function FlashcardsView({
                   {embedded ? (
                     <button
                       type="button"
-                      onClick={() => onNavigate('mcq')}
-                      className="sd-btn px-3 py-1.5 text-xs font-semibold text-[var(--e3)] whitespace-nowrap"
+                      onClick={() => handleOpenCreateFolder()}
+                      className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                     >
-                      <span>Decks Hub →</span>
+                      <FolderPlus className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                      <span>+ Folder</span>
                     </button>
                   ) : (
                     <button

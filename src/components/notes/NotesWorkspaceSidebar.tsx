@@ -20,6 +20,10 @@ import {
 } from 'lucide-react';
 import { NoteFolder, StudySubject, StudyTopic } from '../../types';
 import {
+  UNCATEGORIZED_SUBJECT_ID,
+  UNCATEGORIZED_SUBJECT_LABEL,
+} from '../../domain/resources';
+import {
   canMoveFolderInto,
   ExplorerDropPosition,
   getImmediateFolderChildren,
@@ -844,6 +848,37 @@ export function NotesWorkspaceSidebar({
                     </button>
                   );
                 })}
+                {(subjects.length === 0 ||
+                  activeSubject?.id === '' ||
+                  topics.some((t) => !t.taskOnly && !(t.subjectId || '').trim()) ||
+                  folders.some((f) => !(f.subjectId || '').trim())) && (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={activeSubject?.id === ''}
+                    onClick={() => {
+                      onSwitchSubject(UNCATEGORIZED_SUBJECT_ID);
+                      setSwitcherOpen(false);
+                    }}
+                    className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                      activeSubject?.id === ''
+                        ? 'bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] font-semibold text-[var(--ink)]'
+                        : 'text-[var(--ink)]/85 hover:bg-[var(--bg)]'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: '#64748B' }}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{UNCATEGORIZED_SUBJECT_LABEL}</span>
+                    </span>
+                    {activeSubject?.id === '' && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" />
+                    )}
+                  </button>
+                )}
               </div>
 
               {onCreateSubject && (
@@ -1001,13 +1036,15 @@ export function NotesWorkspaceSidebar({
               <p className="px-2 py-4 text-xs text-[var(--mute)]">No notes match your search.</p>
             ) : (
               searchResults.map(({ topic, subject, folderPathLabel, snippet }) => {
-                const loc = [subject?.name, folderPathLabel].filter(Boolean).join(' / ');
+                const loc = [subject?.name || UNCATEGORIZED_SUBJECT_LABEL, folderPathLabel]
+                  .filter(Boolean)
+                  .join(' / ');
                 return (
                   <button
                     key={topic.id}
                     type="button"
                     onClick={() => {
-                      onSelectNote(topic.subjectId, topic.id);
+                      onSelectNote(topic.subjectId || UNCATEGORIZED_SUBJECT_ID, topic.id);
                       onCloseMobile?.();
                     }}
                     className="flex w-full cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)]"

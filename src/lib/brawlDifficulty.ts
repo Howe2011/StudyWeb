@@ -1,4 +1,4 @@
-import type { BrawlDifficulty } from '../types';
+import type { BrawlDifficulty } from '../types.ts';
 
 export interface BrawlDifficultyProfile {
   id: BrawlDifficulty;

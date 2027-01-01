@@ -19,20 +19,18 @@ import {
   readCachedCloudDecks,
 } from '../lib/liveQuizCloud';
 import { fetchMcqDecksApi, loadMcqDeckCardsApi } from '../lib/mcqDeckApi';
+import type { AppNavigateFn } from '../app/navigation';
+import { UNCATEGORIZED_SUBJECT_ID, UNCATEGORIZED_SUBJECT_LABEL } from '../domain/resources';
 import {
   QuizDeckSummary,
   StudyFlashcard,
   StudyTopic,
   WorkspaceData,
-  WorkspaceTab,
 } from '../types';
 
 interface ProgressViewProps {
   workspace: WorkspaceData;
-  onNavigate: (
-    tab: WorkspaceTab,
-    opts?: { subjectId?: string; plannerTab?: 'calendar' | 'todo' }
-  ) => void;
+  onNavigate: AppNavigateFn;
 }
 
 type MasteryStatusFilter = 'all' | 'weak' | 'due' | 'learning' | 'mastered' | 'unseen';
@@ -526,8 +524,8 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
       const nq = normalizeAdaptiveQuestion(fc.q);
       if (nq && !fcByNormQ.has(nq)) fcByNormQ.set(nq, fc);
       const subj = subjectById.get(fc.subjectId);
-      const subjectName = subj?.name || 'General';
-      const subjectColor = subj?.color || 'var(--e3)';
+      const subjectName = subj?.name || UNCATEGORIZED_SUBJECT_LABEL;
+      const subjectColor = subj?.color || '#64748B';
       const title = (fc.sectionName || 'Core Deck').trim() || 'Core Deck';
       const groupKey = `${subjectName.trim().toLowerCase()}::${title.toLowerCase()}`;
       let g = fcGroups.get(groupKey);
@@ -640,10 +638,10 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
     const decks: MasteryDeckEntry[] = [];
 
     for (const mcq of mcqDecks) {
-      const subjectName = (mcq.subject || 'General').trim() || 'General';
+      const subjectName = (mcq.subject || '').trim() || UNCATEGORIZED_SUBJECT_LABEL;
       const subj = subjectByNameLower.get(subjectName.toLowerCase());
       const subjectId = subj?.id;
-      const subjectColor = subj?.color || 'var(--e3)';
+      const subjectColor = subj?.color || (subj ? 'var(--e3)' : '#64748B');
       const matchKey = `${subjectName.toLowerCase()}::${mcq.title.trim().toLowerCase()}`;
       const matchedFcGroup = fcGroups.get(matchKey);
       if (matchedFcGroup) consumedFcKeys.add(matchKey);
@@ -1029,34 +1027,59 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
               stats.subjectRows.map((row) => {
                 const cd = row.examDays !== null ? formatExamCountdown(row.examDays) : null;
                 return (
-                  <button
+                  <div
                     key={row.subj.id}
-                    type="button"
-                    onClick={() => onNavigate('notes', { subjectId: row.subj.id })}
-                    className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-2.5 text-left transition-colors hover:bg-[var(--bg)]"
+                    className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5 transition-colors hover:bg-[var(--bg)]"
                   >
-                    <span className="flex min-w-0 items-center gap-2 font-bold text-[var(--ink)]">
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: row.subj.color }}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate">{row.subj.name}</span>
-                    </span>
-                    <span className="font-mono-num shrink-0 font-semibold text-[var(--ink)]">
-                      {row.pct !== null ? `${row.pct}%` : '—'} · {row.mastered}/{row.total} topics ·{' '}
-                      {row.mins}m
-                      {cd && (
-                        <>
-                          {' '}
-                          ·{' '}
-                          <span className={cd.urgent ? 'text-[var(--bad)]' : 'text-[var(--mute)]'}>
-                            {cd.text}
-                          </span>
-                        </>
-                      )}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('notes', { subjectId: row.subj.id })}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 text-left"
+                    >
+                      <span className="flex min-w-0 items-center gap-2 font-bold text-[var(--ink)]">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: row.subj.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">{row.subj.name}</span>
+                      </span>
+                      <span className="font-mono-num shrink-0 font-semibold text-[var(--ink)]">
+                        {row.pct !== null ? `${row.pct}%` : '—'} · {row.mastered}/{row.total} topics ·{' '}
+                        {row.mins}m
+                        {cd && (
+                          <>
+                            {' '}
+                            ·{' '}
+                            <span className={cd.urgent ? 'text-[var(--bad)]' : 'text-[var(--mute)]'}>
+                              {cd.text}
+                            </span>
+                          </>
+                        )}
+                      </span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('notes', { subjectId: row.subj.id })}
+                        className="sd-btn px-2 py-1 text-[11px] whitespace-nowrap"
+                      >
+                        Notes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onNavigate('practice', {
+                            subjectId: row.subj.id,
+                            practiceMode: 'library',
+                          })
+                        }
+                        className="sd-btn px-2 py-1 text-[11px] font-semibold text-[var(--e3)] whitespace-nowrap"
+                      >
+                        Practice
+                      </button>
+                    </div>
+                  </div>
                 );
               })
             )}
@@ -1363,11 +1386,15 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
                           <button
                             type="button"
                             onClick={() =>
-                              onNavigate('practice', deck.subjectId ? { subjectId: deck.subjectId } : undefined)
+                              onNavigate('practice', {
+                                subjectId: deck.subjectId || UNCATEGORIZED_SUBJECT_ID,
+                                practiceMode:
+                                  deck.sourceLabel === 'Flashcards' ? 'flashcards' : 'library',
+                              })
                             }
                             className="sd-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
                           >
-                            Practice
+                            {deck.sourceLabel === 'Flashcards' ? 'Review' : 'Practice'}
                           </button>
                         </div>
                       </div>
@@ -1462,7 +1489,7 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
             <h2 className="font-display text-[15px] font-bold text-[var(--ink)]">Flashcards</h2>
             <button
               type="button"
-              onClick={() => onNavigate('flashcards')}
+              onClick={() => onNavigate('practice', { practiceMode: 'flashcards' })}
               className="sd-btn px-3 py-1 text-xs whitespace-nowrap"
             >
               Open Flashcards
@@ -1480,7 +1507,12 @@ export function ProgressView({ workspace, onNavigate }: ProgressViewProps) {
               <button
                 key={row.subj.id}
                 type="button"
-                onClick={() => onNavigate('flashcards', { subjectId: row.subj.id })}
+                onClick={() =>
+                  onNavigate('practice', {
+                    subjectId: row.subj.id,
+                    practiceMode: 'flashcards',
+                  })
+                }
                 className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-2.5 text-left transition-colors hover:bg-[var(--bg)]"
               >
                 <span className="text-[var(--ink)]">{row.subj.name}</span>

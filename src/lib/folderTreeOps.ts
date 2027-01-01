@@ -1,5 +1,11 @@
 import { McqFolderGroup, WorkspaceData } from '../types';
 
+function normalizeMcqSubjectKey(raw?: string | null): string {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean || clean === 'uncategorized') return '';
+  return clean;
+}
+
 export function normalizeFolderPath(raw: string): string {
   return raw
     .split(/\s*\/\s*/)
@@ -106,7 +112,7 @@ export function renameFolderPathInWorkspace(
 
   const oldLower = oldNorm.toLowerCase();
   const oldPrefixLower = `${oldLower} / `;
-  const subjLower = params.subjectName.trim().toLowerCase();
+  const subjLower = normalizeMcqSubjectKey(params.subjectName);
 
   const rewritePath = (name: string): string | null => {
     const norm = normalizeFolderPath(name);
@@ -121,7 +127,7 @@ export function renameFolderPathInWorkspace(
 
   let changed = false;
   const rawMcqFolders = (ws.mcqFolders || []).map((f) => {
-    const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
+    const fSubj = normalizeMcqSubjectKey(f.subject);
     if (fSubj !== subjLower) return f;
     const rewritten = rewritePath(f.name);
     if (!rewritten) return f;
@@ -135,7 +141,7 @@ export function renameFolderPathInWorkspace(
   const mergedMcqFolders: McqFolderGroup[] = [];
   const mcqByKey = new Map<string, McqFolderGroup>();
   for (const f of rawMcqFolders) {
-    const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
+    const fSubj = normalizeMcqSubjectKey(f.subject);
     const key = `${fSubj}::${normalizeFolderPath(f.name).toLowerCase()}`;
     const existing = mcqByKey.get(key);
     if (existing) {
@@ -220,13 +226,15 @@ export function assignDeckInWorkspaceFolders(
   const sameSubject = params.entrySubjectId === params.destSubjectId;
   const cleanTitle = params.entryTitle.trim();
   const titleLower = cleanTitle.toLowerCase();
-  const destSubjClean = (params.destSubjectName || 'General').trim() || 'General';
-  const destSubjLower = destSubjClean.toLowerCase();
+  const rawDestSubj = (params.destSubjectName || '').trim();
+  const destSubjClean =
+    rawDestSubj.toLowerCase() === 'uncategorized' ? '' : rawDestSubj;
+  const destSubjLower = normalizeMcqSubjectKey(destSubjClean);
   const entrySubjName =
-    params.entrySubjectName ||
-    ws.subjects.find((s) => s.id === params.entrySubjectId)?.name ||
-    destSubjClean;
-  const entrySubjLower = (entrySubjName.trim() || 'General').toLowerCase();
+    params.entrySubjectName ??
+    ws.subjects.find((s) => s.id === params.entrySubjectId)?.name ??
+    '';
+  const entrySubjLower = normalizeMcqSubjectKey(entrySubjName);
   const normalizedTargetPath = params.targetFolderPath
     ? normalizeFolderPath(params.targetFolderPath)
     : null;
@@ -257,7 +265,7 @@ export function assignDeckInWorkspaceFolders(
 
   let matchedMcqFolder = false;
   const nextMcqFolders = (ws.mcqFolders || []).map((f) => {
-    const fSubj = ((f.subject || 'General').trim() || 'General').toLowerCase();
+    const fSubj = normalizeMcqSubjectKey(f.subject);
     const withoutIds = params.entryMcqId
       ? (f.deckIds || []).filter((id) => id !== params.entryMcqId)
       : [...(f.deckIds || [])];
