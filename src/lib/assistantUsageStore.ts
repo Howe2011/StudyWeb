@@ -32,6 +32,18 @@ export interface AssistantUsageBucket {
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number | null;
+  /** Client-estimated context tokens (kept strictly separate from provider-reported totals). */
+  contextTokensEstimate?: number;
+  /** Client-estimated history tokens (kept strictly separate from provider-reported totals). */
+  historyTokensEstimate?: number;
+}
+
+export interface AssistantModelUsageSummary {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  lastUsedAt: number;
 }
 
 export interface AssistantUsageState {
@@ -40,6 +52,7 @@ export interface AssistantUsageState {
   daily: Record<string, AssistantUsageBucket>; // local YYYY-MM-DD -> bucket
   monthly: Record<string, AssistantUsageBucket>; // local YYYY-MM -> bucket
   byProvider: Partial<Record<AssistantProviderId, AssistantUsageBucket>>;
+  byModel?: Record<string, AssistantModelUsageSummary>;
   providerReportedQuota: AssistantRateLimitSnapshot | null;
   lastError: {
     code: string;
@@ -137,6 +150,12 @@ function sanitizeBucket(raw: unknown): AssistantUsageBucket {
       b.estimatedCostUsd >= 0
         ? b.estimatedCostUsd
         : null,
+    ...(typeof b.contextTokensEstimate === 'number'
+      ? { contextTokensEstimate: n(b.contextTokensEstimate) }
+      : {}),
+    ...(typeof b.historyTokensEstimate === 'number'
+      ? { historyTokensEstimate: n(b.historyTokensEstimate) }
+      : {}),
   };
 }
 
@@ -185,12 +204,28 @@ export function loadAssistantUsage(uid?: string | null): AssistantUsageState {
       }
     }
 
+    const byModel: Record<string, AssistantModelUsageSummary> = {};
+    if (parsed.byModel && typeof parsed.byModel === 'object') {
+      for (const [modelId, rawVal] of Object.entries(parsed.byModel)) {
+        if (!rawVal || typeof rawVal !== 'object') continue;
+        const m = rawVal as unknown as Record<string, unknown>;
+        byModel[modelId] = {
+          requests: Math.max(0, Math.round(Number(m.requests) || 0)),
+          inputTokens: Math.max(0, Math.round(Number(m.inputTokens) || 0)),
+          outputTokens: Math.max(0, Math.round(Number(m.outputTokens) || 0)),
+          totalTokens: Math.max(0, Math.round(Number(m.totalTokens) || 0)),
+          lastUsedAt: Math.max(0, Math.round(Number(m.lastUsedAt) || 0)),
+        };
+      }
+    }
+
     return {
       version: 2,
       limits,
       daily,
       monthly,
       byProvider,
+      byModel,
       providerReportedQuota: parsed.providerReportedQuota ?? null,
       lastError: parsed.lastError ?? null,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -235,6 +270,8 @@ function addToBucket(
     delta.estimatedCostUsd === null
       ? base.estimatedCostUsd
       : (base.estimatedCostUsd ?? 0) + delta.estimatedCostUsd;
+  const nextCtx = (base.contextTokensEstimate ?? 0) + (delta.contextTokensEstimate ?? 0);
+  const nextHist = (base.historyTokensEstimate ?? 0) + (delta.historyTokensEstimate ?? 0);
   return {
     attemptedRequests: base.attemptedRequests + delta.attemptedRequests,
     successfulRequests: base.successfulRequests + delta.successfulRequests,
@@ -244,6 +281,8 @@ function addToBucket(
     outputTokens: base.outputTokens + delta.outputTokens,
     totalTokens: base.totalTokens + delta.totalTokens,
     estimatedCostUsd: nextCost,
+    ...(nextCtx > 0 ? { contextTokensEstimate: nextCtx } : {}),
+    ...(nextHist > 0 ? { historyTokensEstimate: nextHist } : {}),
   };
 }
 
@@ -278,9 +317,12 @@ export function recordAssistantUsage(
   state: AssistantUsageState,
   entry: {
     provider: AssistantProviderId;
+    model?: string;
     inputTokens: number;
     outputTokens: number;
     totalTokens?: number;
+    contextTokensEstimate?: number;
+    historyTokensEstimate?: number;
     pricing?: { inputCostPerMillionUsd: number | null; outputCostPerMillionUsd: number | null } | null;
     rateLimit?: AssistantRateLimitSnapshot | null;
     countAttempt?: boolean;
@@ -294,6 +336,14 @@ export function recordAssistantUsage(
   const outputTokens = Math.max(0, Math.round(entry.outputTokens));
   const totalTokens = Math.max(0, Math.round(entry.totalTokens ?? inputTokens + outputTokens));
   const estimatedCostUsd = estimateTokenCostUsd(inputTokens, outputTokens, entry.pricing);
+  const ctxEst =
+    typeof entry.contextTokensEstimate === 'number'
+      ? Math.max(0, Math.round(entry.contextTokensEstimate))
+      : undefined;
+  const histEst =
+    typeof entry.historyTokensEstimate === 'number'
+      ? Math.max(0, Math.round(entry.historyTokensEstimate))
+      : undefined;
 
   const delta: AssistantUsageBucket = {
     attemptedRequests: entry.countAttempt ? 1 : 0,
@@ -304,7 +354,28 @@ export function recordAssistantUsage(
     outputTokens,
     totalTokens,
     estimatedCostUsd,
+    ...(ctxEst !== undefined ? { contextTokensEstimate: ctxEst } : {}),
+    ...(histEst !== undefined ? { historyTokensEstimate: histEst } : {}),
   };
+
+  const nextByModel: Record<string, AssistantModelUsageSummary> = { ...(state.byModel || {}) };
+  if (entry.model && entry.model.trim()) {
+    const mid = entry.model.trim();
+    const prevM = nextByModel[mid] || {
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      lastUsedAt: 0,
+    };
+    nextByModel[mid] = {
+      requests: prevM.requests + 1,
+      inputTokens: prevM.inputTokens + inputTokens,
+      outputTokens: prevM.outputTokens + outputTokens,
+      totalTokens: prevM.totalTokens + totalTokens,
+      lastUsedAt: now.getTime(),
+    };
+  }
 
   return {
     ...state,
@@ -314,6 +385,7 @@ export function recordAssistantUsage(
       ...state.byProvider,
       [entry.provider]: addToBucket(state.byProvider[entry.provider], delta),
     },
+    byModel: nextByModel,
     providerReportedQuota:
       entry.rateLimit !== undefined ? entry.rateLimit : state.providerReportedQuota,
     updatedAt: now.toISOString(),
@@ -408,6 +480,14 @@ export function getUsageTotals(state: AssistantUsageState, now = new Date()) {
     allTime.inputTokens += bucket.inputTokens;
     allTime.outputTokens += bucket.outputTokens;
     allTime.totalTokens += bucket.totalTokens;
+    if (bucket.contextTokensEstimate) {
+      allTime.contextTokensEstimate =
+        (allTime.contextTokensEstimate ?? 0) + bucket.contextTokensEstimate;
+    }
+    if (bucket.historyTokensEstimate) {
+      allTime.historyTokensEstimate =
+        (allTime.historyTokensEstimate ?? 0) + bucket.historyTokensEstimate;
+    }
     if (bucket.estimatedCostUsd !== null) {
       allTime.estimatedCostUsd = (allTime.estimatedCostUsd ?? 0) + bucket.estimatedCostUsd;
     }

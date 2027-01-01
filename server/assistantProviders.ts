@@ -27,7 +27,9 @@ import type { Express, Request, Response } from 'express';
 import { type UserAiConfig, parseUserAiConfig } from './aiRouter.ts';
 import {
   ARTIFACT_JSON_SCHEMAS,
+  AUTO_OUTPUT_SYSTEM_INSTRUCTION,
   AssistantArtifactMode,
+  createAutoArtifactStreamParser,
   validateStructuredArtifact,
 } from '../src/lib/assistantArtifactSchema.ts';
 import {
@@ -59,7 +61,7 @@ export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
 export type ModelSpeedTier = 'ultra-fast' | 'fast' | 'balanced' | 'deliberate';
 export type ModelReasoningTier = 'standard' | 'balanced' | 'high' | 'deep';
-export type ModelAccessTier = 'free-and-paid' | 'paid';
+export type ModelAccessTier = 'free-and-paid' | 'paid' | 'unknown';
 
 export interface AssistantModelDescriptor {
   id: string;
@@ -218,10 +220,19 @@ interface CuratedGeminiModelMeta {
 }
 
 /**
- * Current supported Google Gemini text models.
- * Pricing fields remain `null` unless verified pricing is configured, so StudyWeb
- * never invents inaccurate cost estimates.
+ * Display metadata lookup ONLY — NEVER used to fabricate model availability or
+ * infer the user's Google billing tier. A model appears in StudyWeb ONLY when
+ * Google's live `v1beta/models` catalogue returns it for the connected API key.
  */
+const GEMINI_MODEL_PRIORITY: readonly string[] = [
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+];
+
 export const CURATED_GEMINI_MODELS: readonly CuratedGeminiModelMeta[] = [
   {
     id: 'gemini-helium',
@@ -230,7 +241,7 @@ export const CURATED_GEMINI_MODELS: readonly CuratedGeminiModelMeta[] = [
     reasoning: 'balanced',
     speed: 'fast',
     supportsStructuredOutput: true,
-    tier: 'free-and-paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
@@ -241,7 +252,7 @@ export const CURATED_GEMINI_MODELS: readonly CuratedGeminiModelMeta[] = [
     reasoning: 'standard',
     speed: 'ultra-fast',
     supportsStructuredOutput: true,
-    tier: 'free-and-paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
@@ -252,40 +263,40 @@ export const CURATED_GEMINI_MODELS: readonly CuratedGeminiModelMeta[] = [
     reasoning: 'high',
     speed: 'fast',
     supportsStructuredOutput: true,
-    tier: 'free-and-paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
   {
     id: 'gemini-4-neon',
     label: 'Gemini 4 Neon',
-    description: 'Advanced math, science, and coding reasoning (paid API key).',
+    description: 'Advanced math, science, and coding reasoning.',
     reasoning: 'high',
     speed: 'balanced',
     supportsStructuredOutput: true,
-    tier: 'paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
   {
     id: 'gemini-4-argon',
     label: 'Gemini 4 Argon',
-    description: 'High-depth analytical synthesis across complex exam topics (paid API key).',
+    description: 'High-depth analytical synthesis across complex exam topics.',
     reasoning: 'deep',
     speed: 'deliberate',
     supportsStructuredOutput: true,
-    tier: 'paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
   {
     id: 'gemini-4-carbon',
     label: 'Gemini 4 Carbon',
-    description: 'Deepest reasoning for demanding problems (paid API key).',
+    description: 'Deepest reasoning for demanding problems.',
     reasoning: 'deep',
     speed: 'deliberate',
     supportsStructuredOutput: true,
-    tier: 'paid',
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   },
@@ -295,12 +306,12 @@ const CURATED_MODEL_MAP = new Map<string, CuratedGeminiModelMeta>(
   CURATED_GEMINI_MODELS.map((m) => [m.id, m])
 );
 
+/**
+ * Returns empty list before a user connects a Gemini key so disconnected state
+ * never advertises placeholder or unavailable models.
+ */
 export function getCuratedGeminiModelDescriptors(): AssistantModelDescriptor[] {
-  return CURATED_GEMINI_MODELS.map((m) => ({
-    ...m,
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-  }));
+  return [];
 }
 
 export function isSupportedGeminiTextModelId(id: string): boolean {
@@ -322,26 +333,36 @@ function humanizeGeminiModelId(id: string, displayName?: string): string {
 }
 
 function inferModelMeta(id: string, displayName?: string, description?: string): CuratedGeminiModelMeta {
-  const curated = CURATED_MODEL_MAP.get(id);
-  if (curated) return curated;
+  const known = CURATED_MODEL_MAP.get(id);
+  if (known) {
+    return {
+      ...known,
+      ...(displayName?.trim() ? { label: known.label } : {}),
+    };
+  }
   const lower = id.toLowerCase();
   const isLite = lower.includes('lite');
-  const isProOrDeep =
-    lower.includes('carbon') || lower.includes('argon') || lower.includes('thinking') || lower.includes('ultra');
+  const isDeep =
+    lower.includes('carbon') ||
+    lower.includes('argon') ||
+    lower.includes('thinking') ||
+    lower.includes('ultra') ||
+    lower.includes('pro');
   return {
     id,
     label: humanizeGeminiModelId(id, displayName),
     description:
       (description || '').trim().slice(0, 120) ||
       (isLite
-        ? 'Lightweight Gemini text model available on your account.'
-        : isProOrDeep
-          ? 'Deep-reasoning Gemini text model available on your account.'
-          : 'Supported Gemini text model available on your account.'),
-    reasoning: isProOrDeep ? 'deep' : isLite ? 'standard' : 'balanced',
-    speed: isLite ? 'ultra-fast' : isProOrDeep ? 'deliberate' : 'fast',
+        ? 'Lightweight Gemini text model reported by your API key.'
+        : isDeep
+          ? 'Higher-depth Gemini text model reported by your API key.'
+          : 'Supported Gemini text model reported by your API key.'),
+    reasoning: isDeep ? 'deep' : isLite ? 'standard' : 'balanced',
+    speed: isLite ? 'ultra-fast' : isDeep ? 'deliberate' : 'fast',
     supportsStructuredOutput: true,
-    tier: isProOrDeep ? 'paid' : 'free-and-paid',
+    // Do NOT guess the user's Google billing tier from model name!
+    tier: 'unknown',
     inputCostPerMillionUsd: null,
     outputCostPerMillionUsd: null,
   };
@@ -383,28 +404,18 @@ export function buildModelsFromCatalogResponse(
     discoveredById.set(id, item);
   }
 
+  // Return ONLY genuinely available text-generation models returned by Google's catalogue.
   const results: AssistantModelDescriptor[] = [];
   const seen = new Set<string>();
 
-  // Curated supported models first (marking exact live availability)
-  for (const meta of CURATED_GEMINI_MODELS) {
-    seen.add(meta.id);
-    const live = discoveredById.has(meta.id);
-    results.push({
-      ...meta,
-      available: live,
-      ...(live
-        ? {}
-        : {
-            unavailableReason:
-              meta.tier === 'paid'
-                ? 'Requires a paid Gemini API key or is not enabled on this account.'
-                : 'Not enabled for this Gemini API key.',
-          }),
-    });
+  for (const priorityId of GEMINI_MODEL_PRIORITY) {
+    const raw = discoveredById.get(priorityId);
+    if (!raw) continue;
+    seen.add(priorityId);
+    const meta = inferModelMeta(priorityId, raw.displayName, raw.description);
+    results.push({ ...meta, available: true });
   }
 
-  // Include any additional live non-deprecated Gemini text models returned by the user's key
   const extras: AssistantModelDescriptor[] = [];
   for (const [id, raw] of discoveredById.entries()) {
     if (seen.has(id)) continue;
@@ -414,10 +425,9 @@ export function buildModelsFromCatalogResponse(
   extras.sort((a, b) => a.label.localeCompare(b.label));
   results.push(...extras);
 
-  const firstAvailable = results.find((m) => m.available);
   return {
     models: results,
-    defaultModel: firstAvailable ? firstAvailable.id : null,
+    defaultModel: results[0]?.id ?? null,
   };
 }
 
@@ -694,7 +704,9 @@ const MAX_MESSAGES = 60;
 const MAX_MESSAGE_CHARS = 32_000;
 const MAX_INSTRUCTIONS_CHARS = 12_000;
 
-function buildArtifactSchema(mode: Exclude<AssistantArtifactMode, 'none'>): Record<string, unknown> {
+function buildArtifactSchema(
+  mode: Exclude<AssistantArtifactMode, 'none' | 'auto'>
+): Record<string, unknown> {
   const raw = JSON.parse(JSON.stringify(ARTIFACT_JSON_SCHEMAS[mode])) as Record<string, unknown>;
   const props = raw.properties as Record<string, Record<string, unknown>> | undefined;
   if (props?.type && 'const' in props.type) {
@@ -780,14 +792,14 @@ function mapUserProviderError(err: unknown, providerLabel: string): {
     return {
       statusCode: 429,
       code: 'rate_limited',
-      message: `Your connected ${providerLabel} API hit a rate limit or quota limit. Wait a moment and try again.`,
+      message: `Temporary quota or rate limit reached on your connected ${providerLabel} API key. This model is still available — wait briefly and retry, or check Google AI Studio usage.`,
     };
   }
   if (status === 404 || upper.includes('NOT_FOUND')) {
     return {
       statusCode: 404,
       code: 'invalid_model',
-      message: `The selected model is not available on your connected ${providerLabel} account.`,
+      message: `The selected model is currently unavailable for your connected ${providerLabel} API key. Refresh models in AI Settings and pick another available model.`,
     };
   }
   return {
@@ -799,7 +811,7 @@ function mapUserProviderError(err: unknown, providerLabel: string): {
 
 function emitValidatedArtifact(params: {
   rawJson: string;
-  artifactMode: Exclude<AssistantArtifactMode, 'none'>;
+  artifactMode: Exclude<AssistantArtifactMode, 'none' | 'auto'>;
   onDelta: (text: string) => void;
   onArtifact?: (rawArtifact: unknown) => void;
 }) {
@@ -860,19 +872,23 @@ async function streamWithUserGemini(params: {
     });
   }
 
-  const structuredMode: Exclude<AssistantArtifactMode, 'none'> | null =
+  const structuredMode: Exclude<AssistantArtifactMode, 'none' | 'auto'> | null =
     params.artifactMode === 'note' ||
     params.artifactMode === 'flashcards' ||
     params.artifactMode === 'mcq'
       ? params.artifactMode
       : null;
+  const isAutoMode = params.artifactMode === 'auto';
+
   const systemInstruction =
     [
       params.instructions?.trim() || '',
       ...systemMessages,
       structuredMode
         ? `Return ONLY valid JSON matching the requested ${structuredMode} schema. Do not wrap in markdown code fences.`
-        : '',
+        : isAutoMode
+          ? AUTO_OUTPUT_SYSTEM_INSTRUCTION
+          : '',
     ]
       .filter(Boolean)
       .join('\n\n') || undefined;
@@ -886,6 +902,12 @@ async function streamWithUserGemini(params: {
   let outputTokens = 0;
   let totalTokens = 0;
   let jsonBuffer = '';
+  const autoParser = isAutoMode
+    ? createAutoArtifactStreamParser({
+        onText: (text) => params.onDelta(text),
+        onArtifact: (payload) => params.onArtifact?.(payload),
+      })
+    : null;
 
   try {
     const stream = await ai.interactions.create({
@@ -916,6 +938,7 @@ async function streamWithUserGemini(params: {
         const delta = event.delta as { type?: unknown; text?: unknown } | undefined;
         if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text) {
           if (structuredMode) jsonBuffer += delta.text;
+          else if (autoParser) autoParser.push(delta.text);
           else params.onDelta(delta.text);
         }
       } else if (event.event_type === 'interaction.completed') {
@@ -935,7 +958,9 @@ async function streamWithUserGemini(params: {
       throw abortErr;
     }
 
-    if (structuredMode) {
+    if (autoParser) {
+      autoParser.flush();
+    } else if (structuredMode) {
       emitValidatedArtifact({
         rawJson: jsonBuffer,
         artifactMode: structuredMode,
@@ -978,7 +1003,7 @@ export const GEMINI_ONLY_ADAPTER: AssistantProviderAdapter = {
       supportsStructuredArtifacts: true,
       quotaExposure: 'none',
       externalDashboardUrl: 'https://aistudio.google.com/usage',
-      defaultModel: DEFAULT_GEMINI_MODEL,
+      defaultModel: null,
       availableModels: getCuratedGeminiModelDescriptors(),
       complianceNote:
         'Google Gemini API access follows Google’s eligibility and audience terms. Users supply and manage their own API key.',
@@ -1053,7 +1078,12 @@ export function validateAssistantChatRequest(
 
   const rawMode = b.artifactMode;
   const artifactMode: AssistantArtifactMode =
-    rawMode === 'note' || rawMode === 'flashcards' || rawMode === 'mcq' ? rawMode : 'none';
+    rawMode === 'auto' ||
+    rawMode === 'note' ||
+    rawMode === 'flashcards' ||
+    rawMode === 'mcq'
+      ? rawMode
+      : 'none';
 
   if (!Array.isArray(b.messages) || b.messages.length === 0) {
     throw Object.assign(new Error('Messages must be a non-empty array.'), {
@@ -1189,7 +1219,7 @@ export async function handleAssistantStatus(
       requiresUserApiKey: true,
       usesWebsiteApiKey: false,
       activeProviderId: 'gemini',
-      activeModel: DEFAULT_GEMINI_MODEL,
+      activeModel: null,
       providers,
     });
   } catch {

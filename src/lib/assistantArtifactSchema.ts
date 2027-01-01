@@ -9,7 +9,10 @@
  * review and approval inside AssistantArtifactPreview.
  */
 
-export type AssistantArtifactMode = 'none' | 'note' | 'flashcards' | 'mcq';
+export type AssistantArtifactMode = 'auto' | 'none' | 'note' | 'flashcards' | 'mcq';
+
+export const AUTO_ARTIFACT_START_TAG = '<<<STUDYWEB_ARTIFACT_JSON>>>';
+export const AUTO_ARTIFACT_END_TAG = '<<<END_STUDYWEB_ARTIFACT_JSON>>>';
 
 export interface StructuredNoteSectionPayload {
   heading: string;
@@ -355,3 +358,126 @@ export const ARTIFACT_JSON_SCHEMAS = {
     },
   },
 } as const;
+
+export const AUTO_OUTPUT_SYSTEM_INSTRUCTION = `Output format (Auto mode — decide in this single reply):
+- For normal explanations, questions, comparisons, tutoring, brainstorming, or conversational replies: answer directly in clear, natural Markdown (headings, bullets, tables, code blocks, KaTeX math). Do NOT wrap ordinary answers in JSON or artifact tags.
+- Only when the user asks to create/generate structured StudyWeb resources (revision notes to save, flashcards, or MCQs / quiz questions), write at most a brief 1–2 sentence intro in Markdown and then emit one or more validated JSON blocks wrapped EXACTLY in:
+${AUTO_ARTIFACT_START_TAG}
+{ ...valid JSON matching one of the schemas below... }
+${AUTO_ARTIFACT_END_TAG}
+- If the user asks for BOTH notes and flashcards/MCQs (or asks for "revision resources"), you may emit multiple separate tagged JSON blocks in the same reply.
+- Schemas (use exact "type" value):
+  1. Note: {"type":"note","title":"...","summary":"...","sections":[{"heading":"...","points":["..."]}],"keyTerms":[{"term":"...","definition":"..."}],"examTip":"optional","workedExample":"optional"}
+  2. Flashcards: {"type":"flashcards","title":"...","deckName":"...","cards":[{"q":"...","a":"..."}]}
+  3. MCQ: {"type":"mcq","title":"...","deckTitle":"...","subject":"...","questions":[{"question":"...","options":["...","...","...","..."],"correctIndex":0,"explanation":"...","difficulty":"easy|medium|hard"}]}
+- Do NOT put markdown code fences inside the sentinel tags.`;
+
+export interface AutoArtifactStreamParser {
+  push(chunk: string): void;
+  flush(): void;
+}
+
+/**
+ * Incrementally parses mixed Markdown + tagged JSON artifact blocks across
+ * arbitrary SSE chunk boundaries without ever flashing sentinel tags to users.
+ * Malformed JSON blocks fall back cleanly to Markdown text instead of throwing
+ * away the model's answer.
+ */
+export function createAutoArtifactStreamParser(callbacks: {
+  onText: (text: string) => void;
+  onArtifact: (payload: StructuredArtifactPayload) => void;
+  onInvalidArtifact?: (raw: string, error: string) => void;
+}): AutoArtifactStreamParser {
+  const startTag = AUTO_ARTIFACT_START_TAG;
+  const endTag = AUTO_ARTIFACT_END_TAG;
+  let buffer = '';
+  let inArtifact = false;
+
+  const longestPrefixMatch = (text: string, tag: string): number => {
+    const maxLen = Math.min(text.length, tag.length - 1);
+    for (let len = maxLen; len > 0; len -= 1) {
+      if (text.endsWith(tag.slice(0, len))) return len;
+    }
+    return 0;
+  };
+
+  const emitRawArtifact = (raw: string) => {
+    const cleaned = raw
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+    if (!cleaned) return;
+    try {
+      const parsed = JSON.parse(cleaned) as unknown;
+      const validated = validateStructuredArtifact(parsed);
+      if (validated.ok) {
+        callbacks.onArtifact(validated.payload);
+        return;
+      }
+      callbacks.onInvalidArtifact?.(cleaned, validated.error);
+      callbacks.onText(`\n\n\`\`\`json\n${cleaned}\n\`\`\`\n\n`);
+    } catch {
+      callbacks.onInvalidArtifact?.(cleaned, 'Invalid JSON inside artifact block.');
+      callbacks.onText(`\n\n\`\`\`json\n${cleaned}\n\`\`\`\n\n`);
+    }
+  };
+
+  const processBuffer = (isFlush: boolean) => {
+    while (buffer.length > 0) {
+      if (!inArtifact) {
+        const idx = buffer.indexOf(startTag);
+        if (idx !== -1) {
+          const before = buffer.slice(0, idx);
+          if (before) callbacks.onText(before);
+          buffer = buffer.slice(idx + startTag.length);
+          inArtifact = true;
+          continue;
+        }
+        if (isFlush) {
+          callbacks.onText(buffer);
+          buffer = '';
+          break;
+        }
+        const hold = longestPrefixMatch(buffer, startTag);
+        if (hold > 0) {
+          const safe = buffer.slice(0, buffer.length - hold);
+          if (safe) callbacks.onText(safe);
+          buffer = buffer.slice(buffer.length - hold);
+          break;
+        }
+        callbacks.onText(buffer);
+        buffer = '';
+        break;
+      }
+
+      const endIdx = buffer.indexOf(endTag);
+      if (endIdx !== -1) {
+        const rawArtifact = buffer.slice(0, endIdx);
+        buffer = buffer.slice(endIdx + endTag.length);
+        inArtifact = false;
+        emitRawArtifact(rawArtifact);
+        continue;
+      }
+      if (isFlush) {
+        // Unclosed artifact tag at EOF — fall back to emitting raw text safely
+        emitRawArtifact(buffer);
+        buffer = '';
+        inArtifact = false;
+      }
+      break;
+    }
+  };
+
+  return {
+    push(chunk: string) {
+      if (!chunk) return;
+      buffer += chunk;
+      processBuffer(false);
+    },
+    flush() {
+      processBuffer(true);
+    },
+  };
+}
+

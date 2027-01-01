@@ -169,7 +169,7 @@ export function AssistantSettingsView({
     saveByokConfig({
       provider: 'gemini',
       apiKey: trimmed,
-      model: defaultModel || 'gemini-helium',
+      ...(defaultModel ? { model: defaultModel } : {}),
     });
     setKeyInput('');
     setShowKey(false);
@@ -486,49 +486,46 @@ export function AssistantSettingsView({
               </div>
             )}
 
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              {models.map((m) => (
-                <div
-                  key={m.id}
-                  className={`flex flex-col justify-between gap-2 rounded-xl border p-3.5 ${
-                    m.available
-                      ? 'border-[var(--line)] bg-[var(--bg)]'
-                      : 'border-[color-mix(in_srgb,var(--line)_60%,transparent)] bg-[color-mix(in_srgb,var(--bg)_55%,var(--card))] opacity-80'
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
-                        {m.label}
-                      </span>
-                      <span
-                        className="shrink-0 text-[11px] font-semibold"
-                        style={{ color: m.available ? 'var(--ok)' : 'var(--mute)' }}
-                      >
-                        {m.available ? 'Available' : 'Unavailable'}
-                      </span>
-                    </div>
-                    <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
-                      {m.description}
-                    </p>
-                    {!m.available && m.unavailableReason && (
-                      <p className="text-[11px] text-[#b45309] dark:text-[#f59e0b]">
-                        {m.unavailableReason}
+            {availableModels.length === 0 ? (
+              <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-4 py-4 text-[12.5px] leading-relaxed text-[var(--mute)]">
+                {hasGeminiKey
+                  ? modelsLoading
+                    ? 'Loading models reported by your Google Gemini API key…'
+                    : 'No compatible Gemini text models are currently listed for this key. Click Check models above to refresh from Google.'
+                  : 'Connect your Google Gemini API key above to load the real models available to your account. No placeholder models are shown.'}
+              </div>
+            ) : (
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {availableModels.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
+                          {m.label}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--mute)]">
+                          {m.id}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
+                        {m.description}
                       </p>
-                    )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-[var(--mute)]">
+                      <span className="inline-flex items-center gap-1">
+                        <Zap className="h-3 w-3" aria-hidden="true" />
+                        {speedLabel(m.speed)}
+                      </span>
+                      <span>{reasoningLabel(m.reasoning)}</span>
+                      {m.supportsStructuredOutput && <span>Structured JSON</span>}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-[var(--mute)]">
-                    <span className="inline-flex items-center gap-1">
-                      <Zap className="h-3 w-3" aria-hidden="true" />
-                      {speedLabel(m.speed)}
-                    </span>
-                    <span>{reasoningLabel(m.reasoning)}</span>
-                    {m.supportsStructuredOutput && <span>Structured JSON</span>}
-                    {m.tier === 'paid' && <span>Paid tier</span>}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Section 3: Preferences */}
@@ -543,14 +540,18 @@ export function AssistantSettingsView({
                 <select
                   value={defaultModel}
                   onChange={(e) => onChangeDefaultModel(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                  disabled={availableModels.length === 0}
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none disabled:opacity-55"
                 >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id} disabled={hasGeminiKey && !m.available}>
-                      {m.label}
-                      {hasGeminiKey && !m.available ? ' (unavailable)' : ''}
-                    </option>
-                  ))}
+                  {availableModels.length === 0 ? (
+                    <option value="">Connect API key to load available models</option>
+                  ) : (
+                    availableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))
+                  )}
                 </select>
               </label>
 
@@ -563,10 +564,11 @@ export function AssistantSettingsView({
                   }
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
                 >
-                  <option value="none">Chat reply</option>
-                  <option value="note">Structured note</option>
-                  <option value="flashcards">Flashcard set</option>
-                  <option value="mcq">MCQ set</option>
+                  <option value="auto">Auto (recommended)</option>
+                  <option value="none">Chat</option>
+                  <option value="note">Notes</option>
+                  <option value="flashcards">Flashcards</option>
+                  <option value="mcq">MCQs</option>
                 </select>
               </label>
             </div>
@@ -614,16 +616,14 @@ export function AssistantSettingsView({
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="text-[11px] font-medium text-[var(--mute)]">Estimated cost (month)</div>
+                <div className="text-[11px] font-medium text-[var(--mute)]">Avg tokens / request</div>
                 <div className="mt-1 text-[19px] font-bold tabular-nums text-[var(--ink)]">
-                  {totals.month.estimatedCostUsd !== null
-                    ? `$${totals.month.estimatedCostUsd.toFixed(4)}`
-                    : 'N/A'}
+                  {totals.month.successfulRequests > 0
+                    ? formatNumber(totals.month.totalTokens / totals.month.successfulRequests)
+                    : '—'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  {totals.month.estimatedCostUsd !== null
-                    ? 'Estimate from unit pricing'
-                    : 'Pricing not configured'}
+                  From provider-reported totals
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
@@ -632,7 +632,7 @@ export function AssistantSettingsView({
                   {formatNumber(totals.month.inputTokens)}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  Provider-reported when available
+                  Provider-reported
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
@@ -641,7 +641,7 @@ export function AssistantSettingsView({
                   {formatNumber(totals.month.outputTokens)}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  Provider-reported when available
+                  Provider-reported
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
@@ -650,10 +650,69 @@ export function AssistantSettingsView({
                   {formatNumber(totals.month.totalTokens)}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  {formatNumber(remaining.monthlyTokensRemaining)} remaining (app limit)
+                  {formatNumber(remaining.monthlyTokensRemaining)} left (local limit)
                 </div>
               </div>
             </div>
+
+            {(totals.month.contextTokensEstimate || totals.month.historyTokensEstimate) ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-[12px]">
+                  <span className="text-[var(--mute)]">Est. context sent (month): </span>
+                  <strong className="font-mono text-[var(--ink)]">
+                    ~{formatNumber(totals.month.contextTokensEstimate || 0)}
+                  </strong>
+                  <span className="ml-1.5 text-[11px] text-[var(--mute)]">(local estimate)</span>
+                </div>
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-[12px]">
+                  <span className="text-[var(--mute)]">Est. history sent (month): </span>
+                  <strong className="font-mono text-[var(--ink)]">
+                    ~{formatNumber(totals.month.historyTokensEstimate || 0)}
+                  </strong>
+                  <span className="ml-1.5 text-[11px] text-[var(--mute)]">(local estimate)</span>
+                </div>
+              </div>
+            ) : null}
+
+            {usage.byModel && Object.keys(usage.byModel).length > 0 && (
+              <div className="space-y-2">
+                <h3 className="text-[13px] font-semibold text-[var(--ink)]">By model (local)</h3>
+                <div className="overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                  <table className="w-full min-w-[380px] text-left text-[12px]">
+                    <thead className="border-b border-[var(--line)] text-[11px] uppercase tracking-wide text-[var(--mute)]">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">Model</th>
+                        <th className="px-3 py-2 text-right font-medium">Requests</th>
+                        <th className="px-3 py-2 text-right font-medium">Input</th>
+                        <th className="px-3 py-2 text-right font-medium">Output</th>
+                        <th className="px-3 py-2 text-right font-medium">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[color-mix(in_srgb,var(--line)_55%,transparent)] tabular-nums">
+                      {Object.entries(usage.byModel)
+                        .sort((a, b) => b[1].totalTokens - a[1].totalTokens)
+                        .map(([modelId, m]) => (
+                          <tr key={modelId}>
+                            <td className="px-3 py-2 font-mono text-[var(--ink)]">{modelId}</td>
+                            <td className="px-3 py-2 text-right text-[var(--mute)]">
+                              {formatNumber(m.requests)}
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--mute)]">
+                              {formatNumber(m.inputTokens)}
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--mute)]">
+                              {formatNumber(m.outputTokens)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-medium text-[var(--ink)]">
+                              {formatNumber(m.totalTokens)}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Application-level Allowances */}
             <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4">

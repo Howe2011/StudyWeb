@@ -150,7 +150,9 @@ export function buildStudyWebContextCatalog(
 
 /**
  * Retrieve ONLY the most relevant StudyWeb items for a query instead of attaching
- * the entire database.
+ * the entire database. Uses full item excerpt text (never silently slicing at 1,500 chars).
+ * For full-note chunked BM25 + coverage-aware retrieval across subjects, use
+ * `getOrUpdateSharedContextIndex` and `buildContextBundleForPrompt` from `./studywebContextIndex`.
  */
 export function retrieveRelevantContext(
   catalog: StudyWebContextCatalog,
@@ -167,7 +169,7 @@ export function retrieveRelevantContext(
       score: scoreMatch(tokens, [
         { text: item.title, weight: 5 },
         { text: item.subjectName, weight: 3 },
-        { text: item.excerpt.slice(0, 1500), weight: 1 },
+        { text: item.excerpt, weight: 1 },
       ]),
     }))
     .filter((entry) => entry.score >= 3)
@@ -175,6 +177,17 @@ export function retrieveRelevantContext(
     .slice(0, maxItems)
     .map((entry) => entry.item);
 }
+
+export {
+  buildContextBundleForPrompt,
+  buildOptimizedChatHistory,
+  classifyContextBudgetProfile,
+  clearSharedContextIndex,
+  estimateTokens,
+  getOrUpdateSharedContextIndex,
+  retrieveChunksFromIndex,
+  updateStudyWebContextIndex,
+} from './studywebContextIndex';
 
 /**
  * Surface weak/lapsed flashcards so users can inspect "questions I got wrong"

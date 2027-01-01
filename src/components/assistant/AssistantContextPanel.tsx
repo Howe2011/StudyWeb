@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   FilePlus2,
+  FolderOpen,
   Layers,
   ListChecks,
   Search,
@@ -25,12 +26,16 @@ import {
   parseMcqsFromText,
   StudyWebContextCatalog,
 } from '../../lib/studywebAssistantTools';
+import type { StudyWebContextIndex } from '../../lib/studywebContextIndex';
+
 interface AssistantContextPanelProps {
   workspace: WorkspaceData;
   catalog: StudyWebContextCatalog;
+  contextIndex: StudyWebContextIndex;
   attachedRefs: AssistantContextRef[];
   suggestedRefs: AssistantContextRef[];
   onToggleRef: (ref: AssistantContextRef) => void;
+  onClearRefs?: () => void;
   onInsertArtifact: (artifact: AssistantArtifact, label: string) => void;
   onInsertPrompt: (prompt: string) => void;
   onClose: () => void;
@@ -41,9 +46,11 @@ type PanelTab = 'context' | 'create';
 export function AssistantContextPanel({
   workspace,
   catalog,
+  contextIndex,
   attachedRefs,
   suggestedRefs,
   onToggleRef,
+  onClearRefs,
   onInsertArtifact,
   onInsertPrompt,
   onClose,
@@ -51,7 +58,7 @@ export function AssistantContextPanel({
   const [tab, setTab] = useState<PanelTab>('context');
   const [query, setQuery] = useState('');
 
-  // Quick artifact builder (works independently of any AI provider!)
+  // Quick manual artifact builder (works offline / without any AI provider)
   const [draftKind, setDraftKind] = useState<'note' | 'flashcards' | 'mcq'>('note');
   const [draftTitle, setDraftTitle] = useState('');
   const [draftBody, setDraftBody] = useState('');
@@ -60,16 +67,31 @@ export function AssistantContextPanel({
 
   const weakCards = useMemo(() => getWeakFlashcardsSummary(workspace, 8), [workspace]);
 
+  const subjectRefs = useMemo<AssistantContextRef[]>(() => {
+    return Array.from(contextIndex.subjects.values())
+      .map((s) => ({
+        kind: 'subject' as const,
+        id: s.id,
+        subjectId: s.id,
+        subjectName: s.name,
+        title: s.name,
+        excerpt: `${s.noteCount} note${s.noteCount === 1 ? '' : 's'}, ${s.flashcardCount} flashcard${s.flashcardCount === 1 ? '' : 's'}, ${s.mcqDeckCount} MCQ deck${s.mcqDeckCount === 1 ? '' : 's'}`,
+        itemCount: s.noteCount + s.flashcardCount + s.mcqDeckCount,
+      }))
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [contextIndex]);
+
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
     const match = (r: AssistantContextRef) =>
       !q || r.title.toLowerCase().includes(q) || r.subjectName.toLowerCase().includes(q);
     return {
-      notes: catalog.notes.filter(match).slice(0, 20),
+      subjects: subjectRefs.filter(match),
+      notes: catalog.notes.filter(match).slice(0, 30),
       flashcards: catalog.flashcardDecks.filter(match).slice(0, 15),
       mcqs: catalog.mcqDecks.filter(match).slice(0, 15),
     };
-  }, [catalog, query]);
+  }, [catalog, subjectRefs, query]);
 
   const handleBuildArtifact = () => {
     setDraftError(null);
@@ -131,7 +153,32 @@ export function AssistantContextPanel({
 
   const handleSummarizeAttached = () => {
     if (attachedRefs.length === 0) return;
-    const combined = attachedRefs.map((r) => `## ${r.title}\n${r.excerpt}`).join('\n\n');
+    const parts: string[] = [];
+    for (const ref of attachedRefs) {
+      if (ref.kind === 'subject') {
+        const subjResources = Array.from(contextIndex.resources.values()).filter(
+          (r) => r.subjectId === ref.id && r.kind === 'note'
+        );
+        for (const r of subjResources.slice(0, 6)) {
+          const firstChunk = r.chunkIds[0] ? contextIndex.chunks.get(r.chunkIds[0]) : null;
+          if (firstChunk) parts.push(`## ${r.title}\n${firstChunk.content}`);
+        }
+      } else {
+        const fullKey = `${ref.kind === 'topic' ? 'note' : ref.kind}:${ref.id}`;
+        const res = contextIndex.resources.get(fullKey);
+        if (res && res.chunkIds.length > 0) {
+          const joined = res.chunkIds
+            .slice(0, 4)
+            .map((id) => contextIndex.chunks.get(id)?.content || '')
+            .filter(Boolean)
+            .join('\n');
+          parts.push(`## ${ref.title}\n${joined}`);
+        } else if (ref.excerpt) {
+          parts.push(`## ${ref.title}\n${ref.excerpt}`);
+        }
+      }
+    }
+    const combined = parts.join('\n\n');
     const analysis = extractLocalSummaryAndTerms(combined);
     const mdParts = ['### Quick extractive summary'];
     if (analysis.summarySentences.length > 0) {
@@ -157,14 +204,16 @@ export function AssistantContextPanel({
   const isAttached = (ref: AssistantContextRef) =>
     attachedRefs.some((r) => r.kind === ref.kind && r.id === ref.id);
 
-  const renderRefRow = (item: AssistantContextRef) => {
+  const renderRefRow = (item: AssistantContextRef, subtitle?: string) => {
     const selected = isAttached(item);
     const Icon =
-      item.kind === 'note'
-        ? BookOpen
-        : item.kind === 'flashcard_deck'
-          ? Layers
-          : ListChecks;
+      item.kind === 'subject'
+        ? FolderOpen
+        : item.kind === 'note' || item.kind === 'topic'
+          ? BookOpen
+          : item.kind === 'flashcard_deck'
+            ? Layers
+            : ListChecks;
     return (
       <button
         key={`${item.kind}:${item.id}`}
@@ -183,8 +232,8 @@ export function AssistantContextPanel({
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{item.title}</span>
           <span className="block truncate text-[10.5px] text-[var(--mute)]">
-            {item.subjectName}
-            {typeof item.itemCount === 'number' ? ` · ${item.itemCount}` : ''}
+            {subtitle ||
+              `${item.subjectName}${typeof item.itemCount === 'number' ? ` · ${item.itemCount}` : ''}`}
           </span>
         </span>
         {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />}
@@ -193,13 +242,13 @@ export function AssistantContextPanel({
   };
 
   return (
-    <aside className="flex h-full w-full flex-col border-l border-[var(--line)] bg-[var(--card)] sm:w-[300px] shrink-0">
+    <aside className="flex h-full w-full shrink-0 flex-col border-l border-[var(--line)] bg-[var(--card)] sm:w-[308px]">
       <div className="flex h-13 shrink-0 items-center justify-between border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] px-3.5">
-        <span className="text-[13px] font-semibold text-[var(--ink)]">StudyWeb Panel</span>
+        <span className="text-[13px] font-semibold text-[var(--ink)]">Study context</span>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close StudyWeb panel"
+          aria-label="Close study context panel"
           className="cursor-pointer rounded-lg p-1 text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
         >
           <X className="h-4 w-4" aria-hidden="true" />
@@ -210,8 +259,8 @@ export function AssistantContextPanel({
       <div className="grid grid-cols-2 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] p-1.5 text-[12px]">
         {(
           [
-            { id: 'context', label: 'Context' },
-            { id: 'create', label: 'Create' },
+            { id: 'context', label: 'Attach' },
+            { id: 'create', label: 'Manual draft' },
           ] as Array<{ id: PanelTab; label: string }>
         ).map((t) => (
           <button
@@ -241,7 +290,7 @@ export function AssistantContextPanel({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter notes, decks, MCQs…"
+                placeholder="Search subjects, notes, decks…"
                 className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] py-1.5 pl-8 pr-2.5 text-[12px] text-[var(--ink)] placeholder:text-[var(--mute)] focus:border-[var(--e3)] focus:outline-none"
               />
             </div>
@@ -250,58 +299,103 @@ export function AssistantContextPanel({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
                   <span>Attached ({attachedRefs.length})</span>
-                  <button
-                    type="button"
-                    onClick={handleSummarizeAttached}
-                    className="cursor-pointer font-medium normal-case text-[var(--e3)] hover:underline"
-                  >
-                    Extract summary
-                  </button>
+                  <div className="flex items-center gap-2.5 normal-case">
+                    <button
+                      type="button"
+                      onClick={handleSummarizeAttached}
+                      className="cursor-pointer font-medium text-[var(--e3)] hover:underline"
+                    >
+                      Extract summary
+                    </button>
+                    {onClearRefs && (
+                      <button
+                        type="button"
+                        onClick={onClearRefs}
+                        className="cursor-pointer font-medium text-[var(--mute)] hover:text-[var(--ink)]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="space-y-0.5">{attachedRefs.map(renderRefRow)}</div>
+                <div className="space-y-0.5">
+                  {attachedRefs.map((ref) =>
+                    renderRefRow(
+                      ref,
+                      ref.kind === 'subject'
+                        ? `Entire subject · ${ref.excerpt}`
+                        : ref.kind === 'topic'
+                          ? `Topic · ${ref.subjectName}`
+                          : undefined
+                    )
+                  )}
+                </div>
               </div>
             )}
 
             {suggestedRefs.length > 0 && !query.trim() && (
               <div className="space-y-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                  Matched to draft
+                  Suggested from draft
                 </div>
-                <div className="space-y-0.5">{suggestedRefs.map(renderRefRow)}</div>
+                <div className="space-y-0.5">
+                  {suggestedRefs.map((r) => renderRefRow(r))}
+                </div>
+              </div>
+            )}
+
+            {filteredItems.subjects.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                  Entire subjects ({filteredItems.subjects.length})
+                </div>
+                <div className="space-y-0.5">
+                  {filteredItems.subjects.map((s) => renderRefRow(s, s.excerpt))}
+                </div>
               </div>
             )}
 
             <div className="space-y-1">
               <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                Notes ({filteredItems.notes.length})
+                Notes &amp; topics ({filteredItems.notes.length})
               </div>
               {filteredItems.notes.length === 0 ? (
                 <p className="px-2 py-1 text-[11.5px] text-[var(--mute)]">No matching notes.</p>
               ) : (
-                filteredItems.notes.map(renderRefRow)
+                filteredItems.notes.map((r) => {
+                  const resMeta = contextIndex.resources.get(`note:${r.id}`);
+                  const estLabel = resMeta
+                    ? `${r.subjectName} · ~${resMeta.totalEstimatedTokens.toLocaleString()} tok`
+                    : r.subjectName;
+                  return renderRefRow(r, estLabel);
+                })
               )}
             </div>
 
-            <div className="space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                Flashcard decks ({filteredItems.flashcards.length})
+            {filteredItems.flashcards.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                  Flashcard decks ({filteredItems.flashcards.length})
+                </div>
+                {filteredItems.flashcards.map((r) => renderRefRow(r))}
               </div>
-              {filteredItems.flashcards.length === 0 ? (
-                <p className="px-2 py-1 text-[11.5px] text-[var(--mute)]">No matching decks.</p>
-              ) : (
-                filteredItems.flashcards.map(renderRefRow)
-              )}
-            </div>
+            )}
 
-            <div className="space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                MCQ decks ({filteredItems.mcqs.length})
+            {filteredItems.mcqs.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                  MCQ decks ({filteredItems.mcqs.length})
+                </div>
+                {filteredItems.mcqs.map((r) => renderRefRow(r))}
               </div>
-              {filteredItems.mcqs.length === 0 ? (
-                <p className="px-2 py-1 text-[11.5px] text-[var(--mute)]">No matching MCQ decks.</p>
-              ) : (
-                filteredItems.mcqs.map(renderRefRow)
-              )}
+            )}
+
+            <div className="border-t border-[color-mix(in_srgb,var(--line)_68%,transparent)] pt-3 text-[11px] leading-relaxed text-[var(--mute)]">
+              Local index: {contextIndex.stats.resourceCount} item
+              {contextIndex.stats.resourceCount === 1 ? '' : 's'} ·{' '}
+              {contextIndex.stats.chunkCount} section chunk
+              {contextIndex.stats.chunkCount === 1 ? '' : 's'}. Searching and attaching use zero
+              API calls.
             </div>
 
             {weakCards.length > 0 && (
@@ -334,8 +428,7 @@ export function AssistantContextPanel({
           <div className="space-y-3">
             <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
               <strong className="text-[var(--ink)]">Manual draft creation:</strong> paste structured
-              text below to open an editable StudyWeb preview. Structured Gemini generation is also
-              available directly from the chat composer.
+              text below to open an editable StudyWeb preview without calling the API.
             </p>
 
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-1 text-[11.5px]">
@@ -416,7 +509,6 @@ export function AssistantContextPanel({
             </button>
           </div>
         )}
-
       </div>
     </aside>
   );

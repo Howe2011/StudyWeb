@@ -34,7 +34,7 @@ export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
 export type ModelSpeedTier = 'ultra-fast' | 'fast' | 'balanced' | 'deliberate';
 export type ModelReasoningTier = 'standard' | 'balanced' | 'high' | 'deep';
-export type ModelAccessTier = 'free-and-paid' | 'paid';
+export type ModelAccessTier = 'free-and-paid' | 'paid' | 'unknown';
 
 export interface AssistantModelOption {
   id: string;
@@ -170,86 +170,12 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export const FALLBACK_GEMINI_MODELS: AssistantModelOption[] = [
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    description: 'Balanced everyday study chat, drafting, and structured notes.',
-    reasoning: 'balanced',
-    speed: 'fast',
-    supportsStructuredOutput: true,
-    tier: 'free-and-paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    description: 'Ultra-fast replies for definitions, summaries, and flashcards.',
-    reasoning: 'standard',
-    speed: 'ultra-fast',
-    supportsStructuredOutput: true,
-    tier: 'free-and-paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    description: 'Strong multi-step reasoning for tougher revision questions and MCQs.',
-    reasoning: 'high',
-    speed: 'fast',
-    supportsStructuredOutput: true,
-    tier: 'free-and-paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon',
-    description: 'Advanced math, science, and coding reasoning (paid API key).',
-    reasoning: 'high',
-    speed: 'balanced',
-    supportsStructuredOutput: true,
-    tier: 'paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-argon',
-    label: 'Gemini 4 Argon',
-    description: 'High-depth analytical synthesis across complex exam topics (paid API key).',
-    reasoning: 'deep',
-    speed: 'deliberate',
-    supportsStructuredOutput: true,
-    tier: 'paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-carbon',
-    label: 'Gemini 4 Carbon',
-    description: 'Deepest reasoning for demanding problems (paid API key).',
-    reasoning: 'deep',
-    speed: 'deliberate',
-    supportsStructuredOutput: true,
-    tier: 'paid',
-    available: false,
-    unavailableReason: 'Connect your Gemini API key to check availability.',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-];
+/**
+ * Empty placeholder kept strictly for disconnected/unfetched state so the UI
+ * NEVER displays fake, placeholder, or unavailable models as if they were real choices.
+ * Live models are populated exclusively from Google's v1beta/models catalogue.
+ */
+export const FALLBACK_GEMINI_MODELS: AssistantModelOption[] = [];
 
 export function getFallbackProviderCatalog(): AssistantServerStatus {
   return {
@@ -260,7 +186,7 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
     requiresUserApiKey: true,
     usesWebsiteApiKey: false,
     activeProviderId: 'gemini',
-    activeModel: 'gemini-helium',
+    activeModel: null,
     providers: [
       {
         id: 'gemini',
@@ -274,8 +200,8 @@ export function getFallbackProviderCatalog(): AssistantServerStatus {
         supportsStructuredArtifacts: true,
         quotaExposure: 'none',
         externalDashboardUrl: 'https://aistudio.google.com/usage',
-        defaultModel: 'gemini-helium',
-        availableModels: FALLBACK_GEMINI_MODELS,
+        defaultModel: null,
+        availableModels: [],
         complianceNote:
           'Google Gemini API access follows Google’s eligibility and audience terms. Users supply and manage their own API key.',
       },
@@ -525,9 +451,7 @@ export async function streamAssistantChat(params: {
         model: params.model,
         messages: params.messages,
         ...(params.instructions ? { instructions: params.instructions } : {}),
-        ...(params.artifactMode && params.artifactMode !== 'none'
-          ? { artifactMode: params.artifactMode }
-          : {}),
+        ...(params.artifactMode ? { artifactMode: params.artifactMode } : {}),
         ...(params.userApi ? { byok: params.userApi } : {}),
       }),
       cache: 'no-store',

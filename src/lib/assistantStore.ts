@@ -8,16 +8,36 @@
  *   until the user explicitly saves an artifact.
  */
 
-export type AssistantContextKind = 'note' | 'flashcard_deck' | 'mcq_deck';
+export type AssistantContextKind = 'note' | 'topic' | 'subject' | 'flashcard_deck' | 'mcq_deck';
 
 export interface AssistantContextRef {
   kind: AssistantContextKind;
-  id: string; // topicId, deckKey, or cloud mcq deckId
+  id: string; // topicId, subjectId, deckKey, or cloud mcq deckId
   subjectId: string;
   subjectName: string;
   title: string;
   excerpt: string;
+  heading?: string;
   itemCount?: number;
+}
+
+export interface AssistantMessageTokenUsage {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  contextTokensEstimate?: number;
+  historyTokensEstimate?: number;
+}
+
+export interface AssistantCoverageNotice {
+  scope: 'workspace' | 'subject' | 'topic' | 'selected';
+  subjectName?: string;
+  coveredCount: number;
+  totalCount: number;
+  omittedTopicNames: string[];
+  summary: string;
+  needsStagedReview: boolean;
 }
 
 export interface AssistantNoteArtifact {
@@ -95,10 +115,13 @@ export interface AssistantMessage {
   createdAt: number;
   provider?: string;
   model?: string;
+  outputMode?: 'auto' | 'none' | 'note' | 'flashcards' | 'mcq';
   error?: string;
   errorCode?: string;
   contextRefs?: AssistantContextRef[];
   artifacts?: AssistantArtifact[];
+  tokenUsage?: AssistantMessageTokenUsage;
+  coverageNotice?: AssistantCoverageNotice;
 }
 
 export interface AssistantConversation {
@@ -154,7 +177,12 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   const kind: AssistantContextKind =
-    r.kind === 'flashcard_deck' || r.kind === 'mcq_deck' ? r.kind : 'note';
+    r.kind === 'flashcard_deck' ||
+    r.kind === 'mcq_deck' ||
+    r.kind === 'topic' ||
+    r.kind === 'subject'
+      ? r.kind
+      : 'note';
   const id = typeof r.id === 'string' ? r.id : typeof r.topicId === 'string' ? r.topicId : '';
   if (!id || typeof r.title !== 'string') return null;
   return {
@@ -164,6 +192,7 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
     subjectName: typeof r.subjectName === 'string' ? r.subjectName : '',
     title: r.title.slice(0, 200),
     excerpt: typeof r.excerpt === 'string' ? clampContextExcerpt(r.excerpt) : '',
+    ...(typeof r.heading === 'string' && r.heading.trim() ? { heading: r.heading.slice(0, 200) } : {}),
     ...(typeof r.itemCount === 'number' ? { itemCount: r.itemCount } : {}),
   };
 }
@@ -261,6 +290,56 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
   const artifacts = Array.isArray(m.artifacts)
     ? m.artifacts.map(sanitizeArtifact).filter((x): x is AssistantArtifact => Boolean(x))
     : undefined;
+  const outputMode =
+    m.outputMode === 'auto' ||
+    m.outputMode === 'none' ||
+    m.outputMode === 'note' ||
+    m.outputMode === 'flashcards' ||
+    m.outputMode === 'mcq'
+      ? m.outputMode
+      : undefined;
+  const rawUsage = m.tokenUsage && typeof m.tokenUsage === 'object' ? (m.tokenUsage as Record<string, unknown>) : null;
+  const tokenUsage =
+    rawUsage && typeof rawUsage.model === 'string'
+      ? {
+          model: rawUsage.model.slice(0, 120),
+          inputTokens: Math.max(0, Math.round(Number(rawUsage.inputTokens) || 0)),
+          outputTokens: Math.max(0, Math.round(Number(rawUsage.outputTokens) || 0)),
+          totalTokens: Math.max(0, Math.round(Number(rawUsage.totalTokens) || 0)),
+          ...(typeof rawUsage.contextTokensEstimate === 'number'
+            ? { contextTokensEstimate: Math.max(0, Math.round(rawUsage.contextTokensEstimate)) }
+            : {}),
+          ...(typeof rawUsage.historyTokensEstimate === 'number'
+            ? { historyTokensEstimate: Math.max(0, Math.round(rawUsage.historyTokensEstimate)) }
+            : {}),
+        }
+      : undefined;
+  const rawCov =
+    m.coverageNotice && typeof m.coverageNotice === 'object'
+      ? (m.coverageNotice as Record<string, unknown>)
+      : null;
+  const coverageNotice =
+    rawCov && typeof rawCov.summary === 'string'
+      ? {
+          scope: (
+            rawCov.scope === 'subject' ||
+            rawCov.scope === 'topic' ||
+            rawCov.scope === 'selected'
+              ? rawCov.scope
+              : 'workspace'
+          ) as AssistantCoverageNotice['scope'],
+          ...(typeof rawCov.subjectName === 'string' && rawCov.subjectName
+            ? { subjectName: rawCov.subjectName.slice(0, 120) }
+            : {}),
+          coveredCount: Math.max(0, Math.round(Number(rawCov.coveredCount) || 0)),
+          totalCount: Math.max(0, Math.round(Number(rawCov.totalCount) || 0)),
+          omittedTopicNames: Array.isArray(rawCov.omittedTopicNames)
+            ? rawCov.omittedTopicNames.filter((x): x is string => typeof x === 'string').slice(0, 30)
+            : [],
+          summary: rawCov.summary.slice(0, 400),
+          needsStagedReview: Boolean(rawCov.needsStagedReview),
+        }
+      : undefined;
   return {
     id: m.id,
     role: m.role,
@@ -268,10 +347,13 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
     createdAt: typeof m.createdAt === 'number' ? m.createdAt : Date.now(),
     ...(typeof m.provider === 'string' && m.provider ? { provider: m.provider } : {}),
     ...(typeof m.model === 'string' && m.model ? { model: m.model } : {}),
+    ...(outputMode ? { outputMode } : {}),
     ...(typeof m.error === 'string' && m.error ? { error: m.error } : {}),
     ...(typeof m.errorCode === 'string' && m.errorCode ? { errorCode: m.errorCode } : {}),
     ...(refs && refs.length > 0 ? { contextRefs: refs } : {}),
     ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+    ...(tokenUsage ? { tokenUsage } : {}),
+    ...(coverageNotice ? { coverageNotice } : {}),
   };
 }
 
