@@ -931,7 +931,8 @@ export function QuizView({
         const res = syncMcqToFlashcards(prev, {
           subjectName: sub,
           deckTitle: uniqueTitle,
-          cards: cards.map((c) => ({ question: c.question, answer: c.answer })),
+          deckId: newDeck.id,
+          cards: cards.map((c) => ({ id: c.id, question: c.question, answer: c.answer })),
         });
         syncedCount = res.addedCount;
         return res.workspace;
@@ -1050,6 +1051,7 @@ export function QuizView({
           const res = syncMcqToFlashcards(nextWorkspace, {
             subjectName: sd.subject,
             deckTitle: sd.title,
+            deckId: sd.id,
             cards: sd.cards.map((c) => ({
               question: c.question,
               answer: c.answer,
@@ -1253,6 +1255,7 @@ export function QuizView({
         const synced = syncMcqToFlashcards(prev, {
           subjectName: targetSub,
           deckTitle: title,
+          deckId,
           cards: validCards.map((c) => ({
             question: c.question,
             answer: c.answer,

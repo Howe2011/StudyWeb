@@ -94,37 +94,15 @@ export function buildUnifiedDecksForSubjectOption(
 ): UnifiedDeckEntry[] {
   if (!activeSubject) return [];
 
-  const map = new Map<string, UnifiedDeckEntry>();
+  const entries: UnifiedDeckEntry[] = [];
+  const mcqEntryById = new Map<string, UnifiedDeckEntry>();
+  const fcEntryByKey = new Map<string, UnifiedDeckEntry>();
   const isUncat = Boolean(activeSubject.isUncategorized || activeSubject.id === UNCATEGORIZED_SUBJECT_ID);
   const realSubjectId = isUncat ? '' : activeSubject.id;
   const activeSubjNameLower = activeSubject.name.trim().toLowerCase();
 
-  for (const card of flashcards) {
-    const cardSubjId = (card.subjectId || '').trim();
-    const matches = isUncat ? cardSubjId === '' : cardSubjId === realSubjectId;
-    if (!matches) continue;
-
-    const title = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
-    const normKey = title.toLowerCase();
-    let entry = map.get(normKey);
-    if (!entry) {
-      entry = {
-        key: `${activeSubject.id}:::${title}`,
-        title,
-        subjectId: realSubjectId,
-        subjectName: activeSubject.name,
-        subjectColor: activeSubject.color,
-        flashcards: [],
-        dueCount: 0,
-        masteredCount: 0,
-      };
-      map.set(normKey, entry);
-    }
-    entry.flashcards.push(card);
-    if (card.dueAt <= nowMs) entry.dueCount += 1;
-    if (card.box >= 4) entry.masteredCount += 1;
-  }
-
+  // 1. Every MCQ deck gets its own canonical entry keyed by its stable deck ID.
+  // Two unrelated MCQ decks sharing a title NEVER overwrite or merge into each other.
   for (const deck of mcqDecks) {
     const deckSubj = (deck.subject || '').trim();
     const matches = isUncat
@@ -133,13 +111,67 @@ export function buildUnifiedDecksForSubjectOption(
     if (!matches) continue;
 
     const title = deck.title.trim() || 'Untitled Quiz';
-    const normKey = title.toLowerCase();
-    const existing = map.get(normKey);
-    if (existing) {
-      existing.mcqDeck = deck;
-    } else {
-      map.set(normKey, {
-        key: `${activeSubject.id}:::${title}`,
+    const entry: UnifiedDeckEntry = {
+      key: `mcq:${deck.id}`,
+      title,
+      subjectId: realSubjectId,
+      subjectName: activeSubject.name,
+      subjectColor: activeSubject.color,
+      flashcards: [],
+      dueCount: 0,
+      masteredCount: 0,
+      mcqDeck: deck,
+    };
+    mcqEntryById.set(deck.id, entry);
+    entries.push(entry);
+  }
+
+  // 2. Attach flashcards to an MCQ entry ONLY when explicitly linked by `sourceMcqDeckId`.
+  // Unlinked/standalone flashcards always stay separate even if they share a title with an MCQ deck.
+  for (const card of flashcards) {
+    const cardSubjId = (card.subjectId || '').trim();
+    const matches = isUncat ? cardSubjId === '' : cardSubjId === realSubjectId;
+    if (!matches) continue;
+
+    const linkedDeckId = card.sourceMcqDeckId?.trim();
+    if (linkedDeckId) {
+      const linkedMcqEntry = mcqEntryById.get(linkedDeckId);
+      if (linkedMcqEntry) {
+        linkedMcqEntry.flashcards.push(card);
+        if (card.dueAt <= nowMs) linkedMcqEntry.dueCount += 1;
+        if (card.box >= 4) linkedMcqEntry.masteredCount += 1;
+        continue;
+      }
+      // Derived cards whose source MCQ deck is missing/deleted remain isolated under their source ID.
+      const orphanKey = `fc:${realSubjectId}:linked:${linkedDeckId}`;
+      let entry = fcEntryByKey.get(orphanKey);
+      if (!entry) {
+        const title = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
+        entry = {
+          key: orphanKey,
+          title,
+          subjectId: realSubjectId,
+          subjectName: activeSubject.name,
+          subjectColor: activeSubject.color,
+          flashcards: [],
+          dueCount: 0,
+          masteredCount: 0,
+        };
+        fcEntryByKey.set(orphanKey, entry);
+        entries.push(entry);
+      }
+      entry.flashcards.push(card);
+      if (card.dueAt <= nowMs) entry.dueCount += 1;
+      if (card.box >= 4) entry.masteredCount += 1;
+      continue;
+    }
+
+    const title = (card.sectionName || 'Core Deck').trim() || 'Core Deck';
+    const fcKey = `fc:${realSubjectId}:${title.toLowerCase()}`;
+    let entry = fcEntryByKey.get(fcKey);
+    if (!entry) {
+      entry = {
+        key: fcKey,
         title,
         subjectId: realSubjectId,
         subjectName: activeSubject.name,
@@ -147,12 +179,16 @@ export function buildUnifiedDecksForSubjectOption(
         flashcards: [],
         dueCount: 0,
         masteredCount: 0,
-        mcqDeck: deck,
-      });
+      };
+      fcEntryByKey.set(fcKey, entry);
+      entries.push(entry);
     }
+    entry.flashcards.push(card);
+    if (card.dueAt <= nowMs) entry.dueCount += 1;
+    if (card.box >= 4) entry.masteredCount += 1;
   }
 
-  return Array.from(map.values());
+  return entries;
 }
 
 export function filterUnifiedDecksByActivity(

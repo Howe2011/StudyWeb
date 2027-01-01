@@ -118,6 +118,55 @@ test('URL deep-link parsing and serialization round-trip destinations and suppor
   assert.equal(legacyShare.activeTab, 'community');
   assert.equal(legacyShare.shareCode, 'AB12CD');
 
+  const noteAlias = parseNavigationFromSearch('?tab=notes&note=top_alias_1');
+  assert.equal(noteAlias.activeTab, 'notes');
+  assert.equal(noteAlias.topicId, 'top_alias_1');
+
+  const fcDeck = parseNavigationFromSearch('?tab=practice&mode=flashcards&deck=deck_fc_1&item=item_9');
+  assert.equal(fcDeck.activeTab, 'practice');
+  assert.equal(fcDeck.practiceMode, 'flashcards');
+  assert.equal(fcDeck.deckId, 'deck_fc_1');
+  assert.equal(fcDeck.itemId, 'item_9');
+  assert.equal(
+    buildSearchFromNavigation({
+      activeTab: 'practice',
+      practiceMode: 'flashcards',
+      selectedDeckId: 'deck_fc_1',
+      selectedItemId: 'item_9',
+    }),
+    '?tab=practice&mode=flashcards&deck=deck_fc_1&item=item_9'
+  );
+
+  const mcqDeck = parseNavigationFromSearch('?tab=practice&mode=mcq&deck=mcq_42');
+  assert.equal(mcqDeck.activeTab, 'practice');
+  assert.equal(mcqDeck.practiceMode, 'mcq');
+  assert.equal(mcqDeck.deckId, 'mcq_42');
+  assert.equal(
+    buildSearchFromNavigation({
+      activeTab: 'practice',
+      practiceMode: 'mcq',
+      selectedDeckId: 'mcq_42',
+    }),
+    '?tab=practice&mode=mcq&deck=mcq_42'
+  );
+
+  const mixedSubject = parseNavigationFromSearch('?tab=practice&mode=mixed&subject=subj_bio');
+  assert.equal(mixedSubject.activeTab, 'practice');
+  assert.equal(mixedSubject.practiceMode, 'mixed');
+  assert.equal(mixedSubject.subjectId, 'subj_bio');
+  assert.equal(
+    buildSearchFromNavigation({
+      activeTab: 'practice',
+      practiceMode: 'mixed',
+      selectedSubjectId: 'subj_bio',
+    }),
+    '?tab=practice&mode=mixed&subject=subj_bio'
+  );
+
+  const invalidMode = parseNavigationFromSearch('?tab=practice&mode=bogus');
+  assert.equal(invalidMode.activeTab, 'practice');
+  assert.equal(invalidMode.practiceMode, 'library');
+
   assert.equal(
     buildSearchFromNavigation({
       activeTab: 'home',

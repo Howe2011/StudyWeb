@@ -78,60 +78,87 @@ test('buildPracticeSubjectCatalog preserves an explicit user-created subject nam
   assert.equal(catalog.some((s) => s.isUncategorized), false);
 });
 
-test('buildUnifiedDecksForSubjectOption and filterUnifiedDecksByActivity filter flashcards, MCQs, due items, and search', () => {
-  const catalog = buildPracticeSubjectCatalog(
+test('buildUnifiedDecksForSubjectOption never merges unrelated decks by title and combines only explicit links', () => {
+  const bioOption = buildPracticeSubjectCatalog(
     [makeSubject('subj_bio', 'Biology')],
     [],
-    [
-      makeCard({ id: 'fc_due', subjectId: 'subj_bio', sectionName: 'Enzymes', dueAt: 500, box: 1 }),
-      makeCard({ id: 'fc_future', subjectId: 'subj_bio', sectionName: 'Cells', dueAt: 999999999, box: 4 }),
-      makeCard({ id: 'fc_uncat', subjectId: '', sectionName: 'Loose Deck', dueAt: 500 }),
-    ],
-    [
-      makeMcqDeck({ id: 'mcq_cells', title: 'Cells', subject: 'Biology' }),
-      makeMcqDeck({ id: 'mcq_only', title: 'Genetics Quiz', subject: 'Biology' }),
-      makeMcqDeck({ id: 'mcq_uncat', title: 'Loose Deck', subject: '' }),
-    ]
-  );
+    [],
+    []
+  )[0];
 
-  const bio = catalog.find((s) => s.id === 'subj_bio')!;
-  const entries = buildUnifiedDecksForSubjectOption(bio, [
+  const flashcards = [
     makeCard({ id: 'fc_due', subjectId: 'subj_bio', sectionName: 'Enzymes', dueAt: 500, box: 1 }),
-    makeCard({ id: 'fc_future', subjectId: 'subj_bio', sectionName: 'Cells', dueAt: 999999999, box: 4 }),
-  ], [
-    makeMcqDeck({ id: 'mcq_cells', title: 'Cells', subject: 'Biology' }),
-    makeMcqDeck({ id: 'mcq_only', title: 'Genetics Quiz', subject: 'Biology' }),
-  ], 1000);
+    makeCard({ id: 'fc_unlinked_cells', subjectId: 'subj_bio', sectionName: 'Cells', dueAt: 999999999, box: 4 }),
+    makeCard({
+      id: 'fc_linked_genetics',
+      subjectId: 'subj_bio',
+      sectionName: 'Genetics Quiz',
+      sourceMcqDeckId: 'mcq_genetics',
+      sourceMcqCardId: 'q1',
+      learningItemId: 'li:mcq_genetics:q1',
+      dueAt: 500,
+      box: 2,
+    }),
+    makeCard({
+      id: 'fc_orphan_linked',
+      subjectId: 'subj_bio',
+      sectionName: 'Old Quiz',
+      sourceMcqDeckId: 'mcq_deleted_legacy',
+      dueAt: 500,
+    }),
+  ];
+  const mcqDecks = [
+    makeMcqDeck({ id: 'mcq_cells_1', title: 'Cells', subject: 'Biology' }),
+    makeMcqDeck({ id: 'mcq_cells_2', title: 'Cells', subject: 'Biology' }),
+    makeMcqDeck({ id: 'mcq_genetics', title: 'Genetics Quiz', subject: 'Biology' }),
+  ];
 
-  assert.equal(entries.length, 3);
+  const entries = buildUnifiedDecksForSubjectOption(bioOption, flashcards, mcqDecks, 1000);
+
+  // 2 distinct same-title MCQ 'Cells' + 1 linked 'Genetics Quiz' + 1 unlinked FC 'Cells' + 1 FC 'Enzymes' + 1 orphan linked = 6
+  assert.equal(entries.length, 6);
+  assert.equal(entries.filter((e) => e.title === 'Cells' && e.mcqDeck).length, 2);
+  assert.equal(entries.filter((e) => e.title === 'Cells' && !e.mcqDeck).length, 1);
+
+  const linked = entries.find((e) => e.mcqDeck?.id === 'mcq_genetics');
+  assert.ok(linked);
+  assert.equal(linked.flashcards.length, 1);
+  assert.equal(linked.flashcards[0].id, 'fc_linked_genetics');
+
   assert.deepEqual(
-    filterUnifiedDecksByActivity(entries, { activityFilter: 'flashcards' }).map((e) => e.title),
-    ['Enzymes', 'Cells']
+    filterUnifiedDecksByActivity(entries, { activityFilter: 'flashcards' }).length,
+    4
   );
   assert.deepEqual(
-    filterUnifiedDecksByActivity(entries, { activityFilter: 'mcq' }).map((e) => e.title),
-    ['Cells', 'Genetics Quiz']
+    filterUnifiedDecksByActivity(entries, { activityFilter: 'mcq' }).map((e) => e.mcqDeck?.id),
+    ['mcq_cells_1', 'mcq_cells_2', 'mcq_genetics']
   );
-  assert.deepEqual(
-    filterUnifiedDecksByActivity(entries, { activityFilter: 'due' }).map((e) => e.title),
-    ['Enzymes']
+  assert.equal(
+    filterUnifiedDecksByActivity(entries, { activityFilter: 'due' }).length,
+    3
   );
   assert.deepEqual(
     filterUnifiedDecksByActivity(entries, { query: 'gene' }).map((e) => e.title),
     ['Genetics Quiz']
   );
 
-  const uncat = catalog.find((s) => s.id === UNCATEGORIZED_SUBJECT_ID)!;
+  // Uncategorized decks sharing a title stay separate unless explicitly linked
+  const uncatCatalog = buildPracticeSubjectCatalog(
+    [],
+    [],
+    [makeCard({ id: 'fc_uncat', subjectId: '', sectionName: 'Loose Deck', dueAt: 500 })],
+    [makeMcqDeck({ id: 'mcq_uncat', title: 'Loose Deck', subject: '' })]
+  );
+  const uncat = uncatCatalog.find((s) => s.id === UNCATEGORIZED_SUBJECT_ID)!;
   const uncatEntries = buildUnifiedDecksForSubjectOption(
     uncat,
     [makeCard({ id: 'fc_uncat', subjectId: '', sectionName: 'Loose Deck', dueAt: 500 })],
     [makeMcqDeck({ id: 'mcq_uncat', title: 'Loose Deck', subject: '' })],
     1000
   );
-  assert.equal(uncatEntries.length, 1);
-  assert.equal(uncatEntries[0].subjectId, '');
-  assert.equal(uncatEntries[0].flashcards.length, 1);
-  assert.equal(uncatEntries[0].mcqDeck?.id, 'mcq_uncat');
+  assert.equal(uncatEntries.length, 2);
+  assert.equal(uncatEntries.some((e) => e.mcqDeck?.id === 'mcq_uncat' && e.flashcards.length === 0), true);
+  assert.equal(uncatEntries.some((e) => !e.mcqDeck && e.flashcards.length === 1), true);
 });
 
 test('syncMcqToFlashcards and assignDeckInWorkspaceFolders keep uncategorized items without creating General subjects', () => {

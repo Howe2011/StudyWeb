@@ -154,37 +154,181 @@ test('filterAndSortLibraryItems supports type, subject, unassigned, search, and 
   );
 });
 
-test('moveNoteToSubjectPreservingData preserves ID, content, and formatting', () => {
+test('buildContentLibraryItems exposes folder path adapters and provenance across notes, flashcards, and MCQs', () => {
+  const { workspace, mcqs } = makeFixture();
+  workspace.deckGroups = [
+    {
+      id: 'dg_1',
+      name: 'Unit 1 / Cells',
+      subjectId: 'subj_bio',
+      sectionNames: ['Cell Transport'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+  workspace.mcqFolders = [
+    {
+      id: 'mf_1',
+      name: 'Paper 2',
+      subject: 'Geography',
+      deckIds: ['mcq_1'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+  const items = buildContentLibraryItems(workspace, mcqs);
+  const note = items.find((i) => i.type === 'note')!;
+  const fc = items.find((i) => i.type === 'flashcards' && i.title === 'Cell Transport')!;
+  const mcq = items.find((i) => i.type === 'mcq')!;
+
+  assert.equal(note.folderPath, 'Paper 1');
+  assert.equal(note.folderSourceLabel, 'Note folder');
+  assert.equal(fc.folderPath, 'Unit 1 / Cells');
+  assert.equal(fc.folderSourceLabel, 'Flashcard folder');
+  assert.deepEqual(fc.flashcardIds, ['fc_1']);
+  assert.equal(mcq.folderPath, 'Paper 2');
+  assert.equal(mcq.folderSourceLabel, 'MCQ folder');
+});
+
+test('moveNoteToSubjectPreservingData preserves ID, content, formatting, and mirrors/reuses folder hierarchies safely', () => {
   const { workspace } = makeFixture();
+  workspace.noteFolders!.push({
+    id: 'fld_p1_sub',
+    subjectId: 'subj_bio',
+    parentFolderId: 'fld_p1',
+    name: 'Cell Biology',
+    order: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  workspace.topics = workspace.topics.map((t) =>
+    t.id === 'top_osmosis'
+      ? {
+          ...t,
+          noteFolderId: 'fld_p1_sub',
+          noteParentTopicId: 'top_other_bio',
+          notes: {
+            ...t.notes,
+            originalBackup: {
+              savedAt: '2026-05-01T00:00:00.000Z',
+              reason: 'smart-clean',
+              summary: 'Original backup',
+              sections: [],
+              keyTerms: [],
+              examTip: '',
+              workedExample: '',
+            },
+          },
+        }
+      : t
+  );
+
+  // 1. Same-subject move without explicit folder is a no-op
+  const sameSubj = moveNoteToSubjectPreservingData(workspace, 'top_osmosis', 'subj_bio');
+  assert.equal(sameSubj, workspace);
+
+  // 2. Cross-subject move mirrors nested folder hierarchy without deleting/mutating source folder
   const before = workspace.topics.find((t) => t.id === 'top_osmosis')!;
   const afterWs = moveNoteToSubjectPreservingData(workspace, 'top_osmosis', 'subj_geo');
   const after = afterWs.topics.find((t) => t.id === 'top_osmosis')!;
 
   assert.equal(after.id, before.id);
   assert.equal(after.subjectId, 'subj_geo');
-  assert.equal(after.noteFolderId, '');
   assert.deepEqual(after.notes, before.notes);
+  assert.ok(after.noteFolderId && after.noteFolderId !== 'fld_p1_sub');
+
+  const mirroredLeaf = afterWs.noteFolders!.find((f) => f.id === after.noteFolderId)!;
+  assert.equal(mirroredLeaf.subjectId, 'subj_geo');
+  assert.equal(mirroredLeaf.name, 'Cell Biology');
+  const mirroredRoot = afterWs.noteFolders!.find((f) => f.id === mirroredLeaf.parentFolderId)!;
+  assert.equal(mirroredRoot.subjectId, 'subj_geo');
+  assert.equal(mirroredRoot.name, 'Paper 1');
+  // Original source folders remain intact
+  assert.ok(afterWs.noteFolders!.some((f) => f.id === 'fld_p1' && f.subjectId === 'subj_bio'));
+  assert.ok(afterWs.noteFolders!.some((f) => f.id === 'fld_p1_sub' && f.subjectId === 'subj_bio'));
+
+  // 3. Moving another note with same path reuses the existing destination folders instead of duplicating
+  const folderCountBefore = afterWs.noteFolders!.length;
+  const secondMove = moveNoteToSubjectPreservingData(
+    {
+      ...afterWs,
+      topics: [
+        ...afterWs.topics,
+        {
+          ...before,
+          id: 'top_second',
+          subjectId: 'subj_bio',
+          noteFolderId: 'fld_p1_sub',
+        },
+      ],
+    },
+    'top_second',
+    'subj_geo'
+  );
+  assert.equal(secondMove.noteFolders!.length, folderCountBefore);
+  assert.equal(secondMove.topics.find((t) => t.id === 'top_second')!.noteFolderId, after.noteFolderId);
+
+  // 4. Explicit targetFolderId: null moves note cleanly to destination root
+  const toRoot = moveNoteToSubjectPreservingData(afterWs, 'top_osmosis', 'subj_geo', {
+    targetFolderId: null,
+  });
+  assert.equal(toRoot.topics.find((t) => t.id === 'top_osmosis')!.noteFolderId, '');
+
+  // 5. Orphaned/empty noteFolderId stays safely at root
+  const orphanWs = moveNoteToSubjectPreservingData(
+    {
+      ...workspace,
+      topics: workspace.topics.map((t) =>
+        t.id === 'top_osmosis' ? { ...t, noteFolderId: 'missing_folder_id' } : t
+      ),
+    },
+    'top_osmosis',
+    'subj_geo'
+  );
+  assert.equal(orphanWs.topics.find((t) => t.id === 'top_osmosis')!.noteFolderId, '');
 });
 
-test('moveFlashcardDeckPreservingHistory preserves card ID, ease, interval, lapses, and reps', () => {
+test('moveFlashcardDeckPreservingHistory preserves card ID, linkage, history, and updates deckGroups', () => {
   const { workspace } = makeFixture();
+  workspace.deckGroups = [
+    {
+      id: 'dg_bio',
+      name: 'Exam Prep',
+      subjectId: 'subj_bio',
+      sectionNames: ['Cell Transport'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+  workspace.flashcards[0] = {
+    ...workspace.flashcards[0],
+    sourceMcqDeckId: 'mcq_src',
+    sourceMcqCardId: 'q_src',
+    learningItemId: 'li:mcq_src:q_src',
+  };
   const before = workspace.flashcards.find((c) => c.id === 'fc_1')!;
   const afterWs = moveFlashcardDeckPreservingHistory(
     workspace,
     'subj_bio',
     'Cell Transport',
     'subj_geo',
-    'top_spec_only'
+    'top_spec_only',
+    { cardIds: ['fc_1'], preserveFolder: true }
   );
   const after = afterWs.flashcards.find((c) => c.id === 'fc_1')!;
 
   assert.equal(after.id, before.id);
   assert.equal(after.subjectId, 'subj_geo');
   assert.equal(after.topicId, 'top_spec_only');
+  assert.equal(after.sourceMcqDeckId, 'mcq_src');
+  assert.equal(after.sourceMcqCardId, 'q_src');
+  assert.equal(after.learningItemId, 'li:mcq_src:q_src');
   assert.equal(after.box, before.box);
   assert.equal(after.ease, before.ease);
   assert.equal(after.intervalDays, before.intervalDays);
   assert.equal(after.reps, before.reps);
   assert.equal(after.lapses, before.lapses);
   assert.equal(after.lastReviewedAt, before.lastReviewedAt);
+  assert.equal(
+    afterWs.deckGroups!.some(
+      (g) => g.subjectId === 'subj_geo' && g.name === 'Exam Prep' && g.sectionNames.includes('Cell Transport')
+    ),
+    true
+  );
 });

@@ -72,6 +72,7 @@ export function LibraryView({
   const [movingItem, setMovingItem] = useState<UnifiedLibraryItem | null>(null);
   const [moveSubjectId, setMoveSubjectId] = useState<string>('');
   const [moveTopicId, setMoveTopicId] = useState<string>('');
+  const [moveFolderId, setMoveFolderId] = useState<string>('__preserve__');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [newNoteTitle, setNewNoteTitle] = useState('');
@@ -122,6 +123,11 @@ export function LibraryView({
     [workspace.topics, moveSubjectId]
   );
 
+  const moveSubjectFolders = useMemo(
+    () => (workspace.noteFolders || []).filter((f) => f.subjectId === moveSubjectId),
+    [workspace.noteFolders, moveSubjectId]
+  );
+
   const openItem = (item: UnifiedLibraryItem) => {
     const resolvedSubjArg = item.subjectId || UNCATEGORIZED_SUBJECT_ID;
     if (item.type === 'note') {
@@ -133,12 +139,14 @@ export function LibraryView({
       onNavigate('practice', {
         subjectId: resolvedSubjArg,
         topicId: item.topicId || undefined,
+        deckId: item.sourceMcqDeckId || item.flashcardSectionName || undefined,
         practiceMode: 'flashcards',
       });
     } else {
       onNavigate('practice', {
         subjectId: resolvedSubjArg,
-        practiceMode: 'library',
+        deckId: item.mcqDeckId || undefined,
+        practiceMode: 'mcq',
       });
     }
   };
@@ -177,6 +185,7 @@ export function LibraryView({
     setMovingItem(item);
     setMoveSubjectId(item.subjectId || '');
     setMoveTopicId(item.topicId || '');
+    setMoveFolderId('__preserve__');
   };
 
   const handleConfirmMove = async () => {
@@ -186,11 +195,17 @@ export function LibraryView({
       : undefined;
     const targetLabel = targetSubj?.name || 'Uncategorized';
     if (movingItem.type === 'note' && movingItem.noteTopicId) {
+      const moveOpts =
+        moveFolderId === '__preserve__'
+          ? { preserveFolderPath: true }
+          : moveFolderId === '__root__'
+          ? { targetFolderId: null }
+          : { targetFolderId: moveFolderId };
       onUpdateWorkspace((prev) =>
-        moveNoteToSubjectPreservingData(prev, movingItem.noteTopicId!, moveSubjectId)
+        moveNoteToSubjectPreservingData(prev, movingItem.noteTopicId!, moveSubjectId, moveOpts)
       );
       setStatusMessage(
-        `Moved "${movingItem.title}" to ${targetLabel} without changing its content or ID.`
+        `Moved "${movingItem.title}" to ${targetLabel} while preserving its ID, content, and folder structure.`
       );
     } else if (movingItem.type === 'flashcards' && movingItem.flashcardSectionName) {
       onUpdateWorkspace((prev) =>
@@ -199,7 +214,8 @@ export function LibraryView({
           movingItem.flashcardSubjectId || '',
           movingItem.flashcardSectionName!,
           moveSubjectId,
-          moveTopicId || undefined
+          moveTopicId || undefined,
+          { cardIds: movingItem.flashcardIds, preserveFolder: true }
         )
       );
       setStatusMessage(
@@ -236,16 +252,19 @@ export function LibraryView({
       });
       setStatusMessage(`Deleted note "${item.title}".`);
     } else if (item.type === 'flashcards' && item.flashcardSectionName) {
+      const explicitIds =
+        item.flashcardIds && item.flashcardIds.length > 0 ? new Set(item.flashcardIds) : null;
       const targetSec = item.flashcardSectionName.trim().toLowerCase();
       const targetSubj = item.flashcardSubjectId || '';
       onUpdateWorkspace((prev) => ({
         ...prev,
-        flashcards: prev.flashcards.filter(
-          (c) =>
-            !(
-              (c.subjectId || '') === targetSubj &&
-              (c.sectionName || 'General').trim().toLowerCase() === targetSec
-            )
+        flashcards: prev.flashcards.filter((c) =>
+          explicitIds
+            ? !explicitIds.has(c.id)
+            : !(
+                (c.subjectId || '') === targetSubj &&
+                (c.sectionName || 'General').trim().toLowerCase() === targetSec
+              )
         ),
         updatedAt: new Date().toISOString(),
       }));
@@ -490,7 +509,13 @@ export function LibraryView({
                         {item.folderPath && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="truncate">{item.folderPath}</span>
+                            <span
+                              className="truncate"
+                              title={item.folderSourceLabel ? `${item.folderSourceLabel}: ${item.folderPath}` : item.folderPath}
+                            >
+                              {item.folderSourceLabel ? `${item.folderSourceLabel}: ` : ''}
+                              {item.folderPath}
+                            </span>
                           </>
                         )}
                         {item.type === 'flashcards' && (
@@ -621,6 +646,7 @@ export function LibraryView({
                     onChange={(e) => {
                       setMoveSubjectId(e.target.value);
                       setMoveTopicId('');
+                      setMoveFolderId('__preserve__');
                     }}
                     className="h-9 w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
                   >
@@ -632,6 +658,25 @@ export function LibraryView({
                     ))}
                   </select>
                 </label>
+
+                {movingItem.type === 'note' && (
+                  <label className="block space-y-1 text-xs">
+                    <span className="font-semibold text-[var(--ink)]">Folder placement</span>
+                    <select
+                      value={moveFolderId}
+                      onChange={(e) => setMoveFolderId(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                    >
+                      <option value="__preserve__">Keep / mirror current folder path</option>
+                      <option value="__root__">Subject root (no folder)</option>
+                      {moveSubjectFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
 
                 {movingItem.type === 'flashcards' && (
                   <label className="block space-y-1 text-xs">
@@ -663,7 +708,11 @@ export function LibraryView({
                 <button
                   type="button"
                   onClick={() => void handleConfirmMove()}
-                  disabled={moveSubjectId === movingItem.subjectId && moveTopicId === (movingItem.topicId || '')}
+                  disabled={
+                    moveSubjectId === movingItem.subjectId &&
+                    moveTopicId === (movingItem.topicId || '') &&
+                    moveFolderId === '__preserve__'
+                  }
                   className="sd-btn-pri h-9 px-4 text-xs disabled:opacity-50"
                 >
                   Move

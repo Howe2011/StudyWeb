@@ -2465,6 +2465,7 @@ function LiveQuizViewInner({
               const synced = syncMcqToFlashcards(nextWorkspace, {
                 subjectName: sd.subject,
                 deckTitle: sd.deck.title,
+                deckId: sd.deck.id,
                 cards: sd.cards.map((c) => ({
                   question: c.question,
                   answer: c.answer,
@@ -2649,7 +2650,8 @@ function LiveQuizViewInner({
           const synced = syncMcqToFlashcards(prev, {
             subjectName: chosenSubject,
             deckTitle: deck.title,
-            cards: cardsToSave.map((c) => ({ question: c.question, answer: c.answer })),
+            deckId: deck.id,
+            cards: cardsToSave.map((c) => ({ id: c.id, question: c.question, answer: c.answer })),
           });
           syncedCount = synced.addedCount;
           return synced.workspace;
@@ -2939,7 +2941,9 @@ function LiveQuizViewInner({
           const synced = syncMcqToFlashcards(next, {
             subjectName: targetSubject,
             deckTitle: updated?.title || title,
+            deckId: updated?.id || deckId,
             cards: validCards.map((c) => ({
+              id: c.id,
               question: c.question,
               answer: c.answer,
               options: c.options,

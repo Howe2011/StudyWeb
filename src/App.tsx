@@ -452,6 +452,30 @@ export default function App() {
     () => initialRoute.practiceMode
   );
   const [practiceModeNonce, setPracticeModeNonce] = useState(0);
+  const [selectedDeckId, setSelectedDeckId] = useState<string | null>(
+    () => initialRoute.deckId || null
+  );
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(
+    () => initialRoute.itemId || null
+  );
+  const [launchDeckRequest, setLaunchDeckRequest] = useState<{
+    deckId?: string;
+    itemId?: string;
+    mode: PracticeSubMode;
+    subjectId?: string;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.activeTab === 'practice' &&
+    (initialRoute.deckId || initialRoute.practiceMode === 'mcq' || initialRoute.practiceMode === 'mixed')
+      ? {
+          deckId: initialRoute.deckId,
+          itemId: initialRoute.itemId,
+          mode: initialRoute.practiceMode,
+          subjectId: initialRoute.subjectId,
+          nonce: 1,
+        }
+      : null
+  );
   const [calendarFocusDate, setCalendarFocusDate] = useState<string | null>(
     () => initialRoute.dateIso || null
   );
@@ -3158,8 +3182,23 @@ export default function App() {
     else if (resolved.clearQuickAdd) setOpenQuickAddSignal(false);
 
     if (resolved.activeTab === 'practice') {
-      setPracticeMode(resolved.practiceMode || 'library');
+      const nextPracticeMode = resolved.practiceMode || 'library';
+      setPracticeMode(nextPracticeMode);
       setPracticeModeNonce((n) => n + 1);
+      setSelectedDeckId(resolved.deckId ?? null);
+      setSelectedItemId(resolved.itemId ?? null);
+      if (resolved.deckId || nextPracticeMode === 'mcq' || nextPracticeMode === 'mixed') {
+        setLaunchDeckRequest({
+          deckId: resolved.deckId ?? undefined,
+          itemId: resolved.itemId ?? undefined,
+          mode: nextPracticeMode,
+          subjectId: resolved.subjectId,
+          nonce: Date.now(),
+        });
+      }
+    } else {
+      setSelectedDeckId(null);
+      setSelectedItemId(null);
     }
 
     setActiveTab(resolved.activeTab);
@@ -3172,6 +3211,8 @@ export default function App() {
       suppressHistoryPushRef.current = true;
       if (parsed.subjectId) setSelectedSubjectId(parsed.subjectId);
       setSelectedTopicId(parsed.topicId ?? null);
+      setSelectedDeckId(parsed.deckId ?? null);
+      setSelectedItemId(parsed.itemId ?? null);
       setCalendarFocusDate(parsed.dateIso ?? null);
       if (parsed.plannerSubTab) setPlannerSubTab(parsed.plannerSubTab);
       if (parsed.vaultSection) setVaultSection(parsed.vaultSection);
@@ -3179,6 +3220,15 @@ export default function App() {
       if (parsed.activeTab === 'practice') {
         setPracticeMode(parsed.practiceMode);
         setPracticeModeNonce((n) => n + 1);
+        if (parsed.deckId || parsed.practiceMode === 'mcq' || parsed.practiceMode === 'mixed') {
+          setLaunchDeckRequest({
+            deckId: parsed.deckId,
+            itemId: parsed.itemId,
+            mode: parsed.practiceMode,
+            subjectId: parsed.subjectId,
+            nonce: Date.now(),
+          });
+        }
       }
       setActiveTab(parsed.activeTab);
     };
@@ -3193,6 +3243,8 @@ export default function App() {
       practiceMode,
       selectedSubjectId,
       selectedTopicId,
+      selectedDeckId,
+      selectedItemId,
       calendarFocusDate,
       vaultSection,
       shareCode: initialShareCode,
@@ -3221,6 +3273,8 @@ export default function App() {
     practiceMode,
     selectedSubjectId,
     selectedTopicId,
+    selectedDeckId,
+    selectedItemId,
     calendarFocusDate,
     vaultSection,
     initialShareCode,
@@ -3683,6 +3737,9 @@ export default function App() {
                   onPublishDeckChanges={handlePublishDeckChanges}
                   launchTopicFilter={flashcardTopicLaunch}
                   onConsumeLaunchTopic={handleConsumeLaunchTopic}
+                  launchDeckRequest={launchDeckRequest}
+                  onConsumeLaunchDeck={() => setLaunchDeckRequest(null)}
+                  onActiveDeckChange={(deckId) => setSelectedDeckId(deckId)}
                   deckSnapshot={deckSnapshot}
                   defaultNickname={accountDisplayName}
                   initialMode={practiceMode}

@@ -28,6 +28,9 @@ export interface PracticeItemInput {
   flashcardEase?: number;
   flashcardLapses?: number;
   flashcardIntervalDays?: number;
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
 }
 
 export type AdaptiveSource = 'practice' | 'live-quiz' | 'monster-brawl' | 'flashcards';

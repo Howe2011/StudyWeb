@@ -399,6 +399,10 @@ export interface StudyFlashcard {
   reps?: number;
   flagged: boolean;
   createdAt: string;
+  // Optional explicit links connecting a derived flashcard to its source MCQ / canonical learning item
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
 }
 
 export interface TodoStepItem {
@@ -758,6 +762,7 @@ export interface QuizCardItem {
   position: number;
   options?: string[];
   correctIndex?: number;
+  learningItemId?: string;
 }
 
 export interface QuizDeckDetail extends QuizDeckSummary {

@@ -2,7 +2,7 @@ import type { CommunityTypeFilter } from '../components/CommunityView';
 import type { VaultSection } from '../components/ProfileVaultView';
 import type { PlannerSubTab, WorkspaceTab } from '../types';
 
-export type PracticeRouteMode = 'library' | 'flashcards' | 'live';
+export type PracticeRouteMode = 'library' | 'flashcards' | 'mcq' | 'mixed' | 'live';
 
 export interface AssistantLaunchContext {
   kind: 'note' | 'flashcard_deck' | 'mcq_deck';
@@ -18,6 +18,7 @@ export interface NavigateOptions {
   subjectId?: string;
   topicId?: string;
   deckId?: string;
+  itemId?: string;
   startTopicFlashcards?: boolean;
   practiceMode?: PracticeRouteMode;
   plannerTab?: PlannerSubTab | 'calendar' | 'timer';
@@ -160,6 +161,8 @@ export interface ResolvedNavigationTarget {
   vaultSection?: VaultSection;
   subjectId?: string;
   topicId?: string | null;
+  deckId?: string | null;
+  itemId?: string | null;
   clearTopicSelection?: boolean;
   startTopicFlashcards?: boolean;
   openQuickAdd?: boolean;
@@ -190,6 +193,14 @@ export function resolveNavigationTarget(
     result.topicId = opts.topicId;
   } else if (tab === 'notes') {
     result.clearTopicSelection = true;
+  }
+
+  if (opts?.deckId && opts.deckId.trim()) {
+    result.deckId = opts.deckId.trim();
+  }
+
+  if (opts?.itemId && opts.itemId.trim()) {
+    result.itemId = opts.itemId.trim();
   }
 
   if (opts?.vaultSection) {
@@ -251,7 +262,7 @@ export function resolveNavigationTarget(
 
   if (tab === 'mcq') {
     result.activeTab = 'practice';
-    result.practiceMode = 'library';
+    result.practiceMode = opts?.deckId ? 'mcq' : 'library';
     return result;
   }
 
@@ -270,11 +281,21 @@ export interface ParsedRouteState {
   practiceMode: PracticeRouteMode;
   subjectId?: string;
   topicId?: string;
+  deckId?: string;
+  itemId?: string;
   dateIso?: string;
   plannerSubTab?: PlannerSubTab;
   vaultSection?: VaultSection;
   shareCode?: string;
 }
+
+const VALID_PRACTICE_MODES = new Set<PracticeRouteMode>([
+  'library',
+  'flashcards',
+  'mcq',
+  'mixed',
+  'live',
+]);
 
 export function parseNavigationFromSearch(search: string): ParsedRouteState {
   const fallback: ParsedRouteState = {
@@ -287,21 +308,23 @@ export function parseNavigationFromSearch(search: string): ParsedRouteState {
     const params = new URLSearchParams(search || '');
     const rawShare = params.get('share')?.trim().toUpperCase();
     const rawTab = params.get('tab')?.trim().toLowerCase() as WorkspaceTab | undefined;
-    const rawMode = params.get('mode')?.trim().toLowerCase();
+    const rawMode = params.get('mode')?.trim().toLowerCase() as PracticeRouteMode | undefined;
     const rawSubject = params.get('subject')?.trim() || undefined;
-    const rawTopic = params.get('topic')?.trim() || undefined;
+    const rawTopic = params.get('topic')?.trim() || params.get('note')?.trim() || undefined;
+    const rawDeck = params.get('deck')?.trim() || undefined;
+    const rawItem = params.get('item')?.trim() || undefined;
     const rawDate = params.get('date')?.trim() || undefined;
     const rawPlanner = params.get('planner')?.trim().toLowerCase();
     const rawVault = params.get('vault')?.trim().toLowerCase() as VaultSection | undefined;
 
     if (rawTab && VALID_WORKSPACE_TABS.has(rawTab)) {
       const requestedMode: PracticeRouteMode | undefined =
-        rawMode === 'flashcards' || rawMode === 'live' || rawMode === 'library'
-          ? rawMode
-          : undefined;
+        rawMode && VALID_PRACTICE_MODES.has(rawMode) ? rawMode : undefined;
       const resolved = resolveNavigationTarget(rawTab, {
         subjectId: rawSubject,
         topicId: rawTopic,
+        deckId: rawDeck,
+        itemId: rawItem,
         dateIso: rawDate,
         practiceMode: requestedMode,
         plannerTab:
@@ -316,6 +339,8 @@ export function parseNavigationFromSearch(search: string): ParsedRouteState {
         practiceMode: resolved.practiceMode || requestedMode || 'library',
         subjectId: resolved.subjectId,
         topicId: resolved.topicId ?? undefined,
+        deckId: resolved.deckId ?? undefined,
+        itemId: resolved.itemId ?? undefined,
         dateIso: resolved.dateIso ?? undefined,
         plannerSubTab: resolved.plannerSubTab,
         vaultSection: resolved.vaultSection,
@@ -343,6 +368,8 @@ export interface UrlSyncInput {
   practiceMode: PracticeRouteMode;
   selectedSubjectId?: string;
   selectedTopicId?: string | null;
+  selectedDeckId?: string | null;
+  selectedItemId?: string | null;
   calendarFocusDate?: string | null;
   vaultSection?: VaultSection;
   shareCode?: string | null;
@@ -371,6 +398,14 @@ export function buildSearchFromNavigation(input: UrlSyncInput): string {
 
   if (input.activeTab === 'notes' && input.selectedTopicId) {
     params.set('topic', input.selectedTopicId);
+  }
+
+  if (input.activeTab === 'practice' && input.selectedDeckId) {
+    params.set('deck', input.selectedDeckId);
+  }
+
+  if (input.activeTab === 'practice' && input.selectedItemId) {
+    params.set('item', input.selectedItemId);
   }
 
   if (input.activeTab === 'calendar' && input.calendarFocusDate) {

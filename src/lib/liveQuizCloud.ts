@@ -55,6 +55,7 @@ export interface CloudQuizCard {
   correctIndex?: number;
   choices?: string[];
   cardId?: string;
+  learningItemId?: string;
 }
 
 export interface CloudQuizDeck extends QuizDeckSummary {

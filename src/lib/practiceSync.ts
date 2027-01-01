@@ -5,22 +5,50 @@ import { StudyFlashcard, StudySubject, WorkspaceData } from '../types';
 
 const SUBJECT_PALETTE = ['#2563eb', '#16a34a', '#9333ea', '#d97706', '#e11d48', '#0891b2'];
 
+export function getCanonicalLearningItemId(item: {
+  learningItemId?: string;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  deckId?: string;
+  cardId?: string;
+  id?: string;
+}): string | undefined {
+  const explicit = item.learningItemId?.trim();
+  if (explicit) return explicit;
+  const deckId = (item.sourceMcqDeckId || item.deckId || '').trim();
+  const cardId = (item.sourceMcqCardId || item.cardId || '').trim();
+  if (deckId && cardId) return `li:${deckId}:${cardId}`;
+  return undefined;
+}
+
 /**
  * Automatically converts saved or imported Multiple Choice Quiz questions into
- * Flashcards (Q = question prompt, A = correct answer) in the matching Subject and Deck.
+ * linked Flashcards (Q = question prompt, A = correct answer) in the matching Subject and Deck.
+ * Deduplicates by explicit IDs first (`learningItemId`, `sourceMcqDeckId` + `sourceMcqCardId`)
+ * so unrelated decks that happen to share a title never overwrite or steal each other's cards.
  */
 export function syncMcqToFlashcards(
   prev: WorkspaceData,
   params: {
     subjectName: string;
     deckTitle: string;
-    cards: Array<{ question: string; answer: string; options?: string[]; correctIndex?: number }>;
+    deckId?: string;
+    cards: Array<{
+      id?: string;
+      cardId?: string;
+      learningItemId?: string;
+      question: string;
+      answer: string;
+      options?: string[];
+      correctIndex?: number;
+    }>;
   }
 ): { workspace: WorkspaceData; addedCount: number; subjectId: string } {
   const rawSubj = (params.subjectName || '').trim();
   const isUncat = !rawSubj || rawSubj.toLowerCase() === 'uncategorized';
   const cleanSubjectName = isUncat ? '' : rawSubj;
   const cleanDeckTitle = (params.deckTitle || 'Imported Quiz').trim() || 'Imported Quiz';
+  const cleanDeckId = params.deckId?.trim() || undefined;
   const nowIso = new Date().toISOString();
   const nowTs = Date.now();
 
@@ -45,18 +73,34 @@ export function syncMcqToFlashcards(
   }
 
   const targetSubjId = isUncat ? '' : targetSubj!.id;
-  const existingQuestionKeys = new Set(
-    prev.flashcards
-      .filter(
-        (fc) =>
-          (fc.subjectId || '').trim() === targetSubjId &&
-          (fc.sectionName || 'Core Deck').trim().toLowerCase() === cleanDeckTitle.toLowerCase()
-      )
-      .map((fc) => fc.q.trim().toLowerCase())
-  );
+
+  const existingByLearningItemId = new Set<string>();
+  const existingBySourcePair = new Set<string>();
+  const existingQuestionKeys = new Set<string>();
+  for (const fc of prev.flashcards) {
+    if (fc.learningItemId?.trim()) {
+      existingByLearningItemId.add(fc.learningItemId.trim());
+    }
+    if (fc.sourceMcqDeckId?.trim() && fc.sourceMcqCardId?.trim()) {
+      existingBySourcePair.add(`${fc.sourceMcqDeckId.trim()}::${fc.sourceMcqCardId.trim()}`);
+    }
+    // Only consider question-text match within the same deck lineage so two unrelated
+    // decks sharing a title never collide or suppress derived cards.
+    const fcDeckId = fc.sourceMcqDeckId?.trim();
+    const sameSubject = (fc.subjectId || '').trim() === targetSubjId;
+    const sameSection =
+      (fc.sectionName || 'Core Deck').trim().toLowerCase() === cleanDeckTitle.toLowerCase();
+    const lineageCompatible = cleanDeckId
+      ? fcDeckId === cleanDeckId
+      : !fcDeckId && sameSection;
+    if (sameSubject && lineageCompatible && (cleanDeckId || sameSection)) {
+      existingQuestionKeys.add(fc.q.trim().toLowerCase());
+    }
+  }
 
   const created: StudyFlashcard[] = [];
-  for (const c of params.cards) {
+  for (let i = 0; i < params.cards.length; i += 1) {
+    const c = params.cards[i];
     const q = String(c.question || '').trim();
     const resolvedCorrect =
       Array.isArray(c.options) &&
@@ -69,9 +113,31 @@ export function syncMcqToFlashcards(
         : String(c.answer || '').trim();
     const a = resolvedCorrect;
     if (!q || !a) continue;
-    const key = q.toLowerCase();
-    if (existingQuestionKeys.has(key)) continue;
-    existingQuestionKeys.add(key);
+
+    const sourceCardId = (c.cardId || c.id || '').trim() || undefined;
+    const learningItemId =
+      getCanonicalLearningItemId({
+        learningItemId: c.learningItemId,
+        sourceMcqDeckId: cleanDeckId,
+        sourceMcqCardId: sourceCardId,
+      }) || (cleanDeckId ? `li:${cleanDeckId}:q${i}` : undefined);
+
+    if (learningItemId && existingByLearningItemId.has(learningItemId)) continue;
+    if (cleanDeckId && sourceCardId && existingBySourcePair.has(`${cleanDeckId}::${sourceCardId}`)) {
+      continue;
+    }
+
+    const qKey = q.toLowerCase();
+    // Skip text-duplicate only when lineage matches (same sourceMcqDeckId or both unlinked same deck)
+    if (!sourceCardId && existingQuestionKeys.has(qKey)) continue;
+    if (sourceCardId && !cleanDeckId && existingQuestionKeys.has(qKey)) continue;
+
+    if (learningItemId) existingByLearningItemId.add(learningItemId);
+    if (cleanDeckId && sourceCardId) {
+      existingBySourcePair.add(`${cleanDeckId}::${sourceCardId}`);
+    }
+    existingQuestionKeys.add(qKey);
+
     created.push({
       id: makeId('fc'),
       subjectId: targetSubjId,
@@ -82,6 +148,9 @@ export function syncMcqToFlashcards(
       dueAt: nowTs,
       flagged: false,
       createdAt: nowIso,
+      ...(learningItemId ? { learningItemId } : {}),
+      ...(cleanDeckId ? { sourceMcqDeckId: cleanDeckId } : {}),
+      ...(sourceCardId ? { sourceMcqCardId: sourceCardId } : {}),
     });
   }
 

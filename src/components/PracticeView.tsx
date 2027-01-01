@@ -102,7 +102,7 @@ import { extractExplicitHighlightSpans, stripInlineRichTags } from '../lib/inlin
 import { parseUniversalStudyImport } from '../lib/smartImporter';
 import { SESSION_STYLE_META, StudySessionStyle } from '../lib/studySessionBuilder';
 import { applyFlashcardReview, makeId, upsertActiveStudyMinute } from '../lib/workspaceStore';
-import type { AppNavigateFn } from '../app/navigation';
+import type { AppNavigateFn, PracticeRouteMode } from '../app/navigation';
 import {
   buildPracticeSubjectCatalog,
   buildUnifiedDecksForSubjectOption,
@@ -114,7 +114,12 @@ import {
   UNCATEGORIZED_SUBJECT_LABEL,
   UnifiedDeckEntry,
 } from '../features/practice/practiceCatalog';
-import { deriveFlashcardSrsRating, PracticeOutcomeFormat } from '../domain/learning';
+import {
+  deriveFlashcardSrsRating,
+  makeLearningItemAdaptiveKey,
+  PracticeOutcomeFormat,
+  resolveFlashcardForPracticeItem,
+} from '../domain/learning';
 import { resolveSourceNoteForDeck } from '../domain/resources';
 import {
   DeckSnapshot,
@@ -157,7 +162,23 @@ function PracticePlayerFallback({ label }: { label: string }) {
 
 const PRACTICE_DRAG_MIME = 'application/x-studyweb-practice-drag';
 
-export type PracticeSubMode = 'library' | 'flashcards' | 'live';
+export type PracticeSubMode = PracticeRouteMode;
+
+type InternalPracticeMode = 'library' | 'flashcards' | 'live';
+
+function toInternalPracticeMode(m?: PracticeSubMode): InternalPracticeMode {
+  if (m === 'flashcards') return 'flashcards';
+  if (m === 'live') return 'live';
+  return 'library';
+}
+
+export interface PracticeDeckLaunchRequest {
+  deckId?: string;
+  itemId?: string;
+  mode: PracticeSubMode;
+  subjectId?: string;
+  nonce: number;
+}
 
 interface PracticeViewProps {
   workspace: WorkspaceData;
@@ -178,6 +199,9 @@ interface PracticeViewProps {
   ) => Promise<{ ok: boolean; shareCode?: string; error?: string }>;
   launchTopicFilter?: { topicId: string; autoStart?: boolean; nonce: number } | null;
   onConsumeLaunchTopic?: () => void;
+  launchDeckRequest?: PracticeDeckLaunchRequest | null;
+  onConsumeLaunchDeck?: () => void;
+  onActiveDeckChange?: (deckId: string | null) => void;
   deckSnapshot: DeckSnapshot;
   defaultNickname: string;
   initialMode?: PracticeSubMode;
@@ -205,6 +229,9 @@ function PracticeViewInner({
   onPublishDeckChanges,
   launchTopicFilter,
   onConsumeLaunchTopic,
+  launchDeckRequest,
+  onConsumeLaunchDeck,
+  onActiveDeckChange,
   deckSnapshot,
   defaultNickname,
   initialMode = 'library',
@@ -220,13 +247,13 @@ function PracticeViewInner({
 }: PracticeViewProps) {
   const byokConfig = useByokConfig();
 
-  const [mode, setMode] = useState<PracticeSubMode>(() => {
+  const [mode, setMode] = useState<InternalPracticeMode>(() => {
     try {
       if (sessionStorage.getItem('studydeck_live_quiz_session')) return 'live';
     } catch {
       // ignore
     }
-    return initialMode;
+    return toInternalPracticeMode(initialMode);
   });
   const [liveMounted, setLiveMounted] = useState<boolean>(() => {
     try {
@@ -255,8 +282,9 @@ function PracticeViewInner({
     if (modeNonce !== lastModeNonceRef.current) {
       lastModeNonceRef.current = modeNonce;
       setProgressiveSession(null);
-      setMode(initialMode);
-      if (initialMode === 'live') {
+      const nextInternal = toInternalPracticeMode(initialMode);
+      setMode(nextInternal);
+      if (nextInternal === 'live') {
         setLiveMounted(true);
         if (!pendingQuizLaunch) {
           setLiveResetNonce((n) => n + 1);
@@ -677,29 +705,18 @@ function PracticeViewInner({
     return roots;
   }, [subjectFolderBundles.folders]);
 
-  // Subject counts helper for sidebar
+  // Subject counts helper for sidebar (counts canonical unified entries without collapsing unrelated same-title decks)
   const subjectStatsMap = useMemo(() => {
     const map = new Map<string, { decks: number; cards: number; mcqs: number }>();
     for (const s of subjectCatalog) {
-      const titles = new Set<string>();
+      const entries = buildUnifiedDecksForSubjectOption(s, workspace.flashcards, mcqDecks);
       let cards = 0;
       let mcqs = 0;
-      const isUncat = Boolean(s.isUncategorized || isUncategorizedSubjectId(s.id));
-      for (const c of workspace.flashcards) {
-        const cSubjId = (c.subjectId || '').trim();
-        if (isUncat ? cSubjId === '' : cSubjId === s.id) {
-          cards += 1;
-          titles.add(((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase());
-        }
+      for (const e of entries) {
+        cards += e.flashcards.length;
+        if (e.mcqDeck) mcqs += 1;
       }
-      for (const d of mcqDecks) {
-        const dSubj = (d.subject || '').trim().toLowerCase();
-        if (isUncat ? dSubj === '' : dSubj === s.name.trim().toLowerCase()) {
-          mcqs += 1;
-          titles.add(d.title.trim().toLowerCase());
-        }
-      }
-      map.set(s.id, { decks: titles.size, cards, mcqs });
+      map.set(s.id, { decks: entries.length, cards, mcqs });
     }
     return map;
   }, [subjectCatalog, workspace.flashcards, mcqDecks]);
@@ -1803,7 +1820,9 @@ function PracticeViewInner({
           const res = syncMcqToFlashcards(ws, {
             subjectName: entry.subjectId ? entry.subjectName : '',
             deckTitle: entry.title,
+            deckId: entry.mcqDeck?.id,
             cards: cards.map((c) => ({
+              id: c.id,
               question: c.question,
               answer: c.answer,
               options: c.options,
@@ -1910,7 +1929,9 @@ function PracticeViewInner({
         const res = syncMcqToFlashcards(prev, {
           subjectName: entry.subjectId ? entry.subjectName : '',
           deckTitle: entry.title,
+          deckId: entry.mcqDeck!.id,
           cards: mcqCards.map((c) => ({
+            id: c.id,
             question: c.question,
             answer: c.answer,
             options: c.options,
@@ -2030,6 +2051,7 @@ function PracticeViewInner({
         const synced = syncMcqToFlashcards(prev, {
           subjectName: cleanSubject,
           deckTitle: cleanTitle,
+          deckId: newDeck.id,
           cards: cards.map((c) => ({
             question: c.question,
             answer: c.answer,
@@ -2355,6 +2377,7 @@ function PracticeViewInner({
             const synced = syncMcqToFlashcards(nextWorkspace, {
               subjectName: resolvedName,
               deckTitle: sd.title,
+              deckId: sd.id,
               cards: sd.cards.map((c) => ({
                 question: c.question,
                 answer: c.answer,
@@ -2904,6 +2927,7 @@ function PracticeViewInner({
               const synced = syncMcqToFlashcards(nextWorkspace, {
                 subjectName: subj ? subj.name : '',
                 deckTitle: sd.title,
+                deckId: sd.id,
                 cards: sd.cards.map((c) => ({
                   question: c.question,
                   answer: c.answer,
@@ -3169,16 +3193,20 @@ function PracticeViewInner({
           subjObj &&
             next.flashcards.some(
               (fc) =>
-                fc.subjectId === subjObj.id &&
-                ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
-                  (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase())
+                fc.sourceMcqDeckId === deckId ||
+                (!fc.sourceMcqDeckId &&
+                  fc.subjectId === subjObj.id &&
+                  ((fc.sectionName || '').trim().toLowerCase() === oldTitle.toLowerCase() ||
+                    (fc.sectionName || '').trim().toLowerCase() === title.toLowerCase()))
             )
         );
         if (!hasExistingLinkedCards) return next;
         const synced = syncMcqToFlashcards(next, {
           subjectName: targetSub,
           deckTitle: title,
+          deckId,
           cards: validCards.map((c) => ({
+            id: c.id,
             question: c.question,
             answer: c.answer,
             options: c.options,
@@ -3236,15 +3264,30 @@ function PracticeViewInner({
       const normPlain = (s: string) =>
         stripInlineRichTags(s).replace(/\s+/g, ' ').trim().toLowerCase();
 
-      const subjectFcBySubjAndQ = new Map<string, StudyFlashcard>();
+      const fcByLearningId = new Map<string, StudyFlashcard>();
+      const fcBySourcePair = new Map<string, StudyFlashcard>();
+      const unlinkedFcBySubjAndQ = new Map<string, StudyFlashcard>();
       for (const fc of workspace.flashcards) {
-        subjectFcBySubjAndQ.set(`${fc.subjectId}::${normPlain(fc.q)}`, fc);
+        if (fc.learningItemId?.trim()) {
+          fcByLearningId.set(fc.learningItemId.trim(), fc);
+        }
+        if (fc.sourceMcqDeckId?.trim() && fc.sourceMcqCardId?.trim()) {
+          fcBySourcePair.set(`${fc.sourceMcqDeckId.trim()}::${fc.sourceMcqCardId.trim()}`, fc);
+        }
+        if (!fc.sourceMcqDeckId?.trim()) {
+          unlinkedFcBySubjAndQ.set(`${fc.subjectId}::${normPlain(fc.q)}`, fc);
+        }
       }
 
       for (const entry of entries) {
+        const entryDeckId = entry.mcqDeck?.id?.trim();
         const fcByLowerQ = new Map<string, StudyFlashcard>();
+        const fcByCardId = new Map<string, StudyFlashcard>();
         for (const fc of entry.flashcards) {
           fcByLowerQ.set(normPlain(fc.q), fc);
+          if (fc.sourceMcqCardId?.trim()) {
+            fcByCardId.set(fc.sourceMcqCardId.trim(), fc);
+          }
         }
 
         const mcqCards = loadedByEntryKey.get(entry.key) || [];
@@ -3253,12 +3296,21 @@ function PracticeViewInner({
           const aClean = String(mc.answer || '').trim();
           if (!qClean || !aClean) continue;
           const qNorm = normPlain(qClean);
-          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${qNorm}`;
+          const mcCardId = mc.id?.trim() || undefined;
+          const canonicalLearningId =
+            mc.learningItemId?.trim() ||
+            (entryDeckId && mcCardId ? `li:${entryDeckId}:${mcCardId}` : undefined);
+          const k = canonicalLearningId
+            ? `item::${canonicalLearningId}`
+            : `${entry.subjectName.toLowerCase()}::${entry.key}::${qNorm}`;
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
           const matchedFc =
+            (canonicalLearningId ? fcByLearningId.get(canonicalLearningId) : undefined) ||
+            (entryDeckId && mcCardId ? fcBySourcePair.get(`${entryDeckId}::${mcCardId}`) : undefined) ||
+            (mcCardId ? fcByCardId.get(mcCardId) : undefined) ||
             fcByLowerQ.get(qNorm) ||
-            subjectFcBySubjAndQ.get(`${entry.subjectId}::${qNorm}`);
+            (!entryDeckId ? unlinkedFcBySubjAndQ.get(`${entry.subjectId}::${qNorm}`) : undefined);
           const aTier = extractExplicitHighlightSpans(aClean).tier;
           const fcTier = matchedFc ? extractExplicitHighlightSpans(matchedFc.a).tier : 'none';
           const resolvedAnswer =
@@ -3287,6 +3339,9 @@ function PracticeViewInner({
             flashcardEase: matchedFc?.ease,
             flashcardLapses: matchedFc?.lapses,
             flashcardIntervalDays: matchedFc?.intervalDays,
+            learningItemId: canonicalLearningId,
+            sourceMcqDeckId: entryDeckId,
+            sourceMcqCardId: mcCardId,
           });
         }
 
@@ -3295,7 +3350,14 @@ function PracticeViewInner({
           const qClean = fc.q.trim();
           const aClean = fc.a.trim();
           if (!qClean || !aClean) continue;
-          const k = `${entry.subjectName.toLowerCase()}::${entry.title.toLowerCase()}::${normPlain(qClean)}`;
+          const fcLearningId =
+            fc.learningItemId?.trim() ||
+            (fc.sourceMcqDeckId?.trim() && fc.sourceMcqCardId?.trim()
+              ? `li:${fc.sourceMcqDeckId.trim()}:${fc.sourceMcqCardId.trim()}`
+              : undefined);
+          const k = fcLearningId
+            ? `item::${fcLearningId}`
+            : `${entry.subjectName.toLowerCase()}::${entry.key}::${normPlain(qClean)}`;
           if (seenKeys.has(k)) continue;
           seenKeys.add(k);
           collected.push({
@@ -3312,6 +3374,9 @@ function PracticeViewInner({
             flashcardEase: fc.ease,
             flashcardLapses: fc.lapses,
             flashcardIntervalDays: fc.intervalDays,
+            learningItemId: fcLearningId,
+            sourceMcqDeckId: fc.sourceMcqDeckId,
+            sourceMcqCardId: fc.sourceMcqCardId,
           });
         }
       }
@@ -3319,6 +3384,10 @@ function PracticeViewInner({
       if (!collected.length) {
         setErrorMsg('Add at least one card or question to practice.');
         return;
+      }
+
+      if (entries.length === 1) {
+        onActiveDeckChange?.(entries[0].mcqDeck?.id || entries[0].title);
       }
 
       setProgressiveSession({
@@ -3334,6 +3403,119 @@ function PracticeViewInner({
     }
   };
 
+  // Handle resource-specific deep links (?tab=practice&mode=flashcards|mcq|mixed&deck=ID)
+  const lastLaunchDeckNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!launchDeckRequest || launchDeckRequest.nonce === lastLaunchDeckNonceRef.current) return;
+    const { deckId, mode: reqMode, subjectId: reqSubjId } = launchDeckRequest;
+    // Wait until MCQ decks finish initial fetch before failing a deckId lookup
+    if (loadingMcqs && deckId && (reqMode === 'mcq' || reqMode === 'mixed' || reqMode === 'live')) {
+      return;
+    }
+
+    lastLaunchDeckNonceRef.current = launchDeckRequest.nonce;
+
+    const findMatchingEntry = (targetId: string): { subj: SubjectOptionItem; entry: UnifiedDeckEntry } | null => {
+      const needle = targetId.trim();
+      const needleLower = needle.toLowerCase();
+      for (const subj of subjectCatalog) {
+        const list = buildUnifiedDecksForSubjectOption(subj, workspace.flashcards, mcqDecks);
+        const exact = list.find(
+          (e) =>
+            e.mcqDeck?.id === needle ||
+            e.key === needle ||
+            e.flashcards.some((fc) => fc.id === needle || fc.sourceMcqDeckId === needle)
+        );
+        if (exact) return { subj, entry: exact };
+      }
+      for (const subj of subjectCatalog) {
+        const list = buildUnifiedDecksForSubjectOption(subj, workspace.flashcards, mcqDecks);
+        const byTitle = list.find((e) => e.title.trim().toLowerCase() === needleLower);
+        if (byTitle) return { subj, entry: byTitle };
+      }
+      return null;
+    };
+
+    if (deckId) {
+      const found = findMatchingEntry(deckId);
+      if (!found) {
+        setMode('library');
+        setProgressiveSession(null);
+        setErrorMsg(`Could not find deck "${deckId}". Showing Practice library instead.`);
+        onConsumeLaunchDeck?.();
+        return;
+      }
+      if (reqMode === 'flashcards') {
+        setProgressiveSession(null);
+        onSelectSubjectId(found.subj.id);
+        setFcExternalLaunch({
+          subjectId: found.entry.subjectId || UNCATEGORIZED_SUBJECT_ID,
+          deckName: found.entry.title,
+          deckNames: [found.entry.title],
+          screen: 'play',
+          nonce: Date.now(),
+        });
+        setMode('flashcards');
+        onActiveDeckChange?.(found.entry.mcqDeck?.id || found.entry.title);
+      } else if (reqMode === 'live' && found.entry.mcqDeck) {
+        setLocalQuizLaunch({
+          deckIds: [found.entry.mcqDeck.id],
+          subjectId: found.entry.subjectId || undefined,
+          gameMode: 'classic',
+          subject: found.entry.subjectName,
+          sourceMode: 'custom',
+          nonce: Date.now(),
+        });
+        setLiveMounted(true);
+        setProgressiveSession(null);
+        setMode('live');
+      } else {
+        onSelectSubjectId(found.subj.id);
+        setMode('library');
+        void handleStartProgressivePractice(
+          [found.entry],
+          found.entry.title,
+          `deeplink:${found.entry.key}`,
+          'varied'
+        );
+      }
+      onConsumeLaunchDeck?.();
+      return;
+    }
+
+    if (reqMode === 'mixed') {
+      const targetSubj =
+        (reqSubjId && subjectCatalog.find((s) => s.id === reqSubjId)) ||
+        activeSubject;
+      if (targetSubj) {
+        const list = buildUnifiedDecksForSubjectOption(targetSubj, workspace.flashcards, mcqDecks);
+        if (list.length > 0) {
+          onSelectSubjectId(targetSubj.id);
+          setMode('library');
+          void handleStartProgressivePractice(
+            list,
+            `${targetSubj.name} · Mixed Practice`,
+            `deeplink:mixed:${targetSubj.id}`,
+            'varied'
+          );
+        } else {
+          setErrorMsg(`No practice decks found in ${targetSubj.name} yet.`);
+        }
+      }
+      onConsumeLaunchDeck?.();
+    }
+  }, [
+    launchDeckRequest,
+    loadingMcqs,
+    subjectCatalog,
+    workspace.flashcards,
+    mcqDecks,
+    activeSubject,
+    onSelectSubjectId,
+    onConsumeLaunchDeck,
+    onActiveDeckChange,
+  ]);
+
   const handleSyncAdaptiveItemMastery = useCallback(
     (
       item: PracticeItemInput,
@@ -3348,26 +3530,13 @@ function PracticeViewInner({
       setAdaptiveMemoryTick((n) => n + 1);
       const normPlain = (s: string) =>
         stripInlineRichTags(s).replace(/\s+/g, ' ').trim().toLowerCase();
-      const qKey = normPlain(item.question);
-      const secKey = item.section.trim().toLowerCase();
+      // Keep canonical item key accessible for telemetry/logging
+      void makeLearningItemAdaptiveKey(item);
 
       onUpdateWorkspace((prev) => {
-        let idx = item.flashcardId
-          ? prev.flashcards.findIndex((c) => c.id === item.flashcardId)
-          : -1;
-        if (idx < 0) {
-          idx = prev.flashcards.findIndex(
-            (c) =>
-              c.subjectId === item.subjectId &&
-              ((c.sectionName || 'Core Deck').trim() || 'Core Deck').toLowerCase() === secKey &&
-              normPlain(c.q) === qKey
-          );
-        }
-        if (idx < 0) {
-          idx = prev.flashcards.findIndex(
-            (c) => c.subjectId === item.subjectId && normPlain(c.q) === qKey
-          );
-        }
+        const matched = resolveFlashcardForPracticeItem(prev.flashcards, item, normPlain);
+        if (!matched) return prev;
+        const idx = prev.flashcards.findIndex((c) => c.id === matched.id);
         if (idx < 0) return prev;
         const rating = deriveFlashcardSrsRating({
           format: result.format ?? 'flashcard',

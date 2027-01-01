@@ -211,3 +211,140 @@ test('buildVariedStudySession interleaves across subjects and sections even when
   // With subject+section interleaving across two 4-item groups, subjects alternate every step
   assert.equal(subjectSwitches, 7);
 });
+
+test('syncMcqToFlashcards attaches explicit learningItemId/sourceMcqDeckId/sourceMcqCardId and keeps same-title decks separate', async () => {
+  const { syncMcqToFlashcards } = await import('../src/lib/practiceSync');
+  const { createEmptyWorkspace } = await import('../src/lib/workspaceStore');
+  const {
+    buildUnifiedLearningItems,
+    makeLearningItemAdaptiveKey,
+    resolveFlashcardForPracticeItem,
+  } = await import('../src/domain/learning');
+
+  const ws0 = createEmptyWorkspace();
+  ws0.subjects = [
+    {
+      id: 'subj_bio',
+      name: 'Biology',
+      examBoard: 'AQA',
+      color: '#2F5F8A',
+      examDate: '',
+      weight: 2,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  // Two distinct MCQ decks sharing the exact same title and even question wording must produce separate linked flashcards
+  const r1 = syncMcqToFlashcards(ws0, {
+    subjectName: 'Biology',
+    deckTitle: 'Revision Quiz',
+    deckId: 'mcq_a',
+    cards: [{ id: 'c1', question: 'What is ATP?', answer: 'Energy currency' }],
+  });
+  assert.equal(r1.addedCount, 1);
+  const fcA = r1.workspace.flashcards[0];
+  assert.equal(fcA.sourceMcqDeckId, 'mcq_a');
+  assert.equal(fcA.sourceMcqCardId, 'c1');
+  assert.equal(fcA.learningItemId, 'li:mcq_a:c1');
+
+  const r2 = syncMcqToFlashcards(r1.workspace, {
+    subjectName: 'Biology',
+    deckTitle: 'Revision Quiz',
+    deckId: 'mcq_b',
+    cards: [{ id: 'c1', question: 'What is ATP?', answer: 'Adenosine triphosphate' }],
+  });
+  assert.equal(r2.addedCount, 1);
+  assert.equal(r2.workspace.flashcards.length, 2);
+
+  // Re-syncing deck A is idempotent (no duplicate created)
+  const r1Again = syncMcqToFlashcards(r2.workspace, {
+    subjectName: 'Biology',
+    deckTitle: 'Revision Quiz',
+    deckId: 'mcq_a',
+    cards: [{ id: 'c1', question: 'What is ATP?', answer: 'Energy currency' }],
+  });
+  assert.equal(r1Again.addedCount, 0);
+
+  // Canonical adaptive keys stay distinct by explicit ID even with identical titles/questions
+  const keyA = makeLearningItemAdaptiveKey({
+    learningItemId: fcA.learningItemId,
+    subjectName: 'Biology',
+    section: 'Revision Quiz',
+    question: 'What is ATP?',
+  });
+  const keyB = makeLearningItemAdaptiveKey({
+    sourceMcqDeckId: 'mcq_b',
+    sourceMcqCardId: 'c1',
+    subjectName: 'Biology',
+    section: 'Revision Quiz',
+    question: 'What is ATP?',
+  });
+  assert.notEqual(keyA, keyB);
+
+  // resolveFlashcardForPracticeItem never cross-matches deck B onto deck A's flashcard
+  const norm = (s: string) => s.trim().toLowerCase();
+  const resolvedA = resolveFlashcardForPracticeItem(
+    r2.workspace.flashcards,
+    {
+      id: 'c1',
+      question: 'What is ATP?',
+      answer: 'Energy currency',
+      section: 'Revision Quiz',
+      subjectName: 'Biology',
+      subjectId: 'subj_bio',
+      sourceMcqDeckId: 'mcq_a',
+      sourceMcqCardId: 'c1',
+    },
+    norm
+  );
+  assert.equal(resolvedA?.sourceMcqDeckId, 'mcq_a');
+
+  // buildUnifiedLearningItems links explicit MCQ+flashcard and preserves standalone cards separately
+  const standaloneCard = makeFlashcard({
+    id: 'fc_standalone',
+    subjectId: 'subj_bio',
+    sectionName: 'Revision Quiz',
+    q: 'What is ATP?',
+    a: 'Standalone note',
+  });
+  const unified = buildUnifiedLearningItems([...r2.workspace.flashcards, standaloneCard], [
+    {
+      id: 'c1',
+      deckId: 'mcq_a',
+      question: 'What is ATP?',
+      answer: 'Energy currency',
+      section: 'Revision Quiz',
+      position: 0,
+    },
+  ]);
+  assert.equal(unified.filter((u) => u.source === 'linked').length, 1);
+  assert.equal(unified.filter((u) => u.source === 'flashcard-only').length, 2);
+});
+
+test('MCQ same-session repeat caps SRS rating at Hard (2) and first MCQ cannot permanently master', () => {
+  assert.equal(
+    deriveFlashcardSrsRating({
+      format: 'mcq',
+      source: 'practice',
+      passed: true,
+      sameSessionRepeat: true,
+    }),
+    2
+  );
+
+  const card = makeFlashcard({ reps: 0, box: 1, intervalDays: 0 });
+  const outcome = recordPracticeOutcome({
+    key: 'item::li:mcq_1:c1',
+    flashcard: card,
+    nowMs: 1_760_000_000_000,
+    outcome: {
+      correct: true,
+      format: 'mcq',
+      source: 'practice',
+      stageTested: 4,
+      latencyMs: 1200,
+    },
+  });
+  assert.ok(outcome.nextStage < 4);
+  assert.ok(outcome.nextScore < 90);
+});
