@@ -19,8 +19,15 @@ import {
 import type { AgentActivityItem, AgentPendingAction } from '../../lib/agent/types';
 
 function targetIcon(resourceType: AgentPendingAction['preview']['resourceType']) {
-  if (resourceType === 'subject' || resourceType === 'note_folder') return FolderOpen;
-  if (resourceType === 'mcq_deck') return ListChecks;
+  if (
+    resourceType === 'subject' ||
+    resourceType === 'note_folder' ||
+    resourceType === 'flashcard_folder' ||
+    resourceType === 'mcq_folder'
+  ) {
+    return FolderOpen;
+  }
+  if (resourceType === 'mcq_deck' || resourceType === 'flashcard_deck') return ListChecks;
   if (resourceType === 'note') return BookOpen;
   return PencilLine;
 }
@@ -145,6 +152,21 @@ export function AgentActivityTrace({
   );
 }
 
+function stepStatusDisplay(status: NonNullable<AgentPendingAction['planSteps']>[number]['status']) {
+  switch (status) {
+    case 'executed':
+      return { text: 'Applied', cls: 'text-[var(--ok)]', Icon: CheckCircle2 };
+    case 'conflict':
+      return { text: 'Conflict', cls: 'text-[#d97706]', Icon: AlertTriangle };
+    case 'failed':
+      return { text: 'Failed', cls: 'text-[#d97706]', Icon: XCircle };
+    case 'skipped':
+      return { text: 'Skipped', cls: 'text-[var(--mute)]', Icon: X };
+    default:
+      return { text: 'Pending', cls: 'text-[var(--mute)]', Icon: ChevronRight };
+  }
+}
+
 export function AgentActionCard({
   action,
   busy = false,
@@ -160,14 +182,37 @@ export function AgentActionCard({
   const Icon = targetIcon(action.preview.resourceType);
   const isHighImpact = action.permissionTier === 'high_impact' || action.preview.destructive;
   const isExecuting = action.status === 'executing' || busy;
+  const isWarningState =
+    action.status === 'conflict' ||
+    action.status === 'failed' ||
+    action.status === 'partially_completed';
 
   const borderStyle = isHighImpact && action.status === 'pending'
     ? 'border-[color-mix(in_srgb,#d97706_45%,var(--line))]'
     : action.status === 'executed'
       ? 'border-[color-mix(in_srgb,var(--ok)_40%,var(--line))]'
-      : action.status === 'conflict' || action.status === 'failed'
-        ? 'border-[color-mix(in_srgb,#d97706_40%,var(--line))]'
+      : isWarningState
+        ? 'border-[color-mix(in_srgb,#d97706_42%,var(--line))]'
         : 'border-[var(--line)]';
+
+  const statusText =
+    action.status === 'executed'
+      ? 'Saved & verified'
+      : action.status === 'partially_completed'
+        ? 'Partially applied'
+        : action.status === 'expired'
+          ? 'Preview expired'
+          : action.status === 'rejected'
+            ? 'Cancelled'
+            : action.status === 'conflict'
+              ? 'Workspace changed — nothing overwritten'
+              : action.status === 'failed'
+                ? 'Could not apply'
+                : isExecuting
+                  ? 'Applying…'
+                  : isHighImpact
+                    ? 'High impact · Confirm change'
+                    : 'Approval required';
 
   return (
     <div className={`overflow-hidden rounded-xl border bg-[var(--card)] ${borderStyle}`}>
@@ -176,15 +221,19 @@ export function AgentActionCard({
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span
             className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-              isHighImpact && action.status === 'pending'
+              (isHighImpact && action.status === 'pending') || isWarningState
                 ? 'bg-[color-mix(in_srgb,#d97706_12%,var(--bg))] text-[#d97706]'
                 : action.status === 'executed'
                   ? 'bg-[color-mix(in_srgb,var(--ok)_12%,var(--bg))] text-[var(--ok)]'
-                  : 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
+                  : action.status === 'expired' || action.status === 'rejected'
+                    ? 'bg-[var(--bg)] text-[var(--mute)]'
+                    : 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--bg))] text-[var(--e3)]'
             }`}
           >
             {action.status === 'executed' ? (
               <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+            ) : isWarningState ? (
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
             ) : isHighImpact && action.status === 'pending' ? (
               <ShieldAlert className="h-4 w-4" aria-hidden="true" />
             ) : (
@@ -197,21 +246,17 @@ export function AgentActionCard({
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[var(--mute)]">
               <span className="truncate">{action.preview.targetLabel}</span>
-              <span>·</span>
-              <span className={isHighImpact && action.status === 'pending' ? 'font-medium text-[#d97706]' : ''}>
-                {action.status === 'executed'
-                  ? 'Saved & verified'
-                  : action.status === 'rejected'
-                    ? 'Cancelled'
-                    : action.status === 'conflict'
-                      ? 'Workspace changed — nothing overwritten'
-                      : action.status === 'failed'
-                        ? 'Could not apply'
-                        : isExecuting
-                          ? 'Applying…'
-                          : isHighImpact
-                            ? 'High impact · Confirm change'
-                            : 'Approval required'}
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  (isHighImpact && action.status === 'pending') || isWarningState
+                    ? 'font-medium text-[#d97706]'
+                    : action.status === 'executed'
+                      ? 'font-medium text-[var(--ok)]'
+                      : ''
+                }
+              >
+                {statusText}
               </span>
             </div>
           </div>
@@ -221,7 +266,7 @@ export function AgentActionCard({
           <button
             type="button"
             onClick={() => setShowDiff((v) => !v)}
-            className="cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
+            className="cursor-pointer whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium text-[var(--mute)] hover:bg-[var(--bg)] hover:text-[var(--ink)]"
           >
             {showDiff ? 'Hide preview' : 'Preview'}
           </button>
@@ -235,7 +280,7 @@ export function AgentActionCard({
         )}
 
         {action.preview.warnings && action.preview.warnings.length > 0 && action.status === 'pending' && (
-          <div className="space-y-1 rounded-lg border border-[color-mix(in_srgb,#d97706_32%,var(--line))] bg-[color-mix(in_srgb,#d97706_7%,var(--bg))] px-3 py-2 text-[11.5px] text-[var(--ink)]">
+          <div className="space-y-1 border-t border-[color-mix(in_srgb,#d97706_32%,var(--line))] pt-2 text-[11.5px] text-[var(--ink)]">
             {action.preview.warnings.map((w, idx) => (
               <div key={idx} className="flex items-start gap-1.5">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#d97706]" aria-hidden="true" />
@@ -245,11 +290,44 @@ export function AgentActionCard({
           </div>
         )}
 
+        {action.planSteps && action.planSteps.length > 0 && (
+          <div className="divide-y divide-[color-mix(in_srgb,var(--line)_60%,transparent)] border-t border-[color-mix(in_srgb,var(--line)_72%,transparent)] pt-1">
+            {action.planSteps.map((step) => {
+              const stepMeta = stepStatusDisplay(step.status);
+              const StepIcon = stepMeta.Icon;
+              return (
+                <div
+                  key={step.stepIndex}
+                  className="flex items-start justify-between gap-3 py-1.5 text-[11.5px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-baseline gap-2 text-[var(--ink)]">
+                      <span className="font-mono text-[11px] tabular-nums text-[var(--mute)]">
+                        {String(step.stepIndex + 1).padStart(2, '0')}.
+                      </span>
+                      <span className="truncate font-medium">{step.label}</span>
+                    </div>
+                    {(step.error || step.summary) && (
+                      <div className="mt-0.5 pl-6 text-[11px] text-[var(--mute)]">
+                        {step.error || step.summary}
+                      </div>
+                    )}
+                  </div>
+                  <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium ${stepMeta.cls}`}>
+                    <StepIcon className="h-3 w-3" aria-hidden="true" />
+                    <span>{stepMeta.text}</span>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {showDiff && action.preview.changes.length > 0 && (
           <div className="space-y-2 rounded-lg border border-[color-mix(in_srgb,var(--line)_72%,transparent)] bg-[var(--bg)] p-2.5">
             {action.preview.changes.map((change, idx) => (
               <div key={idx} className="space-y-1">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
+                <div className="text-[11px] font-semibold tracking-wide text-[var(--mute)]">
                   {change.label}
                 </div>
                 {typeof change.before === 'string' && change.before.length > 0 && (
@@ -272,6 +350,25 @@ export function AgentActionCard({
           </div>
         )}
 
+        {action.status === 'partially_completed' && (
+          <div className="flex items-start gap-1.5 text-[11.5px] text-[#d97706]">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {action.error || action.resultSummary || 'Some steps completed while later steps stopped.'}
+            </span>
+          </div>
+        )}
+
+        {action.status === 'expired' && (
+          <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--mute)]">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {action.error ||
+                'This preview expired after reload or inactivity. Ask StudyWeb AI to prepare a fresh preview.'}
+            </span>
+          </div>
+        )}
+
         {(action.status === 'conflict' || action.status === 'failed') && action.error && (
           <div className="flex items-start gap-1.5 text-[11.5px] text-[#d97706]">
             <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -285,7 +382,7 @@ export function AgentActionCard({
               type="button"
               onClick={onReject}
               disabled={isExecuting}
-              className="sd-btn gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium disabled:opacity-50"
+              className="sd-btn gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12px] font-medium disabled:opacity-50"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Reject</span>
@@ -294,7 +391,7 @@ export function AgentActionCard({
               type="button"
               onClick={onApprove}
               disabled={isExecuting}
-              className={`sd-btn gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50 ${
+              className={`sd-btn gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50 ${
                 isHighImpact
                   ? 'border border-[#d97706] bg-[#d97706] text-white hover:opacity-95'
                   : 'sd-btn-pri'

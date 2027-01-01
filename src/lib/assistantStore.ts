@@ -8,7 +8,10 @@
  *   until the user explicitly saves an artifact.
  */
 
-import { isForbiddenAgentToolName } from './agent/permissions.ts';
+import {
+  computeCanonicalArgsHash,
+  isForbiddenAgentToolName,
+} from './agent/permissions.ts';
 import type {
   AgentActivityItem,
   AgentActivityPhase,
@@ -16,6 +19,7 @@ import type {
   AgentActionPreview,
   AgentPendingAction,
   AgentPendingActionStatus,
+  AgentPlanStepStatusItem,
 } from './agent/types.ts';
 
 export type AssistantContextKind =
@@ -330,7 +334,28 @@ function sanitizeArtifact(raw: unknown): AssistantArtifact | null {
   return null;
 }
 
-function sanitizeMessage(raw: unknown): AssistantMessage | null {
+const SENSITIVE_DIFF_LABEL_PATTERN = /(?:content|markdown|excerpt|preview|body|questions|cards)/i;
+
+function scrubPreviewChangeForStorage(ch: AgentActionDiffItem): AgentActionDiffItem {
+  const isContentLabel = SENSITIVE_DIFF_LABEL_PATTERN.test(ch.label);
+  const redactText = (txt: string | undefined, fallback: string): string | undefined => {
+    if (typeof txt !== 'string') return undefined;
+    if (isContentLabel || txt.length > 140) return fallback;
+    return txt;
+  };
+  const cleanBefore = redactText(ch.before, '[Previous content omitted from storage]');
+  const cleanAfter = redactText(ch.after, '[Proposed content omitted from storage]') ?? '';
+  return {
+    label: ch.label,
+    ...(cleanBefore !== undefined ? { before: cleanBefore } : {}),
+    after: cleanAfter,
+  };
+}
+
+function sanitizeMessage(
+  raw: unknown,
+  opts: { redactForStorage?: boolean } = {}
+): AssistantMessage | null {
   if (!raw || typeof raw !== 'object') return null;
   const m = raw as Record<string, unknown>;
   if ((m.role !== 'user' && m.role !== 'assistant') || typeof m.id !== 'string') return null;
@@ -455,10 +480,13 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
     'approved',
     'executing',
     'executed',
+    'partially_completed',
     'rejected',
+    'expired',
     'conflict',
     'failed',
   ]);
+  const now = Date.now();
   const pendingActions = Array.isArray(m.pendingActions)
     ? m.pendingActions
         .filter((rawA): rawA is Record<string, unknown> => Boolean(rawA && typeof rawA === 'object'))
@@ -478,21 +506,22 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
           )
             ? (a.status as AgentPendingActionStatus)
             : 'pending';
-          // Never leave an interrupted executing action stuck on reload — mark failed safely.
-          const safeStatus: AgentPendingActionStatus = status === 'executing' ? 'failed' : status;
           const rawPreview =
             a.preview && typeof a.preview === 'object'
               ? (a.preview as Record<string, unknown>)
               : null;
           if (!rawPreview || typeof rawPreview.title !== 'string') return null;
-          const resourceType =
+          const resourceType: AgentActionPreview['resourceType'] =
             rawPreview.resourceType === 'note' ||
             rawPreview.resourceType === 'subject' ||
             rawPreview.resourceType === 'note_folder' ||
-            rawPreview.resourceType === 'mcq_deck'
+            rawPreview.resourceType === 'flashcard_deck' ||
+            rawPreview.resourceType === 'flashcard_folder' ||
+            rawPreview.resourceType === 'mcq_deck' ||
+            rawPreview.resourceType === 'mcq_folder'
               ? rawPreview.resourceType
               : 'workspace';
-          const changes: AgentActionDiffItem[] = Array.isArray(rawPreview.changes)
+          const rawChanges: AgentActionDiffItem[] = Array.isArray(rawPreview.changes)
             ? rawPreview.changes
                 .filter((ch): ch is Record<string, unknown> => Boolean(ch && typeof ch === 'object'))
                 .map((ch) => ({
@@ -500,8 +529,11 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
                   ...(typeof ch.before === 'string' ? { before: ch.before.slice(0, 2000) } : {}),
                   after: typeof ch.after === 'string' ? ch.after.slice(0, 4000) : '',
                 }))
-                .slice(0, 12)
+                .slice(0, 20)
             : [];
+          const changes = opts.redactForStorage
+            ? rawChanges.map(scrubPreviewChangeForStorage)
+            : rawChanges;
           const warnings = Array.isArray(rawPreview.warnings)
             ? rawPreview.warnings
                 .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
@@ -510,7 +542,7 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
             : undefined;
           const preview: AgentActionPreview = {
             title: rawPreview.title.slice(0, 160),
-            summary: typeof rawPreview.summary === 'string' ? rawPreview.summary.slice(0, 400) : '',
+            summary: typeof rawPreview.summary === 'string' ? rawPreview.summary.slice(0, 260) : '',
             targetLabel:
               typeof rawPreview.targetLabel === 'string'
                 ? rawPreview.targetLabel.slice(0, 200)
@@ -523,24 +555,93 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
             ...(warnings && warnings.length > 0 ? { warnings } : {}),
             ...(rawPreview.destructive === true ? { destructive: true } : {}),
           };
-          const validatedArgs =
-            a.validatedArgs && typeof a.validatedArgs === 'object' && !Array.isArray(a.validatedArgs)
+
+          const planSteps: AgentPlanStepStatusItem[] | undefined = Array.isArray(a.planSteps)
+            ? a.planSteps
+                .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+                .map((s): AgentPlanStepStatusItem | null => {
+                  if (typeof s.label !== 'string') return null;
+                  const act =
+                    s.action === 'create_folder' ||
+                    s.action === 'move_resource' ||
+                    s.action === 'rename_resource'
+                      ? s.action
+                      : 'move_resource';
+                  const stepStatus =
+                    s.status === 'executed' ||
+                    s.status === 'conflict' ||
+                    s.status === 'failed' ||
+                    s.status === 'skipped'
+                      ? s.status
+                      : 'pending';
+                  return {
+                    stepIndex: typeof s.stepIndex === 'number' ? s.stepIndex : 0,
+                    action: act,
+                    label: s.label.slice(0, 160),
+                    resourceType:
+                      typeof s.resourceType === 'string' ? s.resourceType.slice(0, 40) : 'resource',
+                    ...(typeof s.resourceId === 'string'
+                      ? { resourceId: s.resourceId.slice(0, 120) }
+                      : {}),
+                    status: stepStatus,
+                    ...(typeof s.summary === 'string' ? { summary: s.summary.slice(0, 220) } : {}),
+                    ...(typeof s.error === 'string' ? { error: s.error.slice(0, 240) } : {}),
+                  };
+                })
+                .filter((s): s is AgentPlanStepStatusItem => Boolean(s))
+                .slice(0, 25)
+            : undefined;
+
+          const expiresAt = typeof a.expiresAt === 'number' ? a.expiresAt : undefined;
+          const rawValidatedArgs =
+            !opts.redactForStorage &&
+            a.validatedArgs &&
+            typeof a.validatedArgs === 'object' &&
+            !Array.isArray(a.validatedArgs)
               ? (a.validatedArgs as Record<string, unknown>)
               : {};
+
+          let safeStatus: AgentPendingActionStatus = status === 'executing' ? 'failed' : status;
+          let safeError =
+            status === 'executing'
+              ? 'Action was interrupted before finishing. Please retry if needed.'
+              : typeof a.error === 'string' && a.error
+                ? a.error.slice(0, 400)
+                : undefined;
+
+          // On reload (non-storage path), expire pending approvals whose args were redacted or whose TTL passed.
+          if (!opts.redactForStorage && safeStatus === 'pending') {
+            const expectedVersion =
+              typeof a.expectedVersion === 'string' && a.expectedVersion ? a.expectedVersion : undefined;
+            const argsIntact =
+              computeCanonicalArgsHash(a.toolName, rawValidatedArgs, expectedVersion) === a.argsHash;
+            const ttlExpired = expiresAt !== undefined && now > expiresAt;
+            if (!argsIntact || ttlExpired) {
+              safeStatus = 'expired';
+              safeError =
+                safeError ||
+                (!argsIntact
+                  ? 'Approval preview expired across reload — ask StudyWeb AI to prepare a fresh preview.'
+                  : 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.');
+            }
+          }
+
           return {
             actionId: a.actionId.slice(0, 100),
             ...(typeof a.conversationId === 'string' ? { conversationId: a.conversationId.slice(0, 100) } : {}),
             toolName: a.toolName.slice(0, 80),
             permissionTier,
-            validatedArgs,
+            validatedArgs: rawValidatedArgs,
             argsHash: a.argsHash.slice(0, 64),
             ...(typeof a.expectedVersion === 'string' && a.expectedVersion
               ? { expectedVersion: a.expectedVersion.slice(0, 120) }
               : {}),
             preview,
+            ...(planSteps && planSteps.length > 0 ? { planSteps } : {}),
             status: safeStatus,
-            createdAt: typeof a.createdAt === 'number' ? a.createdAt : Date.now(),
-            updatedAt: typeof a.updatedAt === 'number' ? a.updatedAt : Date.now(),
+            createdAt: typeof a.createdAt === 'number' ? a.createdAt : now,
+            updatedAt: typeof a.updatedAt === 'number' ? a.updatedAt : now,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
             ...(typeof a.approvedAt === 'number' ? { approvedAt: a.approvedAt } : {}),
             ...(typeof a.executedAt === 'number' ? { executedAt: a.executedAt } : {}),
             ...(typeof a.resultSummary === 'string' && a.resultSummary
@@ -549,11 +650,7 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
             ...(typeof a.verificationMessage === 'string' && a.verificationMessage
               ? { verificationMessage: a.verificationMessage.slice(0, 300) }
               : {}),
-            ...(status === 'executing'
-              ? { error: 'Action was interrupted before finishing. Please retry if needed.' }
-              : typeof a.error === 'string' && a.error
-                ? { error: a.error.slice(0, 400) }
-                : {}),
+            ...(safeError ? { error: safeError } : {}),
           };
         })
         .filter((x): x is AgentPendingAction => Boolean(x))
@@ -579,12 +676,17 @@ function sanitizeMessage(raw: unknown): AssistantMessage | null {
   };
 }
 
-function sanitizeConversation(raw: unknown): AssistantConversation | null {
+function sanitizeConversation(
+  raw: unknown,
+  opts: { redactForStorage?: boolean } = {}
+): AssistantConversation | null {
   if (!raw || typeof raw !== 'object') return null;
   const c = raw as Record<string, unknown>;
   if (typeof c.id !== 'string' || !c.id) return null;
   const messages = Array.isArray(c.messages)
-    ? c.messages.map(sanitizeMessage).filter((x): x is AssistantMessage => Boolean(x))
+    ? c.messages
+        .map((msg) => sanitizeMessage(msg, opts))
+        .filter((x): x is AssistantMessage => Boolean(x))
     : [];
   const createdAt = typeof c.createdAt === 'number' ? c.createdAt : Date.now();
   const updatedAt = typeof c.updatedAt === 'number' ? c.updatedAt : createdAt;
@@ -609,7 +711,7 @@ export function loadConversations(uid?: string | null): AssistantConversation[] 
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .map(sanitizeConversation)
+      .map((conv) => sanitizeConversation(conv, { redactForStorage: false }))
       .filter((x): x is AssistantConversation => Boolean(x))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, MAX_CONVERSATIONS);
@@ -621,7 +723,7 @@ export function loadConversations(uid?: string | null): AssistantConversation[] 
 export function saveConversations(conversations: AssistantConversation[], uid?: string | null): void {
   try {
     const sanitized = conversations
-      .map(sanitizeConversation)
+      .map((conv) => sanitizeConversation(conv, { redactForStorage: true }))
       .filter((x): x is AssistantConversation => Boolean(x))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, MAX_CONVERSATIONS);

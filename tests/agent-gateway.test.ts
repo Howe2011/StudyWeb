@@ -309,19 +309,24 @@ function createMockRes() {
   };
 }
 
-test('Tool Registry registers 6 read + 4 write tools and rejects forbidden names', () => {
+test('Tool Registry registers 7 read + 7 write tools and rejects forbidden names', () => {
   const registry = new AgentToolRegistry();
   registerDefaultStudyWebTools(registry);
 
   const all = registry.getDeclarations();
-  assert.equal(all.length, 10);
+  assert.equal(all.length, 14);
 
   const readOnly = registry.getDeclarations({ includeWrites: false });
-  assert.equal(readOnly.length, 6);
+  assert.equal(readOnly.length, 7);
 
   const noteTools = registry.getDeclarations({ categories: ['notes'] });
   assert.ok(noteTools.some((t) => t.name === 'create_note'));
   assert.ok(noteTools.some((t) => t.name === 'update_note'));
+  const orgTools = registry.getDeclarations({ categories: ['organization'] });
+  assert.ok(orgTools.some((t) => t.name === 'create_folder'));
+  assert.ok(orgTools.some((t) => t.name === 'move_resource'));
+  assert.ok(orgTools.some((t) => t.name === 'rename_resource'));
+  assert.ok(orgTools.some((t) => t.name === 'organize_resources'));
 
   for (const forbidden of [
     'get_api_key',
@@ -404,12 +409,13 @@ test('Permission manager enforces tiers, hash binding, no self-approval, and no 
   assert.equal(pm.verifyAndMarkApproved(action.actionId, token).ok, false);
 });
 
-test('Action Journal strips credential-like keys and persists round-trip in localStorage', () => {
+test('Action Journal keeps snapshots in memory only and leaks zero decrypted content to localStorage', () => {
   const prevStorage = globalThis.localStorage;
-  globalThis.localStorage = makeMemoryLocalStorage() as unknown as Storage;
+  const mem = makeMemoryLocalStorage();
+  globalThis.localStorage = mem as unknown as Storage;
   try {
     const journal = new AgentActionJournal('uid_journal_1');
-    journal.record({
+    const recorded = journal.record({
       toolName: 'update_note',
       permissionTier: 'high_impact',
       status: 'executed',
@@ -417,25 +423,39 @@ test('Action Journal strips credential-like keys and persists round-trip in loca
       affectedResources: [{ type: 'note', id: 'topic_1', title: 'Mitosis' }],
       previousSnapshot: {
         title: 'Mitosis',
+        noteBody: 'CONFIDENTIAL_NOTE_BODY_SHOULD_STAY_OUT_OF_STORAGE',
         apiKey: 'secret_should_strip',
         nested: { token: 'strip_me', kept: 'ok' },
       },
       verification: { verified: true, message: 'Verified.' },
     });
 
+    // Active session retains sanitized snapshot in memory
+    const inMemSnap = journal.getPreviousSnapshot(recorded.id);
+    assert.ok(inMemSnap);
+    assert.equal(inMemSnap?.apiKey, undefined);
+    assert.equal((inMemSnap?.nested as Record<string, unknown>)?.token, undefined);
+    assert.equal(inMemSnap?.noteBody, 'CONFIDENTIAL_NOTE_BODY_SHOULD_STAY_OUT_OF_STORAGE');
+
+    // Persisted localStorage JSON must never contain previousSnapshot or decrypted body
+    const rawKey = 'studyweb_agent_journal_v1:uid_journal_1';
+    const rawStored = mem.getItem(rawKey) || '';
+    assert.equal(rawStored.includes('CONFIDENTIAL_NOTE_BODY_SHOULD_STAY_OUT_OF_STORAGE'), false);
+    assert.equal(rawStored.includes('previousSnapshot'), false);
+
+    // Reloaded instance sees entry metadata only, never previousSnapshot
     const reloaded = new AgentActionJournal('uid_journal_1');
     const entries = reloaded.list();
     assert.equal(entries.length, 1);
-    assert.equal(entries[0].previousSnapshot?.apiKey, undefined);
-    assert.equal((entries[0].previousSnapshot?.nested as Record<string, unknown>)?.token, undefined);
-    assert.equal((entries[0].previousSnapshot?.nested as Record<string, unknown>)?.kept, 'ok');
-    assert.equal(entries[0].previousSnapshot?.title, 'Mitosis');
+    assert.equal(entries[0].previousSnapshot, undefined);
+    assert.equal(reloaded.getPreviousSnapshot(entries[0].id), undefined);
+    assert.equal(entries[0].summary, 'Updated note');
   } finally {
     globalThis.localStorage = prevStorage;
   }
 });
 
-test('All 6 read tools inspect real workspace state, provenance, links, and truncation accurately', async () => {
+test('All 7 read tools inspect real workspace state, provenance, links, capabilities, and truncation accurately', async () => {
   const { gateway } = createHarness();
 
   const overview = await gateway.processToolCall({
@@ -872,3 +892,703 @@ test('assistantStore sanitizes agentActivities and pendingActions safely across 
     globalThis.localStorage = prevStorage;
   }
 });
+
+test('A1: assistantStore strips sensitive markdown/diff content from localStorage and expires pending actions on reload', async () => {
+  const prevStorage = globalThis.localStorage;
+  const mem = makeMemoryLocalStorage();
+  globalThis.localStorage = mem as unknown as Storage;
+  try {
+    const h = createHarness('uid_a1_redaction');
+    const secretBody = 'CONFIDENTIAL_DECRYPTED_NOTE_CONTENT_XYZ';
+    const res = await h.gateway.processToolCall({
+      id: 'c_a1',
+      name: 'update_note',
+      arguments: {
+        topicId: 'topic_mitosis',
+        markdown: secretBody,
+      },
+    });
+    assert.ok(res.pendingAction);
+
+    saveConversations(
+      [
+        {
+          id: 'chat_a1',
+          title: 'Secret Check',
+          provider: 'gemini',
+          model: 'gemini-2.5-flash',
+          createdAt: 1000,
+          updatedAt: 2000,
+          messages: [
+            {
+              id: 'm_a1',
+              role: 'assistant',
+              content: 'Ready for review.',
+              createdAt: 1500,
+              pendingActions: [res.pendingAction],
+            },
+          ],
+        },
+      ],
+      'uid_a1_redaction'
+    );
+
+    const rawSaved = mem.getItem('studyweb_assistant_chats_v1:uid_a1_redaction') || '';
+    assert.equal(rawSaved.includes(secretBody), false, 'Markdown body must not persist in localStorage');
+    assert.equal(
+      rawSaved.includes('genetically identical diploid'),
+      false,
+      'Before-change note excerpt must not persist in localStorage'
+    );
+
+    const reloaded = loadConversations('uid_a1_redaction');
+    const reloadedAction = reloaded[0].messages[0].pendingActions?.[0];
+    assert.ok(reloadedAction);
+    assert.equal(reloadedAction.status, 'expired');
+
+    const freshGateway = createHarness('uid_a1_redaction').gateway;
+    freshGateway.permissions.hydratePendingActions([reloadedAction]);
+    const execAttempt = await freshGateway.approveAndExecute(
+      reloadedAction.actionId,
+      createUserApprovalToken(reloadedAction)
+    );
+    assert.equal(execAttempt.ok, false);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('A2 & A3: search_resources pushes sourceKinds before scoring, reports completeness, and hydrates MCQ decks on demand', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = makeMemoryLocalStorage() as unknown as Storage;
+  try {
+    const ws = createSampleWorkspace();
+    for (let i = 0; i < 24; i++) {
+      ws.topics.push({
+        id: `topic_atp_${i}`,
+        subjectId: 'subj_bio',
+        name: `ATP Cycle ${i}`,
+        confidence: 3,
+        tags: ['atp'],
+        notes: makeNoteWithText(`ATP hydrolysis drives cellular respiration step ${i}.`),
+        createdAt: `2026-02-${String((i % 20) + 1).padStart(2, '0')}T00:00:00.000Z`,
+      });
+    }
+    ws.flashcards.push({
+      id: 'fc_atp',
+      subjectId: 'subj_bio',
+      sectionName: 'ATP Energetics',
+      q: 'What is the main energy currency of cells?',
+      a: 'ATP (adenosine triphosphate).',
+      box: 1,
+      ease: 2.5,
+      intervalDays: 1,
+      reps: 0,
+      lapses: 0,
+      dueAt: Date.now(),
+      flagged: false,
+      createdAt: '2026-01-11T00:00:00.000Z',
+    });
+
+    let mcqs: CloudQuizDeck[] = [
+      {
+        id: 'deck_atp_unloaded',
+        title: 'Metabolism Check',
+        subject: 'Biology',
+        cardCount: 1,
+        sections: [{ name: 'Respiration', count: 1 }],
+        createdAt: '2026-01-12T00:00:00.000Z',
+        cards: [], // initially unloaded
+      },
+    ];
+
+    let hydrationCalls = 0;
+    const gateway = new StudyWebAgentGateway({
+      workspaceAccess: {
+        uid: 'uid_a2_a3',
+        getWorkspace: () => ws,
+        getMcqDecks: () => mcqs,
+        updateWorkspace: () => {},
+        ensureMcqDecksHydrated: async () => {
+          hydrationCalls += 1;
+          mcqs = [
+            {
+              ...mcqs[0],
+              cards: [
+                {
+                  id: 'q_atp_1',
+                  question: 'Which molecule supplies ATP during glycolysis?',
+                  answer: 'Glucose phosphorylation yields ATP.',
+                  section: 'Respiration',
+                  options: ['ATP', 'DNA', 'Starch'],
+                  correctIndex: 0,
+                  position: 0,
+                },
+              ],
+            },
+          ];
+          return { hydratedCount: 1, unloadedDeckIds: [] };
+        },
+      },
+    });
+
+    // Filtered flashcard search is NOT drowned out by 24 matching notes
+    const fcSearch = await gateway.processToolCall({
+      id: 's_fc',
+      name: 'search_resources',
+      arguments: { query: 'ATP', types: ['flashcard_deck'], limit: 3 },
+    });
+    assert.equal(fcSearch.resultForModel.ok, true);
+    assert.equal(fcSearch.resultForModel.returnedCount, 1);
+    assert.equal(fcSearch.resultForModel.exhaustive, true);
+    assert.equal(fcSearch.resultForModel.truncated, false);
+
+    // Notes search hits limit and honestly marks exhaustive: false, truncated: true
+    const noteSearch = await gateway.processToolCall({
+      id: 's_notes',
+      name: 'search_resources',
+      arguments: { query: 'ATP', types: ['note'], limit: 4 },
+    });
+    assert.equal(noteSearch.resultForModel.truncated, true);
+    assert.equal(noteSearch.resultForModel.exhaustive, false);
+    assert.ok(Number(noteSearch.resultForModel.totalMatches) >= 24);
+
+    // Searching MCQ content triggers on-demand hydration and matches question text ("glycolysis")
+    const mcqSearch = await gateway.processToolCall({
+      id: 's_mcq',
+      name: 'search_resources',
+      arguments: { query: 'glycolysis', types: ['mcq_deck'], limit: 5 },
+    });
+    assert.ok(hydrationCalls >= 1);
+    assert.equal(mcqSearch.resultForModel.mcqCardsLoaded, true);
+    assert.equal(mcqSearch.resultForModel.returnedCount, 1);
+
+    // get_resource on unloaded MCQ deck without hydration reports explicit limitation
+    const unloadedGateway = new StudyWebAgentGateway({
+      workspaceAccess: {
+        uid: 'uid_unloaded',
+        getWorkspace: () => ws,
+        getMcqDecks: () => [
+          {
+            id: 'deck_stub',
+            title: 'Stub MCQ',
+            subject: 'Biology',
+            cardCount: 3,
+            sections: [{ name: 'General', count: 3 }],
+            createdAt: '2026-01-01T00:00:00.000Z',
+            cards: [],
+          },
+        ],
+        updateWorkspace: () => {},
+      },
+    });
+    const unloadedRead = await unloadedGateway.processToolCall({
+      id: 'g_unloaded',
+      name: 'get_resource',
+      arguments: { resourceType: 'mcq_deck', id: 'deck_stub' },
+    });
+    assert.equal(unloadedRead.resultForModel.ok, true);
+    assert.equal(unloadedRead.resultForModel.cardsContentLoaded, false);
+    assert.ok(typeof unloadedRead.resultForModel.limitation === 'string');
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('A4 & A5: detects same-length middle edits, SRS/MCQ edits, destination renames, TTL expiry, and AbortSignal cancellation', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = makeMemoryLocalStorage() as unknown as Storage;
+  try {
+    const h = createHarness('uid_a4_a5');
+
+    // 1. Same-length middle-of-note edit triggers conflict on update_note
+    const noteBefore = 'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa';
+    const noteSameLen = 'Alpha Beta Gamma DELTA Epsilon Zeta Eta Theta Iota Kappa';
+    assert.equal(noteBefore.length, noteSameLen.length);
+    h.setWorkspace({
+      ...h.getWorkspace(),
+      topics: h.getWorkspace().topics.map((t) =>
+        t.id === 'topic_mitosis' ? { ...t, notes: makeNoteWithText(noteBefore) } : t
+      ),
+    });
+
+    const editProposal = await h.gateway.processToolCall({
+      id: 'v_mid',
+      name: 'update_note',
+      arguments: { topicId: 'topic_mitosis', markdown: 'Replaced body' },
+    });
+    assert.ok(editProposal.pendingAction);
+
+    // Concurrent same-length edit in the middle of the note
+    h.setWorkspace({
+      ...h.getWorkspace(),
+      topics: h.getWorkspace().topics.map((t) =>
+        t.id === 'topic_mitosis' ? { ...t, notes: makeNoteWithText(noteSameLen) } : t
+      ),
+    });
+    const midConflict = await h.gateway.approveAndExecute(
+      editProposal.pendingAction.actionId,
+      createUserApprovalToken(editProposal.pendingAction)
+    );
+    assert.equal(midConflict.ok, false);
+    assert.equal(midConflict.action?.status, 'conflict');
+
+    // 2. Destination folder rename triggers conflict on move_resource
+    const moveProposal = await h.gateway.processToolCall({
+      id: 'v_dest',
+      name: 'move_resource',
+      arguments: {
+        resourceType: 'note',
+        id: 'topic_empty',
+        targetSubjectId: 'subj_bio',
+        targetFolderId: 'nf_cells',
+      },
+    });
+    assert.ok(moveProposal.pendingAction);
+
+    h.setWorkspace({
+      ...h.getWorkspace(),
+      noteFolders: (h.getWorkspace().noteFolders || []).map((f) =>
+        f.id === 'nf_cells' ? { ...f, name: 'Renamed Concurrently' } : f
+      ),
+    });
+    const destConflict = await h.gateway.approveAndExecute(
+      moveProposal.pendingAction.actionId,
+      createUserApprovalToken(moveProposal.pendingAction)
+    );
+    assert.equal(destConflict.ok, false);
+    assert.equal(destConflict.action?.status, 'conflict');
+
+    // 3. Approval TTL expiration rejects stale approvals
+    const pm = new AgentPermissionManager({ approvalTtlMs: 20 });
+    const expiringAction = pm.createPendingAction({
+      toolName: 'create_note',
+      permissionTier: 'ordinary_write',
+      validatedArgs: { title: 'Fast', subjectId: 'subj_bio', markdown: 'Text' },
+      preview: {
+        title: 'Create note',
+        summary: 'Fast',
+        targetLabel: 'Biology',
+        resourceType: 'note',
+        changes: [],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    const ttlRes = pm.verifyAndMarkApproved(
+      expiringAction.actionId,
+      createUserApprovalToken(expiringAction)
+    );
+    assert.equal(ttlRes.ok, false);
+    assert.equal(ttlRes.code, 'expired');
+    assert.equal(pm.getPendingAction(expiringAction.actionId)?.status, 'expired');
+
+    // 4. AbortSignal cancellation propagates through runAgentTurn and handleAssistantAgentStep
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      () =>
+        h.gateway.runAgentTurn({
+          model: 'gemini-2.5-flash',
+          userPrompt: 'Hello',
+          systemInstruction: 'Test',
+          signal: controller.signal,
+          callModelStep: async () => {
+            throw new Error('Should not run after abort');
+          },
+        }),
+      /aborted|AbortError/i
+    );
+
+    const ledger = createInMemoryServerUsageLedger();
+    let passedSignal: AbortSignal | undefined;
+    const reqAbort = new AbortController();
+    const resAbort = createMockRes();
+    await handleAssistantAgentStep(
+      {
+        method: 'POST',
+        body: {
+          model: 'gemini-2.5-flash',
+          input: 'Hi',
+          tools: [],
+          byok: { provider: 'gemini', apiKey: 'AIzaSyFakeTestKeyForUnitTest123456' },
+        },
+      },
+      resAbort,
+      {
+        authenticate: async () => ({ uid: 'u_sig', emailVerified: true, isAnonymous: false }),
+        usageLedger: ledger,
+        runAgentStep: async (params) => {
+          passedSignal = params.signal;
+          reqAbort.abort();
+          return {
+            id: 'int_sig',
+            status: 'completed',
+            outputText: 'ok',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          };
+        },
+      }
+    );
+    assert.ok(passedSignal instanceof AbortSignal);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('D1-D5: list_folders, create_folder, move_resource, rename_resource (6 types), and organize_resources with partial failures', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = makeMemoryLocalStorage() as unknown as Storage;
+  try {
+    let ws = createSampleWorkspace();
+    // Create identically named folders in all 3 stores inside Biology to verify isolation
+    ws.noteFolders = [
+      ...(ws.noteFolders || []),
+      {
+        id: 'nf_genetics',
+        subjectId: 'subj_bio',
+        name: 'Genetics',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    ws.deckGroups = [
+      ...(ws.deckGroups || []),
+      {
+        id: 'dg_genetics',
+        subjectId: 'subj_bio',
+        name: 'Genetics',
+        sectionNames: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    ws.mcqFolders = [
+      ...(ws.mcqFolders || []),
+      {
+        id: 'mf_genetics',
+        subject: 'Biology',
+        name: 'Genetics',
+        deckIds: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    let mcqs = createSampleMcqDecks();
+    const movedMcqSubjects: Array<{ deckId: string; subject: string }> = [];
+
+    const gateway = new StudyWebAgentGateway({
+      workspaceAccess: {
+        uid: 'uid_d_tests',
+        getWorkspace: () => ws,
+        getMcqDecks: () => mcqs,
+        updateWorkspace: (updater) => {
+          ws = updater(ws);
+        },
+        renameMcqDeck: async (deckId, newTitle) => {
+          mcqs = mcqs.map((d) => (d.id === deckId ? { ...d, title: newTitle } : d));
+          return { ok: true };
+        },
+        moveMcqDeckSubject: async (deckId, newSubject) => {
+          movedMcqSubjects.push({ deckId, subject: newSubject });
+          mcqs = mcqs.map((d) => (d.id === deckId ? { ...d, subject: newSubject } : d));
+          return { ok: true };
+        },
+      },
+    });
+
+    // D1: list_folders separates all 3 stores cleanly
+    const listed = await gateway.processToolCall({
+      id: 'd1',
+      name: 'list_folders',
+      arguments: { subjectId: 'subj_bio' },
+    });
+    assert.equal(listed.resultForModel.ok, true);
+    const noteFolders = listed.resultForModel.noteFolders as Array<{ id: string; name: string }>;
+    const flashcardFolders = listed.resultForModel.flashcardFolders as Array<{ id: string; name: string }>;
+    const mcqFolders = listed.resultForModel.mcqFolders as Array<{ id: string; name: string }>;
+    assert.ok(noteFolders.some((f) => f.id === 'nf_genetics' && f.name === 'Genetics'));
+    assert.ok(flashcardFolders.some((f) => f.id === 'dg_genetics' && f.name === 'Genetics'));
+    assert.ok(mcqFolders.some((f) => f.id === 'mf_genetics' && f.name === 'Genetics'));
+
+    // D2: create_folder rejects nesting in flashcard store, succeeds in mcq store and sets mcqFoldersInitialized
+    const badFlashcardFolder = await gateway.processToolCall({
+      id: 'd2_bad',
+      name: 'create_folder',
+      arguments: {
+        folderStore: 'flashcard',
+        subjectId: 'subj_bio',
+        name: 'Nested Flash',
+        parentFolderId: 'dg_genetics',
+      },
+    });
+    assert.equal(badFlashcardFolder.resultForModel.ok, false);
+
+    const mcqFolderCall = await gateway.processToolCall({
+      id: 'd2_mcq',
+      name: 'create_folder',
+      arguments: {
+        folderStore: 'mcq',
+        subjectId: 'subj_bio',
+        name: 'Exam Sprint',
+      },
+    });
+    assert.ok(mcqFolderCall.pendingAction);
+    const mcqFolderExec = await gateway.approveAndExecute(
+      mcqFolderCall.pendingAction.actionId,
+      createUserApprovalToken(mcqFolderCall.pendingAction)
+    );
+    assert.equal(mcqFolderExec.ok, true);
+    assert.equal(ws.mcqFoldersInitialized, true);
+
+    // D3: move_resource moves flashcard deck while preserving SRS + sourceMcqCardId without altering mcqFolders
+    const flashcardMoveCall = await gateway.processToolCall({
+      id: 'd3_fc',
+      name: 'move_resource',
+      arguments: {
+        resourceType: 'flashcard_deck',
+        id: 'subj_bio::mcq:deck_bio_1',
+        targetSubjectId: 'subj_chem',
+        targetFolderId: null,
+      },
+    });
+    assert.ok(flashcardMoveCall.pendingAction);
+    const flashcardMoveExec = await gateway.approveAndExecute(
+      flashcardMoveCall.pendingAction.actionId,
+      createUserApprovalToken(flashcardMoveCall.pendingAction)
+    );
+    assert.equal(flashcardMoveExec.ok, true);
+    const movedCard = ws.flashcards.find((c) => c.id === 'fc_1')!;
+    assert.equal(movedCard.subjectId, 'subj_chem');
+    assert.equal(movedCard.box, 2);
+    assert.equal(movedCard.sourceMcqDeckId, 'deck_bio_1');
+    assert.equal(movedCard.sourceMcqCardId, 'mcq_q1');
+    assert.ok(ws.mcqFolders?.some((f) => f.id === 'mf_bio' && f.deckIds.includes('deck_bio_1')));
+
+    // D3b: move_resource moves MCQ deck to Chemistry independently of flashcards
+    const mcqMoveCall = await gateway.processToolCall({
+      id: 'd3_mcq',
+      name: 'move_resource',
+      arguments: {
+        resourceType: 'mcq_deck',
+        id: 'deck_bio_1',
+        targetSubjectId: 'subj_chem',
+        targetFolderId: null,
+      },
+    });
+    assert.ok(mcqMoveCall.pendingAction);
+    const mcqMoveExec = await gateway.approveAndExecute(
+      mcqMoveCall.pendingAction.actionId,
+      createUserApprovalToken(mcqMoveCall.pendingAction)
+    );
+    assert.equal(mcqMoveExec.ok, true);
+    assert.equal(movedMcqSubjects.length, 1);
+    assert.equal(movedMcqSubjects[0].subject, 'Chemistry');
+
+    // D4: rename_resource renames flashcard_folder & mcq_folder strictly by ID without touching Genetics in other stores
+    const rnFlashFolder = await gateway.processToolCall({
+      id: 'd4_fc',
+      name: 'rename_resource',
+      arguments: { resourceType: 'flashcard_folder', id: 'dg_genetics', newName: 'Flashcard Genetics' },
+    });
+    assert.ok(rnFlashFolder.pendingAction);
+    assert.equal(
+      (
+        await gateway.approveAndExecute(
+          rnFlashFolder.pendingAction.actionId,
+          createUserApprovalToken(rnFlashFolder.pendingAction)
+        )
+      ).ok,
+      true
+    );
+    assert.equal(ws.noteFolders?.find((f) => f.id === 'nf_genetics')?.name, 'Genetics');
+    assert.equal(ws.mcqFolders?.find((f) => f.id === 'mf_genetics')?.name, 'Genetics');
+    assert.equal(ws.deckGroups?.find((f) => f.id === 'dg_genetics')?.name, 'Flashcard Genetics');
+
+    const rnMcqFolder = await gateway.processToolCall({
+      id: 'd4_mcq',
+      name: 'rename_resource',
+      arguments: { resourceType: 'mcq_folder', id: 'mf_genetics', newName: 'MCQ Genetics' },
+    });
+    assert.ok(rnMcqFolder.pendingAction);
+    assert.equal(
+      (
+        await gateway.approveAndExecute(
+          rnMcqFolder.pendingAction.actionId,
+          createUserApprovalToken(rnMcqFolder.pendingAction)
+        )
+      ).ok,
+      true
+    );
+    assert.equal(ws.mcqFolders?.find((f) => f.id === 'mf_genetics')?.name, 'MCQ Genetics');
+    assert.equal(ws.noteFolders?.find((f) => f.id === 'nf_genetics')?.name, 'Genetics');
+
+    // D5: organize_resources chains create_folder -> move_resource (targetFolderStepIndex: 0)
+    const orgCall = await gateway.processToolCall({
+      id: 'd5_ok',
+      name: 'organize_resources',
+      arguments: {
+        summary: 'Create Chemistry Reactions folder and move Alkanes into it',
+        steps: [
+          {
+            action: 'create_folder',
+            folderStore: 'note',
+            subjectId: 'subj_chem',
+            name: 'Reactions',
+          },
+          {
+            action: 'move_resource',
+            resourceType: 'note',
+            id: 'topic_empty',
+            targetSubjectId: 'subj_chem',
+            targetFolderStepIndex: 0,
+          },
+          {
+            action: 'rename_resource',
+            resourceType: 'note',
+            id: 'topic_empty',
+            newName: 'Alkanes & Mechanisms',
+          },
+        ],
+      },
+    });
+    assert.ok(orgCall.pendingAction);
+    assert.equal(orgCall.pendingAction.planSteps?.length, 3);
+    const orgExec = await gateway.approveAndExecute(
+      orgCall.pendingAction.actionId,
+      createUserApprovalToken(orgCall.pendingAction)
+    );
+    assert.equal(orgExec.ok, true);
+    const reactionsFolder = ws.noteFolders?.find((f) => f.name === 'Reactions' && f.subjectId === 'subj_chem');
+    assert.ok(reactionsFolder);
+    const movedAlkanes = ws.topics.find((t) => t.id === 'topic_empty')!;
+    assert.equal(movedAlkanes.noteFolderId, reactionsFolder.id);
+    assert.equal(movedAlkanes.name, 'Alkanes & Mechanisms');
+
+    // D5b: Mid-plan conflict yields partially_completed cleanly without rolling back Step 1
+    const partialCall = await gateway.processToolCall({
+      id: 'd5_partial',
+      name: 'organize_resources',
+      arguments: {
+        summary: 'Create Biochemistry folder and move Mitosis',
+        steps: [
+          {
+            action: 'create_folder',
+            folderStore: 'note',
+            subjectId: 'subj_bio',
+            name: 'Biochemistry',
+          },
+          {
+            action: 'move_resource',
+            resourceType: 'note',
+            id: 'topic_mitosis',
+            targetSubjectId: 'subj_bio',
+            targetFolderStepIndex: 0,
+          },
+          {
+            action: 'rename_resource',
+            resourceType: 'note',
+            id: 'topic_mitosis',
+            newName: 'Should Be Skipped',
+          },
+        ],
+      },
+    });
+    assert.ok(partialCall.pendingAction);
+
+    // Concurrent edit to topic_mitosis before user approves the plan
+    ws = {
+      ...ws,
+      topics: ws.topics.map((t) =>
+        t.id === 'topic_mitosis' ? { ...t, notes: makeNoteWithText('Concurrent edit mid-plan') } : t
+      ),
+    };
+
+    const partialExec = await gateway.approveAndExecute(
+      partialCall.pendingAction.actionId,
+      createUserApprovalToken(partialCall.pendingAction)
+    );
+    assert.equal(partialExec.ok, false);
+    assert.equal(partialExec.action?.status, 'partially_completed');
+    assert.equal(partialExec.action?.planSteps?.[0].status, 'executed');
+    assert.equal(partialExec.action?.planSteps?.[1].status, 'conflict');
+    assert.equal(partialExec.action?.planSteps?.[2].status, 'skipped');
+    assert.ok(ws.noteFolders?.some((f) => f.name === 'Biochemistry'));
+    assert.ok(gateway.journal.list().some((e) => e.status === 'partially_completed'));
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('E & F: AgentExecutionLimits enforce maxToolCalls and maxAffectedResources cleanly', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = makeMemoryLocalStorage() as unknown as Storage;
+  try {
+    const ws = createSampleWorkspace();
+    const gateway = new StudyWebAgentGateway({
+      workspaceAccess: {
+        uid: 'uid_limits',
+        getWorkspace: () => ws,
+        getMcqDecks: () => createSampleMcqDecks(),
+        updateWorkspace: (u) => {
+          u(ws);
+        },
+      },
+      limits: {
+        maxSteps: 6,
+        maxToolCalls: 2,
+        maxAffectedResources: 2,
+        maxExecutionTimeMs: 30_000,
+      },
+    });
+
+    // Reject organize_resources exceeding maxAffectedResources (3 steps > limit 2)
+    let callTurn = 0;
+    const boundedRes = await gateway.runAgentTurn({
+      model: 'gemini-2.5-flash',
+      userPrompt: 'Try 3 tool calls and oversized plan',
+      systemInstruction: 'Test limits',
+      callModelStep: async () => {
+        callTurn += 1;
+        if (callTurn === 1) {
+          return {
+            outputText: '',
+            steps: [],
+            functionCalls: [
+              { id: 't1', name: 'get_workspace_overview', arguments: {} },
+              { id: 't2', name: 'list_folders', arguments: { subjectId: 'subj_bio' } },
+              { id: 't3', name: 'get_app_capabilities', arguments: {} },
+            ],
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          };
+        }
+        return {
+          outputText: 'Stopped cleanly.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        };
+      },
+    });
+
+    assert.equal(boundedRes.hitLoopLimit, true);
+    assert.equal(boundedRes.limitReason, 'max_tool_calls');
+
+    const oversizedOrg = await gateway.processToolCall({
+      id: 'org_over',
+      name: 'organize_resources',
+      arguments: {
+        summary: 'Too many resources',
+        steps: [
+          { action: 'create_folder', folderStore: 'note', subjectId: 'subj_bio', name: 'F1' },
+          { action: 'create_folder', folderStore: 'note', subjectId: 'subj_bio', name: 'F2' },
+          { action: 'create_folder', folderStore: 'note', subjectId: 'subj_bio', name: 'F3' },
+        ],
+      },
+    });
+    assert.equal(oversizedOrg.resultForModel.ok, false);
+    assert.match(String(oversizedOrg.resultForModel.error), /limit/i);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+

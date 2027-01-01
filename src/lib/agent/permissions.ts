@@ -1,15 +1,21 @@
 /**
  * Permission and Approval Manager for StudyWeb's Agent Gateway.
  *
- * Security guarantees:
+ * Security & trust model:
+ * - Browser approval tokens represent an **application-level confirmation boundary**
+ *   (requiring an explicit client UI user gesture tied to an in-memory action ID
+ *   and canonical argument hash). Because all decrypted StudyWeb workspace state
+ *   lives client-side in the user's browser, this is NOT a cryptographic
+ *   authorization secret against a compromised client runtime; rather, it strictly
+ *   prevents autonomous/model-initiated writes, silent argument substitution,
+ *   stale execution, or post-reload execution of redacted previews.
  * - Three strict permission tiers:
  *     1. `read`: runs immediately without user approval.
  *     2. `ordinary_write`: requires user approval by default (configurable for future).
  *     3. `high_impact`: ALWAYS requires explicit user confirmation (cannot be bypassed).
- * - Pending actions are bound to a deterministic canonical hash over
- *   `(toolName, validatedArgs, expectedVersion)` so arguments can never be
- *   substituted after user approval.
- * - Approval MUST originate from an explicit user interaction (`userApproved: true`).
+ * - Pending actions expire automatically after `approvalTtlMs` (default 15 min)
+ *   and also expire across browser reloads whenever validated arguments were
+ *   redacted from persistent storage.
  * - Forbidden targets (credentials, API keys, encryption keys, security settings)
  *   are unconditionally blocked regardless of configuration.
  */
@@ -20,13 +26,18 @@ import type {
   AgentPermissionTier,
 } from './types.ts';
 
+export const DEFAULT_APPROVAL_TTL_MS = 15 * 60 * 1000;
+
 export interface AgentPermissionPolicy {
   /** Whether ordinary write operations (create note, append, rename) auto-execute without approval. Defaults to false. */
   allowAutoOrdinaryWrites: boolean;
+  /** Time-to-live (ms) before an unapproved preview expires cleanly. */
+  approvalTtlMs: number;
 }
 
 export const DEFAULT_PERMISSION_POLICY: AgentPermissionPolicy = {
   allowAutoOrdinaryWrites: false,
+  approvalTtlMs: DEFAULT_APPROVAL_TTL_MS,
 };
 
 const FORBIDDEN_NAME_PATTERN =
@@ -90,6 +101,7 @@ export function makeActionId(prefix = 'act'): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
+/** Application-level confirmation proof generated exclusively by UI click handlers. */
 export interface AgentApprovalToken {
   readonly actionId: string;
   readonly argsHash: string;
@@ -97,7 +109,7 @@ export interface AgentApprovalToken {
   readonly at: number;
 }
 
-/** Create an explicit approval token strictly from a real user UI click (never from Gemini). */
+/** Create an explicit confirmation token strictly from a real user UI click (never from Gemini). */
 export function createUserApprovalToken(action: AgentPendingAction): AgentApprovalToken {
   return Object.freeze({
     actionId: action.actionId,
@@ -115,6 +127,10 @@ export class AgentPermissionManager {
     this.policy = {
       ...DEFAULT_PERMISSION_POLICY,
       ...policy,
+      approvalTtlMs:
+        typeof policy.approvalTtlMs === 'number' && policy.approvalTtlMs > 0
+          ? policy.approvalTtlMs
+          : DEFAULT_APPROVAL_TTL_MS,
     };
   }
 
@@ -126,6 +142,10 @@ export class AgentPermissionManager {
     this.policy = {
       ...this.policy,
       ...next,
+      approvalTtlMs:
+        typeof next.approvalTtlMs === 'number' && next.approvalTtlMs > 0
+          ? next.approvalTtlMs
+          : this.policy.approvalTtlMs,
     };
   }
 
@@ -139,6 +159,7 @@ export class AgentPermissionManager {
     validatedArgs: Record<string, unknown>;
     expectedVersion?: string;
     preview: AgentActionPreview;
+    planSteps?: AgentPendingAction['planSteps'];
     conversationId?: string;
   }): AgentPendingAction {
     if (isForbiddenAgentToolName(params.toolName)) {
@@ -162,46 +183,89 @@ export class AgentPermissionManager {
       argsHash,
       ...(params.expectedVersion ? { expectedVersion: params.expectedVersion } : {}),
       preview: params.preview,
+      ...(params.planSteps ? { planSteps: params.planSteps } : {}),
       status: 'pending',
       createdAt: now,
       updatedAt: now,
+      expiresAt: now + this.policy.approvalTtlMs,
     };
     this.pending.set(action.actionId, action);
     return action;
   }
 
   getPendingAction(actionId: string): AgentPendingAction | undefined {
+    this.expireStaleActions();
     return this.pending.get(actionId);
   }
 
-  /** Restore persisted pending actions cleanly after page reload (only genuinely pending items). */
+  expireStaleActions(now = Date.now()): AgentPendingAction[] {
+    const expired: AgentPendingAction[] = [];
+    for (const [id, action] of this.pending.entries()) {
+      if (action.status !== 'pending') continue;
+      const ttlDeadline = action.expiresAt ?? action.createdAt + this.policy.approvalTtlMs;
+      if (now > ttlDeadline) {
+        const next: AgentPendingAction = {
+          ...action,
+          status: 'expired',
+          updatedAt: now,
+          error: 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.',
+        };
+        this.pending.set(id, next);
+        expired.push(next);
+      }
+    }
+    return expired;
+  }
+
+  /**
+   * Restore persisted action cards cleanly after reload.
+   * Because validated arguments containing workspace content are redacted from
+   * localStorage, any previously-pending action whose full arguments are absent or
+   * whose TTL lapsed transitions cleanly to `expired` rather than staying actionable.
+   */
   hydratePendingActions(actions: AgentPendingAction[]): void {
+    const now = Date.now();
     for (const a of actions) {
       if (!a || typeof a.actionId !== 'string' || !a.toolName) continue;
       if (isForbiddenAgentToolName(a.toolName)) continue;
-      if (!this.pending.has(a.actionId)) {
-        const expectedHash = computeCanonicalArgsHash(a.toolName, a.validatedArgs, a.expectedVersion);
-        if (expectedHash === a.argsHash) {
-          this.pending.set(a.actionId, { ...a });
-        }
+      if (this.pending.has(a.actionId)) continue;
+
+      const expectedHash = computeCanonicalArgsHash(a.toolName, a.validatedArgs ?? {}, a.expectedVersion);
+      const deadline = a.expiresAt ?? a.createdAt + this.policy.approvalTtlMs;
+      const argsIntact = expectedHash === a.argsHash;
+
+      if (a.status === 'pending' && (!argsIntact || now > deadline)) {
+        this.pending.set(a.actionId, {
+          ...a,
+          status: 'expired',
+          updatedAt: now,
+          error:
+            a.error ||
+            (!argsIntact
+              ? 'Approval preview expired across reload — ask StudyWeb AI to prepare a fresh preview.'
+              : 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.'),
+        });
+      } else if (argsIntact || a.status !== 'pending') {
+        this.pending.set(a.actionId, { ...a });
       }
     }
   }
 
   listPendingActions(conversationId?: string): AgentPendingAction[] {
+    this.expireStaleActions();
     return Array.from(this.pending.values())
       .filter((a) => !conversationId || a.conversationId === conversationId)
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
   /**
-   * Verify user approval matches the exact pending action and immutable args hash.
-   * Prevents argument substitution, double execution, or model-initiated self-approval.
+   * Verify user confirmation matches the exact pending action, live TTL, and immutable args hash.
+   * Prevents argument substitution, double execution, expired approval execution, or self-approval.
    */
   verifyAndMarkApproved(
     actionId: string,
     token: AgentApprovalToken | null | undefined
-  ): { ok: true; action: AgentPendingAction } | { ok: false; error: string } {
+  ): { ok: true; action: AgentPendingAction } | { ok: false; error: string; code?: 'expired' } {
     if (!token || token.approvedByUser !== true) {
       return {
         ok: false,
@@ -210,7 +274,30 @@ export class AgentPermissionManager {
     }
     const action = this.pending.get(actionId);
     if (!action) {
-      return { ok: false, error: 'Pending action was not found or has already expired.' };
+      return { ok: false, error: 'Pending action was not found or has already expired.', code: 'expired' };
+    }
+    const now = Date.now();
+    const ttlDeadline = action.expiresAt ?? action.createdAt + this.policy.approvalTtlMs;
+    if (action.status === 'pending' && now > ttlDeadline) {
+      const expiredAction: AgentPendingAction = {
+        ...action,
+        status: 'expired',
+        updatedAt: now,
+        error: 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.',
+      };
+      this.pending.set(actionId, expiredAction);
+      return {
+        ok: false,
+        code: 'expired',
+        error: 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.',
+      };
+    }
+    if (action.status === 'expired') {
+      return {
+        ok: false,
+        code: 'expired',
+        error: 'Approval preview expired — ask StudyWeb AI to prepare a fresh preview.',
+      };
     }
     if (action.status !== 'pending') {
       return {
@@ -235,7 +322,6 @@ export class AgentPermissionManager {
         error: 'Action arguments changed after preview generation; approval rejected for safety.',
       };
     }
-    const now = Date.now();
     const updated: AgentPendingAction = {
       ...action,
       status: 'executing',
@@ -250,7 +336,7 @@ export class AgentPermissionManager {
     actionId: string,
     patch: Pick<
       AgentPendingAction,
-      'status' | 'executedAt' | 'resultSummary' | 'verificationMessage' | 'error'
+      'status' | 'executedAt' | 'resultSummary' | 'verificationMessage' | 'error' | 'planSteps'
     >
   ): AgentPendingAction | undefined {
     const existing = this.pending.get(actionId);

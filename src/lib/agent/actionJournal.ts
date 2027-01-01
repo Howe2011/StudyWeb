@@ -1,9 +1,13 @@
 /**
  * Persistent Action Journal for StudyWeb's Agent Gateway.
  *
- * Records executed operations, affected resource IDs, timestamps, verification
- * status, and previous-state snapshots (foundation for undo and audit history).
- * Strictly strips any credential-like fields and stays account-scoped locally.
+ * Security & privacy invariant:
+ * - Persists ONLY non-sensitive audit metadata (IDs, timestamps, tool name,
+ *   permission tier, status, short non-content summary, affected resource refs,
+ *   and verification metadata) to localStorage.
+ * - Full `previousSnapshot` payloads (decrypted workspace objects/note text) stay
+ *   strictly in memory for the current active session and are NEVER serialized to
+ *   browser localStorage.
  */
 
 import type { AgentJournalEntry } from './types.ts';
@@ -26,33 +30,80 @@ function stripSecretsDeep(value: unknown, depth = 0): unknown {
   return out;
 }
 
+function toPersistedMetadata(entry: AgentJournalEntry): Omit<AgentJournalEntry, 'previousSnapshot'> {
+  return {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    ...(entry.actionId ? { actionId: entry.actionId } : {}),
+    toolName: entry.toolName,
+    permissionTier: entry.permissionTier,
+    status: entry.status,
+    summary: entry.summary.slice(0, 260),
+    affectedResources: entry.affectedResources.slice(0, 25).map((ref) => ({
+      type: ref.type,
+      id: ref.id,
+      title: ref.title.slice(0, 140),
+    })),
+    ...(entry.verification
+      ? {
+          verification: {
+            verified: entry.verification.verified,
+            message: entry.verification.message.slice(0, 260),
+            ...(entry.verification.newVersion
+              ? { newVersion: entry.verification.newVersion.slice(0, 120) }
+              : {}),
+          },
+        }
+      : {}),
+    ...(entry.error ? { error: entry.error.slice(0, 300) } : {}),
+  };
+}
+
 export class AgentActionJournal {
   private storageKey: string;
-  private entries: AgentJournalEntry[];
+  private entries: Array<Omit<AgentJournalEntry, 'previousSnapshot'>>;
+  /** Strictly in-memory pre-change snapshots for active session inspection/undo foundation. */
+  private snapshotsById = new Map<string, Record<string, unknown>>();
 
   constructor(uid?: string | null) {
     this.storageKey = `${JOURNAL_STORAGE_PREFIX}${uid || 'guest'}`;
     this.entries = this.load();
   }
 
-  private load(): AgentJournalEntry[] {
+  private load(): Array<Omit<AgentJournalEntry, 'previousSnapshot'>> {
     try {
       const raw = globalThis.localStorage?.getItem(this.storageKey);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      return parsed
+      let hadLegacySnapshot = false;
+      const cleaned = parsed
         .filter(
-          (item): item is AgentJournalEntry =>
+          (item): item is Record<string, unknown> =>
             Boolean(
               item &&
                 typeof item === 'object' &&
-                typeof item.id === 'string' &&
-                typeof item.toolName === 'string' &&
-                typeof item.timestamp === 'number'
+                typeof (item as Record<string, unknown>).id === 'string' &&
+                typeof (item as Record<string, unknown>).toolName === 'string' &&
+                typeof (item as Record<string, unknown>).timestamp === 'number'
             )
         )
+        .map((item) => {
+          if ('previousSnapshot' in item) {
+            hadLegacySnapshot = true;
+          }
+          return toPersistedMetadata(item as unknown as AgentJournalEntry);
+        })
         .slice(0, MAX_JOURNAL_ENTRIES);
+      if (hadLegacySnapshot) {
+        // Scrub any legacy unredacted snapshots stored prior to A1 hardening.
+        try {
+          globalThis.localStorage?.setItem(this.storageKey, JSON.stringify(cleaned));
+        } catch {
+          // Ignore storage write errors
+        }
+      }
+      return cleaned;
     } catch {
       return [];
     }
@@ -60,13 +111,18 @@ export class AgentActionJournal {
 
   private save(): void {
     try {
-      globalThis.localStorage?.setItem(
-        this.storageKey,
-        JSON.stringify(this.entries.slice(0, MAX_JOURNAL_ENTRIES))
-      );
+      const metadataOnly = this.entries
+        .slice(0, MAX_JOURNAL_ENTRIES)
+        .map((e) => toPersistedMetadata(e));
+      globalThis.localStorage?.setItem(this.storageKey, JSON.stringify(metadataOnly));
     } catch {
       // Ignore quota / storage failures gracefully
     }
+  }
+
+  private attachInMemorySnapshot(entry: Omit<AgentJournalEntry, 'previousSnapshot'>): AgentJournalEntry {
+    const snap = this.snapshotsById.get(entry.id);
+    return snap ? { ...entry, previousSnapshot: snap } : { ...entry };
   }
 
   record(entry: Omit<AgentJournalEntry, 'id' | 'timestamp'> & { timestamp?: number }): AgentJournalEntry {
@@ -74,8 +130,9 @@ export class AgentActionJournal {
       ? (stripSecretsDeep(entry.previousSnapshot) as Record<string, unknown>)
       : null;
 
-    const full: AgentJournalEntry = {
-      id: makeActionId('jrn'),
+    const id = makeActionId('jrn');
+    const metadata = toPersistedMetadata({
+      id,
       timestamp: entry.timestamp ?? Date.now(),
       ...(entry.actionId ? { actionId: entry.actionId } : {}),
       toolName: entry.toolName,
@@ -83,30 +140,47 @@ export class AgentActionJournal {
       status: entry.status,
       summary: entry.summary,
       affectedResources: entry.affectedResources.slice(0, 25),
-      ...(cleanSnapshot ? { previousSnapshot: cleanSnapshot } : {}),
       ...(entry.verification ? { verification: entry.verification } : {}),
       ...(entry.error ? { error: entry.error } : {}),
-    };
+    });
 
-    this.entries = [full, ...this.entries].slice(0, MAX_JOURNAL_ENTRIES);
+    if (cleanSnapshot) {
+      this.snapshotsById.set(id, cleanSnapshot);
+      // Bound in-memory snapshots to journal cap
+      if (this.snapshotsById.size > MAX_JOURNAL_ENTRIES) {
+        const oldestKey = this.snapshotsById.keys().next().value;
+        if (oldestKey) this.snapshotsById.delete(oldestKey);
+      }
+    }
+
+    this.entries = [metadata, ...this.entries].slice(0, MAX_JOURNAL_ENTRIES);
     this.save();
-    return full;
+    return this.attachInMemorySnapshot(metadata);
+  }
+
+  getPreviousSnapshot(entryId: string): Record<string, unknown> | undefined {
+    return this.snapshotsById.get(entryId);
   }
 
   list(limit = 50): AgentJournalEntry[] {
-    return this.entries.slice(0, Math.max(0, limit));
+    return this.entries
+      .slice(0, Math.max(0, limit))
+      .map((entry) => this.attachInMemorySnapshot(entry));
   }
 
   getById(id: string): AgentJournalEntry | undefined {
-    return this.entries.find((e) => e.id === id);
+    const found = this.entries.find((e) => e.id === id);
+    return found ? this.attachInMemorySnapshot(found) : undefined;
   }
 
   getByActionId(actionId: string): AgentJournalEntry | undefined {
-    return this.entries.find((e) => e.actionId === actionId);
+    const found = this.entries.find((e) => e.actionId === actionId);
+    return found ? this.attachInMemorySnapshot(found) : undefined;
   }
 
   clear(): void {
     this.entries = [];
+    this.snapshotsById.clear();
     this.save();
   }
 }

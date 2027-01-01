@@ -59,7 +59,15 @@ export interface AgentActionPreview {
   title: string;
   summary: string;
   targetLabel: string;
-  resourceType: 'note' | 'subject' | 'note_folder' | 'mcq_deck' | 'workspace';
+  resourceType:
+    | 'note'
+    | 'subject'
+    | 'note_folder'
+    | 'flashcard_deck'
+    | 'flashcard_folder'
+    | 'mcq_deck'
+    | 'mcq_folder'
+    | 'workspace';
   resourceId?: string;
   changes: AgentActionDiffItem[];
   warnings?: string[];
@@ -67,9 +75,27 @@ export interface AgentActionPreview {
 }
 
 export interface AgentAffectedResourceRef {
-  type: 'note' | 'subject' | 'note_folder' | 'flashcard_deck' | 'mcq_deck';
+  type:
+    | 'note'
+    | 'subject'
+    | 'note_folder'
+    | 'flashcard_deck'
+    | 'flashcard_folder'
+    | 'mcq_deck'
+    | 'mcq_folder';
   id: string;
   title: string;
+}
+
+export interface AgentPlanStepStatusItem {
+  stepIndex: number;
+  action: 'create_folder' | 'move_resource' | 'rename_resource';
+  label: string;
+  resourceType: string;
+  resourceId?: string;
+  status: 'pending' | 'executed' | 'conflict' | 'failed' | 'skipped';
+  summary?: string;
+  error?: string;
 }
 
 export interface AgentToolValidationOk<TArgs = Record<string, unknown>> {
@@ -87,6 +113,12 @@ export type AgentToolValidationResult<TArgs = Record<string, unknown>> =
   | AgentToolValidationOk<TArgs>
   | AgentToolValidationError;
 
+export interface AgentMcqHydrationResult {
+  hydratedCount: number;
+  unloadedDeckIds: string[];
+  note?: string;
+}
+
 export interface AgentWorkspaceAccess {
   getWorkspace: () => WorkspaceData;
   getMcqDecks: () => QuizDeckSummary[];
@@ -94,16 +126,26 @@ export interface AgentWorkspaceAccess {
   updateWorkspace: (updater: (prev: WorkspaceData) => WorkspaceData) => void;
   /** Optional MCQ metadata rename hook using existing mcqDeckApi service. */
   renameMcqDeck?: (deckId: string, newTitle: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Optional MCQ metadata subject update hook using existing mcqDeckApi service. */
+  moveMcqDeckSubject?: (
+    deckId: string,
+    newSubjectName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  /** Optional hook to hydrate MCQ deck questions/options/explanations before search or inspection. */
+  ensureMcqDecksHydrated?: (deckIds?: string[]) => Promise<AgentMcqHydrationResult>;
   uid?: string | null;
 }
 
 export interface AgentToolExecutionResult {
   ok: boolean;
+  /** Optional granular outcome when a multi-step plan succeeds partially. */
+  partialStatus?: 'partially_completed';
   /** Structured JSON-safe data returned to Gemini or logged for verification. */
   data?: Record<string, unknown>;
   summary: string;
   affectedResources?: AgentAffectedResourceRef[];
-  /** Optional pre-change snapshot stored in Action Journal for recovery/undo foundation. */
+  planSteps?: AgentPlanStepStatusItem[];
+  /** Optional pre-change snapshot stored strictly in memory for active session audit/undo foundation. */
   previousSnapshot?: Record<string, unknown> | null;
   /** Post-execution verification details confirming state actually persisted. */
   verification?: {
@@ -143,7 +185,9 @@ export type AgentPendingActionStatus =
   | 'approved'
   | 'executing'
   | 'executed'
+  | 'partially_completed'
   | 'rejected'
+  | 'expired'
   | 'conflict'
   | 'failed';
 
@@ -152,15 +196,17 @@ export interface AgentPendingAction {
   conversationId?: string;
   toolName: string;
   permissionTier: Exclude<AgentPermissionTier, 'read'>;
-  /** Exact validated arguments approved by the user — never substituted post-approval. */
+  /** Exact validated arguments approved by the user — kept in memory only, never persisted to localStorage. */
   validatedArgs: Record<string, unknown>;
   /** Deterministic fingerprint over toolName + canonical args + expectedVersion. */
   argsHash: string;
   expectedVersion?: string;
   preview: AgentActionPreview;
+  planSteps?: AgentPlanStepStatusItem[];
   status: AgentPendingActionStatus;
   createdAt: number;
   updatedAt: number;
+  expiresAt?: number;
   approvedAt?: number;
   executedAt?: number;
   resultSummary?: string;
@@ -170,6 +216,7 @@ export interface AgentPendingAction {
 
 export type AgentJournalStatus =
   | 'executed'
+  | 'partially_completed'
   | 'rejected'
   | 'conflict'
   | 'failed'
@@ -191,6 +238,13 @@ export interface AgentJournalEntry {
     newVersion?: string;
   };
   error?: string;
+}
+
+export interface AgentExecutionLimits {
+  maxSteps?: number;
+  maxToolCalls?: number;
+  maxAffectedResources?: number;
+  maxExecutionTimeMs?: number;
 }
 
 export type AgentActivityPhase =

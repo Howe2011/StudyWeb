@@ -135,6 +135,8 @@ export interface ContextRetrievalOptions {
   topicIds?: string[];
   /** Restrict search strictly to specific resource keys (`note:id`, `flashcard_deck:id`, `mcq_deck:id`). */
   resourceKeys?: string[];
+  /** Restrict search strictly to specific resource kinds BEFORE scoring/truncation. */
+  sourceKinds?: IndexedResourceKind[];
   /** Prefer diverse topics/headings over near-duplicate passages from the same note. */
   coverageAware?: boolean;
   /** Minimum relevance score when querying across the whole workspace. */
@@ -652,6 +654,21 @@ function buildChunksForMcqDeck(
   }
   emit();
 
+  if (chunks.length === 0 && (deck.cardCount || 0) > 0 && (deck.title || subjectName)) {
+    chunks.push(
+      makeChunk({
+        id: `mcq:${deck.id}:meta`,
+        sourceKind: 'mcq_deck',
+        sourceId: deck.id,
+        subjectId,
+        subjectName,
+        topicName: deck.title || 'Untitled MCQ deck',
+        heading: `MCQs: ${deck.title || 'Untitled MCQ deck'} (Metadata only)`,
+        content: `MCQ Deck: ${deck.title || 'Untitled MCQ deck'}\nSubject: ${subjectName}\nQuestions: ${deck.cardCount} (question contents not loaded)`,
+      })
+    );
+  }
+
   return { chunks, headings: [`MCQs: ${deck.title || 'Untitled MCQ deck'}`] };
 }
 
@@ -719,6 +736,10 @@ function computeResourceFingerprintForTopic(topic: StudyTopic, subjectName: stri
     name: topic.name || '',
     subjectId: topic.subjectId || '',
     subjectName,
+    noteFolderId: topic.noteFolderId || '',
+    noteParentTopicId: topic.noteParentTopicId || '',
+    tags: topic.tags || [],
+    confidence: topic.confidence || 0,
     updatedAt: note?.updatedAt || '',
     summary: note?.summary || '',
     sections: note?.sections || [],
@@ -931,9 +952,12 @@ export function updateStudyWebContextIndex(
     const key = `mcq_deck:${deck.id}`;
     const fp = fingerprintString(
       JSON.stringify({
+        id: deck.id,
         title: deck.title || '',
         subject: subjLabel,
-        cards: (deck.cards || []).map((c) => [c.question, c.answer, c.options || []]),
+        sections: deck.sections || [],
+        cardCount: deck.cardCount || 0,
+        cards: (deck.cards || []).map((c) => [c.id || '', c.question, c.answer, c.options || [], c.correctIndex ?? -1]),
       })
     );
     upsertResource(key, fp, () => {
@@ -1050,6 +1074,9 @@ export function classifyContextBudgetProfile(params: {
 // ---------------------------------------------------------------------------
 
 function chunkMatchesFilter(chunk: ContextChunk, opts: ContextRetrievalOptions): boolean {
+  if (opts.sourceKinds && opts.sourceKinds.length > 0 && !opts.sourceKinds.includes(chunk.sourceKind)) {
+    return false;
+  }
   if (opts.subjectIds && opts.subjectIds.length > 0 && !opts.subjectIds.includes(chunk.subjectId)) {
     return false;
   }
@@ -1102,7 +1129,7 @@ function scoreChunkBm25(
 
 /**
  * Retrieve ranked, deduplicated, coverage-balanced passages from the index.
- * Strictly respects subject/topic/resource filters to prevent cross-subject leakage.
+ * Strictly respects subject/topic/resource/sourceKind filters BEFORE scoring and truncation.
  */
 export function retrieveChunksFromIndex(
   index: StudyWebContextIndex,
@@ -1112,6 +1139,8 @@ export function retrieveChunksFromIndex(
   results: RetrievedChunkResult[];
   duplicateChunksSkipped: number;
   truncated: boolean;
+  totalCandidates: number;
+  exhaustive: boolean;
 } {
   const maxChunks = opts.maxChunks ?? 10;
   const budgetTokens = opts.budgetTokens ?? 2_400;
@@ -1150,7 +1179,13 @@ export function retrieveChunksFromIndex(
   }
 
   if (candidates.length === 0) {
-    return { results: [], duplicateChunksSkipped: 0, truncated: false };
+    return {
+      results: [],
+      duplicateChunksSkipped: 0,
+      truncated: false,
+      totalCandidates: 0,
+      exhaustive: true,
+    };
   }
 
   // Compute IDF for query terms
@@ -1189,7 +1224,13 @@ export function retrieveChunksFromIndex(
         : [];
 
   if (pool.length === 0) {
-    return { results: [], duplicateChunksSkipped: 0, truncated: false };
+    return {
+      results: [],
+      duplicateChunksSkipped: 0,
+      truncated: false,
+      totalCandidates: 0,
+      exhaustive: true,
+    };
   }
 
   pool.sort((a, b) => b.score - a.score || a.chunk.id.localeCompare(b.chunk.id));
@@ -1261,7 +1302,13 @@ export function retrieveChunksFromIndex(
     truncated = true;
   }
 
-  return { results: selected, duplicateChunksSkipped, truncated };
+  return {
+    results: selected,
+    duplicateChunksSkipped,
+    truncated,
+    totalCandidates: pool.length,
+    exhaustive: !truncated,
+  };
 }
 
 // ---------------------------------------------------------------------------

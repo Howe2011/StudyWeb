@@ -58,12 +58,18 @@ import {
   testGeminiConnection,
 } from '../lib/assistantProviderClient';
 import {
+  AgentMcqHydrationResult,
   AgentModelStep,
   AgentPendingAction,
   createUserApprovalToken,
   StudyWebAgentGateway,
 } from '../lib/agent';
-import { getStoredMcqBackendMode, updateMcqDeckMetaApi } from '../lib/mcqDeckApi';
+import {
+  fetchMcqDecksApi,
+  getStoredMcqBackendMode,
+  loadMcqDeckCardsApi,
+  updateMcqDeckMetaApi,
+} from '../lib/mcqDeckApi';
 import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
 import {
   AssistantUsageLimits,
@@ -623,6 +629,11 @@ export function AssistantView({
     ): Promise<{ ok: boolean; error?: string }> => {
       try {
         await updateMcqDeckMetaApi(getStoredMcqBackendMode(), deckId, { title: newTitle });
+        const nextDecks = mcqDecksRef.current.map((d) =>
+          d.id === deckId ? { ...d, title: newTitle, updatedAt: new Date().toISOString() } : d
+        );
+        mcqDecksRef.current = nextDecks;
+        setMcqDecks(nextDecks);
         refreshMcqDecks();
         return { ok: true };
       } catch (err) {
@@ -632,11 +643,111 @@ export function AssistantView({
         };
       }
     };
+    const moveMcqDeckSubject = async (
+      deckId: string,
+      newSubjectName: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await updateMcqDeckMetaApi(getStoredMcqBackendMode(), deckId, {
+          subject: newSubjectName,
+        });
+        const nextDecks = mcqDecksRef.current.map((d) =>
+          d.id === deckId
+            ? { ...d, subject: newSubjectName, updatedAt: new Date().toISOString() }
+            : d
+        );
+        mcqDecksRef.current = nextDecks;
+        setMcqDecks(nextDecks);
+        refreshMcqDecks();
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to move MCQ deck subject.',
+        };
+      }
+    };
+    const ensureMcqDecksHydrated = async (
+      deckIds?: string[]
+    ): Promise<AgentMcqHydrationResult> => {
+      const mode = getStoredMcqBackendMode();
+      let currentDecks = mcqDecksRef.current;
+      if (currentDecks.length === 0) {
+        try {
+          const fetched = await fetchMcqDecksApi(mode);
+          if (Array.isArray(fetched.decks) && fetched.decks.length > 0) {
+            currentDecks = fetched.decks as CloudQuizDeck[];
+            mcqDecksRef.current = currentDecks;
+            setMcqDecks(currentDecks);
+          }
+        } catch {
+          // Fall back to current in-memory cached list.
+        }
+      }
+
+      const targetIdSet = deckIds && deckIds.length > 0 ? new Set(deckIds) : null;
+      const candidates = currentDecks.filter((deck) => {
+        if (targetIdSet && !targetIdSet.has(deck.id)) return false;
+        const loadedCount = Array.isArray(deck.cards) ? deck.cards.length : 0;
+        return deck.cardCount > 0 && loadedCount === 0;
+      });
+
+      if (candidates.length === 0) {
+        const stillUnloaded = currentDecks
+          .filter(
+            (d) =>
+              (!targetIdSet || targetIdSet.has(d.id)) &&
+              d.cardCount > 0 &&
+              (!Array.isArray(d.cards) || d.cards.length === 0)
+          )
+          .map((d) => d.id);
+        return { hydratedCount: 0, unloadedDeckIds: stillUnloaded };
+      }
+
+      let hydratedCount = 0;
+      const nextDecks = [...currentDecks];
+      const unloadedDeckIds: string[] = [];
+
+      for (const candidate of candidates) {
+        try {
+          const cards = await loadMcqDeckCardsApi(mode, candidate.id);
+          if (Array.isArray(cards) && cards.length > 0) {
+            hydratedCount += 1;
+            const idx = nextDecks.findIndex((d) => d.id === candidate.id);
+            if (idx >= 0) {
+              nextDecks[idx] = { ...nextDecks[idx], cards };
+            }
+          } else {
+            unloadedDeckIds.push(candidate.id);
+          }
+        } catch {
+          unloadedDeckIds.push(candidate.id);
+        }
+      }
+
+      if (hydratedCount > 0) {
+        mcqDecksRef.current = nextDecks;
+        setMcqDecks(nextDecks);
+      }
+
+      return {
+        hydratedCount,
+        unloadedDeckIds,
+        ...(unloadedDeckIds.length > 0
+          ? {
+              note: `${unloadedDeckIds.length} MCQ deck(s) could not load individual question content from storage.`,
+            }
+          : {}),
+      };
+    };
+
     const access = {
       getWorkspace: () => workspaceRef.current,
       getMcqDecks: () => mcqDecksRef.current,
       updateWorkspace: handleUpdateWorkspace,
       renameMcqDeck,
+      moveMcqDeckSubject,
+      ensureMcqDecksHydrated,
       uid,
     };
     if (!gatewayRef.current || gatewayUidRef.current !== uid) {
@@ -648,7 +759,7 @@ export function AssistantView({
     return gatewayRef.current;
   }, [handleUpdateWorkspace, refreshMcqDecks, uid]);
 
-  // Hydrate persisted pending actions safely after load/reload so approval remains hash-bound.
+  // Hydrate persisted pending actions safely after load/reload and reflect expired previews in UI state.
   useEffect(() => {
     const gateway = ensureGateway();
     const persisted: AgentPendingAction[] = [];
@@ -663,6 +774,34 @@ export function AssistantView({
     }
     if (persisted.length > 0) {
       gateway.permissions.hydratePendingActions(persisted);
+      const expiredMap = new Map<string, AgentPendingAction>();
+      for (const act of gateway.permissions.listPendingActions()) {
+        if (act.status === 'expired') {
+          expiredMap.set(act.actionId, act);
+        }
+      }
+      if (expiredMap.size > 0) {
+        setConversations((prev) =>
+          prev.map((conv) => {
+            let convChanged = false;
+            const nextMsgs = conv.messages.map((msg) => {
+              if (!msg.pendingActions || msg.pendingActions.length === 0) return msg;
+              let msgChanged = false;
+              const nextActions = msg.pendingActions.map((act) => {
+                if (act.status === 'pending' && expiredMap.has(act.actionId)) {
+                  msgChanged = true;
+                  return expiredMap.get(act.actionId)!;
+                }
+                return act;
+              });
+              if (!msgChanged) return msg;
+              convChanged = true;
+              return { ...msg, pendingActions: nextActions };
+            });
+            return convChanged ? { ...conv, messages: nextMsgs } : conv;
+          })
+        );
+      }
     }
   }, [conversations, ensureGateway]);
 
@@ -971,10 +1110,10 @@ export function AssistantView({
           signal: controller.signal,
           systemInstruction: [
             'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
-            'You can progressively inspect the workspace using your registered read tools: start with get_workspace_overview or search_resources, then inspect get_subject_structure, get_resource, or get_resource_relationships before making edits.',
-            'When a search returns truncated: true or omits items, state that honestly and narrow the search rather than claiming you checked everything.',
-            'When the user asks to create, append to, update, or rename a note/subject/folder/MCQ deck, propose the appropriate write tool — NEVER claim a change is saved until the user explicitly approves it in the preview card.',
-            'You have NO deletion, bulk-editing, credential, encryption, or security tools. Refuse politely if asked.',
+            'Follow an inspect → propose → approve → execute → verify workflow. Inspect the workspace using your registered read tools: get_workspace_overview, list_folders (which preserves separate note, flashcard, and MCQ folder stores), get_subject_structure, search_resources, get_resource, get_resource_relationships, and get_app_capabilities.',
+            'When search_resources returns exhaustive: false or truncated: true, or get_resource returns cardsContentLoaded: false, report those limitations honestly and narrow the query rather than claiming full coverage.',
+            'When the user asks to create, edit, organize, create a folder, move, or rename resources, propose the appropriate registered write tool (create_note, append_to_note, update_note, create_folder, move_resource, rename_resource, or organize_resources for chained multi-step organization). NEVER claim a change has been saved until the user approves the preview card in the UI.',
+            'You have NO deletion, bulk-editing, credential, encryption, security, or DOM-manipulation tools. Refuse politely if asked.',
             'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
           ].join(' '),
           callModelStep: async (stepReq) => {

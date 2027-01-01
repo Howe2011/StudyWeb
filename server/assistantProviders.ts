@@ -910,22 +910,25 @@ async function streamWithUserGemini(params: {
     : null;
 
   try {
-    const stream = await ai.interactions.create({
-      model: selectedModel,
-      input,
-      ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-      ...(structuredMode
-        ? {
-            response_format: {
-              type: 'text' as const,
-              mime_type: 'application/json' as const,
-              schema: buildArtifactSchema(structuredMode),
-            },
-          }
-        : {}),
-      stream: true,
-      store: false,
-    });
+    const stream = await ai.interactions.create(
+      {
+        model: selectedModel,
+        input,
+        ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+        ...(structuredMode
+          ? {
+              response_format: {
+                type: 'text' as const,
+                mime_type: 'application/json' as const,
+                schema: buildArtifactSchema(structuredMode),
+              },
+            }
+          : {}),
+        stream: true,
+        store: false,
+      },
+      { signal: params.signal }
+    );
 
     for await (const event of stream as AsyncIterable<Record<string, unknown>>) {
       if (params.signal.aborted) {
@@ -1765,17 +1768,20 @@ async function runUserGeminiAgentStep(params: {
 
   try {
     // Stateless BYOK Interactions call (`store: false` — caller replays steps cleanly)
-    const interaction = await ai.interactions.create({
-      model: selectedModel,
-      input: params.input as unknown as Parameters<typeof ai.interactions.create>[0]['input'],
-      ...(params.systemInstruction ? { system_instruction: params.systemInstruction } : {}),
-      ...(params.tools.length > 0
-        ? {
-            tools: params.tools as unknown as Parameters<typeof ai.interactions.create>[0]['tools'],
-          }
-        : {}),
-      store: false,
-    });
+    const interaction = await ai.interactions.create(
+      {
+        model: selectedModel,
+        input: params.input as unknown as Parameters<typeof ai.interactions.create>[0]['input'],
+        ...(params.systemInstruction ? { system_instruction: params.systemInstruction } : {}),
+        ...(params.tools.length > 0
+          ? {
+              tools: params.tools as unknown as Parameters<typeof ai.interactions.create>[0]['tools'],
+            }
+          : {}),
+        store: false,
+      },
+      { signal: params.signal }
+    );
 
     const rawSteps = Array.isArray((interaction as { steps?: unknown }).steps)
       ? ((interaction as { steps: Array<Record<string, unknown>> }).steps)

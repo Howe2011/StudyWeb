@@ -18,6 +18,7 @@
  */
 
 import { AgentActionJournal } from './actionJournal.ts';
+import { buildOrganizePreviewAndSteps, OrganizeResourcesArgs } from './actionPlanner.ts';
 import {
   AgentApprovalToken,
   AgentPermissionManager,
@@ -30,9 +31,11 @@ import { AgentToolRegistry } from './toolRegistry.ts';
 import { registerDefaultStudyWebTools } from './workspaceTools.ts';
 import type {
   AgentActivityItem,
+  AgentExecutionLimits,
   AgentFunctionCall,
   AgentModelStep,
   AgentPendingAction,
+  AgentPlanStepStatusItem,
   AgentToolCategory,
   AgentToolDeclaration,
   AgentToolExecutionResult,
@@ -76,10 +79,20 @@ export interface AgentRunResult {
     totalTokens: number;
   };
   hitLoopLimit: boolean;
+  limitReason?: 'max_steps' | 'max_tool_calls' | 'max_affected_resources' | 'timeout';
 }
 
 export const DEFAULT_AGENT_MAX_STEPS = 8;
-const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 16;
+export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 16;
+export const DEFAULT_MAX_AFFECTED_RESOURCES = 10;
+export const DEFAULT_MAX_EXECUTION_TIME_MS = 90_000;
+
+export const DEFAULT_AGENT_EXECUTION_LIMITS: Required<AgentExecutionLimits> = {
+  maxSteps: DEFAULT_AGENT_MAX_STEPS,
+  maxToolCalls: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+  maxAffectedResources: DEFAULT_MAX_AFFECTED_RESOURCES,
+  maxExecutionTimeMs: DEFAULT_MAX_EXECUTION_TIME_MS,
+};
 
 function friendlyPhaseForTool(toolName: string): {
   phase: AgentActivityItem['phase'];
@@ -90,6 +103,8 @@ function friendlyPhaseForTool(toolName: string): {
       return { phase: 'inspecting', label: 'Inspecting workspace overview' };
     case 'get_subject_structure':
       return { phase: 'inspecting', label: 'Inspecting subject structure' };
+    case 'list_folders':
+      return { phase: 'inspecting', label: 'Inspecting folders' };
     case 'search_resources':
       return { phase: 'searching', label: 'Searching your resources' };
     case 'get_resource':
@@ -104,16 +119,33 @@ function friendlyPhaseForTool(toolName: string): {
       return { phase: 'preparing', label: 'Preparing note addition' };
     case 'update_note':
       return { phase: 'preparing', label: 'Preparing note update' };
+    case 'create_folder':
+      return { phase: 'preparing', label: 'Preparing new folder' };
+    case 'move_resource':
+      return { phase: 'preparing', label: 'Preparing move' };
     case 'rename_resource':
       return { phase: 'preparing', label: 'Preparing rename' };
+    case 'organize_resources':
+      return { phase: 'preparing', label: 'Preparing organization plan' };
     default:
       return { phase: 'inspecting', label: 'Working on request' };
   }
 }
 
+function estimateAffectedResourceCount(
+  toolName: string,
+  validatedArgs: Record<string, unknown>
+): number {
+  if (toolName === 'organize_resources' && Array.isArray(validatedArgs.steps)) {
+    return Math.max(1, validatedArgs.steps.length);
+  }
+  return 1;
+}
+
 export interface CreateAgentGatewayOptions {
   workspaceAccess: AgentWorkspaceAccess;
   permissionPolicy?: Partial<AgentPermissionPolicy>;
+  limits?: AgentExecutionLimits;
   registerDefaults?: boolean;
 }
 
@@ -122,15 +154,53 @@ export class StudyWebAgentGateway {
   readonly permissions: AgentPermissionManager;
   readonly journal: AgentActionJournal;
   private workspaceAccess: AgentWorkspaceAccess;
+  private limits: Required<AgentExecutionLimits>;
 
   constructor(opts: CreateAgentGatewayOptions) {
     this.workspaceAccess = opts.workspaceAccess;
     this.registry = new AgentToolRegistry();
     this.permissions = new AgentPermissionManager(opts.permissionPolicy);
     this.journal = new AgentActionJournal(opts.workspaceAccess.uid);
+    this.limits = {
+      maxSteps: Math.max(1, Math.min(20, opts.limits?.maxSteps ?? DEFAULT_AGENT_MAX_STEPS)),
+      maxToolCalls: Math.max(1, Math.min(60, opts.limits?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS_PER_TURN)),
+      maxAffectedResources: Math.max(
+        1,
+        Math.min(50, opts.limits?.maxAffectedResources ?? DEFAULT_MAX_AFFECTED_RESOURCES)
+      ),
+      maxExecutionTimeMs: Math.max(
+        500,
+        Math.min(300_000, opts.limits?.maxExecutionTimeMs ?? DEFAULT_MAX_EXECUTION_TIME_MS)
+      ),
+    };
     if (opts.registerDefaults !== false) {
       registerDefaultStudyWebTools(this.registry);
     }
+  }
+
+  getExecutionLimits(): Required<AgentExecutionLimits> {
+    return { ...this.limits };
+  }
+
+  updateExecutionLimits(next: AgentExecutionLimits): void {
+    this.limits = {
+      maxSteps:
+        next.maxSteps !== undefined
+          ? Math.max(1, Math.min(20, next.maxSteps))
+          : this.limits.maxSteps,
+      maxToolCalls:
+        next.maxToolCalls !== undefined
+          ? Math.max(1, Math.min(60, next.maxToolCalls))
+          : this.limits.maxToolCalls,
+      maxAffectedResources:
+        next.maxAffectedResources !== undefined
+          ? Math.max(1, Math.min(50, next.maxAffectedResources))
+          : this.limits.maxAffectedResources,
+      maxExecutionTimeMs:
+        next.maxExecutionTimeMs !== undefined
+          ? Math.max(500, Math.min(300_000, next.maxExecutionTimeMs))
+          : this.limits.maxExecutionTimeMs,
+    };
   }
 
   updateWorkspaceAccess(next: AgentWorkspaceAccess): void {
@@ -151,12 +221,13 @@ export class StudyWebAgentGateway {
    */
   async processToolCall(
     call: AgentFunctionCall,
-    opts?: { conversationId?: string }
+    opts?: { conversationId?: string; remainingAffectedBudget?: number }
   ): Promise<{
     resultForModel: Record<string, unknown>;
     activity: AgentActivityItem;
     pendingAction?: AgentPendingAction;
     wasRead: boolean;
+    affectedCount?: number;
   }> {
     const now = Date.now();
     const friendly = friendlyPhaseForTool(call.name);
@@ -259,12 +330,42 @@ export class StudyWebAgentGateway {
       }
     }
 
+    // Enforce maxAffectedResources budget before proposing or auto-executing write operations
+    const estimatedAffected = estimateAffectedResourceCount(tool.name, validation.args);
+    const remainingBudget = opts?.remainingAffectedBudget ?? this.limits.maxAffectedResources;
+    if (estimatedAffected > remainingBudget) {
+      const limitErr = `Action touches ${estimatedAffected} item(s), which exceeds the remaining per-turn resource limit (${remainingBudget}).`;
+      return {
+        wasRead: false,
+        activity: {
+          id: makeActionId('actv'),
+          phase: 'failed',
+          label: 'Resource limit reached',
+          detail: limitErr,
+          timestamp: now,
+        },
+        resultForModel: {
+          ok: false,
+          code: 'limit_reached',
+          error: limitErr,
+        },
+      };
+    }
+
     // Write operations require approval (unless future policy explicitly allows ordinary_write)
     const expectedVersion = tool.getExpectedVersion
       ? tool.getExpectedVersion(validation.args, this.workspaceAccess)
       : undefined;
 
     if (this.permissions.needsApproval(effectiveTier)) {
+      let planSteps: AgentPlanStepStatusItem[] | undefined;
+      if (tool.name === 'organize_resources') {
+        planSteps = buildOrganizePreviewAndSteps(
+          validation.args as unknown as OrganizeResourcesArgs,
+          this.workspaceAccess
+        ).planSteps;
+      }
+
       const preview = tool.buildPreview
         ? tool.buildPreview(validation.args, this.workspaceAccess)
         : {
@@ -281,11 +382,13 @@ export class StudyWebAgentGateway {
         validatedArgs: validation.args,
         expectedVersion,
         preview,
+        ...(planSteps && planSteps.length > 0 ? { planSteps } : {}),
         conversationId: opts?.conversationId,
       });
 
       return {
         wasRead: false,
+        affectedCount: estimatedAffected,
         pendingAction,
         activity: {
           id: makeActionId('actv'),
@@ -309,6 +412,7 @@ export class StudyWebAgentGateway {
     const res = await this.executeToolWithJournal(tool, validation.args, expectedVersion, undefined);
     return {
       wasRead: false,
+      affectedCount: estimatedAffected,
       activity: {
         id: makeActionId('actv'),
         phase: res.ok ? 'completed' : 'failed',
@@ -338,15 +442,18 @@ export class StudyWebAgentGateway {
     }
     try {
       const result = await tool.execute(validatedArgs, this.workspaceAccess, { expectedVersion });
+      const journalStatus = result.ok
+        ? 'executed'
+        : result.partialStatus === 'partially_completed'
+          ? 'partially_completed'
+          : result.errorCode === 'conflict'
+            ? 'conflict'
+            : 'failed';
       this.journal.record({
         actionId,
         toolName: tool.name,
         permissionTier: tool.permissionTier,
-        status: result.ok
-          ? 'executed'
-          : result.errorCode === 'conflict'
-            ? 'conflict'
-            : 'failed',
+        status: journalStatus,
         summary: result.summary,
         affectedResources: result.affectedResources || [],
         previousSnapshot: result.previousSnapshot ?? null,
@@ -388,7 +495,12 @@ export class StudyWebAgentGateway {
   }> {
     const check = this.permissions.verifyAndMarkApproved(actionId, approvalToken);
     if (!check.ok) {
-      return { ok: false, error: check.error };
+      const existingAfterCheck = this.permissions.getPendingAction(actionId);
+      return {
+        ok: false,
+        ...(existingAfterCheck ? { action: existingAfterCheck } : {}),
+        error: check.error,
+      };
     }
 
     const action = check.action;
@@ -439,15 +551,22 @@ export class StudyWebAgentGateway {
       actionId
     );
 
-    const finalized = this.permissions.finalizeAction(actionId, {
-      status: result.ok
-        ? 'executed'
+    const finalStatus: AgentPendingAction['status'] = result.ok
+      ? 'executed'
+      : result.partialStatus === 'partially_completed'
+        ? 'partially_completed'
         : result.errorCode === 'conflict'
           ? 'conflict'
-          : 'failed',
-      ...(result.ok ? { executedAt: Date.now() } : {}),
+          : 'failed';
+
+    const finalized = this.permissions.finalizeAction(actionId, {
+      status: finalStatus,
+      ...(result.ok || result.partialStatus === 'partially_completed'
+        ? { executedAt: Date.now() }
+        : {}),
       resultSummary: result.summary,
       verificationMessage: result.verification?.message,
+      ...(result.planSteps ? { planSteps: result.planSteps } : {}),
       error: result.error,
     });
 
@@ -480,7 +599,8 @@ export class StudyWebAgentGateway {
   }
 
   /**
-   * Run a multi-step stateless Gemini agent loop with loop guard & duplicate-call protection.
+   * Run a multi-step stateless Gemini agent loop with loop guard, configurable
+   * step/tool/resource/timeout limits, and duplicate-call protection.
    */
   async runAgentTurn(params: {
     model: string;
@@ -490,12 +610,32 @@ export class StudyWebAgentGateway {
     conversationId?: string;
     callModelStep: AgentModelStepFn;
     maxSteps?: number;
+    limits?: AgentExecutionLimits;
     includeWrites?: boolean;
     signal?: AbortSignal;
     onActivity?: (items: AgentActivityItem[]) => void;
     onPendingAction?: (action: AgentPendingAction) => void;
   }): Promise<AgentRunResult> {
-    const maxSteps = Math.max(1, Math.min(12, params.maxSteps ?? DEFAULT_AGENT_MAX_STEPS));
+    const effectiveLimits = {
+      maxSteps: Math.max(
+        1,
+        Math.min(20, params.limits?.maxSteps ?? params.maxSteps ?? this.limits.maxSteps)
+      ),
+      maxToolCalls: Math.max(
+        1,
+        Math.min(60, params.limits?.maxToolCalls ?? this.limits.maxToolCalls)
+      ),
+      maxAffectedResources: Math.max(
+        1,
+        Math.min(50, params.limits?.maxAffectedResources ?? this.limits.maxAffectedResources)
+      ),
+      maxExecutionTimeMs: Math.max(
+        200,
+        Math.min(300_000, params.limits?.maxExecutionTimeMs ?? this.limits.maxExecutionTimeMs)
+      ),
+    };
+
+    const startedAt = Date.now();
     const tools = this.getToolDeclarations({ includeWrites: params.includeWrites !== false });
 
     const initialText = params.historyTranscript
@@ -511,16 +651,23 @@ export class StudyWebAgentGateway {
     const pendingActions: AgentPendingAction[] = [];
     const executedSignatures = new Set<string>();
     let totalCalls = 0;
+    let totalAffected = 0;
     let executedReadCount = 0;
     let stepCount = 0;
     let finalText = '';
+    let limitReason: AgentRunResult['limitReason'];
     const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
-    while (stepCount < maxSteps) {
+    while (stepCount < effectiveLimits.maxSteps) {
       if (params.signal?.aborted) {
         const err = new Error('Response stopped.');
         err.name = 'AbortError';
         throw err;
+      }
+
+      if (Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+        limitReason = 'timeout';
+        break;
       }
 
       stepCount += 1;
@@ -551,14 +698,30 @@ export class StudyWebAgentGateway {
           executedReadCount,
           stepCount,
           usage,
-          hitLoopLimit: false,
+          hitLoopLimit: Boolean(limitReason),
+          ...(limitReason ? { limitReason } : {}),
         };
       }
 
       const resultSteps: AgentModelStep[] = [];
       for (const call of calls) {
+        if (Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+          limitReason = 'timeout';
+          resultSteps.push({
+            type: 'function_result',
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify({
+              ok: false,
+              error: 'Agent execution time limit reached for this turn. Summarize what is completed.',
+            }),
+          });
+          continue;
+        }
+
         totalCalls += 1;
-        if (totalCalls > DEFAULT_MAX_TOOL_CALLS_PER_TURN) {
+        if (totalCalls > effectiveLimits.maxToolCalls) {
+          limitReason = 'max_tool_calls';
           resultSteps.push({
             type: 'function_result',
             call_id: call.id,
@@ -590,11 +753,17 @@ export class StudyWebAgentGateway {
 
         const outcome = await this.processToolCall(call, {
           conversationId: params.conversationId,
+          remainingAffectedBudget: Math.max(0, effectiveLimits.maxAffectedResources - totalAffected),
         });
         activities.push(outcome.activity);
         params.onActivity?.([...activities]);
 
         if (outcome.wasRead) executedReadCount += 1;
+        if (outcome.affectedCount) {
+          totalAffected += outcome.affectedCount;
+        } else if (outcome.resultForModel.code === 'limit_reached') {
+          limitReason = 'max_affected_resources';
+        }
         if (outcome.pendingAction) {
           pendingActions.push(outcome.pendingAction);
           params.onPendingAction?.(outcome.pendingAction);
@@ -609,6 +778,11 @@ export class StudyWebAgentGateway {
       }
 
       conversationSteps.push(...resultSteps);
+      if (limitReason === 'timeout') break;
+    }
+
+    if (!limitReason && stepCount >= effectiveLimits.maxSteps) {
+      limitReason = 'max_steps';
     }
 
     return {
@@ -616,13 +790,16 @@ export class StudyWebAgentGateway {
         finalText ||
         (pendingActions.length > 0
           ? 'I have prepared the requested action(s) below for your review and approval.'
-          : 'I reached the step limit while inspecting your workspace. Please try narrowing your request.'),
+          : limitReason === 'timeout'
+            ? 'I stopped after reaching the turn time limit. Please try narrowing your request.'
+            : 'I reached the step limit while inspecting your workspace. Please try narrowing your request.'),
       activities,
       pendingActions,
       executedReadCount,
       stepCount,
       usage,
       hitLoopLimit: true,
+      ...(limitReason ? { limitReason } : {}),
     };
   }
 }
