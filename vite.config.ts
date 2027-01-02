@@ -13,8 +13,8 @@ export default defineConfig(() => {
         registerType: 'prompt',
         injectRegister: null,
         includeAssets: [
+          'assets/aistudio/Gemini_Generated_Image__1__2b84e7a7.png',
           'logo.jpg',
-          'icon.svg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',

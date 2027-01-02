@@ -658,7 +658,7 @@ export const updateCalendarPlannerPreferencesTool: AgentToolDefinition<{
     if (args.plannerViewPrefs?.showCompletedTasks !== undefined) {
       changes.push({
         label: 'Planner show completed tasks',
-        before: curPlan.showCompletedTasks === false ? 'Hidden' : 'Shown',
+        before: curPlan.showCompletedTasks === true ? 'Shown' : 'Hidden',
         after: args.plannerViewPrefs.showCompletedTasks ? 'Shown' : 'Hidden',
       });
     }

@@ -656,16 +656,48 @@ export function sanitizeUserGeminiModel(raw: string | undefined): string {
   return m;
 }
 
-function mapUserProviderError(err: unknown, providerLabel: string): {
+function extractProviderErrorDetail(err: unknown): {
+  status: number;
+  detailMessage: string;
+} {
+  let status = NaN;
+  let nestedMessage = '';
+  if (typeof err === 'object' && err !== null) {
+    const e = err as {
+      status?: unknown;
+      statusCode?: unknown;
+      rawResponse?: { status?: unknown };
+      error?: { message?: unknown; code?: unknown };
+      data$?: { error?: { message?: unknown } };
+      message?: unknown;
+    };
+    const candidates = [e.status, e.statusCode, e.rawResponse?.status, e.error?.code];
+    for (const c of candidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n >= 400 && n < 600) {
+        status = n;
+        break;
+      }
+    }
+    if (typeof e.error?.message === 'string' && e.error.message.trim()) {
+      nestedMessage = e.error.message.trim();
+    } else if (typeof e.data$?.error?.message === 'string' && e.data$.error.message.trim()) {
+      nestedMessage = e.data$.error.message.trim();
+    }
+  }
+  const fallbackMsg = `Your connected Gemini API request failed.`;
+  const detailMessage = sanitizeErrorMessage(nestedMessage || err, fallbackMsg);
+  return { status, detailMessage };
+}
+
+export function mapUserProviderError(err: unknown, providerLabel: string): {
   statusCode: number;
   code: string;
   message: string;
 } {
-  const raw = sanitizeErrorMessage(err, `Your connected ${providerLabel} API request failed.`);
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err
-      ? Number((err as { status?: unknown }).status)
-      : NaN;
+  const { status, detailMessage } = extractProviderErrorDetail(err);
+  const raw =
+    detailMessage || sanitizeErrorMessage(err, `Your connected ${providerLabel} API request failed.`);
   const upper = raw.toUpperCase();
 
   if (
@@ -683,7 +715,8 @@ function mapUserProviderError(err: unknown, providerLabel: string): {
     status === 403 ||
     upper.includes('PERMISSION_DENIED') ||
     upper.includes('API_KEY_INVALID') ||
-    upper.includes('INVALID_API_KEY')
+    upper.includes('INVALID_API_KEY') ||
+    upper.includes('API KEY NOT VALID')
   ) {
     return {
       statusCode: 403,
@@ -698,15 +731,41 @@ function mapUserProviderError(err: unknown, providerLabel: string): {
       message: `Temporary quota or rate limit reached on your connected ${providerLabel} API key. This model is still available — wait briefly and retry, or check Google AI Studio usage.`,
     };
   }
-  if (status === 404 || upper.includes('NOT_FOUND')) {
+  if (
+    status === 404 ||
+    upper.includes('NOT_FOUND') ||
+    upper.includes('MODEL IS NOT FOUND') ||
+    upper.includes('DOES NOT EXIST')
+  ) {
     return {
       statusCode: 404,
       code: 'invalid_model',
       message: `The selected model is currently unavailable for your connected ${providerLabel} API key. Refresh models in AI Settings and pick another available model.`,
     };
   }
+  if (
+    upper.includes('FETCH FAILED') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ENOTFOUND') ||
+    upper.includes('EAI_AGAIN') ||
+    upper.includes('ECONNREFUSED')
+  ) {
+    return {
+      statusCode: 503,
+      code: 'provider_error',
+      message: `Temporarily unable to reach the ${providerLabel} API endpoint. Please retry shortly.`,
+    };
+  }
+  if (status === 400) {
+    return {
+      statusCode: 400,
+      code: 'invalid_request',
+      message: raw,
+    };
+  }
   return {
-    statusCode: status >= 400 && status < 600 ? status : 502,
+    statusCode: status >= 400 && status < 600 ? (status >= 500 ? 502 : status) : 502,
     code: 'provider_error',
     message: raw,
   };
@@ -1175,7 +1234,13 @@ export async function handleAssistantStatus(
       activeModel: null,
       providers,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof HttpSecurityError) {
+      res.status(err.status).json({
+        error: { code: err.status === 401 ? 'auth_required' : 'auth_error', message: err.message },
+      });
+      return;
+    }
     res.status(500).json({
       error: { code: 'internal_error', message: 'Unable to load assistant status.' },
     });
@@ -1483,9 +1548,17 @@ export async function handleAssistantChatStream(
     res.end();
   } catch (err) {
     if (err instanceof HttpSecurityError) {
-      res.status(err.status).json({
-        error: { code: err.status === 401 ? 'auth_required' : 'auth_error', message: err.message },
-      });
+      const code = err.status === 401 ? 'auth_required' : 'auth_error';
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          writeSse(res, 'error', { code, message: err.message });
+          res.end();
+        }
+      } else {
+        res.status(err.status).json({
+          error: { code, message: err.message },
+        });
+      }
       return;
     }
 

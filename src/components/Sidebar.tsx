@@ -22,6 +22,7 @@ import {
   SECONDARY_TOOL_DESTINATIONS,
 } from '../app/navigation';
 import { WorkspaceTab } from '../types';
+import { StudyWebLogo } from './StudyWebLogo';
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -93,12 +94,7 @@ export function Sidebar({
               onClick={() => handleSelect('home')}
               className="group inline-flex cursor-pointer items-center gap-2 rounded-lg py-0.5 pr-1.5 text-left transition-opacity duration-150 hover:opacity-85"
             >
-              <span
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[color-mix(in_srgb,var(--e3)_14%,var(--card))] text-[var(--e3)]"
-                aria-hidden="true"
-              >
-                <BookOpen className="h-3.5 w-3.5 stroke-[2.2]" />
-              </span>
+              <StudyWebLogo size="sm" />
               <span className="font-display text-[17px] font-extrabold tracking-tight text-[var(--ink)] whitespace-nowrap">
                 StudyWeb
               </span>

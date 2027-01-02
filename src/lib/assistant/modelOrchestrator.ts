@@ -412,10 +412,10 @@ function selectDomainToolSubset(params: {
               ? 'planner_calendar'
               : 'workspace_read';
 
-    // Cap progressive declaration list cleanly (server max 48, aim compact).
+    // Cap progressive declaration list cleanly (server max 48).
     return {
       taskType,
-      selectedToolNames: Array.from(toolSet),
+      selectedToolNames: Array.from(toolSet).slice(0, MAX_ORCHESTRATED_AGENT_TOOLS),
       isMultiDomain: matchedDomains.length > 1,
     };
   }
@@ -476,10 +476,12 @@ function selectDomainToolSubset(params: {
 
   return {
     taskType,
-    selectedToolNames: Array.from(toolSet),
+    selectedToolNames: Array.from(toolSet).slice(0, MAX_ORCHESTRATED_AGENT_TOOLS),
     isMultiDomain: matchedDomains.length > 1,
   };
 }
+
+export const MAX_ORCHESTRATED_AGENT_TOOLS = 48;
 
 export function classifyTaskAndRouting(params: {
   prompt: string;

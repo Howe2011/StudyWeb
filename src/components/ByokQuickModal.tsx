@@ -108,7 +108,19 @@ export function ByokQuickModal({
         headers: await buildApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ byok: payload }),
       });
-      const data = (await res.json()) as { ok?: boolean; model?: string; error?: string };
+      const rawText = await res.text();
+      let data: { ok?: boolean; model?: string; error?: string } = {};
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText) as { ok?: boolean; model?: string; error?: string };
+        } catch {
+          throw new Error(
+            res.ok
+              ? 'Unexpected response from AI verification server.'
+              : `AI verification server error (HTTP ${res.status}).`
+          );
+        }
+      }
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `Verification failed (HTTP ${res.status}).`);
       }

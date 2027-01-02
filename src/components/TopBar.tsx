@@ -24,6 +24,7 @@ import { AppNavigateFn, WORKSPACE_TAB_LABELS } from '../app/navigation';
 import { getDeviceInfo } from '../lib/device';
 import { BOOTSTRAP_ADMIN_EMAIL } from '../lib/syncService';
 import { PWAInstallButton } from './PwaControls';
+import { StudyWebLogo } from './StudyWebLogo';
 import {
   DecryptedProfile,
   LiveTimerState,
@@ -189,8 +190,9 @@ export function TopBar({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open workspace navigation"
-          className="font-display inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--bg)] sm:text-base lg:hidden"
+          className="font-display inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-1 text-[15px] font-extrabold tracking-tight text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--bg)] sm:text-base lg:hidden"
         >
+          <StudyWebLogo size="xs" />
           <span>StudyWeb</span>
           <ChevronDown className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
         </button>

@@ -8,6 +8,18 @@
     },
     "api/assistant/models.ts": {
       "maxDuration": 25
+    },
+    "api/assistant/usage.ts": {
+      "maxDuration": 15
+    },
+    "api/ai/autoformat.ts": {
+      "maxDuration": 60
+    },
+    "api/ai/test-key.ts": {
+      "maxDuration": 25
+    },
+    "api/import/url.ts": {
+      "maxDuration": 25
     }
   },
   "rewrites": [

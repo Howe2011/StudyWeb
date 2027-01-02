@@ -15,7 +15,9 @@ import {
   createCanonicalTask,
   deduplicateLinkedCalendarBlocks,
   deleteCanonicalTask,
+  filterPlannerTasks,
   getCalendarItemsForDate,
+  groupPlannerTasks,
   moveOrUpdateCalendarBlock,
   removeCalendarBlockAndUnscheduleTask,
   resolveEffectiveCalendarDate,
@@ -706,3 +708,98 @@ test('26. HomeDashboardView fullCalendar Month view renders b.title instead of s
     'Month view cell should not substitute subject name for block title'
   );
 });
+
+test('27. Planner All Open view excludes completed overdue tasks by default and never groups done tasks under Overdue', () => {
+  const ws = makeSampleWorkspace();
+  const todayStr = '2026-05-20';
+  const todos = [
+    {
+      id: 't_done_past',
+      title: 'Finished past essay',
+      done: true,
+      doneAt: '2026-05-12',
+      dueDate: '2026-05-10',
+      priority: 1 as const,
+      starred: false,
+      steps: [],
+      createdAt: '2026-05-01T10:00:00.000Z',
+    },
+    {
+      id: 't_open_today',
+      title: 'Today bio quiz',
+      done: false,
+      dueDate: todayStr,
+      priority: 2 as const,
+      starred: false,
+      steps: [],
+      createdAt: '2026-05-18T10:00:00.000Z',
+    },
+    {
+      id: 't_open_past',
+      title: 'Unfinished overdue lab',
+      done: false,
+      dueDate: '2026-05-15',
+      priority: 3 as const,
+      starred: false,
+      steps: [],
+      createdAt: '2026-05-10T10:00:00.000Z',
+    },
+  ];
+
+  // Default All Open (showCompletedTasks === false): done task is excluded entirely
+  const defaultVisible = filterPlannerTasks({
+    todos,
+    viewFilter: 'all',
+    showCompletedTasks: false,
+    plannerGroups: [],
+    searchQ: '',
+    subjFilter: '',
+    priFilter: '',
+    dueFilter: '',
+    sortMode: 'due',
+    todayStr,
+  });
+  assert.deepEqual(
+    defaultVisible.map((t) => t.id),
+    ['t_open_past', 't_open_today']
+  );
+
+  // Even when showCompletedTasks is explicitly enabled, done tasks with past dueDate
+  // MUST group under 'Completed' and NEVER under 'Overdue'
+  const withDoneVisible = filterPlannerTasks({
+    todos,
+    viewFilter: 'all',
+    showCompletedTasks: true,
+    plannerGroups: [],
+    searchQ: '',
+    subjFilter: '',
+    priFilter: '',
+    dueFilter: '',
+    sortMode: 'due',
+    todayStr,
+  });
+  const grouped = groupPlannerTasks({
+    filteredTodos: withDoneVisible,
+    groupMode: 'due',
+    viewFilter: 'all',
+    todayStr,
+    subjById: new Map(ws.subjects.map((s) => [s.id, s])),
+    plannerGroups: [],
+  });
+  const overdueGroup = grouped.find(([label]) => label === 'Overdue');
+  const completedGroup = grouped.find(([label]) => label === 'Completed');
+  assert.deepEqual(
+    (overdueGroup?.[1] || []).map((t) => t.id),
+    ['t_open_past']
+  );
+  assert.deepEqual(
+    (completedGroup?.[1] || []).map((t) => t.id),
+    ['t_done_past']
+  );
+
+  // Ensure PlannerView defaults showCompletedTasks to === true (hidden by default)
+  const plannerSrc = readFileSync('src/components/PlannerView.tsx', 'utf8');
+  assert.ok(plannerSrc.includes('viewPrefs?.showCompletedTasks === true'));
+  assert.ok(!plannerSrc.includes('viewPrefs?.showCompletedTasks !== false'));
+});
+

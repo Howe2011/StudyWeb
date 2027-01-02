@@ -1,4 +1,4 @@
-import { BookOpen } from 'lucide-react';
+import { StudyWebLogo } from './StudyWebLogo';
 
 interface AppLaunchScreenProps {
   progress: number;
@@ -34,12 +34,8 @@ export function AppLaunchScreen({
 
       <div className="sd-card sd-launch-card relative z-10 w-full max-w-[360px] p-7 sm:p-8">
         <div className="flex flex-col items-center text-center">
-          {/* Brand Monogram */}
-          <div
-            className="mb-4 flex h-13 w-13 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--e3)_30%,var(--line))] bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))] text-[var(--e3)] shadow-sm"
-            aria-hidden="true"
-          >
-            <BookOpen className="h-6 w-6 stroke-[2]" />
+          <div className="mb-4 flex items-center justify-center">
+            <StudyWebLogo size="lg" alt="StudyWeb logo" />
           </div>
 
           <h1 className="font-display text-2xl font-extrabold tracking-tight text-[var(--ink)]">

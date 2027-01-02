@@ -35,9 +35,9 @@ interface UserAiConfig {
   verifiedModel?: string;
 }
 
-const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_GEMINI_FORMAT_MODEL = 'gemini-3.5-flash-lite';
 const BYOK_GEMINI_CANDIDATES = [
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-4-hydrogen',
@@ -106,7 +106,7 @@ function parseUserAiConfig(
 function sanitizeAllowedModel(model: string | undefined, fallback: string): string {
   const m = (model || '').trim();
   if (!m) return fallback;
-  if (/^gemini-(?:1\.5|2\.0|pro\b)/i.test(m)) return fallback;
+  if (/^(?:gemini-(?:1\.5|2\.0|pro\b)|gemini-3\.1-flash-lite$)/i.test(m)) return fallback;
   return m;
 }
 
@@ -114,7 +114,7 @@ function buildGeminiCandidateList(config: UserAiConfig): string[] {
   const ordered: string[] = [];
   const pushUnique = (m?: string) => {
     const trimmed = (m || '').trim();
-    if (!trimmed || /^gemini-(?:1\.5|2\.0|pro\b)/i.test(trimmed)) return;
+    if (!trimmed || /^(?:gemini-(?:1\.5|2\.0|pro\b)|gemini-3\.1-flash-lite$)/i.test(trimmed)) return;
     if (!ordered.includes(trimmed)) ordered.push(trimmed);
   };
   if (config.model?.trim()) {
@@ -366,6 +366,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (config.provider === 'gemini') {
       const ai = new GoogleGenAI({
         apiKey: config.apiKey.trim(),
+        apiVersion: 'v1beta',
         httpOptions: {
           headers: { 'User-Agent': 'aistudio-build' },
         },

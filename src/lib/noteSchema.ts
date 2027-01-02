@@ -11,13 +11,13 @@ import {
   NoteTransformSnapshot,
   StructuredNoteData,
   WorkspaceData,
-} from '../types';
+} from '../types.ts';
 import {
   encodeNoteImagePoint,
   isNoteImagePoint,
   parseNoteImagePoint,
-} from './imageUtils';
-import { normalizeNoteColor } from './noteColors';
+} from './imageUtils.ts';
+import { normalizeNoteColor } from './noteColors.ts';
 import {
   encodeCalloutPoint,
   encodeCodePoint,
@@ -29,13 +29,13 @@ import {
   parseCalloutPoint,
   parseCodePoint,
   parseMathPoint,
-} from './noteFormat';
+} from './noteFormat.ts';
 import {
   computeQuickChecksum,
   getFullNoteBackupSync,
   loadFullNoteBackup,
   saveFullNoteBackupSync,
-} from './noteBackupStore';
+} from './noteBackupStore.ts';
 
 export const NOTE_SCHEMA_VERSION = 2;
 

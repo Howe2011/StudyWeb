@@ -10,7 +10,9 @@ import {
   buildModelsFromCatalogResponse,
   createInMemoryServerUsageLedger,
   getAssistantProviderDescriptors,
+  mapUserProviderError,
   registerAssistantProviderRoutes,
+  validateAssistantAgentStepRequest,
   validateAssistantChatRequest,
 } from '../server/assistantProviders';
 import statusHandler from '../api/assistant/status';
@@ -18,6 +20,11 @@ import modelsHandler from '../api/assistant/models';
 import usageHandler from '../api/assistant/usage';
 import chatStreamHandler from '../api/assistant/chat/stream';
 import {
+  MAX_ORCHESTRATED_AGENT_TOOLS,
+  classifyTaskAndRouting,
+} from '../src/lib/assistant/modelOrchestrator';
+import {
+  ARTIFACT_JSON_SCHEMAS,
   validateStructuredArtifact,
   type StructuredArtifactPayload,
 } from '../src/lib/assistantArtifactSchema';
@@ -1004,6 +1011,7 @@ test('all server and Vercel API endpoints have explicit .ts relative ESM imports
   const rootDir = process.cwd();
   const entryFiles = [
     'api/assistant/chat/stream.ts',
+    'api/assistant/agent/step.ts',
     'api/assistant/status.ts',
     'api/assistant/usage.ts',
     'api/assistant/models.ts',
@@ -1066,4 +1074,60 @@ test('all server and Vercel API endpoints have explicit .ts relative ESM imports
 
   assert.deepEqual(issues, []);
 });
+
+test('AI reliability regression: GoogleGenAiError statusCode, network 503, 48-tool cap, and valid JSON Schema', () => {
+  // 1. Speakeasy GoogleGenAiError sets .statusCode & .error.message (not .status)
+  const sdkKeyErr = {
+    name: 'CreateInteractionClientError',
+    statusCode: 400,
+    error: { message: 'API_KEY_INVALID: API key not valid.' },
+    message: 'API error occurred',
+  };
+  const mappedKey = mapUserProviderError(sdkKeyErr, 'Gemini');
+  assert.equal(mappedKey.statusCode, 403);
+  assert.equal(mappedKey.code, 'user_api_invalid');
+
+  const sdkBadReq = {
+    name: 'CreateInteractionClientError',
+    statusCode: 400,
+    error: { message: 'Invalid tool declaration in request.' },
+    message: 'API error occurred',
+  };
+  const mappedBadReq = mapUserProviderError(sdkBadReq, 'Gemini');
+  assert.equal(mappedBadReq.statusCode, 400);
+  assert.equal(mappedBadReq.code, 'invalid_request');
+
+  const netErr = new TypeError('fetch failed');
+  const mappedNet = mapUserProviderError(netErr, 'Gemini');
+  assert.equal(mappedNet.statusCode, 503);
+
+  // 2. Multi-domain prompt never exceeds server MAX_AGENT_TOOLS (48)
+  const allDomainsPrompt =
+    'Reorganize my notes, folders, specification topics, flashcards, mcq questions, planner tasks, calendar schedule, dashboard layout preferences, and analyze my weak areas';
+  const routed = classifyTaskAndRouting({
+    prompt: allDomainsPrompt,
+    artifactMode: 'auto',
+  });
+  assert.ok(routed.selectedToolNames.length <= MAX_ORCHESTRATED_AGENT_TOOLS);
+  assert.equal(MAX_ORCHESTRATED_AGENT_TOOLS, 48);
+
+  // 3. String phasePrompt validates cleanly on /api/assistant/agent/step
+  const stepReq = validateAssistantAgentStepRequest({
+    provider: 'gemini',
+    model: 'gemini-3.5-flash-lite',
+    input: 'PASS or NOTE check on draft summary',
+    tools: [],
+  });
+  assert.equal(typeof stepReq.input, 'string');
+
+  // 4. Artifact JSON schemas include explicit string types and block item properties
+  assert.equal(ARTIFACT_JSON_SCHEMAS.mcq.properties.questions.items.properties.difficulty.type, 'string');
+  assert.ok(ARTIFACT_JSON_SCHEMAS.note.properties.blocks.items.properties.type);
+
+  // 5. AssistantView multi-model phase passes phasePrompt string directly (not {role, content})
+  const assistantSrc = fs.readFileSync('src/components/AssistantView.tsx', 'utf8');
+  assert.ok(assistantSrc.includes('input: phasePrompt'));
+  assert.ok(!assistantSrc.includes("input: [{ role: 'user', content: phasePrompt }]"));
+});
+
 

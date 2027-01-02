@@ -707,10 +707,18 @@ async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<stri
     return cachedCerts.certs;
   }
 
-  const res = await fetch(GOOGLE_CERTS_URL, {
-    method: 'GET',
-    signal: AbortSignal.timeout(5000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(GOOGLE_CERTS_URL, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    throw new HttpSecurityError(
+      'Temporarily unable to verify sign-in credentials. Please retry shortly.',
+      503
+    );
+  }
   if (!res.ok) {
     throw new HttpSecurityError('Failed to retrieve Firebase authentication certificates.', 503);
   }
@@ -718,7 +726,12 @@ async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<stri
   const cacheControl = res.headers.get('cache-control') || '';
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
   const ttlSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
-  const certs = (await res.json()) as Record<string, string>;
+  let certs: Record<string, string>;
+  try {
+    certs = (await res.json()) as Record<string, string>;
+  } catch {
+    throw new HttpSecurityError('Invalid Firebase authentication certificate payload.', 503);
+  }
   if (!certs || typeof certs !== 'object') {
     throw new HttpSecurityError('Invalid Firebase authentication certificate payload.', 503);
   }

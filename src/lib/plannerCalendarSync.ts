@@ -551,3 +551,144 @@ export function isTaskActiveForToday(
     (isValidIsoDate(task.dueDate) && task.dueDate <= todayStr)
   );
 }
+
+function isoDayDiff(fromIso: string, toIso: string): number {
+  const a = new Date(`${fromIso}T12:00:00`).getTime();
+  const b = new Date(`${toIso}T12:00:00`).getTime();
+  return Math.round((b - a) / (24 * 3600 * 1000));
+}
+
+function isoDowMon0(iso: string): number {
+  return (new Date(`${iso}T12:00:00`).getDay() + 6) % 7;
+}
+
+const PLANNER_PRIORITY_LABELS: Record<0 | 1 | 2 | 3, string> = {
+  0: 'No priority',
+  1: 'Low',
+  2: 'Medium',
+  3: 'High',
+};
+
+export function filterPlannerTasks(params: {
+  todos: readonly TodoTaskItem[];
+  viewFilter: string;
+  showCompletedTasks: boolean;
+  plannerGroups: readonly PlannerGroupItem[];
+  searchQ: string;
+  subjFilter: string;
+  priFilter: string;
+  dueFilter: string;
+  sortMode: 'due' | 'pri' | 'new' | 'az';
+  todayStr: string;
+}): TodoTaskItem[] {
+  const q = params.searchQ.trim().toLowerCase();
+  return params.todos
+    .filter((t) => {
+      if (params.viewFilter === 'done') {
+        if (!t.done) return false;
+      } else {
+        if (t.done && !(params.showCompletedTasks && params.viewFilter === 'all' && params.dueFilter === '')) {
+          return false;
+        }
+        if (t.done && !params.showCompletedTasks) return false;
+        if (t.done && params.viewFilter !== 'all') return false;
+        if (params.viewFilter === 'star' && !t.starred) return false;
+        if (
+          params.viewFilter === 'today' &&
+          !(
+            t.addedToday === params.todayStr ||
+            t.dueDate === params.todayStr ||
+            resolveEffectiveCalendarDate(t) === params.todayStr
+          )
+        ) {
+          return false;
+        }
+        if (params.viewFilter.startsWith('g:')) {
+          const targetGroupId = params.viewFilter.slice(2);
+          const info = resolveTaskGroupInfo(t, [...params.plannerGroups]);
+          if (info.id !== targetGroupId) return false;
+        }
+      }
+      if (q && !(t.title + ' ' + (t.note || '')).toLowerCase().includes(q)) return false;
+      if (params.subjFilter && (t.subjectId || '') !== params.subjFilter) return false;
+      if (params.priFilter !== '' && String(t.priority) !== params.priFilter) return false;
+      if (params.dueFilter) {
+        const diff = t.dueDate ? isoDayDiff(params.todayStr, t.dueDate) : null;
+        if (params.dueFilter === 'over' && (t.done || !(diff !== null && diff < 0))) return false;
+        if (params.dueFilter === 'today' && diff !== 0) return false;
+        if (params.dueFilter === 'week' && !(diff !== null && diff >= 0 && diff <= 7)) return false;
+        if (params.dueFilter === 'none' && Boolean(t.dueDate)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const da = a.dueDate || '9999';
+      const db = b.dueDate || '9999';
+      if (params.sortMode === 'az') return a.title.localeCompare(b.title);
+      if (params.sortMode === 'new') return b.createdAt.localeCompare(a.createdAt);
+      if (params.sortMode === 'pri') return b.priority - a.priority || da.localeCompare(db);
+      return da.localeCompare(db) || b.priority - a.priority;
+    });
+}
+
+export function groupPlannerTasks(params: {
+  filteredTodos: readonly TodoTaskItem[];
+  groupMode: 'due' | 'cat' | 'sub' | 'pri' | 'none';
+  viewFilter: string;
+  todayStr: string;
+  subjById: ReadonlyMap<string, StudySubject>;
+  plannerGroups: readonly PlannerGroupItem[];
+}): Array<[string, TodoTaskItem[]]> {
+  if (params.groupMode === 'none' || params.viewFilter === 'done') {
+    return [['Tasks', [...params.filteredTodos]]];
+  }
+  const groups = new Map<string, TodoTaskItem[]>();
+  const addToGroup = (label: string, item: TodoTaskItem) => {
+    const list = groups.get(label) || [];
+    list.push(item);
+    groups.set(label, list);
+  };
+
+  for (const t of params.filteredTodos) {
+    if (params.groupMode === 'due') {
+      if (t.done) {
+        addToGroup('Completed', t);
+      } else if (!t.dueDate) {
+        addToGroup('No date', t);
+      } else {
+        const diff = isoDayDiff(params.todayStr, t.dueDate);
+        if (diff < 0) addToGroup('Overdue', t);
+        else if (diff === 0) addToGroup('Today', t);
+        else if (diff === 1) addToGroup('Tomorrow', t);
+        else if (diff <= 6 - isoDowMon0(params.todayStr)) addToGroup('This week', t);
+        else addToGroup('Later', t);
+      }
+    } else if (params.groupMode === 'cat') {
+      const info = resolveTaskGroupInfo(t, [...params.plannerGroups]);
+      addToGroup(info.name, t);
+    } else if (params.groupMode === 'sub') {
+      const s = t.subjectId ? params.subjById.get(t.subjectId) : undefined;
+      addToGroup(s?.name || 'No subject', t);
+    } else if (params.groupMode === 'pri') {
+      addToGroup(PLANNER_PRIORITY_LABELS[t.priority], t);
+    }
+  }
+
+  const orderHint: Record<string, string[]> = {
+    due: ['Overdue', 'Today', 'Tomorrow', 'This week', 'Later', 'No date', 'Completed'],
+    cat: ['Exam', ...params.plannerGroups.map((g) => g.name)],
+    pri: ['High', 'Medium', 'Low', 'No priority'],
+  };
+  const order = orderHint[params.groupMode];
+  if (!order) return Array.from(groups.entries());
+  const out: Array<[string, TodoTaskItem[]]> = [];
+  order.forEach((lbl) => {
+    const list = groups.get(lbl);
+    if (list) out.push([lbl, list]);
+  });
+  groups.forEach((list, lbl) => {
+    if (!order.includes(lbl)) out.push([lbl, list]);
+  });
+  return out;
+}
+

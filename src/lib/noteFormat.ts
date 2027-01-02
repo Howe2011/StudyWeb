@@ -3,18 +3,18 @@ import {
   NoteSectionBlock,
   StructuredNoteData,
   TimelineEventItem,
-} from '../types';
+} from '../types.ts';
 import {
   countRightArrows,
   normalizeStudySymbols,
   splitRightArrowSteps,
-} from './noteSymbols';
+} from './noteSymbols.ts';
 import {
   isNoteImagePoint,
   NoteImageWidth,
   parseNoteImagePoint,
-} from './imageUtils';
-import { parseLatexDocumentToMarkdown } from './latexRenderer';
+} from './imageUtils.ts';
+import { parseLatexDocumentToMarkdown } from './latexRenderer.ts';
 
 export function isMathPoint(point: string): boolean {
   const p = point.trim();

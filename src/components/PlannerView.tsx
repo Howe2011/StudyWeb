@@ -23,6 +23,8 @@ import {
   buildLinkedBlockMap,
   createCanonicalTask,
   deleteCanonicalTask,
+  filterPlannerTasks,
+  groupPlannerTasks,
   isValidIsoDate,
   isValidTimeHHMM,
   resolveEffectiveCalendarDate,
@@ -250,7 +252,7 @@ export function PlannerView({
 
   const viewPrefs = workspace.plannerViewPrefs;
   const compactLayout = Boolean(viewPrefs?.compactLayout);
-  const showCompletedTasks = viewPrefs?.showCompletedTasks !== false;
+  const showCompletedTasks = viewPrefs?.showCompletedTasks === true;
 
   // Filter & group state
   const [viewFilter, setViewFilter] = useState<TodoViewFilter>('all');
@@ -644,118 +646,46 @@ export function PlannerView({
     };
   }, [plannerTodos, plannerGroups, todayStr]);
 
-  const filteredTodos = useMemo(() => {
-    const q = searchQ.trim().toLowerCase();
-    return plannerTodos
-      .filter((t) => {
-        if (viewFilter === 'done') {
-          if (!t.done) return false;
-        } else {
-          if (t.done && !(showCompletedTasks && viewFilter === 'all' && dueFilter === '')) {
-            // Keep default open-task list clean while respecting explicit preference when toggled
-            return false;
-          }
-          if (t.done && !showCompletedTasks) return false;
-          if (t.done && viewFilter !== 'all') return false;
-          if (viewFilter === 'star' && !t.starred) return false;
-          if (
-            viewFilter === 'today' &&
-            !(
-              t.addedToday === todayStr ||
-              t.dueDate === todayStr ||
-              resolveEffectiveCalendarDate(t) === todayStr
-            )
-          ) {
-            return false;
-          }
-          if (viewFilter.startsWith('g:')) {
-            const targetGroupId = viewFilter.slice(2);
-            const info = resolveTaskGroupInfo(t, plannerGroups);
-            if (info.id !== targetGroupId) return false;
-          }
-        }
-        if (q && !(t.title + ' ' + (t.note || '')).toLowerCase().includes(q)) return false;
-        if (subjFilter && (t.subjectId || '') !== subjFilter) return false;
-        if (priFilter !== '' && String(t.priority) !== priFilter) return false;
-        if (dueFilter) {
-          const diff = t.dueDate ? dayDiff(todayStr, t.dueDate) : null;
-          if (dueFilter === 'over' && !(diff !== null && diff < 0)) return false;
-          if (dueFilter === 'today' && diff !== 0) return false;
-          if (dueFilter === 'week' && !(diff !== null && diff >= 0 && diff <= 7)) return false;
-          if (dueFilter === 'none' && Boolean(t.dueDate)) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        const da = a.dueDate || '9999';
-        const db = b.dueDate || '9999';
-        if (sortMode === 'az') return a.title.localeCompare(b.title);
-        if (sortMode === 'new') return b.createdAt.localeCompare(a.createdAt);
-        if (sortMode === 'pri') return b.priority - a.priority || da.localeCompare(db);
-        return da.localeCompare(db) || b.priority - a.priority;
-      });
-  }, [
-    plannerTodos,
-    viewFilter,
-    plannerGroups,
-    searchQ,
-    subjFilter,
-    priFilter,
-    dueFilter,
-    sortMode,
-    todayStr,
-  ]);
+  const filteredTodos = useMemo(
+    () =>
+      filterPlannerTasks({
+        todos: plannerTodos,
+        viewFilter,
+        showCompletedTasks,
+        plannerGroups,
+        searchQ,
+        subjFilter,
+        priFilter,
+        dueFilter,
+        sortMode,
+        todayStr,
+      }),
+    [
+      plannerTodos,
+      viewFilter,
+      showCompletedTasks,
+      plannerGroups,
+      searchQ,
+      subjFilter,
+      priFilter,
+      dueFilter,
+      sortMode,
+      todayStr,
+    ]
+  );
 
-  const groupedTodos = useMemo(() => {
-    if (groupMode === 'none' || viewFilter === 'done') {
-      return [['Tasks', filteredTodos]] as Array<[string, TodoTaskItem[]]>;
-    }
-    const groups = new Map<string, TodoTaskItem[]>();
-    const addToGroup = (label: string, item: TodoTaskItem) => {
-      const list = groups.get(label) || [];
-      list.push(item);
-      groups.set(label, list);
-    };
-
-    for (const t of filteredTodos) {
-      if (groupMode === 'due') {
-        if (!t.dueDate) addToGroup('No date', t);
-        else {
-          const diff = dayDiff(todayStr, t.dueDate);
-          if (diff < 0) addToGroup('Overdue', t);
-          else if (diff === 0) addToGroup('Today', t);
-          else if (diff === 1) addToGroup('Tomorrow', t);
-          else if (diff <= 6 - dowMon0(todayStr)) addToGroup('This week', t);
-          else addToGroup('Later', t);
-        }
-      } else if (groupMode === 'cat') {
-        const info = resolveTaskGroupInfo(t, plannerGroups);
-        addToGroup(info.name, t);
-      } else if (groupMode === 'sub') {
-        const s = t.subjectId ? subjById.get(t.subjectId) : undefined;
-        addToGroup(s?.name || 'No subject', t);
-      } else if (groupMode === 'pri') {
-        addToGroup(PRI_LABELS[t.priority], t);
-      }
-    }
-
-    const orderHint: Record<string, string[]> = {
-      due: ['Overdue', 'Today', 'Tomorrow', 'This week', 'Later', 'No date'],
-      cat: ['Exam', ...plannerGroups.map((g) => g.name)],
-      pri: ['High', 'Medium', 'Low', 'No priority'],
-    };
-    const order = orderHint[groupMode];
-    if (!order) return Array.from(groups.entries());
-    const out: Array<[string, TodoTaskItem[]]> = [];
-    order.forEach((lbl) => {
-      const list = groups.get(lbl);
-      if (list) out.push([lbl, list]);
-    });
-    groups.forEach((list, lbl) => {
-      if (!order.includes(lbl)) out.push([lbl, list]);
-    });
-    return out;
-  }, [filteredTodos, groupMode, viewFilter, todayStr, subjById, plannerGroups]);
+  const groupedTodos = useMemo(
+    () =>
+      groupPlannerTasks({
+        filteredTodos,
+        groupMode,
+        viewFilter,
+        todayStr,
+        subjById,
+        plannerGroups,
+      }),
+    [filteredTodos, groupMode, viewFilter, todayStr, subjById, plannerGroups]
+  );
 
   const doneTodayCount = plannerTodos.filter((t) => t.done && t.doneAt === todayStr).length;
   const leftTodayCount = plannerTodos.filter(

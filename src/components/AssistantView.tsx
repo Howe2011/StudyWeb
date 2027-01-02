@@ -1933,7 +1933,7 @@ export function AssistantView({
             trackedEndpointAttempts += 1;
             const stepRes = await callAssistantAgentStep({
               model: phase.modelId,
-              input: [{ role: 'user', content: phasePrompt }],
+              input: phasePrompt,
               systemInstruction:
                 phase.type === 'qa_verification'
                   ? 'You are a concise QA verifier. Output only a factual check starting with PASS: or NOTE:.'
