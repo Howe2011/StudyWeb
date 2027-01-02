@@ -35,6 +35,7 @@ import {
   AssistantConversation,
   AssistantCoverageNotice,
   AssistantMessage,
+  AssistantMessageDecisionMeta,
   createConversation,
   deleteConversation,
   groupConversationsByDate,
@@ -53,10 +54,19 @@ import {
   callAssistantAgentStep,
   fetchAvailableGeminiModelsClient,
   fetchServerAssistantUsage,
+  GeminiThinkingLevel,
   ServerAssistantUsageSnapshot,
   streamAssistantChat,
   testGeminiConnection,
 } from '../lib/assistantProviderClient';
+import {
+  EfficiencyPreset,
+  formatThinkingLevelLabel,
+  getSupportedThinkingLevelsForModel,
+  isValidThinkingLevelString,
+  THINKING_LEVEL_ORDER,
+} from '../lib/assistant/modelCapabilities';
+import { buildOrchestrationPlan } from '../lib/assistant/modelOrchestrator';
 import {
   AgentMcqHydrationResult,
   AgentModelStep,
@@ -117,6 +127,8 @@ interface AssistantViewProps {
 interface AssistantPreferences {
   defaultModel: string;
   defaultArtifactMode: AssistantArtifactMode;
+  preferredThinking: GeminiThinkingLevel | 'auto';
+  efficiencyPreset: EfficiencyPreset;
 }
 
 const PREFS_STORAGE_PREFIX = 'studyweb_assistant_prefs_v1:';
@@ -174,12 +186,32 @@ function loadPreferences(uid?: string | null): AssistantPreferences {
           : 'auto';
       const model =
         typeof parsed.defaultModel === 'string' ? parsed.defaultModel.trim() : '';
-      return { defaultModel: model, defaultArtifactMode: mode };
+      const preferredThinking: GeminiThinkingLevel | 'auto' =
+        parsed.preferredThinking === 'auto'
+          ? 'auto'
+          : isValidThinkingLevelString(parsed.preferredThinking)
+            ? parsed.preferredThinking
+            : 'auto';
+      const efficiencyPreset: EfficiencyPreset =
+        parsed.efficiencyPreset === 'balanced' || parsed.efficiencyPreset === 'quality_first'
+          ? parsed.efficiencyPreset
+          : 'usage_optimised';
+      return {
+        defaultModel: model,
+        defaultArtifactMode: mode,
+        preferredThinking,
+        efficiencyPreset,
+      };
     }
   } catch {
     // ignore storage failures
   }
-  return { defaultModel: '', defaultArtifactMode: 'auto' };
+  return {
+    defaultModel: '',
+    defaultArtifactMode: 'auto',
+    preferredThinking: 'auto',
+    efficiencyPreset: 'usage_optimised',
+  };
 }
 
 function savePreferences(prefs: AssistantPreferences, uid?: string | null): void {
@@ -428,18 +460,16 @@ export function AssistantView({
       setModelsCheckedAt(data.checkedAt);
 
       const currentId = selectedModel || prefs.defaultModel;
-      const stillValid = currentId && liveModels.some((m) => m.id === currentId);
-      if (stillValid) {
+      const isAuto = !currentId || currentId === 'auto';
+      const stillValid = !isAuto && liveModels.some((m) => m.id === currentId);
+      if (isAuto || stillValid) {
         setModelUnavailableNotice(null);
-      } else if (currentId && data.defaultModel) {
+      } else if (!isAuto) {
         setModelUnavailableNotice(
-          `Saved model "${currentId}" is not available on your key. Switched to ${data.defaultModel}.`
+          `Saved model "${currentId}" is not available on your key. Switched to Auto.`
         );
-        setSelectedModel(data.defaultModel);
-        setPrefs((p) => ({ ...p, defaultModel: data.defaultModel || '' }));
-      } else if (data.defaultModel) {
-        setSelectedModel(data.defaultModel);
-        setModelUnavailableNotice(null);
+        setSelectedModel('');
+        setPrefs((p) => ({ ...p, defaultModel: '' }));
       }
     } catch (err) {
       const message =
@@ -466,9 +496,9 @@ export function AssistantView({
           apiKey: apiKey.trim(),
           ...(verifiedModel ? { model: verifiedModel, verifiedModel } : {}),
         });
-        if (verifiedModel) {
-          setSelectedModel(verifiedModel);
-          setPrefs((p) => ({ ...p, defaultModel: verifiedModel }));
+        if (selectedModel && selectedModel !== 'auto' && !liveModels.some((m) => m.id === selectedModel)) {
+          setSelectedModel('');
+          setPrefs((p) => ({ ...p, defaultModel: '' }));
         }
         setModelUnavailableNotice(null);
         setConnectionFeedback({
@@ -489,7 +519,7 @@ export function AssistantView({
         setConnectionTesting(false);
       }
     },
-    []
+    [selectedModel]
   );
 
   const refreshMcqDecks = useCallback(() => {
@@ -586,13 +616,41 @@ export function AssistantView({
   }, [draftContextPreview, attachedRefs.length]);
 
   const liveAvailableModels = useMemo(() => models.filter((m) => m.available), [models]);
+  const isAutoModelSelected = !selectedModel || selectedModel === 'auto';
 
   const currentModelMeta = useMemo(
     () =>
-      liveAvailableModels.find((m) => m.id === selectedModel) ??
-      liveAvailableModels[0] ??
-      null,
-    [liveAvailableModels, selectedModel]
+      isAutoModelSelected
+        ? null
+        : liveAvailableModels.find((m) => m.id === selectedModel) ?? null,
+    [isAutoModelSelected, liveAvailableModels, selectedModel]
+  );
+
+  // Preview orchestration plan for header/menu display (zero API calls)
+  const previewOrchestration = useMemo(
+    () =>
+      buildOrchestrationPlan({
+        prompt: composer || 'Study chat',
+        artifactMode,
+        hasAttachments: attachedRefs.length > 0,
+        estimatedContextTokens: draftContextPreview?.estimatedTokens || 0,
+        historyTurnCount: activeConversation?.messages.length || 0,
+        availableModels: liveAvailableModels,
+        preferredModel: selectedModel || 'auto',
+        preferredThinking: prefs.preferredThinking,
+        efficiencyPreset: prefs.efficiencyPreset,
+      }),
+    [
+      activeConversation?.messages.length,
+      artifactMode,
+      attachedRefs.length,
+      composer,
+      draftContextPreview?.estimatedTokens,
+      liveAvailableModels,
+      prefs.efficiencyPreset,
+      prefs.preferredThinking,
+      selectedModel,
+    ]
   );
 
   const estimatedDraftInputTokens = useMemo(() => {
@@ -672,6 +730,7 @@ export function AssistantView({
     ): Promise<AgentMcqHydrationResult> => {
       const mode = getStoredMcqBackendMode();
       let currentDecks = mcqDecksRef.current;
+      let fetchFailed = false;
       if (currentDecks.length === 0) {
         try {
           const fetched = await fetchMcqDecksApi(mode);
@@ -681,47 +740,35 @@ export function AssistantView({
             setMcqDecks(currentDecks);
           }
         } catch {
-          // Fall back to current in-memory cached list.
+          fetchFailed = true;
         }
       }
 
       const targetIdSet = deckIds && deckIds.length > 0 ? new Set(deckIds) : null;
-      const candidates = currentDecks.filter((deck) => {
-        if (targetIdSet && !targetIdSet.has(deck.id)) return false;
+      const scopedDecks = currentDecks.filter((deck) => !targetIdSet || targetIdSet.has(deck.id));
+      const candidates = scopedDecks.filter((deck) => {
         const loadedCount = Array.isArray(deck.cards) ? deck.cards.length : 0;
-        return deck.cardCount > 0 && loadedCount === 0;
+        return deck.cardCount > 0 && loadedCount < deck.cardCount;
       });
 
-      if (candidates.length === 0) {
-        const stillUnloaded = currentDecks
-          .filter(
-            (d) =>
-              (!targetIdSet || targetIdSet.has(d.id)) &&
-              d.cardCount > 0 &&
-              (!Array.isArray(d.cards) || d.cards.length === 0)
-          )
-          .map((d) => d.id);
-        return { hydratedCount: 0, unloadedDeckIds: stillUnloaded };
-      }
-
-      let hydratedCount = 0;
       const nextDecks = [...currentDecks];
-      const unloadedDeckIds: string[] = [];
+      let hydratedCount = 0;
 
       for (const candidate of candidates) {
         try {
-          const cards = await loadMcqDeckCardsApi(mode, candidate.id);
+          const cards = await loadMcqDeckCardsApi(mode, candidate.id, {
+            expectedCardCount: candidate.cardCount,
+          });
           if (Array.isArray(cards) && cards.length > 0) {
-            hydratedCount += 1;
             const idx = nextDecks.findIndex((d) => d.id === candidate.id);
-            if (idx >= 0) {
+            const prevCount = idx >= 0 && Array.isArray(nextDecks[idx].cards) ? nextDecks[idx].cards.length : 0;
+            if (idx >= 0 && cards.length >= prevCount) {
               nextDecks[idx] = { ...nextDecks[idx], cards };
+              if (cards.length > prevCount) hydratedCount += 1;
             }
-          } else {
-            unloadedDeckIds.push(candidate.id);
           }
         } catch {
-          unloadedDeckIds.push(candidate.id);
+          fetchFailed = true;
         }
       }
 
@@ -730,14 +777,39 @@ export function AssistantView({
         setMcqDecks(nextDecks);
       }
 
+      const completeDeckIds: string[] = [];
+      const partialDeckIds: string[] = [];
+      const unloadedDeckIds: string[] = [];
+      for (const d of nextDecks) {
+        if (targetIdSet && !targetIdSet.has(d.id)) continue;
+        const loadedCount = Array.isArray(d.cards) ? d.cards.length : 0;
+        if (d.cardCount === 0 || loadedCount >= d.cardCount) {
+          completeDeckIds.push(d.id);
+        } else if (loadedCount > 0) {
+          partialDeckIds.push(d.id);
+        } else {
+          unloadedDeckIds.push(d.id);
+        }
+      }
+
+      const notes: string[] = [];
+      if (fetchFailed) {
+        notes.push('MCQ deck listing or question storage could not be reached cleanly.');
+      }
+      if (partialDeckIds.length > 0) {
+        notes.push(`${partialDeckIds.length} MCQ deck(s) only have partial question content loaded.`);
+      }
+      if (unloadedDeckIds.length > 0) {
+        notes.push(`${unloadedDeckIds.length} MCQ deck(s) could not load individual question content from storage.`);
+      }
+
       return {
         hydratedCount,
         unloadedDeckIds,
-        ...(unloadedDeckIds.length > 0
-          ? {
-              note: `${unloadedDeckIds.length} MCQ deck(s) could not load individual question content from storage.`,
-            }
-          : {}),
+        partialDeckIds,
+        completeDeckIds,
+        fetchFailed,
+        ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
       };
     };
 
@@ -952,23 +1024,9 @@ export function AssistantView({
     const cleanPrompt = promptText.trim();
     if (!cleanPrompt || isStreaming || !hasGeminiKey || !byokConfig) return;
 
-    const modelId = currentModelMeta?.id || selectedModel || '';
-    if (!modelId) {
-      setModelUnavailableNotice(
-        'No live Gemini model is selected yet. Open AI Settings and refresh models for your key.'
-      );
-      return;
-    }
-
     let base = opts?.baseConversations ?? conversations;
     let chatId = opts?.targetChatId ?? activeId;
-
-    if (!chatId || !base.some((c) => c.id === chatId)) {
-      const fresh = createConversation('gemini', modelId);
-      base = [fresh, ...base];
-      chatId = fresh.id;
-      setActiveId(fresh.id);
-    }
+    const existingMsgs = (chatId ? base.find((c) => c.id === chatId)?.messages : undefined) ?? [];
 
     const explicitRefs = opts?.contextOverride ?? attachedRefs;
 
@@ -979,6 +1037,38 @@ export function AssistantView({
       attachments: toAttachmentSpecs(explicitRefs),
       outputMode: artifactMode,
     });
+
+    // Zero-API central orchestration plan: selects execution mode, minimal tools, model, and thinking level
+    const plan = buildOrchestrationPlan({
+      prompt: cleanPrompt,
+      artifactMode,
+      hasAttachments: explicitRefs.length > 0 || bundle.attributions.length > 0,
+      estimatedContextTokens: bundle.estimatedTokens,
+      historyTurnCount: existingMsgs.length,
+      availableModels: liveAvailableModels,
+      preferredModel: selectedModel || 'auto',
+      preferredThinking: prefs.preferredThinking,
+      efficiencyPreset: prefs.efficiencyPreset,
+    });
+
+    const modelId = plan.selectedModelId || currentModelMeta?.id || selectedModel || '';
+    if (!modelId) {
+      setModelUnavailableNotice(
+        'No live Gemini model is available yet. Open AI Settings and refresh models for your key.'
+      );
+      return;
+    }
+
+    if (plan.modelSelectionSource === 'manual_fallback' && plan.fallbackNotice) {
+      setModelUnavailableNotice(plan.fallbackNotice);
+    }
+
+    if (!chatId || !base.some((c) => c.id === chatId)) {
+      const fresh = createConversation('gemini', modelId);
+      base = [fresh, ...base];
+      chatId = fresh.id;
+      setActiveId(fresh.id);
+    }
 
     // Save compact attribution refs (NO massive duplicated source excerpts stored in chat history!)
     const displayRefs: AssistantContextRef[] =
@@ -1038,6 +1128,17 @@ export function AssistantView({
           }
         : undefined;
 
+    const initialDecisionMeta: AssistantMessageDecisionMeta = {
+      modelId,
+      modelLabel: plan.selectedModelLabel,
+      modelSource: plan.modelSelectionSource,
+      thinkingLevel: plan.thinkingLevel,
+      thinkingSource: plan.thinkingSource,
+      executionMode: plan.executionMode,
+      reason: plan.decisionReason,
+      efficiencyPreset: plan.efficiencyPreset,
+    };
+
     const userMsg: AssistantMessage = {
       id: makeAssistantId('usr'),
       role: 'user',
@@ -1056,10 +1157,10 @@ export function AssistantView({
       provider: 'gemini',
       model: modelId,
       outputMode: artifactMode,
+      decisionMeta: initialDecisionMeta,
       ...(coverageNotice ? { coverageNotice } : {}),
     };
 
-    const existingMsgs = base.find((c) => c.id === chatId)?.messages ?? [];
     const nextList = appendMessageToConversation(
       appendMessageToConversation(base, chatId, userMsg, true),
       chatId,
@@ -1084,11 +1185,12 @@ export function AssistantView({
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini' }));
+    const requestStartedAt = Date.now();
+    setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini', logicalTask: true }));
 
     try {
-      const useAgentLoop = artifactMode === 'auto' || artifactMode === 'none';
-      if (useAgentLoop) {
+      const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+      if (plan.executionMode === 'agent') {
         const gateway = ensureGateway();
         const priorTurns = packedHistory.messages.slice(0, -1);
         const historyTranscript =
@@ -1103,15 +1205,20 @@ export function AssistantView({
 
         const agentResult = await gateway.runAgentTurn({
           model: modelId,
+          modelMeta,
           userPrompt: userPromptForAgent,
           historyTranscript,
           conversationId: chatId,
-          includeWrites: artifactMode === 'auto',
+          includeWrites: plan.includeWrites,
+          toolNames: plan.selectedToolNames,
+          thinkingLevel: plan.thinkingLevel,
+          thinkingSource: plan.thinkingSource,
+          limits: plan.limits,
           signal: controller.signal,
           systemInstruction: [
             'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
             'Follow an inspect → propose → approve → execute → verify workflow. Inspect the workspace using your registered read tools: get_workspace_overview, list_folders (which preserves separate note, flashcard, and MCQ folder stores), get_subject_structure, search_resources, get_resource, get_resource_relationships, and get_app_capabilities.',
-            'When search_resources returns exhaustive: false or truncated: true, or get_resource returns cardsContentLoaded: false, report those limitations honestly and narrow the query rather than claiming full coverage.',
+            'When search_resources returns exhaustive: false or truncated: true, or get_resource returns cardsContentLoaded: false or coverageStatus: partial/unloaded, report those limitations honestly rather than claiming full coverage.',
             'When the user asks to create, edit, organize, create a folder, move, or rename resources, propose the appropriate registered write tool (create_note, append_to_note, update_note, create_folder, move_resource, rename_resource, or organize_resources for chained multi-step organization). NEVER claim a change has been saved until the user approves the preview card in the UI.',
             'You have NO deletion, bulk-editing, credential, encryption, security, or DOM-manipulation tools. Refuse politely if asked.',
             'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
@@ -1122,6 +1229,9 @@ export function AssistantView({
                 model: stepReq.model,
                 input: stepReq.input as Array<Record<string, unknown>>,
                 systemInstruction: stepReq.systemInstruction,
+                thinkingLevel: stepReq.thinkingLevel,
+                // Bounded retry ONLY on read-only steps — never risk duplicate write proposals on flaky network.
+                allowTransientRetry: !plan.includeWrites,
                 tools: stepReq.tools.map((t) => ({
                   type: 'function',
                   name: t.name,
@@ -1169,7 +1279,17 @@ export function AssistantView({
           },
         });
 
-        const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+        const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+        const finalDecisionMeta: AssistantMessageDecisionMeta = {
+          ...initialDecisionMeta,
+          thinkingLevel: agentResult.thinkingLevelUsed,
+          escalated: agentResult.thinkingEscalated,
+          reason:
+            agentResult.thinkingEscalated && agentResult.escalationReason
+              ? `${initialDecisionMeta.reason} (${agentResult.escalationReason})`
+              : initialDecisionMeta.reason,
+        };
+
         setConversations((prev) =>
           updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
             ...m,
@@ -1178,6 +1298,7 @@ export function AssistantView({
               (agentResult.pendingActions.length > 0
                 ? 'I prepared the proposed change below for your review.'
                 : ''),
+            decisionMeta: finalDecisionMeta,
             ...(agentResult.activities.length > 0 ? { agentActivities: agentResult.activities } : {}),
             ...(agentResult.pendingActions.length > 0 ? { pendingActions: agentResult.pendingActions } : {}),
             ...(agentResult.usage.totalTokens > 0
@@ -1187,6 +1308,11 @@ export function AssistantView({
                     inputTokens: agentResult.usage.inputTokens,
                     outputTokens: agentResult.usage.outputTokens,
                     totalTokens: agentResult.usage.totalTokens,
+                    ...(agentResult.usage.thoughtTokens > 0
+                      ? { thoughtTokens: agentResult.usage.thoughtTokens }
+                      : {}),
+                    providerCalls: Math.max(1, agentResult.apiCallCount),
+                    latencyMs,
                     contextTokensEstimate: bundle.estimatedTokens,
                     historyTokensEstimate: packedHistory.historyTokensEstimate,
                   },
@@ -1201,7 +1327,10 @@ export function AssistantView({
               model: modelId,
               inputTokens: agentResult.usage.inputTokens,
               outputTokens: agentResult.usage.outputTokens,
+              thoughtTokens: agentResult.usage.thoughtTokens,
               totalTokens: agentResult.usage.totalTokens,
+              providerCalls: Math.max(1, agentResult.apiCallCount),
+              latencyMs,
               contextTokensEstimate: bundle.estimatedTokens,
               historyTokensEstimate: packedHistory.historyTokensEstimate,
               pricing: modelMeta,
@@ -1218,6 +1347,7 @@ export function AssistantView({
           instructions:
             'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
           artifactMode,
+          thinkingLevel: plan.thinkingLevel,
           userApi: {
             provider: 'gemini',
             apiKey: byokConfig.apiKey,
@@ -1254,17 +1384,21 @@ export function AssistantView({
             );
           },
           onUsage: (u) => {
-            const modelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? null;
+            const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+            const usedModelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? modelMeta;
             setUsage((prev) =>
               recordAssistantUsage(prev, {
                 provider: 'gemini',
                 model: u.model,
                 inputTokens: u.inputTokens,
                 outputTokens: u.outputTokens,
+                thoughtTokens: u.thoughtTokens,
                 totalTokens: u.totalTokens,
+                providerCalls: 1,
+                latencyMs,
                 contextTokensEstimate: bundle.estimatedTokens,
                 historyTokensEstimate: packedHistory.historyTokensEstimate,
-                pricing: modelMeta,
+                pricing: usedModelMeta,
                 rateLimit: u.rateLimit,
                 countAttempt: false,
               })
@@ -1272,11 +1406,18 @@ export function AssistantView({
             setConversations((prev) =>
               updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
                 ...m,
+                decisionMeta: {
+                  ...initialDecisionMeta,
+                  thinkingLevel: u.thinkingLevelUsed ?? initialDecisionMeta.thinkingLevel,
+                },
                 tokenUsage: {
                   model: u.model,
                   inputTokens: u.inputTokens,
                   outputTokens: u.outputTokens,
                   totalTokens: u.totalTokens,
+                  ...(u.thoughtTokens && u.thoughtTokens > 0 ? { thoughtTokens: u.thoughtTokens } : {}),
+                  providerCalls: 1,
+                  latencyMs,
                   contextTokensEstimate: bundle.estimatedTokens,
                   historyTokensEstimate: packedHistory.historyTokensEstimate,
                 },
@@ -1302,6 +1443,7 @@ export function AssistantView({
           message,
           aborted: code === 'aborted',
           countAttempt: false,
+          providerCalls: 1,
         })
       );
       setConversations((prev) =>
@@ -1633,6 +1775,8 @@ export function AssistantView({
           usageRefreshing={usageRefreshing}
           defaultModel={prefs.defaultModel}
           defaultArtifactMode={prefs.defaultArtifactMode}
+          preferredThinking={prefs.preferredThinking}
+          efficiencyPreset={prefs.efficiencyPreset}
           onTestConnection={handleTestConnection}
           onRefreshModels={refreshModels}
           onRefreshUsage={() => void refreshServerUsage()}
@@ -1645,6 +1789,12 @@ export function AssistantView({
           onChangeDefaultArtifactMode={(mode) => {
             setPrefs((p) => ({ ...p, defaultArtifactMode: mode }));
             setArtifactMode(mode);
+          }}
+          onChangePreferredThinking={(level) => {
+            setPrefs((p) => ({ ...p, preferredThinking: level }));
+          }}
+          onChangeEfficiencyPreset={(preset) => {
+            setPrefs((p) => ({ ...p, efficiencyPreset: preset }));
           }}
           onBackToChat={() => setActiveArea('chat')}
         />
@@ -1680,7 +1830,7 @@ export function AssistantView({
                   {activeConversation?.title || 'New conversation'}
                 </h1>
 
-                {/* Compact Genuine Gemini Model Selector */}
+                {/* Compact Orchestrated Gemini Model & Thinking Selector */}
                 <div className="relative" ref={modelMenuRef}>
                   <button
                     type="button"
@@ -1690,11 +1840,16 @@ export function AssistantView({
                     className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-[12px] font-medium text-[var(--ink)] transition-colors hover:border-[var(--e3)]"
                   >
                     <Sparkles className="h-3 w-3 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                    <span className="max-w-[140px] truncate">
+                    <span className="max-w-[175px] truncate">
                       {modelsLoading
                         ? 'Checking…'
-                        : currentModelMeta?.label ||
-                          (hasGeminiKey ? 'No models' : 'Connect key')}
+                        : !hasGeminiKey
+                          ? 'Connect key'
+                          : isAutoModelSelected
+                            ? previewOrchestration.selectedModelId
+                              ? `Auto · ${previewOrchestration.selectedModelLabel}`
+                              : 'Auto'
+                            : currentModelMeta?.label || 'No models'}
                     </span>
                     <ChevronDown className="h-3 w-3 shrink-0 text-[var(--mute)]" aria-hidden="true" />
                   </button>
@@ -1702,12 +1857,12 @@ export function AssistantView({
                   {modelMenuOpen && (
                     <div
                       role="listbox"
-                      aria-label="Select available Gemini model"
-                      className="absolute left-0 top-[calc(100%+6px)] z-40 w-[296px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl"
+                      aria-label="Select Gemini model and thinking depth"
+                      className="absolute left-0 top-[calc(100%+6px)] z-40 w-[312px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-xl"
                     >
                       <div className="flex items-center justify-between border-b border-[color-mix(in_srgb,var(--line)_70%,transparent)] px-3 py-2">
                         <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                          Available Gemini models
+                          Model routing
                         </span>
                         <button
                           type="button"
@@ -1717,10 +1872,10 @@ export function AssistantView({
                           }}
                           className="cursor-pointer text-[11px] font-medium text-[var(--e3)] hover:underline"
                         >
-                          Manage
+                          AI Settings
                         </button>
                       </div>
-                      <div className="max-h-[300px] overflow-y-auto p-1.5">
+                      <div className="max-h-[260px] overflow-y-auto p-1.5">
                         {liveAvailableModels.length === 0 ? (
                           <div className="px-3 py-3 text-[12px] leading-relaxed text-[var(--mute)]">
                             {hasGeminiKey
@@ -1730,47 +1885,130 @@ export function AssistantView({
                               : 'Connect your Google Gemini API key in AI Settings to load available models.'}
                           </div>
                         ) : (
-                          liveAvailableModels.map((m) => {
-                            const isSelected = m.id === currentModelMeta?.id;
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                role="option"
-                                aria-selected={isSelected}
-                                onClick={() => {
-                                  setSelectedModel(m.id);
-                                  setModelUnavailableNotice(null);
-                                  setModelMenuOpen(false);
-                                }}
-                                className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                  isSelected
-                                    ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
-                                    : 'hover:bg-[var(--bg)]'
-                                }`}
-                              >
-                                <span className="min-w-0 flex-1 space-y-0.5">
-                                  <span className="flex items-center justify-between gap-2">
-                                    <span className="truncate text-[12.5px] font-semibold text-[var(--ink)]">
-                                      {m.label}
-                                    </span>
-                                    {isSelected && (
-                                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
-                                    )}
+                          <>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isAutoModelSelected}
+                              onClick={() => {
+                                setSelectedModel('');
+                                setPrefs((p) => ({ ...p, defaultModel: '' }));
+                                setModelUnavailableNotice(null);
+                                setModelMenuOpen(false);
+                              }}
+                              className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                isAutoModelSelected
+                                  ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
+                                  : 'hover:bg-[var(--bg)]'
+                              }`}
+                            >
+                              <span className="min-w-0 flex-1 space-y-0.5">
+                                <span className="flex items-center justify-between gap-2">
+                                  <span className="truncate text-[12.5px] font-semibold text-[var(--ink)]">
+                                    Auto (recommended)
                                   </span>
-                                  <span className="flex flex-wrap items-center gap-x-2.5 text-[10.5px] text-[var(--mute)]">
-                                    <span className="inline-flex items-center gap-0.5">
-                                      <Zap className="h-2.5 w-2.5" aria-hidden="true" />
-                                      {speedBadge(m.speed)}
-                                    </span>
-                                    <span>{reasoningBadge(m.reasoning)} reasoning</span>
-                                  </span>
+                                  {isAutoModelSelected && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                  )}
                                 </span>
-                              </button>
-                            );
-                          })
+                                <span className="block text-[10.5px] text-[var(--mute)]">
+                                  Picks the leanest capable model per task ({previewOrchestration.selectedModelLabel || 'ready'})
+                                </span>
+                              </span>
+                            </button>
+                            {liveAvailableModels.map((m) => {
+                              const isSelected = !isAutoModelSelected && m.id === currentModelMeta?.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  onClick={() => {
+                                    setSelectedModel(m.id);
+                                    setPrefs((p) => ({ ...p, defaultModel: m.id }));
+                                    setModelUnavailableNotice(null);
+                                    setModelMenuOpen(false);
+                                  }}
+                                  className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                    isSelected
+                                      ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
+                                      : 'hover:bg-[var(--bg)]'
+                                  }`}
+                                >
+                                  <span className="min-w-0 flex-1 space-y-0.5">
+                                    <span className="flex items-center justify-between gap-2">
+                                      <span className="truncate text-[12.5px] font-semibold text-[var(--ink)]">
+                                        {m.label}
+                                      </span>
+                                      {isSelected && (
+                                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+                                      )}
+                                    </span>
+                                    <span className="flex flex-wrap items-center gap-x-2 text-[10.5px] text-[var(--mute)]">
+                                      <span className="inline-flex items-center gap-0.5">
+                                        <Zap className="h-2.5 w-2.5" aria-hidden="true" />
+                                        {speedBadge(m.speed)}
+                                      </span>
+                                      <span>· {reasoningBadge(m.reasoning)}</span>
+                                    </span>
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </>
                         )}
                       </div>
+                      {liveAvailableModels.length > 0 && (
+                        <div className="space-y-2 border-t border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[var(--bg)] px-3 py-2.5">
+                          <label className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium text-[var(--mute)]">Thinking</span>
+                            <select
+                              value={prefs.preferredThinking}
+                              onChange={(e) =>
+                                setPrefs((p) => ({
+                                  ...p,
+                                  preferredThinking: e.target.value as GeminiThinkingLevel | 'auto',
+                                }))
+                              }
+                              className="rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                            >
+                              <option value="auto">
+                                Auto ({previewOrchestration.thinkingLevel ? formatThinkingLevelLabel(previewOrchestration.thinkingLevel) : 'Adaptive'})
+                              </option>
+                              {(currentModelMeta
+                                ? getSupportedThinkingLevelsForModel(currentModelMeta)
+                                : THINKING_LEVEL_ORDER.filter((lvl) =>
+                                    liveAvailableModels.some((m) =>
+                                      getSupportedThinkingLevelsForModel(m).includes(lvl)
+                                    )
+                                  )
+                              ).map((lvl) => (
+                                <option key={lvl} value={lvl}>
+                                  {formatThinkingLevelLabel(lvl)}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium text-[var(--mute)]">Preset</span>
+                            <select
+                              value={prefs.efficiencyPreset}
+                              onChange={(e) =>
+                                setPrefs((p) => ({
+                                  ...p,
+                                  efficiencyPreset: e.target.value as EfficiencyPreset,
+                                }))
+                              }
+                              className="rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                            >
+                              <option value="usage_optimised">Usage Optimised</option>
+                              <option value="balanced">Balanced</option>
+                              <option value="quality_first">Quality First</option>
+                            </select>
+                          </label>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1973,14 +2211,31 @@ export function AssistantView({
                         </div>
                       ) : (
                         <div className="w-full space-y-2.5">
-                          <div className="flex items-center gap-2 text-[11.5px] text-[var(--mute)]">
-                            <span className="font-semibold text-[var(--ink)]">StudyWeb AI</span>
-                            {msg.model && (
-                              <span className="font-mono text-[10.5px] opacity-80">{msg.model}</span>
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--mute)]">
+                            <span className="text-[11.5px] font-semibold text-[var(--ink)]">StudyWeb AI</span>
+                            {(msg.decisionMeta?.modelLabel || msg.model) && (
+                              <span className="font-mono text-[10.5px] opacity-85">
+                                · {msg.decisionMeta?.modelLabel || msg.model}
+                              </span>
+                            )}
+                            {msg.decisionMeta?.thinkingLevel && (
+                              <span className="opacity-80">
+                                · Thinking: {formatThinkingLevelLabel(msg.decisionMeta.thinkingLevel)}
+                                {msg.decisionMeta.escalated ? ' (escalated)' : ''}
+                              </span>
+                            )}
+                            {msg.decisionMeta?.reason && (
+                              <span className="opacity-75">· {msg.decisionMeta.reason}</span>
                             )}
                             {msg.tokenUsage && msg.tokenUsage.totalTokens > 0 && (
-                              <span className="text-[10.5px] opacity-75">
+                              <span className="tabular-nums opacity-75">
                                 · {msg.tokenUsage.totalTokens.toLocaleString()} tok
+                                {msg.tokenUsage.thoughtTokens && msg.tokenUsage.thoughtTokens > 0
+                                  ? ` (${msg.tokenUsage.thoughtTokens.toLocaleString()} thought)`
+                                  : ''}
+                                {msg.tokenUsage.providerCalls && msg.tokenUsage.providerCalls > 1
+                                  ? ` · ${msg.tokenUsage.providerCalls} calls`
+                                  : ''}
                               </span>
                             )}
                           </div>

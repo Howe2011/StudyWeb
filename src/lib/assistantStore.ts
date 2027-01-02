@@ -12,6 +12,11 @@ import {
   computeCanonicalArgsHash,
   isForbiddenAgentToolName,
 } from './agent/permissions.ts';
+import {
+  isValidThinkingLevelString,
+  type EfficiencyPreset,
+  type GeminiThinkingLevel,
+} from './assistant/modelCapabilities.ts';
 import type {
   AgentActivityItem,
   AgentActivityPhase,
@@ -54,8 +59,23 @@ export interface AssistantMessageTokenUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  thoughtTokens?: number;
+  providerCalls?: number;
+  latencyMs?: number;
   contextTokensEstimate?: number;
   historyTokensEstimate?: number;
+}
+
+export interface AssistantMessageDecisionMeta {
+  modelId: string;
+  modelLabel: string;
+  modelSource: 'auto' | 'manual' | 'manual_fallback';
+  thinkingLevel: GeminiThinkingLevel | null;
+  thinkingSource: 'auto' | 'manual' | 'omitted_unsupported';
+  executionMode: 'direct_chat' | 'agent';
+  reason: string;
+  escalated?: boolean;
+  efficiencyPreset?: EfficiencyPreset;
 }
 
 export interface AssistantCoverageByType {
@@ -157,6 +177,7 @@ export interface AssistantMessage {
   contextRefs?: AssistantContextRef[];
   artifacts?: AssistantArtifact[];
   tokenUsage?: AssistantMessageTokenUsage;
+  decisionMeta?: AssistantMessageDecisionMeta;
   coverageNotice?: AssistantCoverageNotice;
   agentActivities?: AgentActivityItem[];
   pendingActions?: AgentPendingAction[];
@@ -382,11 +403,53 @@ function sanitizeMessage(
           inputTokens: Math.max(0, Math.round(Number(rawUsage.inputTokens) || 0)),
           outputTokens: Math.max(0, Math.round(Number(rawUsage.outputTokens) || 0)),
           totalTokens: Math.max(0, Math.round(Number(rawUsage.totalTokens) || 0)),
+          ...(typeof rawUsage.thoughtTokens === 'number' && rawUsage.thoughtTokens > 0
+            ? { thoughtTokens: Math.max(0, Math.round(rawUsage.thoughtTokens)) }
+            : {}),
+          ...(typeof rawUsage.providerCalls === 'number' && rawUsage.providerCalls > 0
+            ? { providerCalls: Math.max(1, Math.round(rawUsage.providerCalls)) }
+            : {}),
+          ...(typeof rawUsage.latencyMs === 'number' && rawUsage.latencyMs > 0
+            ? { latencyMs: Math.max(0, Math.round(rawUsage.latencyMs)) }
+            : {}),
           ...(typeof rawUsage.contextTokensEstimate === 'number'
             ? { contextTokensEstimate: Math.max(0, Math.round(rawUsage.contextTokensEstimate)) }
             : {}),
           ...(typeof rawUsage.historyTokensEstimate === 'number'
             ? { historyTokensEstimate: Math.max(0, Math.round(rawUsage.historyTokensEstimate)) }
+            : {}),
+        }
+      : undefined;
+  const rawMeta =
+    m.decisionMeta && typeof m.decisionMeta === 'object'
+      ? (m.decisionMeta as Record<string, unknown>)
+      : null;
+  const decisionMeta: AssistantMessageDecisionMeta | undefined =
+    rawMeta && typeof rawMeta.modelId === 'string' && typeof rawMeta.reason === 'string'
+      ? {
+          modelId: rawMeta.modelId.slice(0, 120),
+          modelLabel:
+            typeof rawMeta.modelLabel === 'string' && rawMeta.modelLabel
+              ? rawMeta.modelLabel.slice(0, 120)
+              : rawMeta.modelId.slice(0, 120),
+          modelSource:
+            rawMeta.modelSource === 'manual' || rawMeta.modelSource === 'manual_fallback'
+              ? rawMeta.modelSource
+              : 'auto',
+          thinkingLevel: isValidThinkingLevelString(rawMeta.thinkingLevel)
+            ? rawMeta.thinkingLevel
+            : null,
+          thinkingSource:
+            rawMeta.thinkingSource === 'manual' || rawMeta.thinkingSource === 'omitted_unsupported'
+              ? rawMeta.thinkingSource
+              : 'auto',
+          executionMode: rawMeta.executionMode === 'agent' ? 'agent' : 'direct_chat',
+          reason: rawMeta.reason.slice(0, 160),
+          ...(rawMeta.escalated === true ? { escalated: true } : {}),
+          ...(rawMeta.efficiencyPreset === 'usage_optimised' ||
+          rawMeta.efficiencyPreset === 'balanced' ||
+          rawMeta.efficiencyPreset === 'quality_first'
+            ? { efficiencyPreset: rawMeta.efficiencyPreset }
             : {}),
         }
       : undefined;
@@ -670,6 +733,7 @@ function sanitizeMessage(
     ...(refs && refs.length > 0 ? { contextRefs: refs } : {}),
     ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
     ...(tokenUsage ? { tokenUsage } : {}),
+    ...(decisionMeta ? { decisionMeta } : {}),
     ...(coverageNotice ? { coverageNotice } : {}),
     ...(agentActivities && agentActivities.length > 0 ? { agentActivities } : {}),
     ...(pendingActions && pendingActions.length > 0 ? { pendingActions } : {}),

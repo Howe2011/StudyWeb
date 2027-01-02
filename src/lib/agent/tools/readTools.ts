@@ -84,12 +84,26 @@ function formatNoteAsReadablePreview(topic: StudyTopic, maxChars = 420): string 
   return truncateText(plain, maxChars);
 }
 
-function findUnloadedMcqDeckIds(decks: QuizDeckSummary[]): string[] {
+function classifyMcqDeckCoverage(deck: QuizDeckSummary): {
+  status: 'complete' | 'partial' | 'unloaded';
+  loadedCardCount: number;
+  expectedCardCount: number;
+} {
+  const expectedCardCount = Math.max(0, Number(deck.cardCount || 0));
+  const rawCards = (deck as Partial<CloudQuizDeck>).cards;
+  const loadedCardCount = Array.isArray(rawCards) ? rawCards.length : 0;
+  if (expectedCardCount === 0 || loadedCardCount >= expectedCardCount) {
+    return { status: 'complete', loadedCardCount, expectedCardCount };
+  }
+  if (loadedCardCount > 0) {
+    return { status: 'partial', loadedCardCount, expectedCardCount };
+  }
+  return { status: 'unloaded', loadedCardCount: 0, expectedCardCount };
+}
+
+function findUnloadedOrPartialMcqDeckIds(decks: QuizDeckSummary[]): string[] {
   return decks
-    .filter((d) => {
-      const cards = (d as Partial<CloudQuizDeck>).cards;
-      return (d.cardCount || 0) > 0 && (!Array.isArray(cards) || cards.length === 0);
-    })
+    .filter((d) => classifyMcqDeckCoverage(d).status !== 'complete')
     .map((d) => d.id);
 }
 
@@ -416,13 +430,15 @@ export const searchResourcesTool: AgentToolDefinition<{
     const includesMcq = !args.types || args.types.includes('mcq_deck');
     let mcqs = ctx.getMcqDecks();
     let hydrationNote: string | undefined;
+    let mcqSummaryFetchFailed = false;
 
     if (includesMcq) {
-      const unloadedIds = findUnloadedMcqDeckIds(mcqs);
-      if (unloadedIds.length > 0 && ctx.ensureMcqDecksHydrated) {
-        const hyd = await ctx.ensureMcqDecksHydrated(unloadedIds);
+      const pendingDeckIds = findUnloadedOrPartialMcqDeckIds(mcqs);
+      if ((pendingDeckIds.length > 0 || mcqs.length === 0) && ctx.ensureMcqDecksHydrated) {
+        const hyd = await ctx.ensureMcqDecksHydrated(pendingDeckIds.length > 0 ? pendingDeckIds : undefined);
         mcqs = ctx.getMcqDecks();
         if (hyd.note) hydrationNote = hyd.note;
+        if (hyd.fetchFailed) mcqSummaryFetchFailed = true;
       }
     }
 
@@ -435,8 +451,27 @@ export const searchResourcesTool: AgentToolDefinition<{
       cloudMcqs
     );
 
-    const remainingUnloaded = includesMcq ? findUnloadedMcqDeckIds(mcqs) : [];
-    const mcqCardsLoaded = !includesMcq || remainingUnloaded.length === 0;
+    const remainingUnloaded: string[] = [];
+    const remainingPartial: string[] = [];
+    if (includesMcq) {
+      for (const d of mcqs) {
+        const cov = classifyMcqDeckCoverage(d);
+        if (cov.status === 'unloaded') remainingUnloaded.push(d.id);
+        else if (cov.status === 'partial') remainingPartial.push(d.id);
+      }
+    }
+    const mcqCardsLoaded =
+      !includesMcq ||
+      (!mcqSummaryFetchFailed && remainingUnloaded.length === 0 && remainingPartial.length === 0);
+    const mcqCoverageStatus = !includesMcq
+      ? 'not_applicable'
+      : mcqSummaryFetchFailed
+        ? 'unavailable'
+        : remainingUnloaded.length === 0 && remainingPartial.length === 0
+          ? 'complete'
+          : remainingPartial.length > 0
+            ? 'partial'
+            : 'unloaded';
 
     // Push sourceKinds into retrieveChunksFromIndex BEFORE scoring & truncation
     const indexedHits = retrieveChunksFromIndex(index, args.query, {
@@ -461,6 +496,9 @@ export const searchResourcesTool: AgentToolDefinition<{
         snippet?: string;
         itemCount?: number;
         version?: string;
+        mcqCoverageStatus?: 'complete' | 'partial' | 'unloaded';
+        loadedCardCount?: number;
+        expectedCardCount?: number;
       }
     >();
 
@@ -477,6 +515,7 @@ export const searchResourcesTool: AgentToolDefinition<{
       const item = hierarchy.itemByResourceKey.get(rk);
       const topic = hit.chunk.sourceKind === 'note' ? topicMap.get(hit.chunk.sourceId) : undefined;
       const deck = hit.chunk.sourceKind === 'mcq_deck' ? mcqMap.get(hit.chunk.sourceId) : undefined;
+      const deckCoverage = deck ? classifyMcqDeckCoverage(deck) : undefined;
       const version = topic
         ? computeNoteVersion(topic)
         : hit.chunk.sourceKind === 'flashcard_deck'
@@ -497,6 +536,13 @@ export const searchResourcesTool: AgentToolDefinition<{
         snippet: truncateText(hit.chunk.content, 240),
         itemCount: item?.itemCount,
         ...(version ? { version } : {}),
+        ...(deckCoverage
+          ? {
+              mcqCoverageStatus: deckCoverage.status,
+              loadedCardCount: deckCoverage.loadedCardCount,
+              expectedCardCount: deckCoverage.expectedCardCount,
+            }
+          : {}),
       });
     }
 
@@ -518,6 +564,7 @@ export const searchResourcesTool: AgentToolDefinition<{
       const resId = item.noteTopicId || item.mcqDeckId || rk.slice(ctxKind.length + 1);
       const topic = item.noteTopicId ? topicMap.get(item.noteTopicId) : undefined;
       const deck = item.mcqDeckId ? mcqMap.get(item.mcqDeckId) : undefined;
+      const deckCoverage = deck ? classifyMcqDeckCoverage(deck) : undefined;
       const version = topic
         ? computeNoteVersion(topic)
         : ctxKind === 'flashcard_deck'
@@ -538,6 +585,13 @@ export const searchResourcesTool: AgentToolDefinition<{
         snippet: topic ? formatNoteAsReadablePreview(topic, 220) : undefined,
         itemCount: item.itemCount,
         ...(version ? { version } : {}),
+        ...(deckCoverage
+          ? {
+              mcqCoverageStatus: deckCoverage.status,
+              loadedCardCount: deckCoverage.loadedCardCount,
+              expectedCardCount: deckCoverage.expectedCardCount,
+            }
+          : {}),
       });
     }
 
@@ -548,10 +602,21 @@ export const searchResourcesTool: AgentToolDefinition<{
     const exhaustive = !truncated && mcqCardsLoaded;
 
     const limitationParts: string[] = [];
-    if (!mcqCardsLoaded) {
+    if (mcqSummaryFetchFailed) {
       limitationParts.push(
-        `Question contents for ${remainingUnloaded.length} MCQ deck(s) could not be loaded (searched deck metadata only).`
+        'Failed to fetch MCQ deck summaries from cloud storage; cached local state may be incomplete.'
       );
+    } else if (!mcqCardsLoaded) {
+      if (remainingUnloaded.length > 0) {
+        limitationParts.push(
+          `Question contents for ${remainingUnloaded.length} MCQ deck(s) could not be loaded (searched deck metadata only).`
+        );
+      }
+      if (remainingPartial.length > 0) {
+        limitationParts.push(
+          `Only partial question contents loaded for ${remainingPartial.length} MCQ deck(s).`
+        );
+      }
     }
     if (hydrationNote) limitationParts.push(hydrationNote);
     if (indexedHits.truncated) {
@@ -573,6 +638,10 @@ export const searchResourcesTool: AgentToolDefinition<{
         truncated,
         retrievalTruncated: indexedHits.truncated,
         mcqCardsLoaded,
+        mcqCoverageStatus,
+        ...(remainingUnloaded.length > 0 ? { unloadedMcqDeckCount: remainingUnloaded.length } : {}),
+        ...(remainingPartial.length > 0 ? { partialMcqDeckCount: remainingPartial.length } : {}),
+        ...(mcqSummaryFetchFailed ? { fetchFailed: true } : {}),
         results,
         ...(limitationParts.length > 0 ? { limitation: limitationParts.join(' ') } : {}),
       },
@@ -663,9 +732,12 @@ export const getResourceTool: AgentToolDefinition<{
         ? (deck as CloudQuizDeck).cards
         : [];
       let hydrationNote: string | undefined;
-      if (cards.length === 0 && (deck.cardCount || 0) > 0 && ctx.ensureMcqDecksHydrated) {
+      let fetchFailed = false;
+      const initialCoverage = classifyMcqDeckCoverage(deck);
+      if (initialCoverage.status !== 'complete' && ctx.ensureMcqDecksHydrated) {
         const hyd = await ctx.ensureMcqDecksHydrated([deck.id]);
         if (hyd.note) hydrationNote = hyd.note;
+        if (hyd.fetchFailed) fetchFailed = true;
         mcqs = ctx.getMcqDecks();
         deck = mcqs.find((d) => d.id === args.id) || deck;
         cards = Array.isArray((deck as Partial<CloudQuizDeck>).cards)
@@ -674,7 +746,9 @@ export const getResourceTool: AgentToolDefinition<{
       }
 
       const ws = ctx.getWorkspace();
-      const cardsContentLoaded = cards.length > 0 || (deck.cardCount || 0) === 0;
+      const postCoverage = classifyMcqDeckCoverage(deck);
+      const coverageStatus = postCoverage.status;
+      const cardsContentLoaded = cards.length > 0;
       const sample = cards.slice(0, 30).map((c) => {
         const extra = c as typeof c & { explanation?: string };
         return {
@@ -693,6 +767,16 @@ export const getResourceTool: AgentToolDefinition<{
         .filter((f) => (f.deckIds || []).includes(deck.id))
         .map((f) => ({ id: f.id, name: normalizeFolderPath(f.name) }));
 
+      const limitation =
+        coverageStatus === 'partial'
+          ? `Only ${postCoverage.loadedCardCount} of ${postCoverage.expectedCardCount} MCQ questions are loaded in this session.${hydrationNote ? ` (${hydrationNote})` : ''}`
+          : coverageStatus !== 'complete'
+            ? fetchFailed
+              ? `Could not load MCQ question contents from cloud storage.${hydrationNote ? ` (${hydrationNote})` : ''}`
+              : hydrationNote ||
+                'MCQ question contents are not loaded in this session; only deck summary metadata is available.'
+            : undefined;
+
       return {
         ok: true,
         summary: `Read MCQ deck "${deck.title}"`,
@@ -702,20 +786,18 @@ export const getResourceTool: AgentToolDefinition<{
           title: deck.title,
           subject: deck.subject || 'Uncategorized',
           cardCount: deck.cardCount,
+          loadedCardCount: postCoverage.loadedCardCount,
+          expectedCardCount: postCoverage.expectedCardCount,
+          coverageStatus,
+          ...(fetchFailed ? { fetchFailed: true } : {}),
           sections: deck.sections,
           mcqFolders: containingFolders,
           version: computeMcqDeckVersion(deck, ws),
           cardsContentLoaded,
           returnedQuestions: sample.length,
           sampleQuestions: sample,
-          truncated: cards.length > sample.length || !cardsContentLoaded,
-          ...(!cardsContentLoaded
-            ? {
-                limitation:
-                  hydrationNote ||
-                  'MCQ question contents are not loaded in this session; only deck summary metadata is available.',
-              }
-            : {}),
+          truncated: cards.length > sample.length || coverageStatus !== 'complete',
+          ...(limitation ? { limitation } : {}),
         },
       };
     }

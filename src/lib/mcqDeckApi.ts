@@ -320,18 +320,25 @@ export async function updateMcqDeckMetaApi(
 
 export async function loadMcqDeckCardsApi(
   _mode: McqBackendMode,
-  deckId: string
+  deckId: string,
+  opts?: { expectedCardCount?: number }
 ): Promise<CloudQuizCard[]> {
+  const minExpected = Math.max(0, Number(opts?.expectedCardCount || 0));
   const localCards = getCachedCloudDeckCards(deckId);
-  if (localCards && localCards.length > 0) {
+  if (localCards && localCards.length > 0 && (minExpected === 0 || localCards.length >= minExpected)) {
     return localCards;
   }
   const singleDeck = await loadSingleCloudDeck(deckId);
   if (singleDeck && Array.isArray(singleDeck.cards) && singleDeck.cards.length > 0) {
-    return singleDeck.cards;
+    if (minExpected === 0 || singleDeck.cards.length >= minExpected) {
+      return singleDeck.cards;
+    }
+    if (!localCards || singleDeck.cards.length >= localCards.length) {
+      return singleDeck.cards;
+    }
   }
   const cloudList = await loadCloudDecks();
-  return cloudList.find((d) => d.id === deckId)?.cards || [];
+  return cloudList.find((d) => d.id === deckId)?.cards || localCards || [];
 }
 
 export async function deleteMcqDeckApi(

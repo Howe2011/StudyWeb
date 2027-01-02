@@ -17,8 +17,15 @@ import {
 } from 'lucide-react';
 import {
   AssistantModelOption,
+  GeminiThinkingLevel,
   ServerAssistantUsageSnapshot,
 } from '../../lib/assistantProviderClient';
+import {
+  EfficiencyPreset,
+  formatThinkingLevelLabel,
+  getSupportedThinkingLevelsForModel,
+  THINKING_LEVEL_ORDER,
+} from '../../lib/assistant/modelCapabilities';
 import {
   AssistantArtifactMode,
 } from '../../lib/assistantArtifactSchema';
@@ -53,17 +60,27 @@ interface AssistantSettingsViewProps {
   usageRefreshing: boolean;
   defaultModel: string;
   defaultArtifactMode: AssistantArtifactMode;
+  preferredThinking: GeminiThinkingLevel | 'auto';
+  efficiencyPreset: EfficiencyPreset;
   onTestConnection: (apiKey: string, preferredModel?: string) => Promise<void>;
   onRefreshModels: () => Promise<void>;
   onRefreshUsage: () => void;
   onUpdateLimits: (next: Partial<AssistantUsageLimits>) => void;
   onChangeDefaultModel: (modelId: string) => void;
   onChangeDefaultArtifactMode: (mode: AssistantArtifactMode) => void;
+  onChangePreferredThinking: (level: GeminiThinkingLevel | 'auto') => void;
+  onChangeEfficiencyPreset: (preset: EfficiencyPreset) => void;
   onBackToChat: () => void;
 }
 
 function formatNumber(n: number): string {
   return new Intl.NumberFormat().format(Math.round(n));
+}
+
+function formatContextWindow(tokens: number | null): string {
+  if (!tokens || tokens <= 0) return 'Context unknown';
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M context`;
+  return `${Math.round(tokens / 1000)}k context`;
 }
 
 function speedLabel(speed: AssistantModelOption['speed']): string {
@@ -135,12 +152,16 @@ export function AssistantSettingsView({
   usageRefreshing,
   defaultModel,
   defaultArtifactMode,
+  preferredThinking,
+  efficiencyPreset,
   onTestConnection,
   onRefreshModels,
   onRefreshUsage,
   onUpdateLimits,
   onChangeDefaultModel,
   onChangeDefaultArtifactMode,
+  onChangePreferredThinking,
+  onChangeEfficiencyPreset,
   onBackToChat,
 }: AssistantSettingsViewProps) {
   const [keyInput, setKeyInput] = useState('');
@@ -156,6 +177,15 @@ export function AssistantSettingsView({
   const history = getUsageHistory(usage, 14);
   const localTz = getLocalTimezoneLabel();
   const availableModels = models.filter((m) => m.available);
+  const isAutoModel = !defaultModel || defaultModel === 'auto';
+  const selectedModelDescriptor = !isAutoModel
+    ? availableModels.find((m) => m.id === defaultModel) ?? null
+    : null;
+  const selectableThinkingLevels: readonly GeminiThinkingLevel[] = selectedModelDescriptor
+    ? getSupportedThinkingLevelsForModel(selectedModelDescriptor)
+    : THINKING_LEVEL_ORDER.filter((lvl) =>
+        availableModels.some((m) => getSupportedThinkingLevelsForModel(m).includes(lvl))
+      );
 
   const showKeyEditor = !hasGeminiKey || replacingKey;
 
@@ -496,34 +526,44 @@ export function AssistantSettingsView({
               </div>
             ) : (
               <div className="grid gap-2.5 sm:grid-cols-2">
-                {availableModels.map((m) => (
-                  <div
-                    key={m.id}
-                    className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
-                          {m.label}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--mute)]">
-                          {m.id}
-                        </span>
+                {availableModels.map((m) => {
+                  const thinkingList = getSupportedThinkingLevelsForModel(m);
+                  return (
+                    <div
+                      key={m.id}
+                      className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
+                            {m.label}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10.5px] text-[var(--mute)]">
+                            {m.id}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
+                          {m.description}
+                        </p>
                       </div>
-                      <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
-                        {m.description}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-1 text-[11px] text-[var(--mute)]">
+                        <span className="inline-flex items-center gap-1">
+                          <Zap className="h-3 w-3" aria-hidden="true" />
+                          {speedLabel(m.speed)}
+                        </span>
+                        <span>· {reasoningLabel(m.reasoning)}</span>
+                        <span>· {formatContextWindow(m.contextWindowTokens)}</span>
+                        <span>
+                          ·{' '}
+                          {thinkingList.length > 0
+                            ? `Thinking: ${formatThinkingLevelLabel(thinkingList[0])}–${formatThinkingLevelLabel(thinkingList[thinkingList.length - 1])}`
+                            : 'Thinking: unverified'}
+                        </span>
+                        {!m.capabilitiesVerified && <span>· Unverified specs</span>}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-[var(--mute)]">
-                      <span className="inline-flex items-center gap-1">
-                        <Zap className="h-3 w-3" aria-hidden="true" />
-                        {speedLabel(m.speed)}
-                      </span>
-                      <span>{reasoningLabel(m.reasoning)}</span>
-                      {m.supportsStructuredOutput && <span>Structured JSON</span>}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -532,26 +572,74 @@ export function AssistantSettingsView({
           <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--card)] p-5">
             <div className="flex items-center gap-2.5">
               <SlidersHorizontal className="h-4.5 w-4.5 text-[var(--e3)]" aria-hidden="true" />
-              <h2 className="text-[15px] font-semibold text-[var(--ink)]">Preferences</h2>
+              <div>
+                <h2 className="text-[15px] font-semibold text-[var(--ink)]">Preferences</h2>
+                <p className="text-[12px] text-[var(--mute)]">
+                  Auto mode selects the leanest verified Gemini model and thinking depth for each task without extra API calls.
+                </p>
+              </div>
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <label className="space-y-1.5 text-[12.5px]">
-                <span className="font-medium text-[var(--ink)]">Default Gemini model</span>
+                <span className="font-medium text-[var(--ink)]">Model</span>
                 <select
-                  value={defaultModel}
+                  value={isAutoModel ? '' : defaultModel}
                   onChange={(e) => onChangeDefaultModel(e.target.value)}
                   disabled={availableModels.length === 0}
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none disabled:opacity-55"
                 >
                   {availableModels.length === 0 ? (
-                    <option value="">Connect API key to load available models</option>
+                    <option value="">Auto (recommended) — connect key to load models</option>
                   ) : (
-                    availableModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))
+                    <>
+                      <option value="">Auto (recommended)</option>
+                      {availableModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} ({speedLabel(m.speed)})
+                        </option>
+                      ))}
+                    </>
                   )}
+                </select>
+              </label>
+
+              <label className="space-y-1.5 text-[12.5px]">
+                <span className="font-medium text-[var(--ink)]">Thinking depth</span>
+                <select
+                  value={
+                    preferredThinking !== 'auto' && !selectableThinkingLevels.includes(preferredThinking)
+                      ? 'auto'
+                      : preferredThinking
+                  }
+                  onChange={(e) =>
+                    onChangePreferredThinking(e.target.value as GeminiThinkingLevel | 'auto')
+                  }
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                >
+                  <option value="auto">Auto (recommended)</option>
+                  {selectableThinkingLevels.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {formatThinkingLevelLabel(lvl)}
+                    </option>
+                  ))}
+                </select>
+                {selectedModelDescriptor && !selectedModelDescriptor.capabilitiesVerified && (
+                  <span className="block text-[11px] text-[var(--mute)]">
+                    {selectedModelDescriptor.label} does not publish verified thinking levels, so thinking is omitted safely.
+                  </span>
+                )}
+              </label>
+
+              <label className="space-y-1.5 text-[12.5px]">
+                <span className="font-medium text-[var(--ink)]">Efficiency preset</span>
+                <select
+                  value={efficiencyPreset}
+                  onChange={(e) => onChangeEfficiencyPreset(e.target.value as EfficiencyPreset)}
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                >
+                  <option value="usage_optimised">Usage Optimised (recommended — saves API quota)</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="quality_first">Quality First</option>
                 </select>
               </label>
 
@@ -580,8 +668,7 @@ export function AssistantSettingsView({
               <div>
                 <h2 className="text-[15px] font-semibold text-[var(--ink)]">Usage dashboard</h2>
                 <p className="mt-0.5 text-[12px] text-[var(--mute)]">
-                  Separates provider-reported token counts from StudyWeb&apos;s local &amp; server
-                  allowances. Local timezone: {localTz}.
+                  Distinguishes user tasks from underlying provider API calls and tracks provider-reported tokens. Local timezone: {localTz}.
                 </p>
               </div>
               <a
@@ -598,32 +685,40 @@ export function AssistantSettingsView({
             {/* KPI Cards */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="text-[11px] font-medium text-[var(--mute)]">Requests today</div>
+                <div className="text-[11px] font-medium text-[var(--mute)]">Tasks today / API calls</div>
                 <div className="mt-1 text-[19px] font-bold tabular-nums text-[var(--ink)]">
-                  {formatNumber(totals.today.attemptedRequests)}
+                  {formatNumber(totals.today.logicalRequests ?? totals.today.attemptedRequests)}{' '}
+                  <span className="text-[13px] font-normal text-[var(--mute)]">
+                    / {formatNumber(totals.today.providerCalls ?? totals.today.attemptedRequests)}
+                  </span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
                   {formatNumber(totals.today.successfulRequests)} ok · {formatNumber(totals.today.failedRequests)} failed · {formatNumber(totals.today.abortedRequests)} stopped
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="text-[11px] font-medium text-[var(--mute)]">Requests this month</div>
+                <div className="text-[11px] font-medium text-[var(--mute)]">Tasks this month / API calls</div>
                 <div className="mt-1 text-[19px] font-bold tabular-nums text-[var(--ink)]">
-                  {formatNumber(totals.month.attemptedRequests)}
+                  {formatNumber(totals.month.logicalRequests ?? totals.month.attemptedRequests)}{' '}
+                  <span className="text-[13px] font-normal text-[var(--mute)]">
+                    / {formatNumber(totals.month.providerCalls ?? totals.month.attemptedRequests)}
+                  </span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
                   StudyWeb local count ({totals.monthKey})
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="text-[11px] font-medium text-[var(--mute)]">Avg tokens / request</div>
+                <div className="text-[11px] font-medium text-[var(--mute)]">Avg tokens / task</div>
                 <div className="mt-1 text-[19px] font-bold tabular-nums text-[var(--ink)]">
                   {totals.month.successfulRequests > 0
                     ? formatNumber(totals.month.totalTokens / totals.month.successfulRequests)
                     : '—'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  From provider-reported totals
+                  {totals.month.latencySamples && totals.month.latencySamples > 0 && totals.month.totalLatencyMs
+                    ? `Avg ${(totals.month.totalLatencyMs / totals.month.latencySamples / 1000).toFixed(1)}s`
+                    : 'From provider-reported totals'}
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
@@ -636,9 +731,14 @@ export function AssistantSettingsView({
                 </div>
               </div>
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
-                <div className="text-[11px] font-medium text-[var(--mute)]">Output tokens (month)</div>
+                <div className="text-[11px] font-medium text-[var(--mute)]">Output + thought tokens</div>
                 <div className="mt-1 text-[19px] font-bold tabular-nums text-[var(--ink)]">
                   {formatNumber(totals.month.outputTokens)}
+                  {totals.month.thoughtTokens && totals.month.thoughtTokens > 0 ? (
+                    <span className="ml-1.5 text-[12px] font-normal text-[var(--mute)]">
+                      (+{formatNumber(totals.month.thoughtTokens)} thought)
+                    </span>
+                  ) : null}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
                   Provider-reported
@@ -650,7 +750,10 @@ export function AssistantSettingsView({
                   {formatNumber(totals.month.totalTokens)}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--mute)]">
-                  {formatNumber(remaining.monthlyTokensRemaining)} left (local limit)
+                  {formatNumber(remaining.monthlyTokensRemaining)} left · Cost:{' '}
+                  {totals.month.estimatedCostUsd !== null
+                    ? `$${totals.month.estimatedCostUsd.toFixed(4)}`
+                    : 'Not verified'}
                 </div>
               </div>
             </div>
@@ -678,13 +781,14 @@ export function AssistantSettingsView({
               <div className="space-y-2">
                 <h3 className="text-[13px] font-semibold text-[var(--ink)]">By model (local)</h3>
                 <div className="overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--bg)]">
-                  <table className="w-full min-w-[380px] text-left text-[12px]">
+                  <table className="w-full min-w-[460px] text-left text-[12px]">
                     <thead className="border-b border-[var(--line)] text-[11px] uppercase tracking-wide text-[var(--mute)]">
                       <tr>
                         <th className="px-3 py-2 font-medium">Model</th>
-                        <th className="px-3 py-2 text-right font-medium">Requests</th>
+                        <th className="px-3 py-2 text-right font-medium">Tasks / Calls</th>
                         <th className="px-3 py-2 text-right font-medium">Input</th>
                         <th className="px-3 py-2 text-right font-medium">Output</th>
+                        <th className="px-3 py-2 text-right font-medium">Thought</th>
                         <th className="px-3 py-2 text-right font-medium">Total</th>
                       </tr>
                     </thead>
@@ -695,13 +799,16 @@ export function AssistantSettingsView({
                           <tr key={modelId}>
                             <td className="px-3 py-2 font-mono text-[var(--ink)]">{modelId}</td>
                             <td className="px-3 py-2 text-right text-[var(--mute)]">
-                              {formatNumber(m.requests)}
+                              {formatNumber(m.requests)} / {formatNumber(m.providerCalls ?? m.requests)}
                             </td>
                             <td className="px-3 py-2 text-right text-[var(--mute)]">
                               {formatNumber(m.inputTokens)}
                             </td>
                             <td className="px-3 py-2 text-right text-[var(--mute)]">
                               {formatNumber(m.outputTokens)}
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--mute)]">
+                              {m.thoughtTokens ? formatNumber(m.thoughtTokens) : '—'}
                             </td>
                             <td className="px-3 py-2 text-right font-medium text-[var(--ink)]">
                               {formatNumber(m.totalTokens)}

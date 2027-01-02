@@ -1562,7 +1562,7 @@ test('E & F: AgentExecutionLimits enforce maxToolCalls and maxAffectedResources 
           };
         }
         return {
-          outputText: 'Stopped cleanly.',
+          outputText: 'Should never run after limit is hit.',
           steps: [],
           functionCalls: [],
           usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
@@ -1572,6 +1572,46 @@ test('E & F: AgentExecutionLimits enforce maxToolCalls and maxAffectedResources 
 
     assert.equal(boundedRes.hitLoopLimit, true);
     assert.equal(boundedRes.limitReason, 'max_tool_calls');
+    assert.equal(callTurn, 1, 'Must NOT call callModelStep again after hitting max_tool_calls');
+    assert.equal(boundedRes.apiCallCount, 1);
+    assert.equal(boundedRes.executedReadCount, 2);
+
+    // Also enforce token_budget hard stop immediately without invoking another API call
+    let budgetTurns = 0;
+    const budgetGateway = new StudyWebAgentGateway({
+      workspaceAccess: {
+        uid: 'uid_budget',
+        getWorkspace: () => ws,
+        getMcqDecks: () => createSampleMcqDecks(),
+        updateWorkspace: (u) => {
+          u(ws);
+        },
+      },
+      limits: {
+        maxSteps: 6,
+        maxToolCalls: 12,
+        maxAffectedResources: 10,
+        maxExecutionTimeMs: 30_000,
+        maxTotalTokens: 100,
+      },
+    });
+    const budgetRes = await budgetGateway.runAgentTurn({
+      model: 'gemini-helium',
+      userPrompt: 'Check workspace',
+      systemInstruction: 'Test token budget',
+      callModelStep: async () => {
+        budgetTurns += 1;
+        return {
+          outputText: '',
+          steps: [],
+          functionCalls: [{ id: 'b1', name: 'get_workspace_overview', arguments: {} }],
+          usage: { inputTokens: 80, outputTokens: 40, totalTokens: 120 },
+        };
+      },
+    });
+    assert.equal(budgetRes.hitLoopLimit, true);
+    assert.equal(budgetRes.limitReason, 'token_budget');
+    assert.equal(budgetTurns, 1, 'Must stop immediately when token_budget is reached');
 
     const oversizedOrg = await gateway.processToolCall({
       id: 'org_over',

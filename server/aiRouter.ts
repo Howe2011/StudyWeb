@@ -172,6 +172,7 @@ export function parseUserAiConfig(raw: unknown, reqHeaders?: Request['headers'])
 export function createGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey: apiKey.trim(),
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',

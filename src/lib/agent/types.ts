@@ -113,9 +113,14 @@ export type AgentToolValidationResult<TArgs = Record<string, unknown>> =
   | AgentToolValidationOk<TArgs>
   | AgentToolValidationError;
 
+export type McqDeckCoverageStatus = 'complete' | 'partial' | 'unloaded' | 'unavailable';
+
 export interface AgentMcqHydrationResult {
   hydratedCount: number;
   unloadedDeckIds: string[];
+  partialDeckIds?: string[];
+  completeDeckIds?: string[];
+  fetchFailed?: boolean;
   note?: string;
 }
 
@@ -245,6 +250,7 @@ export interface AgentExecutionLimits {
   maxToolCalls?: number;
   maxAffectedResources?: number;
   maxExecutionTimeMs?: number;
+  maxTotalTokens?: number;
 }
 
 export type AgentActivityPhase =

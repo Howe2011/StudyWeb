@@ -1,13 +1,15 @@
 /**
  * Persistent Action Journal for StudyWeb's Agent Gateway.
  *
- * Security & privacy invariant:
+ * Security & privacy invariants:
  * - Persists ONLY non-sensitive audit metadata (IDs, timestamps, tool name,
- *   permission tier, status, short non-content summary, affected resource refs,
- *   and verification metadata) to localStorage.
- * - Full `previousSnapshot` payloads (decrypted workspace objects/note text) stay
- *   strictly in memory for the current active session and are NEVER serialized to
- *   browser localStorage.
+ *   permission tier, status, canonical non-content action labels, redacted
+ *   resource refs with IDs/types only, and sanitized verification flags) to
+ *   localStorage.
+ * - Free-form user note titles, decrypted note excerpts, quoted text, and raw
+ *   error payloads containing user text are NEVER persisted to localStorage.
+ * - Full `previousSnapshot` payloads stay strictly in memory for the current
+ *   active session only.
  */
 
 import type { AgentJournalEntry } from './types.ts';
@@ -30,6 +32,60 @@ function stripSecretsDeep(value: unknown, depth = 0): unknown {
   return out;
 }
 
+function redactFreeText(raw: string, fallback: string, maxLen = 140): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return fallback;
+  // Strip any quoted user strings, code blocks, newlines, or secret tokens.
+  const withoutQuotes = clean
+    .replace(/```[\s\S]*?```/g, '[redacted]')
+    .replace(/"[^"]*"/g, '[redacted]')
+    .replace(/'[^']*'/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!withoutQuotes || withoutQuotes === '[redacted]') return fallback;
+  return withoutQuotes.slice(0, maxLen);
+}
+
+function buildSafeNonContentSummary(entry: Pick<AgentJournalEntry, 'toolName' | 'status' | 'summary' | 'affectedResources'>): string {
+  const count = Array.isArray(entry.affectedResources) ? entry.affectedResources.length : 0;
+  const suffix = count > 1 ? ` (${count} items)` : '';
+
+  if (entry.status === 'blocked') {
+    return `Blocked restricted tool (${entry.toolName})`;
+  }
+  if (entry.status === 'rejected') {
+    return `Rejected proposed ${entry.toolName.replace(/_/g, ' ')}`;
+  }
+  if (entry.status === 'conflict') {
+    return `Skipped ${entry.toolName.replace(/_/g, ' ')} due to version conflict`;
+  }
+  if (entry.status === 'failed') {
+    return `Failed ${entry.toolName.replace(/_/g, ' ')}`;
+  }
+  if (entry.status === 'partially_completed') {
+    return `Partially completed ${entry.toolName.replace(/_/g, ' ')}${suffix}`;
+  }
+
+  switch (entry.toolName) {
+    case 'create_note':
+      return 'Created note';
+    case 'append_to_note':
+      return 'Appended to note';
+    case 'update_note':
+      return 'Updated note';
+    case 'create_folder':
+      return 'Created folder';
+    case 'move_resource':
+      return 'Moved resource';
+    case 'rename_resource':
+      return 'Renamed resource';
+    case 'organize_resources':
+      return `Organized resources${suffix}`;
+    default:
+      return redactFreeText(entry.summary, `Executed ${entry.toolName.replace(/_/g, ' ')}`, 120);
+  }
+}
+
 function toPersistedMetadata(entry: AgentJournalEntry): Omit<AgentJournalEntry, 'previousSnapshot'> {
   return {
     id: entry.id,
@@ -38,24 +94,29 @@ function toPersistedMetadata(entry: AgentJournalEntry): Omit<AgentJournalEntry, 
     toolName: entry.toolName,
     permissionTier: entry.permissionTier,
     status: entry.status,
-    summary: entry.summary.slice(0, 260),
+    summary: buildSafeNonContentSummary(entry),
     affectedResources: entry.affectedResources.slice(0, 25).map((ref) => ({
       type: ref.type,
       id: ref.id,
-      title: ref.title.slice(0, 140),
+      // Never persist user-supplied titles into localStorage; keep non-content label + ID.
+      title: `[${ref.type}]`,
     })),
     ...(entry.verification
       ? {
           verification: {
-            verified: entry.verification.verified,
-            message: entry.verification.message.slice(0, 260),
+            verified: Boolean(entry.verification.verified),
+            message: entry.verification.verified ? 'Verified in workspace.' : 'Pending sync.',
             ...(entry.verification.newVersion
               ? { newVersion: entry.verification.newVersion.slice(0, 120) }
               : {}),
           },
         }
       : {}),
-    ...(entry.error ? { error: entry.error.slice(0, 300) } : {}),
+    ...(entry.error
+      ? {
+          error: redactFreeText(entry.error, 'Execution error.', 160),
+        }
+      : {}),
   };
 }
 
@@ -76,7 +137,7 @@ export class AgentActionJournal {
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      let hadLegacySnapshot = false;
+      let needsRewrite = false;
       const cleaned = parsed
         .filter(
           (item): item is Record<string, unknown> =>
@@ -89,14 +150,15 @@ export class AgentActionJournal {
             )
         )
         .map((item) => {
-          if ('previousSnapshot' in item) {
-            hadLegacySnapshot = true;
+          const sanitized = toPersistedMetadata(item as unknown as AgentJournalEntry);
+          if ('previousSnapshot' in item || sanitized.summary !== item.summary) {
+            needsRewrite = true;
           }
-          return toPersistedMetadata(item as unknown as AgentJournalEntry);
+          return sanitized;
         })
         .slice(0, MAX_JOURNAL_ENTRIES);
-      if (hadLegacySnapshot) {
-        // Scrub any legacy unredacted snapshots stored prior to A1 hardening.
+      if (needsRewrite) {
+        // Scrub any legacy snapshots or unredacted free-form titles/text from localStorage.
         try {
           globalThis.localStorage?.setItem(this.storageKey, JSON.stringify(cleaned));
         } catch {

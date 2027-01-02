@@ -781,7 +781,13 @@ export async function loadSingleCloudDeck(deckId: string): Promise<CloudQuizDeck
   if (!deckId || pendingDeleteIds.has(deckId)) return null;
   const ownerKey = await waitForDeckOwnerKey();
   const cached = readLocalDecksFor(ownerKey).find((d) => d.id === deckId) || null;
-  if (cached && Array.isArray(cached.cards) && cached.cards.length > 0) {
+  const cachedExpected = cached ? Math.max(0, Number(cached.cardCount || 0)) : 0;
+  const cachedComplete =
+    cached &&
+    Array.isArray(cached.cards) &&
+    cached.cards.length > 0 &&
+    (cachedExpected === 0 || cached.cards.length >= cachedExpected);
+  if (cachedComplete) {
     return cached;
   }
   const uid = getSignedInDeckUid();

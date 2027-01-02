@@ -28,9 +28,17 @@ export interface AssistantUsageBucket {
   successfulRequests: number;
   failedRequests: number;
   abortedRequests: number;
+  /** Logical user-initiated turns/tasks (one agent turn can perform multiple provider calls). */
+  logicalRequests?: number;
+  /** Total actual provider HTTP/model API calls recorded. */
+  providerCalls?: number;
   inputTokens: number;
   outputTokens: number;
+  thoughtTokens?: number;
   totalTokens: number;
+  /** Aggregate elapsed ms for completed tasks/calls (used for avg latency display). */
+  totalLatencyMs?: number;
+  latencySamples?: number;
   estimatedCostUsd: number | null;
   /** Client-estimated context tokens (kept strictly separate from provider-reported totals). */
   contextTokensEstimate?: number;
@@ -40,9 +48,13 @@ export interface AssistantUsageBucket {
 
 export interface AssistantModelUsageSummary {
   requests: number;
+  providerCalls?: number;
   inputTokens: number;
   outputTokens: number;
+  thoughtTokens?: number;
   totalTokens: number;
+  totalLatencyMs?: number;
+  latencySamples?: number;
   lastUsedAt: number;
 }
 
@@ -101,9 +113,14 @@ export function createEmptyUsageBucket(): AssistantUsageBucket {
     successfulRequests: 0,
     failedRequests: 0,
     abortedRequests: 0,
+    logicalRequests: 0,
+    providerCalls: 0,
     inputTokens: 0,
     outputTokens: 0,
+    thoughtTokens: 0,
     totalTokens: 0,
+    totalLatencyMs: 0,
+    latencySamples: 0,
     estimatedCostUsd: null,
   };
 }
@@ -127,6 +144,7 @@ function sanitizeBucket(raw: unknown): AssistantUsageBucket {
   const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
   const inputTokens = n(b.inputTokens);
   const outputTokens = n(b.outputTokens);
+  const thoughtTokens = n(b.thoughtTokens);
   const totalTokens = n(b.totalTokens) || inputTokens + outputTokens;
   // Backward-compatible read of legacy requests/errors fields
   const successfulRequests = n(b.successfulRequests ?? b.requests);
@@ -136,14 +154,23 @@ function sanitizeBucket(raw: unknown): AssistantUsageBucket {
     n(b.attemptedRequests),
     successfulRequests + failedRequests + abortedRequests
   );
+  const logicalRequests = n(b.logicalRequests) || attemptedRequests;
+  const providerCalls = n(b.providerCalls) || attemptedRequests;
+  const totalLatencyMs = n(b.totalLatencyMs);
+  const latencySamples = n(b.latencySamples);
   return {
     attemptedRequests,
     successfulRequests,
     failedRequests,
     abortedRequests,
+    logicalRequests,
+    providerCalls,
     inputTokens,
     outputTokens,
+    ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
     totalTokens,
+    ...(totalLatencyMs > 0 ? { totalLatencyMs } : {}),
+    ...(latencySamples > 0 ? { latencySamples } : {}),
     estimatedCostUsd:
       typeof b.estimatedCostUsd === 'number' &&
       Number.isFinite(b.estimatedCostUsd) &&
@@ -209,11 +236,20 @@ export function loadAssistantUsage(uid?: string | null): AssistantUsageState {
       for (const [modelId, rawVal] of Object.entries(parsed.byModel)) {
         if (!rawVal || typeof rawVal !== 'object') continue;
         const m = rawVal as unknown as Record<string, unknown>;
+        const reqs = Math.max(0, Math.round(Number(m.requests) || 0));
+        const pCalls = Math.max(0, Math.round(Number(m.providerCalls) || reqs));
+        const thought = Math.max(0, Math.round(Number(m.thoughtTokens) || 0));
+        const latMs = Math.max(0, Math.round(Number(m.totalLatencyMs) || 0));
+        const latSamples = Math.max(0, Math.round(Number(m.latencySamples) || 0));
         byModel[modelId] = {
-          requests: Math.max(0, Math.round(Number(m.requests) || 0)),
+          requests: reqs,
+          providerCalls: pCalls,
           inputTokens: Math.max(0, Math.round(Number(m.inputTokens) || 0)),
           outputTokens: Math.max(0, Math.round(Number(m.outputTokens) || 0)),
+          ...(thought > 0 ? { thoughtTokens: thought } : {}),
           totalTokens: Math.max(0, Math.round(Number(m.totalTokens) || 0)),
+          ...(latMs > 0 ? { totalLatencyMs: latMs } : {}),
+          ...(latSamples > 0 ? { latencySamples: latSamples } : {}),
           lastUsedAt: Math.max(0, Math.round(Number(m.lastUsedAt) || 0)),
         };
       }
@@ -246,10 +282,15 @@ export function saveAssistantUsage(state: AssistantUsageState, uid?: string | nu
 export function estimateTokenCostUsd(
   inputTokens: number,
   outputTokens: number,
-  pricing?: { inputCostPerMillionUsd: number | null; outputCostPerMillionUsd: number | null } | null
+  pricing?: {
+    inputCostPerMillionUsd: number | null;
+    outputCostPerMillionUsd: number | null;
+    pricingVerified?: boolean;
+  } | null
 ): number | null {
   if (
     !pricing ||
+    pricing.pricingVerified === false ||
     typeof pricing.inputCostPerMillionUsd !== 'number' ||
     typeof pricing.outputCostPerMillionUsd !== 'number'
   ) {
@@ -272,14 +313,24 @@ function addToBucket(
       : (base.estimatedCostUsd ?? 0) + delta.estimatedCostUsd;
   const nextCtx = (base.contextTokensEstimate ?? 0) + (delta.contextTokensEstimate ?? 0);
   const nextHist = (base.historyTokensEstimate ?? 0) + (delta.historyTokensEstimate ?? 0);
+  const nextLogical = (base.logicalRequests ?? 0) + (delta.logicalRequests ?? 0);
+  const nextProviderCalls = (base.providerCalls ?? 0) + (delta.providerCalls ?? 0);
+  const nextThought = (base.thoughtTokens ?? 0) + (delta.thoughtTokens ?? 0);
+  const nextLatency = (base.totalLatencyMs ?? 0) + (delta.totalLatencyMs ?? 0);
+  const nextSamples = (base.latencySamples ?? 0) + (delta.latencySamples ?? 0);
   return {
     attemptedRequests: base.attemptedRequests + delta.attemptedRequests,
     successfulRequests: base.successfulRequests + delta.successfulRequests,
     failedRequests: base.failedRequests + delta.failedRequests,
     abortedRequests: base.abortedRequests + delta.abortedRequests,
+    logicalRequests: nextLogical,
+    providerCalls: nextProviderCalls,
     inputTokens: base.inputTokens + delta.inputTokens,
     outputTokens: base.outputTokens + delta.outputTokens,
+    ...(nextThought > 0 ? { thoughtTokens: nextThought } : {}),
     totalTokens: base.totalTokens + delta.totalTokens,
+    ...(nextLatency > 0 ? { totalLatencyMs: nextLatency } : {}),
+    ...(nextSamples > 0 ? { latencySamples: nextSamples } : {}),
     estimatedCostUsd: nextCost,
     ...(nextCtx > 0 ? { contextTokensEstimate: nextCtx } : {}),
     ...(nextHist > 0 ? { historyTokensEstimate: nextHist } : {}),
@@ -288,7 +339,7 @@ function addToBucket(
 
 export function recordAssistantAttempt(
   state: AssistantUsageState,
-  entry: { provider?: AssistantProviderId; now?: Date }
+  entry: { provider?: AssistantProviderId; logicalTask?: boolean; now?: Date }
 ): AssistantUsageState {
   const now = entry.now ?? new Date();
   const day = todayDayKey(now);
@@ -296,6 +347,8 @@ export function recordAssistantAttempt(
   const delta: AssistantUsageBucket = {
     ...createEmptyUsageBucket(),
     attemptedRequests: 1,
+    logicalRequests: entry.logicalTask === false ? 0 : 1,
+    providerCalls: 0,
   };
   return {
     ...state,
@@ -320,10 +373,17 @@ export function recordAssistantUsage(
     model?: string;
     inputTokens: number;
     outputTokens: number;
+    thoughtTokens?: number;
     totalTokens?: number;
+    providerCalls?: number;
+    latencyMs?: number;
     contextTokensEstimate?: number;
     historyTokensEstimate?: number;
-    pricing?: { inputCostPerMillionUsd: number | null; outputCostPerMillionUsd: number | null } | null;
+    pricing?: {
+      inputCostPerMillionUsd: number | null;
+      outputCostPerMillionUsd: number | null;
+      pricingVerified?: boolean;
+    } | null;
     rateLimit?: AssistantRateLimitSnapshot | null;
     countAttempt?: boolean;
     now?: Date;
@@ -334,7 +394,13 @@ export function recordAssistantUsage(
   const month = currentMonthKey(now);
   const inputTokens = Math.max(0, Math.round(entry.inputTokens));
   const outputTokens = Math.max(0, Math.round(entry.outputTokens));
+  const thoughtTokens = Math.max(0, Math.round(entry.thoughtTokens ?? 0));
   const totalTokens = Math.max(0, Math.round(entry.totalTokens ?? inputTokens + outputTokens));
+  const providerCalls = Math.max(1, Math.round(entry.providerCalls ?? 1));
+  const latencyMs =
+    typeof entry.latencyMs === 'number' && Number.isFinite(entry.latencyMs) && entry.latencyMs > 0
+      ? Math.round(entry.latencyMs)
+      : undefined;
   const estimatedCostUsd = estimateTokenCostUsd(inputTokens, outputTokens, entry.pricing);
   const ctxEst =
     typeof entry.contextTokensEstimate === 'number'
@@ -350,9 +416,13 @@ export function recordAssistantUsage(
     successfulRequests: 1,
     failedRequests: 0,
     abortedRequests: 0,
+    logicalRequests: entry.countAttempt ? 1 : 0,
+    providerCalls,
     inputTokens,
     outputTokens,
+    ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
     totalTokens,
+    ...(latencyMs !== undefined ? { totalLatencyMs: latencyMs, latencySamples: 1 } : {}),
     estimatedCostUsd,
     ...(ctxEst !== undefined ? { contextTokensEstimate: ctxEst } : {}),
     ...(histEst !== undefined ? { historyTokensEstimate: histEst } : {}),
@@ -363,16 +433,24 @@ export function recordAssistantUsage(
     const mid = entry.model.trim();
     const prevM = nextByModel[mid] || {
       requests: 0,
+      providerCalls: 0,
       inputTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
       lastUsedAt: 0,
     };
+    const nextModelThought = (prevM.thoughtTokens ?? 0) + thoughtTokens;
+    const nextModelLat = (prevM.totalLatencyMs ?? 0) + (latencyMs ?? 0);
+    const nextModelSamples = (prevM.latencySamples ?? 0) + (latencyMs !== undefined ? 1 : 0);
     nextByModel[mid] = {
       requests: prevM.requests + 1,
+      providerCalls: (prevM.providerCalls ?? prevM.requests) + providerCalls,
       inputTokens: prevM.inputTokens + inputTokens,
       outputTokens: prevM.outputTokens + outputTokens,
+      ...(nextModelThought > 0 ? { thoughtTokens: nextModelThought } : {}),
       totalTokens: prevM.totalTokens + totalTokens,
+      ...(nextModelLat > 0 ? { totalLatencyMs: nextModelLat } : {}),
+      ...(nextModelSamples > 0 ? { latencySamples: nextModelSamples } : {}),
       lastUsedAt: now.getTime(),
     };
   }
@@ -400,6 +478,7 @@ export function recordAssistantError(
     message: string;
     aborted?: boolean;
     countAttempt?: boolean;
+    providerCalls?: number;
     now?: Date;
   }
 ): AssistantUsageState {
@@ -409,6 +488,8 @@ export function recordAssistantError(
   const delta: AssistantUsageBucket = {
     ...createEmptyUsageBucket(),
     attemptedRequests: entry.countAttempt ? 1 : 0,
+    logicalRequests: entry.countAttempt ? 1 : 0,
+    providerCalls: Math.max(0, Math.round(entry.providerCalls ?? (entry.countAttempt ? 1 : 0))),
     failedRequests: entry.aborted ? 0 : 1,
     abortedRequests: entry.aborted ? 1 : 0,
   };
@@ -477,9 +558,20 @@ export function getUsageTotals(state: AssistantUsageState, now = new Date()) {
     allTime.successfulRequests += bucket.successfulRequests;
     allTime.failedRequests += bucket.failedRequests;
     allTime.abortedRequests += bucket.abortedRequests;
+    allTime.logicalRequests = (allTime.logicalRequests ?? 0) + (bucket.logicalRequests ?? bucket.attemptedRequests);
+    allTime.providerCalls = (allTime.providerCalls ?? 0) + (bucket.providerCalls ?? bucket.attemptedRequests);
     allTime.inputTokens += bucket.inputTokens;
     allTime.outputTokens += bucket.outputTokens;
+    if (bucket.thoughtTokens) {
+      allTime.thoughtTokens = (allTime.thoughtTokens ?? 0) + bucket.thoughtTokens;
+    }
     allTime.totalTokens += bucket.totalTokens;
+    if (bucket.totalLatencyMs) {
+      allTime.totalLatencyMs = (allTime.totalLatencyMs ?? 0) + bucket.totalLatencyMs;
+    }
+    if (bucket.latencySamples) {
+      allTime.latencySamples = (allTime.latencySamples ?? 0) + bucket.latencySamples;
+    }
     if (bucket.contextTokensEstimate) {
       allTime.contextTokensEstimate =
         (allTime.contextTokensEstimate ?? 0) + bucket.contextTokensEstimate;

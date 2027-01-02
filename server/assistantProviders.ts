@@ -33,6 +33,20 @@ import {
   validateStructuredArtifact,
 } from '../src/lib/assistantArtifactSchema.ts';
 import {
+  type AssistantModelDescriptor,
+  type GeminiThinkingLevel,
+  type ModelAccessTier,
+  type ModelPerformanceTier,
+  type ModelReasoningTier,
+  type ModelSpeedTier,
+  VERIFIED_GEMINI_MODELS,
+  VERIFIED_GEMINI_MODEL_MAP,
+  VERIFIED_GEMINI_MODEL_PRIORITY,
+  buildUnknownModelDescriptor,
+  isValidThinkingLevelString,
+  resolveThinkingLevelForModel,
+} from '../src/lib/assistant/modelCapabilities.ts';
+import {
   HttpSecurityError,
   MAX_FETCH_JSON_BYTES,
   RequestLike,
@@ -59,23 +73,14 @@ export type AssistantImplementationState =
 
 export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
-export type ModelSpeedTier = 'ultra-fast' | 'fast' | 'balanced' | 'deliberate';
-export type ModelReasoningTier = 'standard' | 'balanced' | 'high' | 'deep';
-export type ModelAccessTier = 'free-and-paid' | 'paid' | 'unknown';
-
-export interface AssistantModelDescriptor {
-  id: string;
-  label: string;
-  description: string;
-  reasoning: ModelReasoningTier;
-  speed: ModelSpeedTier;
-  supportsStructuredOutput: boolean;
-  tier: ModelAccessTier;
-  available: boolean;
-  unavailableReason?: string;
-  inputCostPerMillionUsd: number | null;
-  outputCostPerMillionUsd: number | null;
-}
+export type {
+  AssistantModelDescriptor,
+  GeminiThinkingLevel,
+  ModelAccessTier,
+  ModelPerformanceTier,
+  ModelReasoningTier,
+  ModelSpeedTier,
+};
 
 export interface AssistantProviderDescriptor {
   id: AssistantProviderId;
@@ -114,6 +119,7 @@ export interface AssistantProviderAdapter {
     messages: AssistantChatPayloadMessage[];
     instructions?: string;
     artifactMode?: AssistantArtifactMode;
+    thinkingLevel?: GeminiThinkingLevel | null;
     userAiConfig?: UserAiConfig;
     signal: AbortSignal;
     onDelta: (text: string) => void;
@@ -122,6 +128,8 @@ export interface AssistantProviderAdapter {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    thoughtTokens?: number;
+    thinkingLevelUsed?: GeminiThinkingLevel | null;
     rateLimit: AssistantRateLimitInfo | null;
   }>;
 }
@@ -196,7 +204,7 @@ export interface AssistantHttpRes {
   write(chunk: string): boolean;
   end(): unknown;
   on(event: 'close', listener: () => void): unknown;
-  off(event: 'close', listener: () => void): unknown;
+  off?: (event: 'close', listener: () => void) => unknown;
   readonly writableEnded: boolean;
   readonly headersSent: boolean;
 }
@@ -207,104 +215,7 @@ const DEPRECATED_GEMINI_PATTERN = /^gemini-(?:1\.0|1\.5|2\.0|pro(?:\b|-))/i;
 const NON_CHAT_GEMINI_PATTERN =
   /(?:embedding|imagen|veo|lyria|tts|transcribe|aqa|bison|gecko|robotics|computer-use|customtools|native-audio|live-api|audio-preview|image-generation|banana)/i;
 
-interface CuratedGeminiModelMeta {
-  id: string;
-  label: string;
-  description: string;
-  reasoning: ModelReasoningTier;
-  speed: ModelSpeedTier;
-  supportsStructuredOutput: boolean;
-  tier: ModelAccessTier;
-  inputCostPerMillionUsd: number | null;
-  outputCostPerMillionUsd: number | null;
-}
-
-/**
- * Display metadata lookup ONLY — NEVER used to fabricate model availability or
- * infer the user's Google billing tier. A model appears in StudyWeb ONLY when
- * Google's live `v1beta/models` catalogue returns it for the connected API key.
- */
-const GEMINI_MODEL_PRIORITY: readonly string[] = [
-  'gemini-helium',
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-4-neon',
-  'gemini-4-argon',
-  'gemini-4-carbon',
-];
-
-export const CURATED_GEMINI_MODELS: readonly CuratedGeminiModelMeta[] = [
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    description: 'Balanced everyday study chat, drafting, and structured notes.',
-    reasoning: 'balanced',
-    speed: 'fast',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    description: 'Ultra-fast replies for definitions, summaries, and flashcards.',
-    reasoning: 'standard',
-    speed: 'ultra-fast',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    description: 'Strong multi-step reasoning for tougher revision questions and MCQs.',
-    reasoning: 'high',
-    speed: 'fast',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon',
-    description: 'Advanced math, science, and coding reasoning.',
-    reasoning: 'high',
-    speed: 'balanced',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-argon',
-    label: 'Gemini 4 Argon',
-    description: 'High-depth analytical synthesis across complex exam topics.',
-    reasoning: 'deep',
-    speed: 'deliberate',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-  {
-    id: 'gemini-4-carbon',
-    label: 'Gemini 4 Carbon',
-    description: 'Deepest reasoning for demanding problems.',
-    reasoning: 'deep',
-    speed: 'deliberate',
-    supportsStructuredOutput: true,
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  },
-] as const;
-
-const CURATED_MODEL_MAP = new Map<string, CuratedGeminiModelMeta>(
-  CURATED_GEMINI_MODELS.map((m) => [m.id, m])
-);
+export const CURATED_GEMINI_MODELS = VERIFIED_GEMINI_MODELS;
 
 /**
  * Returns empty list before a user connects a Gemini key so disconnected state
@@ -323,56 +234,49 @@ export function isSupportedGeminiTextModelId(id: string): boolean {
   return true;
 }
 
-function humanizeGeminiModelId(id: string, displayName?: string): string {
-  const trimmedName = (displayName || '').trim();
-  if (trimmedName) return trimmedName;
-  return id
-    .split('-')
-    .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
-    .join(' ');
-}
-
-function inferModelMeta(id: string, displayName?: string, description?: string): CuratedGeminiModelMeta {
-  const known = CURATED_MODEL_MAP.get(id);
-  if (known) {
-    return {
-      ...known,
-      ...(displayName?.trim() ? { label: known.label } : {}),
-    };
-  }
-  const lower = id.toLowerCase();
-  const isLite = lower.includes('lite');
-  const isDeep =
-    lower.includes('carbon') ||
-    lower.includes('argon') ||
-    lower.includes('thinking') ||
-    lower.includes('ultra') ||
-    lower.includes('pro');
-  return {
-    id,
-    label: humanizeGeminiModelId(id, displayName),
-    description:
-      (description || '').trim().slice(0, 120) ||
-      (isLite
-        ? 'Lightweight Gemini text model reported by your API key.'
-        : isDeep
-          ? 'Higher-depth Gemini text model reported by your API key.'
-          : 'Supported Gemini text model reported by your API key.'),
-    reasoning: isDeep ? 'deep' : isLite ? 'standard' : 'balanced',
-    speed: isLite ? 'ultra-fast' : isDeep ? 'deliberate' : 'fast',
-    supportsStructuredOutput: true,
-    // Do NOT guess the user's Google billing tier from model name!
-    tier: 'unknown',
-    inputCostPerMillionUsd: null,
-    outputCostPerMillionUsd: null,
-  };
-}
-
 interface RawGeminiModelItem {
   name?: string;
   displayName?: string;
   description?: string;
   supportedGenerationMethods?: string[];
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+}
+
+function descriptorFromCatalogItem(id: string, raw: RawGeminiModelItem): AssistantModelDescriptor {
+  const verified = VERIFIED_GEMINI_MODEL_MAP.get(id);
+  if (verified) {
+    return {
+      id: verified.id,
+      label: verified.label,
+      description: verified.description,
+      capabilitiesVerified: true,
+      supportsToolCalling: verified.supportsToolCalling,
+      supportsStructuredOutput: verified.supportsStructuredOutput,
+      supportedThinkingLevels: verified.supportedThinkingLevels,
+      ...(verified.defaultThinkingLevel ? { defaultThinkingLevel: verified.defaultThinkingLevel } : {}),
+      reasoning: verified.reasoning,
+      speed: verified.speed,
+      performanceTier: verified.performanceTier,
+      contextWindowTokens:
+        typeof raw.inputTokenLimit === 'number' && raw.inputTokenLimit > 0
+          ? Math.round(raw.inputTokenLimit)
+          : verified.contextWindowTokens,
+      maxOutputTokens:
+        typeof raw.outputTokenLimit === 'number' && raw.outputTokenLimit > 0
+          ? Math.round(raw.outputTokenLimit)
+          : verified.maxOutputTokens,
+      tier: verified.tier,
+      pricingVerified: verified.pricingVerified,
+      available: true,
+      inputCostPerMillionUsd: verified.inputCostPerMillionUsd,
+      outputCostPerMillionUsd: verified.outputCostPerMillionUsd,
+    };
+  }
+  return buildUnknownModelDescriptor(id, raw.displayName, raw.description, {
+    inputTokenLimit: raw.inputTokenLimit,
+    outputTokenLimit: raw.outputTokenLimit,
+  });
 }
 
 export interface GeminiModelDiscoveryResult {
@@ -408,19 +312,17 @@ export function buildModelsFromCatalogResponse(
   const results: AssistantModelDescriptor[] = [];
   const seen = new Set<string>();
 
-  for (const priorityId of GEMINI_MODEL_PRIORITY) {
+  for (const priorityId of VERIFIED_GEMINI_MODEL_PRIORITY) {
     const raw = discoveredById.get(priorityId);
     if (!raw) continue;
     seen.add(priorityId);
-    const meta = inferModelMeta(priorityId, raw.displayName, raw.description);
-    results.push({ ...meta, available: true });
+    results.push(descriptorFromCatalogItem(priorityId, raw));
   }
 
   const extras: AssistantModelDescriptor[] = [];
   for (const [id, raw] of discoveredById.entries()) {
     if (seen.has(id)) continue;
-    const meta = inferModelMeta(id, raw.displayName, raw.description);
-    extras.push({ ...meta, available: true });
+    extras.push(descriptorFromCatalogItem(id, raw));
   }
   extras.sort((a, b) => a.label.localeCompare(b.label));
   results.push(...extras);
@@ -506,6 +408,7 @@ export async function fetchAvailableGeminiModels(
       (async (key: string, model: string) => {
         const ai = new GoogleGenAI({
           apiKey: key,
+          apiVersion: 'v1beta',
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
         await ai.interactions.create({
@@ -857,6 +760,7 @@ async function streamWithUserGemini(params: {
   messages: AssistantChatPayloadMessage[];
   instructions?: string;
   artifactMode: AssistantArtifactMode;
+  thinkingLevel?: GeminiThinkingLevel | null;
   signal: AbortSignal;
   onDelta: (text: string) => void;
   onArtifact?: (rawArtifact: unknown) => void;
@@ -864,6 +768,7 @@ async function streamWithUserGemini(params: {
   const selectedModel = sanitizeUserGeminiModel(
     params.model || params.userAiConfig.verifiedModel || params.userAiConfig.model
   );
+  const resolvedThinking = resolveThinkingLevelForModel(selectedModel, params.thinkingLevel);
   const { input, systemMessages } = buildInputFromMessages(params.messages);
   if (!input) {
     throw Object.assign(new Error('Message cannot be empty.'), {
@@ -895,12 +800,14 @@ async function streamWithUserGemini(params: {
 
   const ai = new GoogleGenAI({
     apiKey: params.userAiConfig.apiKey.trim(),
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
+  let thoughtTokens = 0;
   let jsonBuffer = '';
   const autoParser = isAutoMode
     ? createAutoArtifactStreamParser({
@@ -915,6 +822,9 @@ async function streamWithUserGemini(params: {
         model: selectedModel,
         input,
         ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+        ...(resolvedThinking.level
+          ? { generation_config: { thinking_level: resolvedThinking.level } }
+          : {}),
         ...(structuredMode
           ? {
               response_format: {
@@ -950,6 +860,12 @@ async function streamWithUserGemini(params: {
         if (u && typeof u === 'object') {
           inputTokens = readUsageNumber(u, ['total_input_tokens', 'input_tokens', 'prompt_tokens']);
           outputTokens = readUsageNumber(u, ['total_output_tokens', 'output_tokens', 'candidates_tokens']);
+          thoughtTokens = readUsageNumber(u, [
+            'total_thought_tokens',
+            'thought_tokens',
+            'thoughts_token_count',
+            'reasoning_tokens',
+          ]);
           totalTokens = readUsageNumber(u, ['total_tokens']) || inputTokens + outputTokens;
         }
       }
@@ -976,6 +892,8 @@ async function streamWithUserGemini(params: {
       inputTokens,
       outputTokens,
       totalTokens: totalTokens || inputTokens + outputTokens,
+      ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+      thinkingLevelUsed: resolvedThinking.level,
       rateLimit: null,
     };
   } catch (err) {
@@ -1012,7 +930,17 @@ export const GEMINI_ONLY_ADAPTER: AssistantProviderAdapter = {
         'Google Gemini API access follows Google’s eligibility and audience terms. Users supply and manage their own API key.',
     };
   },
-  async streamChat({ model, messages, instructions, artifactMode, userAiConfig, signal, onDelta, onArtifact }) {
+  async streamChat({
+    model,
+    messages,
+    instructions,
+    artifactMode,
+    thinkingLevel,
+    userAiConfig,
+    signal,
+    onDelta,
+    onArtifact,
+  }) {
     if (!userAiConfig || userAiConfig.provider !== 'gemini' || !userAiConfig.apiKey.trim()) {
       throw Object.assign(
         new Error(
@@ -1028,6 +956,7 @@ export const GEMINI_ONLY_ADAPTER: AssistantProviderAdapter = {
       messages,
       instructions,
       artifactMode: artifactMode ?? 'none',
+      thinkingLevel,
       signal,
       onDelta,
       onArtifact,
@@ -1060,6 +989,7 @@ export function validateAssistantChatRequest(
   messages: AssistantChatPayloadMessage[];
   instructions?: string;
   artifactMode: AssistantArtifactMode;
+  thinkingLevel?: GeminiThinkingLevel;
 } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const rawProvider = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim() : 'gemini';
@@ -1146,7 +1076,27 @@ export function validateAssistantChatRequest(
       ? b.instructions.trim().slice(0, MAX_INSTRUCTIONS_CHARS) || undefined
       : undefined;
 
-  return { providerId: adapter.id, model, messages, instructions, artifactMode };
+  let thinkingLevel: GeminiThinkingLevel | undefined;
+  if (b.thinkingLevel !== undefined && b.thinkingLevel !== null && b.thinkingLevel !== 'auto') {
+    if (!isValidThinkingLevelString(b.thinkingLevel)) {
+      throw Object.assign(new Error('Unsupported thinking level parameter.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    thinkingLevel =
+      resolveThinkingLevelForModel(model || DEFAULT_GEMINI_MODEL, b.thinkingLevel).level ??
+      undefined;
+  }
+
+  return {
+    providerId: adapter.id,
+    model,
+    messages,
+    instructions,
+    artifactMode,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+  };
 }
 
 function writeSse(res: AssistantHttpRes, event: string, data: unknown): void {
@@ -1490,6 +1440,7 @@ export async function handleAssistantChatStream(
       messages: payload.messages,
       instructions: payload.instructions,
       artifactMode: payload.artifactMode,
+      thinkingLevel: payload.thinkingLevel,
       userAiConfig: userAiConfig ?? undefined,
       signal: abortController.signal,
       onDelta: (text) => {
@@ -1520,6 +1471,12 @@ export async function handleAssistantChatStream(
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       totalTokens: usage.totalTokens,
+      ...(typeof usage.thoughtTokens === 'number' && usage.thoughtTokens > 0
+        ? { thoughtTokens: usage.thoughtTokens }
+        : {}),
+      ...(usage.thinkingLevelUsed !== undefined
+        ? { thinkingLevelUsed: usage.thinkingLevelUsed }
+        : {}),
       rateLimit: usage.rateLimit,
     });
     writeSse(res, 'done', { ok: true });
@@ -1557,7 +1514,7 @@ export async function handleAssistantChatStream(
     }
   } finally {
     if (onResponseClose) {
-      res.off('close', onResponseClose);
+      res.off?.('close', onResponseClose);
     }
   }
 }
@@ -1586,6 +1543,8 @@ export interface AgentStepToolDeclaration {
   };
 }
 
+export const DEFAULT_AGENT_STEP_TIMEOUT_MS = 48_000;
+
 export interface AgentStepRunnerResult {
   id?: string;
   status?: string;
@@ -1596,10 +1555,12 @@ export interface AgentStepRunnerResult {
     name: string;
     arguments: Record<string, unknown>;
   }>;
+  thinkingLevelUsed?: GeminiThinkingLevel | null;
   usage: {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    thoughtTokens?: number;
   };
 }
 
@@ -1609,6 +1570,7 @@ export type AgentStepRunner = (params: {
   input: string | Array<Record<string, unknown>>;
   systemInstruction?: string;
   tools: AgentStepToolDeclaration[];
+  thinkingLevel?: GeminiThinkingLevel | null;
   signal: AbortSignal;
 }) => Promise<AgentStepRunnerResult>;
 
@@ -1617,6 +1579,7 @@ export function validateAssistantAgentStepRequest(body: unknown): {
   input: string | Array<Record<string, unknown>>;
   systemInstruction?: string;
   tools: AgentStepToolDeclaration[];
+  thinkingLevel?: GeminiThinkingLevel;
 } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const rawProvider = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim() : 'gemini';
@@ -1747,7 +1710,26 @@ export function validateAssistantAgentStepRequest(body: unknown): {
       ? b.systemInstruction.trim().slice(0, MAX_INSTRUCTIONS_CHARS) || undefined
       : undefined;
 
-  return { model, input, systemInstruction, tools };
+  let thinkingLevel: GeminiThinkingLevel | undefined;
+  if (b.thinkingLevel !== undefined && b.thinkingLevel !== null && b.thinkingLevel !== 'auto') {
+    if (!isValidThinkingLevelString(b.thinkingLevel)) {
+      throw Object.assign(new Error('Unsupported thinking level parameter.'), {
+        statusCode: 400,
+        code: 'invalid_request',
+      });
+    }
+    thinkingLevel =
+      resolveThinkingLevelForModel(model || DEFAULT_GEMINI_MODEL, b.thinkingLevel).level ??
+      undefined;
+  }
+
+  return {
+    model,
+    input,
+    systemInstruction,
+    tools,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+  };
 }
 
 async function runUserGeminiAgentStep(params: {
@@ -1756,13 +1738,16 @@ async function runUserGeminiAgentStep(params: {
   input: string | Array<Record<string, unknown>>;
   systemInstruction?: string;
   tools: AgentStepToolDeclaration[];
+  thinkingLevel?: GeminiThinkingLevel | null;
   signal: AbortSignal;
 }): Promise<AgentStepRunnerResult> {
   const selectedModel = sanitizeUserGeminiModel(
     params.model || params.userAiConfig.verifiedModel || params.userAiConfig.model
   );
+  const resolvedThinking = resolveThinkingLevelForModel(selectedModel, params.thinkingLevel);
   const ai = new GoogleGenAI({
     apiKey: params.userAiConfig.apiKey.trim(),
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
@@ -1773,6 +1758,9 @@ async function runUserGeminiAgentStep(params: {
         model: selectedModel,
         input: params.input as unknown as Parameters<typeof ai.interactions.create>[0]['input'],
         ...(params.systemInstruction ? { system_instruction: params.systemInstruction } : {}),
+        ...(resolvedThinking.level
+          ? { generation_config: { thinking_level: resolvedThinking.level } }
+          : {}),
         ...(params.tools.length > 0
           ? {
               tools: params.tools as unknown as Parameters<typeof ai.interactions.create>[0]['tools'],
@@ -1812,6 +1800,12 @@ async function runUserGeminiAgentStep(params: {
     >;
     const inputTokens = readUsageNumber(u, ['total_input_tokens', 'input_tokens', 'prompt_tokens']);
     const outputTokens = readUsageNumber(u, ['total_output_tokens', 'output_tokens', 'candidates_tokens']);
+    const thoughtTokens = readUsageNumber(u, [
+      'total_thought_tokens',
+      'thought_tokens',
+      'thoughts_token_count',
+      'reasoning_tokens',
+    ]);
     const totalTokens = readUsageNumber(u, ['total_tokens']) || inputTokens + outputTokens;
 
     return {
@@ -1822,7 +1816,13 @@ async function runUserGeminiAgentStep(params: {
       outputText: typeof interaction.output_text === 'string' ? interaction.output_text : '',
       steps: rawSteps,
       functionCalls,
-      usage: { inputTokens, outputTokens, totalTokens },
+      thinkingLevelUsed: resolvedThinking.level,
+      usage: {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+      },
     };
   } catch (err) {
     if (params.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -1840,12 +1840,14 @@ async function runUserGeminiAgentStep(params: {
 
 export interface AssistantAgentRouteOptions extends AssistantRouteOptions {
   runAgentStep?: AgentStepRunner;
+  stepTimeoutMs?: number;
 }
 
 /**
  * POST /api/assistant/agent/step — stateless, authenticated, rate-limited, BYOK-only
- * Gemini function-calling step endpoint. Never receives decrypted workspace state
- * and never falls back to process.env.GEMINI_API_KEY.
+ * Gemini function-calling step endpoint. Never receives decrypted workspace state,
+ * bounds upstream step duration cleanly below Vercel's serverless limit, and never
+ * falls back to process.env.GEMINI_API_KEY.
  */
 export async function handleAssistantAgentStep(
   req: AssistantHttpReq,
@@ -1858,12 +1860,25 @@ export async function handleAssistantAgentStep(
   }
   const { usageLedger, authFn, getNow, requireUserApiKey } = resolveOptions(opts);
   const runAgentStep = opts.runAgentStep ?? runUserGeminiAgentStep;
+  const stepTimeoutMs = Math.max(
+    50,
+    Math.min(55_000, opts.stepTimeoutMs ?? DEFAULT_AGENT_STEP_TIMEOUT_MS)
+  );
 
   let verifiedUser: VerifiedFirebaseUser | null = null;
   let attemptRecorded = false;
+  let timedOut = false;
+  let clientClosed = false;
   const abortController = new AbortController();
+  const timeoutHandle = globalThis.setTimeout(() => {
+    timedOut = true;
+    abortController.abort();
+  }, stepTimeoutMs);
   const onClose = () => {
-    if (!res.writableEnded) abortController.abort();
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
   };
   res.on('close', onClose);
 
@@ -1932,8 +1947,23 @@ export async function handleAssistantAgentStep(
       input: payload.input,
       systemInstruction: payload.systemInstruction,
       tools: payload.tools,
+      ...(payload.thinkingLevel ? { thinkingLevel: payload.thinkingLevel } : {}),
       signal: abortController.signal,
     });
+
+    if (timedOut) {
+      usageLedger.recordFailure(verifiedUser.uid, false, getNow());
+      if (!res.writableEnded && !res.headersSent) {
+        res.status(504).json({
+          error: {
+            code: 'provider_timeout',
+            message:
+              'This AI step took too long and timed out cleanly before finishing. Try narrowing the request.',
+          },
+        });
+      }
+      return;
+    }
 
     usageLedger.recordSuccess(
       verifiedUser.uid,
@@ -1956,9 +1986,22 @@ export async function handleAssistantAgentStep(
       return;
     }
     const e = err as { statusCode?: number; code?: string; message?: string; name?: string };
-    const aborted = Boolean(abortController.signal.aborted || e?.name === 'AbortError');
+    const isTimeout = timedOut && !clientClosed;
+    const aborted = !isTimeout && Boolean(abortController.signal.aborted || e?.name === 'AbortError');
     if (verifiedUser && attemptRecorded) {
       usageLedger.recordFailure(verifiedUser.uid, aborted, getNow());
+    }
+    if (isTimeout) {
+      if (!res.writableEnded && !res.headersSent) {
+        res.status(504).json({
+          error: {
+            code: 'provider_timeout',
+            message:
+              'This AI step took too long and timed out cleanly before finishing. Try narrowing the request.',
+          },
+        });
+      }
+      return;
     }
     if (aborted) {
       if (!res.writableEnded) res.end();
@@ -1972,7 +2015,8 @@ export async function handleAssistantAgentStep(
       res.status(statusCode).json({ error: { code, message } });
     }
   } finally {
-    res.off('close', onClose);
+    globalThis.clearTimeout(timeoutHandle);
+    res.off?.('close', onClose);
   }
 }
 

@@ -27,6 +27,8 @@ import {
   isForbiddenAgentToolName,
   makeActionId,
 } from './permissions.ts';
+import { evaluateAdaptiveThinkingEscalation, type ThinkingSelectionSource } from '../assistant/modelOrchestrator.ts';
+import type { AssistantModelDescriptor, GeminiThinkingLevel } from '../assistant/modelCapabilities.ts';
 import { AgentToolRegistry } from './toolRegistry.ts';
 import { registerDefaultStudyWebTools } from './workspaceTools.ts';
 import type {
@@ -47,6 +49,7 @@ export interface AgentStepRequestPayload {
   input: AgentModelStep[] | string;
   systemInstruction?: string;
   tools: AgentToolDeclaration[];
+  thinkingLevel?: GeminiThinkingLevel | null;
   signal?: AbortSignal;
 }
 
@@ -60,6 +63,7 @@ export interface AgentStepResponsePayload {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    thoughtTokens?: number;
   };
 }
 
@@ -67,32 +71,137 @@ export type AgentModelStepFn = (
   req: AgentStepRequestPayload
 ) => Promise<AgentStepResponsePayload>;
 
+export type AgentLimitReason =
+  | 'max_steps'
+  | 'max_tool_calls'
+  | 'max_affected_resources'
+  | 'timeout'
+  | 'token_budget';
+
 export interface AgentRunResult {
   finalText: string;
   activities: AgentActivityItem[];
   pendingActions: AgentPendingAction[];
   executedReadCount: number;
   stepCount: number;
+  apiCallCount: number;
+  thinkingLevelUsed: GeminiThinkingLevel | null;
+  thinkingEscalated: boolean;
+  escalationReason?: string;
   usage: {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    thoughtTokens: number;
   };
   hitLoopLimit: boolean;
-  limitReason?: 'max_steps' | 'max_tool_calls' | 'max_affected_resources' | 'timeout';
+  limitReason?: AgentLimitReason;
 }
 
 export const DEFAULT_AGENT_MAX_STEPS = 8;
 export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 16;
 export const DEFAULT_MAX_AFFECTED_RESOURCES = 10;
-export const DEFAULT_MAX_EXECUTION_TIME_MS = 90_000;
+export const DEFAULT_MAX_EXECUTION_TIME_MS = 48_000;
+export const DEFAULT_MAX_TOTAL_TOKENS = 60_000;
 
 export const DEFAULT_AGENT_EXECUTION_LIMITS: Required<AgentExecutionLimits> = {
   maxSteps: DEFAULT_AGENT_MAX_STEPS,
   maxToolCalls: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
   maxAffectedResources: DEFAULT_MAX_AFFECTED_RESOURCES,
   maxExecutionTimeMs: DEFAULT_MAX_EXECUTION_TIME_MS,
+  maxTotalTokens: DEFAULT_MAX_TOTAL_TOKENS,
 };
+
+/**
+ * Compact older bulky `function_result` payloads outside the recent step window
+ * while keeping `user_input`, `thought` signatures, and `function_call` steps
+ * intact so stateless Interactions API replay stays strictly valid and lean.
+ */
+export function compactReplaySteps(
+  steps: readonly AgentModelStep[],
+  keepRecentTailSteps = 8
+): AgentModelStep[] {
+  if (steps.length <= keepRecentTailSteps + 1) return [...steps];
+  const cutoffIdx = Math.max(1, steps.length - keepRecentTailSteps);
+  return steps.map((step, idx) => {
+    if (idx >= cutoffIdx || step.type !== 'function_result' || typeof step.result !== 'string') {
+      return step;
+    }
+    if (step.result.length <= 900) return step;
+    try {
+      const parsed = JSON.parse(step.result) as Record<string, unknown>;
+      const compact: Record<string, unknown> = {
+        ok: parsed.ok !== false,
+        compactedFromEarlierStep: true,
+        ...(typeof parsed.id === 'string' ? { id: parsed.id } : {}),
+        ...(typeof parsed.title === 'string' ? { title: parsed.title } : {}),
+        ...(typeof parsed.name === 'string' ? { name: parsed.name } : {}),
+        ...(typeof parsed.version === 'string' ? { version: parsed.version } : {}),
+        ...(typeof parsed.summary === 'string' ? { summary: parsed.summary } : {}),
+        ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
+        ...(typeof parsed.status === 'string' ? { status: parsed.status } : {}),
+        ...(typeof parsed.actionId === 'string' ? { actionId: parsed.actionId } : {}),
+        ...(typeof parsed.totalMatches === 'number' ? { totalMatches: parsed.totalMatches } : {}),
+        ...(typeof parsed.returnedCount === 'number' ? { returnedCount: parsed.returnedCount } : {}),
+        ...(Array.isArray(parsed.results)
+          ? {
+              matchedRefs: parsed.results
+                .slice(0, 8)
+                .map((r: unknown) => {
+                  const item = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
+                  return {
+                    type: item.type,
+                    id: item.id,
+                    title: item.title,
+                    ...(typeof item.version === 'string' ? { version: item.version } : {}),
+                  };
+                }),
+            }
+          : {}),
+      };
+      return {
+        ...step,
+        result: JSON.stringify(compact),
+      };
+    } catch {
+      return {
+        ...step,
+        result: JSON.stringify({
+          ok: true,
+          compactedFromEarlierStep: true,
+          preview: step.result.slice(0, 400),
+        }),
+      };
+    }
+  });
+}
+
+function buildLimitExhaustedText(
+  reason: AgentLimitReason | undefined,
+  pendingCount: number,
+  executedReadCount: number
+): string {
+  if (pendingCount > 0) {
+    return 'I prepared the proposed action(s) below for your review before reaching the turn limit. Approve or reject them to continue.';
+  }
+  const progressNote =
+    executedReadCount > 0
+      ? `Completed ${executedReadCount} workspace inspection step(s) before stopping.`
+      : '';
+  switch (reason) {
+    case 'token_budget':
+      return `${progressNote ? `${progressNote} ` : ''}Stopped immediately because the turn token budget was reached. Narrow your query or attach specific topics to continue efficiently.`;
+    case 'max_tool_calls':
+      return `${progressNote ? `${progressNote} ` : ''}Stopped immediately after reaching the tool-call limit for this turn. Narrow the scope or target a single subject or folder.`;
+    case 'max_affected_resources':
+      return `${progressNote ? `${progressNote} ` : ''}Stopped because this request exceeded the per-turn affected-resource limit. Break large edits into smaller batches.`;
+    case 'timeout':
+      return `${progressNote ? `${progressNote} ` : ''}Stopped because the turn execution time limit was reached. Try narrowing your request.`;
+    case 'max_steps':
+    default:
+      return `${progressNote ? `${progressNote} ` : ''}Reached the step limit while working on your request. Please try narrowing the scope.`;
+  }
+}
 
 function friendlyPhaseForTool(toolName: string): {
   phase: AgentActivityItem['phase'];
@@ -169,8 +278,12 @@ export class StudyWebAgentGateway {
         Math.min(50, opts.limits?.maxAffectedResources ?? DEFAULT_MAX_AFFECTED_RESOURCES)
       ),
       maxExecutionTimeMs: Math.max(
-        500,
+        10,
         Math.min(300_000, opts.limits?.maxExecutionTimeMs ?? DEFAULT_MAX_EXECUTION_TIME_MS)
+      ),
+      maxTotalTokens: Math.max(
+        1,
+        Math.min(500_000, opts.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS)
       ),
     };
     if (opts.registerDefaults !== false) {
@@ -198,8 +311,12 @@ export class StudyWebAgentGateway {
           : this.limits.maxAffectedResources,
       maxExecutionTimeMs:
         next.maxExecutionTimeMs !== undefined
-          ? Math.max(500, Math.min(300_000, next.maxExecutionTimeMs))
+          ? Math.max(10, Math.min(300_000, next.maxExecutionTimeMs))
           : this.limits.maxExecutionTimeMs,
+      maxTotalTokens:
+        next.maxTotalTokens !== undefined
+          ? Math.max(1, Math.min(500_000, next.maxTotalTokens))
+          : this.limits.maxTotalTokens,
     };
   }
 
@@ -600,10 +717,15 @@ export class StudyWebAgentGateway {
 
   /**
    * Run a multi-step stateless Gemini agent loop with loop guard, configurable
-   * step/tool/resource/timeout limits, and duplicate-call protection.
+   * step/tool/resource/time/token limits, duplicate-call protection, compact
+   * replay, and immediate hard stop on any limit or budget exhaustion.
    */
   async runAgentTurn(params: {
     model: string;
+    modelMeta?: AssistantModelDescriptor | null;
+    thinkingLevel?: GeminiThinkingLevel | null;
+    thinkingSource?: ThinkingSelectionSource;
+    toolNames?: readonly string[];
     userPrompt: string;
     historyTranscript?: string;
     systemInstruction: string;
@@ -616,7 +738,7 @@ export class StudyWebAgentGateway {
     onActivity?: (items: AgentActivityItem[]) => void;
     onPendingAction?: (action: AgentPendingAction) => void;
   }): Promise<AgentRunResult> {
-    const effectiveLimits = {
+    const effectiveLimits: Required<AgentExecutionLimits> = {
       maxSteps: Math.max(
         1,
         Math.min(20, params.limits?.maxSteps ?? params.maxSteps ?? this.limits.maxSteps)
@@ -630,13 +752,20 @@ export class StudyWebAgentGateway {
         Math.min(50, params.limits?.maxAffectedResources ?? this.limits.maxAffectedResources)
       ),
       maxExecutionTimeMs: Math.max(
-        200,
+        10,
         Math.min(300_000, params.limits?.maxExecutionTimeMs ?? this.limits.maxExecutionTimeMs)
+      ),
+      maxTotalTokens: Math.max(
+        1,
+        Math.min(500_000, params.limits?.maxTotalTokens ?? this.limits.maxTotalTokens)
       ),
     };
 
     const startedAt = Date.now();
-    const tools = this.getToolDeclarations({ includeWrites: params.includeWrites !== false });
+    const tools = this.getToolDeclarations({
+      includeWrites: params.includeWrites !== false,
+      ...(params.toolNames && params.toolNames.length > 0 ? { names: params.toolNames } : {}),
+    });
 
     const initialText = params.historyTranscript
       ? `${params.historyTranscript}\n\nUser: ${params.userPrompt}`
@@ -650,13 +779,21 @@ export class StudyWebAgentGateway {
     const activities: AgentActivityItem[] = [];
     const pendingActions: AgentPendingAction[] = [];
     const executedSignatures = new Set<string>();
+    const readCache = new Map<string, Record<string, unknown>>();
     let totalCalls = 0;
     let totalAffected = 0;
     let executedReadCount = 0;
+    let toolErrorCount = 0;
     let stepCount = 0;
+    let apiCallCount = 0;
     let finalText = '';
-    let limitReason: AgentRunResult['limitReason'];
-    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    let limitReason: AgentLimitReason | undefined;
+    let currentThinkingLevel: GeminiThinkingLevel | null = params.thinkingLevel ?? null;
+    const thinkingSource: ThinkingSelectionSource = params.thinkingSource ?? 'omitted_unsupported';
+    let thinkingEscalated = false;
+    let escalationReason: string | undefined;
+
+    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, thoughtTokens: 0 };
 
     while (stepCount < effectiveLimits.maxSteps) {
       if (params.signal?.aborted) {
@@ -670,12 +807,20 @@ export class StudyWebAgentGateway {
         break;
       }
 
+      if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
+        limitReason = 'token_budget';
+        break;
+      }
+
       stepCount += 1;
+      apiCallCount += 1;
+      const compactedInput = compactReplaySteps(conversationSteps);
       const response = await params.callModelStep({
         model: params.model,
-        input: conversationSteps,
+        input: compactedInput,
         systemInstruction: params.systemInstruction,
         tools,
+        ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
         signal: params.signal,
       });
 
@@ -683,6 +828,9 @@ export class StudyWebAgentGateway {
       usage.outputTokens += response.usage.outputTokens;
       usage.totalTokens +=
         response.usage.totalTokens || response.usage.inputTokens + response.usage.outputTokens;
+      if (typeof response.usage.thoughtTokens === 'number' && response.usage.thoughtTokens > 0) {
+        usage.thoughtTokens += response.usage.thoughtTokens;
+      }
 
       if (Array.isArray(response.steps) && response.steps.length > 0) {
         conversationSteps.push(...response.steps);
@@ -697,55 +845,60 @@ export class StudyWebAgentGateway {
           pendingActions,
           executedReadCount,
           stepCount,
+          apiCallCount,
+          thinkingLevelUsed: currentThinkingLevel,
+          thinkingEscalated,
+          ...(escalationReason ? { escalationReason } : {}),
           usage,
-          hitLoopLimit: Boolean(limitReason),
-          ...(limitReason ? { limitReason } : {}),
+          hitLoopLimit: false,
         };
       }
 
+      // Enforce token budget right after receiving model step before dispatching more tools/calls.
+      if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
+        limitReason = 'token_budget';
+        break;
+      }
+
       const resultSteps: AgentModelStep[] = [];
+      let stopTurnNow = false;
+      let hasMultiStepPlan = false;
+
       for (const call of calls) {
         if (Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
           limitReason = 'timeout';
-          resultSteps.push({
-            type: 'function_result',
-            call_id: call.id,
-            name: call.name,
-            result: JSON.stringify({
-              ok: false,
-              error: 'Agent execution time limit reached for this turn. Summarize what is completed.',
-            }),
-          });
-          continue;
+          stopTurnNow = true;
+          break;
         }
 
-        totalCalls += 1;
-        if (totalCalls > effectiveLimits.maxToolCalls) {
+        if (totalCalls >= effectiveLimits.maxToolCalls) {
           limitReason = 'max_tool_calls';
-          resultSteps.push({
-            type: 'function_result',
-            call_id: call.id,
-            name: call.name,
-            result: JSON.stringify({
-              ok: false,
-              error: 'Maximum tool calls reached for this turn. Summarize what you have so far.',
-            }),
-          });
-          continue;
+          stopTurnNow = true;
+          break;
         }
+        totalCalls += 1;
 
-        // Duplicate-call guard inside the same turn prevents wasted identical loops
         const callSig = computeCanonicalArgsHash(call.name, call.arguments || {});
         if (executedSignatures.has(callSig)) {
+          const cached = readCache.get(callSig);
           resultSteps.push({
             type: 'function_result',
             call_id: call.id,
             name: call.name,
-            result: JSON.stringify({
-              ok: false,
-              duplicate: true,
-              error: 'Identical tool call already ran in this turn. Reuse the previous result instead of repeating it.',
-            }),
+            result: JSON.stringify(
+              cached
+                ? {
+                    ...cached,
+                    cachedFromCurrentTurn: true,
+                    note: 'Duplicate call avoided using cached result from earlier in this turn.',
+                  }
+                : {
+                    ok: false,
+                    duplicate: true,
+                    error:
+                      'Identical tool call already ran in this turn. Reuse the previous result instead of repeating it.',
+                  }
+            ),
           });
           continue;
         }
@@ -758,12 +911,26 @@ export class StudyWebAgentGateway {
         activities.push(outcome.activity);
         params.onActivity?.([...activities]);
 
-        if (outcome.wasRead) executedReadCount += 1;
+        if (outcome.wasRead) {
+          executedReadCount += 1;
+          if (outcome.resultForModel.ok) {
+            readCache.set(callSig, outcome.resultForModel);
+          }
+        }
+        if (outcome.resultForModel.ok === false) {
+          toolErrorCount += 1;
+        }
+        if (call.name === 'organize_resources') {
+          hasMultiStepPlan = true;
+        }
+
         if (outcome.affectedCount) {
           totalAffected += outcome.affectedCount;
         } else if (outcome.resultForModel.code === 'limit_reached') {
           limitReason = 'max_affected_resources';
+          stopTurnNow = true;
         }
+
         if (outcome.pendingAction) {
           pendingActions.push(outcome.pendingAction);
           params.onPendingAction?.(outcome.pendingAction);
@@ -775,10 +942,36 @@ export class StudyWebAgentGateway {
           name: call.name,
           result: JSON.stringify(outcome.resultForModel),
         });
+
+        if (stopTurnNow) break;
       }
 
-      conversationSteps.push(...resultSteps);
-      if (limitReason === 'timeout') break;
+      if (resultSteps.length > 0) {
+        conversationSteps.push(...resultSteps);
+      }
+
+      // Immediately stop BOTH tool execution and further model calls when any limit/budget is hit!
+      if (stopTurnNow || limitReason) {
+        break;
+      }
+
+      // Mid-turn adaptive thinking escalation (zero extra API calls)
+      if (!thinkingEscalated) {
+        const escalation = evaluateAdaptiveThinkingEscalation({
+          model: params.modelMeta ?? params.model,
+          currentLevel: currentThinkingLevel,
+          thinkingSource,
+          stepCount,
+          toolErrorCount,
+          hasMultiStepPlan,
+          readCount: executedReadCount,
+        });
+        if (escalation.shouldEscalate && escalation.nextLevel) {
+          currentThinkingLevel = escalation.nextLevel;
+          thinkingEscalated = true;
+          escalationReason = escalation.reason;
+        }
+      }
     }
 
     if (!limitReason && stepCount >= effectiveLimits.maxSteps) {
@@ -786,17 +979,15 @@ export class StudyWebAgentGateway {
     }
 
     return {
-      finalText:
-        finalText ||
-        (pendingActions.length > 0
-          ? 'I have prepared the requested action(s) below for your review and approval.'
-          : limitReason === 'timeout'
-            ? 'I stopped after reaching the turn time limit. Please try narrowing your request.'
-            : 'I reached the step limit while inspecting your workspace. Please try narrowing your request.'),
+      finalText: finalText || buildLimitExhaustedText(limitReason, pendingActions.length, executedReadCount),
       activities,
       pendingActions,
       executedReadCount,
       stepCount,
+      apiCallCount,
+      thinkingLevelUsed: currentThinkingLevel,
+      thinkingEscalated,
+      ...(escalationReason ? { escalationReason } : {}),
       usage,
       hitLoopLimit: true,
       ...(limitReason ? { limitReason } : {}),

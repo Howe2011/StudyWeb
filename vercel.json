@@ -3,6 +3,9 @@
     "api/assistant/chat/stream.ts": {
       "maxDuration": 60
     },
+    "api/assistant/agent/step.ts": {
+      "maxDuration": 60
+    },
     "api/assistant/models.ts": {
       "maxDuration": 25
     }

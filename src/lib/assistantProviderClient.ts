@@ -16,6 +16,14 @@ import {
   StructuredArtifactPayload,
   validateStructuredArtifact,
 } from './assistantArtifactSchema';
+import type {
+  AssistantModelCapabilityFields,
+  GeminiThinkingLevel,
+  ModelAccessTier,
+  ModelPerformanceTier,
+  ModelReasoningTier,
+  ModelSpeedTier,
+} from './assistant/modelCapabilities';
 
 export type AssistantProviderId = 'gemini';
 
@@ -32,17 +40,21 @@ export type AssistantImplementationState =
 
 export type QuotaExposureKind = 'none' | 'headers' | 'api';
 
-export type ModelSpeedTier = 'ultra-fast' | 'fast' | 'balanced' | 'deliberate';
-export type ModelReasoningTier = 'standard' | 'balanced' | 'high' | 'deep';
-export type ModelAccessTier = 'free-and-paid' | 'paid' | 'unknown';
+export type {
+  AssistantModelCapabilityFields,
+  GeminiThinkingLevel,
+  ModelAccessTier,
+  ModelPerformanceTier,
+  ModelReasoningTier,
+  ModelSpeedTier,
+};
 
-export interface AssistantModelOption {
+export interface AssistantModelOption extends AssistantModelCapabilityFields {
   id: string;
   label: string;
   description: string;
   reasoning: ModelReasoningTier;
   speed: ModelSpeedTier;
-  supportsStructuredOutput: boolean;
   tier: ModelAccessTier;
   available: boolean;
   unavailableReason?: string;
@@ -124,6 +136,8 @@ export interface AssistantStreamUsageEvent {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  thoughtTokens?: number;
+  thinkingLevelUsed?: GeminiThinkingLevel | null;
   rateLimit: AssistantRateLimitSnapshot | null;
 }
 
@@ -146,6 +160,7 @@ export type AssistantProviderErrorCode =
   | 'provider_not_configured'
   | 'invalid_model'
   | 'rate_limited'
+  | 'provider_timeout'
   | 'invalid_request'
   | 'endpoint_not_found'
   | 'stream_interrupted'
@@ -247,6 +262,9 @@ function formatHttpErrorMessage(status: number, endpointLabel: string): string {
   if (status === 429) {
     return 'Rate limit reached. Wait a moment and try again.';
   }
+  if (status === 504) {
+    return 'The AI request timed out before Gemini responded. Try narrowing the request or retrying.';
+  }
   return `Server returned HTTP ${status}.`;
 }
 
@@ -260,6 +278,7 @@ function mapErrorCode(rawCode: string | undefined, status: number): AssistantPro
     rawCode === 'provider_not_configured' ||
     rawCode === 'invalid_model' ||
     rawCode === 'rate_limited' ||
+    rawCode === 'provider_timeout' ||
     rawCode === 'invalid_request' ||
     rawCode === 'endpoint_not_found' ||
     rawCode === 'stream_interrupted'
@@ -270,8 +289,70 @@ function mapErrorCode(rawCode: string | undefined, status: number): AssistantPro
   if (status === 401) return 'auth_required';
   if (status === 403) return 'user_api_not_connected';
   if (status === 429) return 'rate_limited';
+  if (status === 504) return 'provider_timeout';
   if (status === 503) return 'provider_not_configured';
   return 'provider_error';
+}
+
+export const AGENT_STEP_CLIENT_TIMEOUT_MS = 52_000;
+
+export function isTransientRetryableError(err: unknown): boolean {
+  if (!(err instanceof AssistantProviderError)) return false;
+  if (err.code === 'aborted' || err.code === 'provider_timeout') return false;
+  if (err.code === 'rate_limited') return true;
+  if (err.code === 'provider_error' && (err.status === 502 || err.status === 503 || err.status === 429)) {
+    return true;
+  }
+  return false;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AssistantProviderError('aborted', 'Response stopped.'));
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      reject(new AssistantProviderError('aborted', 'Response stopped.'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function retryTransientAsync<T>(params: {
+  fn: () => Promise<T>;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  signal?: AbortSignal;
+  shouldRetry?: (err: unknown, attempt: number) => boolean;
+}): Promise<T> {
+  const maxRetries = Math.max(0, Math.min(2, params.maxRetries ?? 2));
+  const baseDelayMs = Math.max(50, params.baseDelayMs ?? 600);
+  const canRetry = params.shouldRetry ?? isTransientRetryableError;
+
+  let attempt = 0;
+  while (true) {
+    if (params.signal?.aborted) {
+      throw new AssistantProviderError('aborted', 'Response stopped.');
+    }
+    try {
+      return await params.fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !canRetry(err, attempt)) {
+        throw err;
+      }
+      const jitter = Math.round(Math.random() * 180);
+      const delayMs = baseDelayMs * Math.pow(2, attempt) + jitter;
+      attempt += 1;
+      await sleepWithAbort(delayMs, params.signal);
+    }
+  }
 }
 
 export async function fetchAssistantProviderStatus(
@@ -361,43 +442,49 @@ export async function fetchAvailableGeminiModelsClient(params: {
     ? await params.getHeaders(baseHeaders)
     : await buildApiHeaders(baseHeaders);
 
-  let res: Response;
-  try {
-    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/models`, {
-      method: 'POST',
-      headers,
-      cache: 'no-store',
-      body: JSON.stringify({
-        verify: params.verify === true,
-        ...(params.preferredModel ? { preferredModel: params.preferredModel } : {}),
-        byok: {
-          provider: 'gemini',
-          apiKey: params.apiKey.trim(),
-          ...(params.preferredModel ? { model: params.preferredModel } : {}),
-        },
-      }),
-    });
-  } catch {
-    throw new AssistantProviderError(
-      'offline',
-      'Could not reach the StudyWeb AI API to check Gemini models.'
-    );
-  }
+  const data = await retryTransientAsync({
+    maxRetries: 2,
+    fn: async () => {
+      let res: Response;
+      try {
+        res = await fetch(`${params.baseUrl ?? ''}/api/assistant/models`, {
+          method: 'POST',
+          headers,
+          cache: 'no-store',
+          body: JSON.stringify({
+            verify: params.verify === true,
+            ...(params.preferredModel ? { preferredModel: params.preferredModel } : {}),
+            byok: {
+              provider: 'gemini',
+              apiKey: params.apiKey.trim(),
+              ...(params.preferredModel ? { model: params.preferredModel } : {}),
+            },
+          }),
+        });
+      } catch {
+        throw new AssistantProviderError(
+          'offline',
+          'Could not reach the StudyWeb AI API to check Gemini models.'
+        );
+      }
 
-  if (!res.ok) {
-    let rawCode: string | undefined;
-    let message = formatHttpErrorMessage(res.status, 'Gemini model check');
-    try {
-      const json = (await res.json()) as { error?: { code?: string; message?: string } };
-      if (json?.error?.message) message = json.error.message;
-      rawCode = json?.error?.code;
-    } catch {
-      // keep formatted HTTP error
-    }
-    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
-  }
+      if (!res.ok) {
+        let rawCode: string | undefined;
+        let message = formatHttpErrorMessage(res.status, 'Gemini model check');
+        try {
+          const json = (await res.json()) as { error?: { code?: string; message?: string } };
+          if (json?.error?.message) message = json.error.message;
+          rawCode = json?.error?.code;
+        } catch {
+          // keep formatted HTTP error
+        }
+        throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+      }
 
-  const data = (await res.json()) as GeminiModelsResponse;
+      return (await res.json()) as GeminiModelsResponse;
+    },
+  });
+
   if (!data || !Array.isArray(data.models)) {
     throw new AssistantProviderError(
       'provider_error',
@@ -425,6 +512,7 @@ export async function streamAssistantChat(params: {
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   instructions?: string;
   artifactMode?: AssistantArtifactMode;
+  thinkingLevel?: GeminiThinkingLevel | null;
   userApi?: AssistantUserApiPayload;
   signal?: AbortSignal;
   baseUrl?: string;
@@ -441,44 +529,55 @@ export async function streamAssistantChat(params: {
     ? await params.getHeaders(baseHeaders)
     : await buildApiHeaders(baseHeaders);
 
-  let res: Response;
-  try {
-    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/chat/stream`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        provider: params.provider ?? 'gemini',
-        model: params.model,
-        messages: params.messages,
-        ...(params.instructions ? { instructions: params.instructions } : {}),
-        ...(params.artifactMode ? { artifactMode: params.artifactMode } : {}),
-        ...(params.userApi ? { byok: params.userApi } : {}),
-      }),
-      cache: 'no-store',
-      signal: params.signal,
-    });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AssistantProviderError('aborted', 'Response stopped.');
-    }
-    throw new AssistantProviderError(
-      'offline',
-      'Could not reach the StudyWeb server assistant endpoint. Your StudyWeb notes, flashcards, and MCQ tools still work locally.'
-    );
-  }
+  // Retry ONLY initial pre-stream HTTP connection errors on transient 429/502/503.
+  // Never retry once SSE deltas start arriving or after timeout/abort.
+  const res = await retryTransientAsync({
+    maxRetries: 2,
+    signal: params.signal,
+    fn: async () => {
+      let response: Response;
+      try {
+        response = await fetch(`${params.baseUrl ?? ''}/api/assistant/chat/stream`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            provider: params.provider ?? 'gemini',
+            model: params.model,
+            messages: params.messages,
+            ...(params.instructions ? { instructions: params.instructions } : {}),
+            ...(params.artifactMode ? { artifactMode: params.artifactMode } : {}),
+            ...(params.thinkingLevel ? { thinkingLevel: params.thinkingLevel } : {}),
+            ...(params.userApi ? { byok: params.userApi } : {}),
+          }),
+          cache: 'no-store',
+          signal: params.signal,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new AssistantProviderError('aborted', 'Response stopped.');
+        }
+        throw new AssistantProviderError(
+          'offline',
+          'Could not reach the StudyWeb server assistant endpoint. Your StudyWeb notes, flashcards, and MCQ tools still work locally.'
+        );
+      }
 
-  if (!res.ok) {
-    let rawCode: string | undefined;
-    let message = formatHttpErrorMessage(res.status, 'AI chat');
-    try {
-      const json = (await res.json()) as { error?: { code?: string; message?: string } };
-      if (json?.error?.message) message = json.error.message;
-      rawCode = json?.error?.code;
-    } catch {
-      // keep formatted HTTP error
-    }
-    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
-  }
+      if (!response.ok) {
+        let rawCode: string | undefined;
+        let message = formatHttpErrorMessage(response.status, 'AI chat');
+        try {
+          const json = (await response.json()) as { error?: { code?: string; message?: string } };
+          if (json?.error?.message) message = json.error.message;
+          rawCode = json?.error?.code;
+        } catch {
+          // keep formatted HTTP error
+        }
+        throw new AssistantProviderError(mapErrorCode(rawCode, response.status), message, response.status);
+      }
+
+      return response;
+    },
+  });
 
   if (!res.body) {
     throw new AssistantProviderError('stream_interrupted', 'Assistant server returned an empty stream.');
@@ -568,6 +667,7 @@ export interface AssistantAgentStepClientRequest {
   model: string;
   input: string | Array<Record<string, unknown>>;
   systemInstruction?: string;
+  thinkingLevel?: GeminiThinkingLevel | null;
   tools: Array<{
     type: 'function';
     name: string;
@@ -576,6 +676,9 @@ export interface AssistantAgentStepClientRequest {
   }>;
   userApi: AssistantUserApiPayload;
   signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Only read-only idempotent steps may enable bounded transient retry on 429/502/503. */
+  allowTransientRetry?: boolean;
   baseUrl?: string;
   getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
 }
@@ -585,6 +688,7 @@ export interface AssistantAgentStepClientResponse {
   model: string;
   id?: string;
   status?: string;
+  thinkingLevelUsed?: GeminiThinkingLevel | null;
   outputText: string;
   steps: Array<Record<string, unknown>>;
   functionCalls: Array<{
@@ -596,6 +700,7 @@ export interface AssistantAgentStepClientResponse {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
+    thoughtTokens?: number;
   };
 }
 
@@ -609,55 +714,100 @@ export async function callAssistantAgentStep(
   const headers = params.getHeaders
     ? await params.getHeaders(baseHeaders)
     : await buildApiHeaders(baseHeaders);
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' && params.timeoutMs > 0
+      ? params.timeoutMs
+      : AGENT_STEP_CLIENT_TIMEOUT_MS;
 
-  let res: Response;
-  try {
-    res = await fetch(`${params.baseUrl ?? ''}/api/assistant/agent/step`, {
-      method: 'POST',
-      headers,
-      cache: 'no-store',
-      signal: params.signal,
-      body: JSON.stringify({
-        provider: 'gemini',
-        model: params.model,
-        input: params.input,
-        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-        tools: params.tools,
-        byok: params.userApi,
-      }),
-    });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AssistantProviderError('aborted', 'Response stopped.');
+  const executeOnce = async (): Promise<AssistantAgentStepClientResponse> => {
+    const stepAbort = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => stepAbort.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        throw new AssistantProviderError('aborted', 'Response stopped.');
+      }
+      params.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    throw new AssistantProviderError(
-      'offline',
-      'Could not reach the StudyWeb agent endpoint. Your workspace tools still work locally.'
-    );
-  }
+    const timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      stepAbort.abort();
+    }, timeoutMs);
 
-  if (!res.ok) {
-    let rawCode: string | undefined;
-    let message = formatHttpErrorMessage(res.status, 'AI agent step');
     try {
-      const json = (await res.json()) as { error?: { code?: string; message?: string } };
-      if (json?.error?.message) message = json.error.message;
-      rawCode = json?.error?.code;
-    } catch {
-      // keep default formatted error
-    }
-    throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
-  }
+      let res: Response;
+      try {
+        res = await fetch(`${params.baseUrl ?? ''}/api/assistant/agent/step`, {
+          method: 'POST',
+          headers,
+          cache: 'no-store',
+          signal: stepAbort.signal,
+          body: JSON.stringify({
+            provider: 'gemini',
+            model: params.model,
+            input: params.input,
+            ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+            ...(params.thinkingLevel ? { thinkingLevel: params.thinkingLevel } : {}),
+            tools: params.tools,
+            byok: params.userApi,
+          }),
+        });
+      } catch (err) {
+        if (timedOut) {
+          throw new AssistantProviderError(
+            'provider_timeout',
+            'The AI agent step timed out before Gemini responded. Try narrowing the request or retrying.',
+            504
+          );
+        }
+        if ((err instanceof Error && err.name === 'AbortError') || params.signal?.aborted) {
+          throw new AssistantProviderError('aborted', 'Response stopped.');
+        }
+        throw new AssistantProviderError(
+          'offline',
+          'Could not reach the StudyWeb agent endpoint. Your workspace tools still work locally.'
+        );
+      }
 
-  const data = (await res.json()) as AssistantAgentStepClientResponse;
-  return {
-    ok: true,
-    model: data.model || params.model,
-    id: data.id,
-    status: data.status,
-    outputText: typeof data.outputText === 'string' ? data.outputText : '',
-    steps: Array.isArray(data.steps) ? data.steps : [],
-    functionCalls: Array.isArray(data.functionCalls) ? data.functionCalls : [],
-    usage: data.usage || { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      if (!res.ok) {
+        let rawCode: string | undefined;
+        let message = formatHttpErrorMessage(res.status, 'AI agent step');
+        try {
+          const json = (await res.json()) as { error?: { code?: string; message?: string } };
+          if (json?.error?.message) message = json.error.message;
+          rawCode = json?.error?.code;
+        } catch {
+          // keep default formatted error
+        }
+        throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+      }
+
+      const data = (await res.json()) as AssistantAgentStepClientResponse;
+      return {
+        ok: true,
+        model: data.model || params.model,
+        id: data.id,
+        status: data.status,
+        thinkingLevelUsed: data.thinkingLevelUsed ?? params.thinkingLevel ?? null,
+        outputText: typeof data.outputText === 'string' ? data.outputText : '',
+        steps: Array.isArray(data.steps) ? data.steps : [],
+        functionCalls: Array.isArray(data.functionCalls) ? data.functionCalls : [],
+        usage: data.usage || { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      };
+    } finally {
+      globalThis.clearTimeout(timer);
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   };
+
+  if (params.allowTransientRetry) {
+    return retryTransientAsync({
+      maxRetries: 2,
+      signal: params.signal,
+      fn: executeOnce,
+    });
+  }
+  return executeOnce();
 }
