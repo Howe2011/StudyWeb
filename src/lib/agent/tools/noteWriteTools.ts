@@ -12,11 +12,16 @@ import {
   buildNewNoteTopic,
   replaceNoteContent,
 } from '../../studywebAssistantTools.ts';
+import {
+  noteBlocksToPreviewMarkdown,
+  summarizeNativeBlocks,
+  validateGeneratedNoteBlocks,
+} from '../../notesAiIntelligence.ts';
 import { extractPlainTextFromNote } from '../../noteSchema.ts';
 import { computeDestinationVersion, computeNoteVersion } from '../versioning.ts';
 import type { AgentToolRegistry } from '../toolRegistry.ts';
 import type { AgentActionDiffItem, AgentToolDefinition } from '../types.ts';
-import type { StudyTopic, WorkspaceData } from '../../../types.ts';
+import type { NoteBlockV2, StudyTopic, WorkspaceData } from '../../../types.ts';
 
 function asObj(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -54,12 +59,14 @@ interface CreateNoteArgs {
   subjectId: string;
   folderId?: string;
   markdown: string;
+  blocks?: NoteBlockV2[];
+  blockWarnings?: string[];
 }
 
 export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
   name: 'create_note',
   description:
-    'Propose creating a new structured note inside an existing subject (and optional note folder). Always generates a preview for user approval before saving.',
+    'Propose creating a new native structured note inside an existing subject (and optional note folder). Prefer passing native `blocks` (NoteBlockV2[]) for rich StudyWeb components; `markdown` is supported as a fallback. Always generates a preview for user approval before saving.',
   category: 'notes',
   permissionTier: 'ordinary_write',
   parameters: {
@@ -68,21 +75,46 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
       title: { type: 'string', description: 'Title for the new note.' },
       subjectId: { type: 'string', description: 'Target subject ID (preferred) or exact subject name.' },
       folderId: { type: 'string', description: 'Optional real noteFolderId inside that subject.' },
-      markdown: { type: 'string', description: 'Markdown content for the note body (headings, bullets, definitions, math).' },
+      markdown: { type: 'string', description: 'Optional Markdown body when native blocks are omitted.' },
+      blocks: {
+        type: 'array',
+        description:
+          'Preferred array of native StudyWeb NoteBlockV2 blocks (heading, paragraph, bullet, numbered, checklist, callout, table, math, code, flow, collapsible, link, divider). Omit IDs and never invent image URLs.',
+        items: { type: 'object' },
+      },
     },
-    required: ['title', 'subjectId', 'markdown'],
+    required: ['title', 'subjectId'],
   },
   validate(rawArgs, ctx) {
     const obj = asObj(rawArgs);
     const title = asTrimmedString(obj.title, 180);
     const rawSubj = asTrimmedString(obj.subjectId, 160);
     const folderId = asTrimmedString(obj.folderId, 160) || undefined;
-    const markdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
+    const rawMarkdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
 
     if (!title) return { ok: false, code: 'invalid_arguments', error: 'Note title is required.' };
-    if (!markdown) return { ok: false, code: 'invalid_arguments', error: 'Note markdown content cannot be empty.' };
-    if (markdown.length > 40_000) {
+    if (rawMarkdown.length > 40_000) {
       return { ok: false, code: 'invalid_arguments', error: 'Note content exceeds the 40,000-character limit.' };
+    }
+
+    let blocks: NoteBlockV2[] | undefined;
+    let blockWarnings: string[] | undefined;
+    if (obj.blocks !== undefined) {
+      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      if (checked.errors.length > 0 || checked.blocks.length === 0) {
+        return {
+          ok: false,
+          code: 'invalid_arguments',
+          error: checked.errors[0] || 'Provided blocks contained no valid NoteBlockV2 items.',
+        };
+      }
+      blocks = checked.blocks;
+      if (checked.warnings.length > 0) blockWarnings = checked.warnings;
+    }
+
+    const markdown = rawMarkdown || (blocks ? noteBlocksToPreviewMarkdown(blocks) : '');
+    if (!markdown && !blocks) {
+      return { ok: false, code: 'invalid_arguments', error: 'Provide either native blocks or non-empty markdown content.' };
     }
 
     const ws = ctx.getWorkspace();
@@ -109,7 +141,17 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
       }
     }
 
-    return { ok: true, args: { title, subjectId: subj.id, folderId, markdown } };
+    return {
+      ok: true,
+      args: {
+        title,
+        subjectId: subj.id,
+        folderId,
+        markdown,
+        ...(blocks ? { blocks } : {}),
+        ...(blockWarnings ? { blockWarnings } : {}),
+      },
+    };
   },
   getExpectedVersion(args, ctx) {
     return computeDestinationVersion(ctx.getWorkspace(), {
@@ -129,21 +171,28 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
         t.subjectId === args.subjectId &&
         t.name.trim().toLowerCase() === args.title.trim().toLowerCase()
     );
-    const warnings = duplicate
-      ? [`A note named "${duplicate.name}" already exists in ${subj?.name || 'this subject'}. Approving will create a separate new note.`]
-      : undefined;
+    const warnings: string[] = [];
+    if (duplicate) {
+      warnings.push(`A note named "${duplicate.name}" already exists in ${subj?.name || 'this subject'}. Approving will create a separate new note.`);
+    }
+    if (args.blockWarnings?.length) {
+      warnings.push(...args.blockWarnings);
+    }
 
     return {
       title: `Create note: ${args.title}`,
-      summary: `Add a new structured note inside ${subj?.name || 'your subject'}${folder ? ` → ${folder.name}` : ''}.`,
+      summary: `Add a new ${args.blocks?.length ? 'native block ' : ''}structured note inside ${subj?.name || 'your subject'}${folder ? ` → ${folder.name}` : ''}.`,
       targetLabel: folder ? `${subj?.name || 'Subject'} / ${folder.name}` : subj?.name || 'Subject',
       resourceType: 'note',
       changes: [
         { label: 'Title', after: args.title },
         { label: 'Location', after: folder ? `${subj?.name} → ${folder.name}` : subj?.name || args.subjectId },
+        ...(args.blocks?.length
+          ? [{ label: 'Native blocks', after: summarizeNativeBlocks(args.blocks) }]
+          : []),
         { label: 'Content preview', after: truncateText(args.markdown, 500) },
       ],
-      ...(warnings ? { warnings } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       destructive: false,
     };
   },
@@ -183,6 +232,7 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
         subjectId: args.subjectId,
         folderId: args.folderId,
         markdown: args.markdown,
+        ...(args.blocks?.length ? { blocks: args.blocks } : {}),
       });
       createdTopic = nextNote;
       return {
@@ -230,36 +280,68 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
 interface AppendToNoteArgs {
   topicId: string;
   markdown: string;
+  blocks?: NoteBlockV2[];
+  blockWarnings?: string[];
 }
 
 export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
   name: 'append_to_note',
   description:
-    'Propose appending new Markdown sections or points to an existing note without erasing existing content. Call get_resource first to inspect the note and its current content.',
+    'Propose appending new native NoteBlockV2 blocks (preferred) or Markdown sections to an existing note without erasing existing content or block structure. Call get_resource first to inspect the note.',
   category: 'notes',
   permissionTier: 'ordinary_write',
   parameters: {
     type: 'object',
     properties: {
       topicId: { type: 'string', description: 'Stable topicId of the target note.' },
-      markdown: { type: 'string', description: 'Markdown content to append cleanly to the end of the note.' },
+      markdown: { type: 'string', description: 'Optional Markdown content when blocks are omitted.' },
+      blocks: {
+        type: 'array',
+        description: 'Preferred array of native NoteBlockV2 blocks to append cleanly.',
+        items: { type: 'object' },
+      },
     },
-    required: ['topicId', 'markdown'],
+    required: ['topicId'],
   },
   validate(rawArgs, ctx) {
     const obj = asObj(rawArgs);
     const topicId = asTrimmedString(obj.topicId, 200);
-    const markdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
+    const rawMarkdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
     if (!topicId) return { ok: false, code: 'invalid_arguments', error: 'topicId is required.' };
-    if (!markdown) return { ok: false, code: 'invalid_arguments', error: 'Content to append cannot be empty.' };
-    if (markdown.length > 30_000) {
+    if (rawMarkdown.length > 30_000) {
       return { ok: false, code: 'invalid_arguments', error: 'Appended content exceeds the 30,000-character limit.' };
+    }
+    let blocks: NoteBlockV2[] | undefined;
+    let blockWarnings: string[] | undefined;
+    if (obj.blocks !== undefined) {
+      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      if (checked.errors.length > 0 || checked.blocks.length === 0) {
+        return {
+          ok: false,
+          code: 'invalid_arguments',
+          error: checked.errors[0] || 'Provided blocks contained no valid NoteBlockV2 items.',
+        };
+      }
+      blocks = checked.blocks;
+      if (checked.warnings.length > 0) blockWarnings = checked.warnings;
+    }
+    const markdown = rawMarkdown || (blocks ? noteBlocksToPreviewMarkdown(blocks) : '');
+    if (!markdown && !blocks) {
+      return { ok: false, code: 'invalid_arguments', error: 'Provide either native blocks or non-empty markdown to append.' };
     }
     const topic = ctx.getWorkspace().topics.find((t) => t.id === topicId);
     if (!topic) {
       return { ok: false, code: 'not_found', error: `Note "${topicId}" not found.` };
     }
-    return { ok: true, args: { topicId, markdown } };
+    return {
+      ok: true,
+      args: {
+        topicId,
+        markdown,
+        ...(blocks ? { blocks } : {}),
+        ...(blockWarnings ? { blockWarnings } : {}),
+      },
+    };
   },
   getExpectedVersion(args, ctx) {
     const topic = ctx.getWorkspace().topics.find((t) => t.id === args.topicId);
@@ -271,14 +353,18 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
     const subj = ws.subjects.find((s) => s.id === topic.subjectId);
     return {
       title: `Append to note: ${topic.name}`,
-      summary: `Add new content to the end of "${topic.name}" while preserving all existing sections and metadata.`,
+      summary: `Add new ${args.blocks?.length ? 'native block ' : ''}content to the end of "${topic.name}" while preserving all existing blocks, formatting, and metadata.`,
       targetLabel: `${subj?.name || 'Subject'} / ${topic.name}`,
       resourceType: 'note',
       resourceId: topic.id,
       changes: [
-        { label: 'Existing content', after: `Kept intact (${(topic.notes?.sections || []).length} section(s))` },
-        { label: 'Appended content', after: truncateText(args.markdown, 500) },
+        { label: 'Existing content', after: `Kept intact (${(topic.notes?.blocks?.length || topic.notes?.sections?.length || 0)} item(s))` },
+        ...(args.blocks?.length
+          ? [{ label: 'Appended blocks', after: summarizeNativeBlocks(args.blocks) }]
+          : []),
+        { label: 'Appended preview', after: truncateText(args.markdown, 500) },
       ],
+      ...(args.blockWarnings?.length ? { warnings: args.blockWarnings } : {}),
       destructive: false,
     };
   },
@@ -300,7 +386,7 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
         return prev;
       }
       previousSnapshot = JSON.parse(JSON.stringify(existing)) as Record<string, unknown>;
-      const merged = appendNoteContent(existing, args.markdown);
+      const merged = appendNoteContent(existing, args.markdown, args.blocks);
       updatedTopic = merged;
       return {
         ...prev,
@@ -349,12 +435,14 @@ interface UpdateNoteArgs {
   topicId: string;
   markdown: string;
   newTitle?: string;
+  blocks?: NoteBlockV2[];
+  blockWarnings?: string[];
 }
 
 export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
   name: 'update_note',
   description:
-    'Propose replacing/revising an existing note’s body content (and optionally its title) while preserving its stable ID, subject, folder, tags, and learning links. Generates a before/after preview and requires explicit user confirmation.',
+    'Propose replacing/revising an existing note’s body content with native NoteBlockV2 blocks (preferred) or Markdown while preserving its stable ID, subject, folder, tags, and learning links. Generates a before/after preview and requires explicit user confirmation.',
   category: 'notes',
   permissionTier: 'high_impact',
   classifyPermission(args, ctx) {
@@ -366,27 +454,58 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
     type: 'object',
     properties: {
       topicId: { type: 'string', description: 'Stable topicId of the note to update.' },
-      markdown: { type: 'string', description: 'Complete revised Markdown content for the note.' },
+      markdown: { type: 'string', description: 'Optional revised Markdown content when blocks are omitted.' },
+      blocks: {
+        type: 'array',
+        description: 'Preferred complete array of revised native NoteBlockV2 blocks.',
+        items: { type: 'object' },
+      },
       newTitle: { type: 'string', description: 'Optional updated note title.' },
     },
-    required: ['topicId', 'markdown'],
+    required: ['topicId'],
   },
   validate(rawArgs, ctx) {
     const obj = asObj(rawArgs);
     const topicId = asTrimmedString(obj.topicId, 200);
-    const markdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
+    const rawMarkdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
     const newTitle = asTrimmedString(obj.newTitle, 180) || undefined;
 
     if (!topicId) return { ok: false, code: 'invalid_arguments', error: 'topicId is required.' };
-    if (!markdown) return { ok: false, code: 'invalid_arguments', error: 'Updated content cannot be empty.' };
-    if (markdown.length > 40_000) {
+    if (rawMarkdown.length > 40_000) {
       return { ok: false, code: 'invalid_arguments', error: 'Updated content exceeds the 40,000-character limit.' };
+    }
+    let blocks: NoteBlockV2[] | undefined;
+    let blockWarnings: string[] | undefined;
+    if (obj.blocks !== undefined) {
+      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      if (checked.errors.length > 0 || checked.blocks.length === 0) {
+        return {
+          ok: false,
+          code: 'invalid_arguments',
+          error: checked.errors[0] || 'Provided blocks contained no valid NoteBlockV2 items.',
+        };
+      }
+      blocks = checked.blocks;
+      if (checked.warnings.length > 0) blockWarnings = checked.warnings;
+    }
+    const markdown = rawMarkdown || (blocks ? noteBlocksToPreviewMarkdown(blocks) : '');
+    if (!markdown && !blocks) {
+      return { ok: false, code: 'invalid_arguments', error: 'Provide either native blocks or non-empty updated content.' };
     }
     const existing = ctx.getWorkspace().topics.find((t) => t.id === topicId);
     if (!existing) {
       return { ok: false, code: 'not_found', error: `Note "${topicId}" not found.` };
     }
-    return { ok: true, args: { topicId, markdown, newTitle } };
+    return {
+      ok: true,
+      args: {
+        topicId,
+        markdown,
+        newTitle,
+        ...(blocks ? { blocks } : {}),
+        ...(blockWarnings ? { blockWarnings } : {}),
+      },
+    };
   },
   getExpectedVersion(args, ctx) {
     const topic = ctx.getWorkspace().topics.find((t) => t.id === args.topicId);
@@ -402,11 +521,21 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
     if (args.newTitle && args.newTitle !== topic.name) {
       changes.push({ label: 'Title', before: topic.name, after: args.newTitle });
     }
+    if (args.blocks?.length) {
+      changes.push({ label: 'Native blocks', after: summarizeNativeBlocks(args.blocks) });
+    }
     changes.push({
       label: 'Note content',
       before: beforeBody,
       after: truncateText(args.markdown, 420),
     });
+    const warnings: string[] = [];
+    if (hasExisting) {
+      warnings.push('Replacing existing note content is saved with a recovery snapshot in the action journal.');
+    }
+    if (args.blockWarnings?.length) {
+      warnings.push(...args.blockWarnings);
+    }
 
     return {
       title: `Update note: ${topic.name}`,
@@ -415,9 +544,7 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
       resourceType: 'note',
       resourceId: topic.id,
       changes,
-      ...(hasExisting
-        ? { warnings: ['Replacing existing note content is saved with a recovery snapshot in the action journal.'] }
-        : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       destructive: hasExisting,
     };
   },
@@ -439,7 +566,7 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
         return prev;
       }
       previousSnapshot = JSON.parse(JSON.stringify(existing)) as Record<string, unknown>;
-      const replaced = replaceNoteContent(existing, args.markdown);
+      const replaced = replaceNoteContent(existing, args.markdown, args.blocks);
       const next: StudyTopic = {
         ...existing,
         ...(args.newTitle ? { name: args.newTitle } : {}),

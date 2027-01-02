@@ -471,14 +471,32 @@ export class StudyWebAgentGateway {
    */
   async processToolCall(
     call: AgentFunctionCall,
-    opts?: { conversationId?: string; remainingAffectedBudget?: number }
+    opts?: { conversationId?: string; remainingAffectedBudget?: number; signal?: AbortSignal }
   ): Promise<{
     resultForModel: Record<string, unknown>;
     activity: AgentActivityItem;
     pendingAction?: AgentPendingAction;
     wasRead: boolean;
     affectedCount?: number;
+    aborted?: boolean;
   }> {
+    if (opts?.signal?.aborted) {
+      return {
+        wasRead: false,
+        aborted: true,
+        activity: {
+          id: makeActionId('actv'),
+          phase: 'failed',
+          label: 'Stopped before running action',
+          timestamp: Date.now(),
+        },
+        resultForModel: {
+          ok: false,
+          code: 'aborted',
+          error: 'Operation stopped before starting.',
+        },
+      };
+    }
     const now = Date.now();
     const friendly = friendlyPhaseForTool(call.name);
 
@@ -550,9 +568,15 @@ export class StudyWebAgentGateway {
     // Read operations execute immediately
     if (effectiveTier === 'read') {
       try {
-        const res = await tool.execute(validation.args, this.workspaceAccess);
+        const res = await tool.execute(
+          validation.args,
+          this.workspaceAccess,
+          opts?.signal ? { signal: opts.signal } : undefined
+        );
+        const wasAborted = res.errorCode === 'aborted' || opts?.signal?.aborted;
         return {
           wasRead: true,
+          ...(wasAborted ? { aborted: true } : {}),
           activity: {
             id: makeActionId('actv'),
             phase: res.ok ? friendly.phase : 'failed',
@@ -565,17 +589,29 @@ export class StudyWebAgentGateway {
             : { ok: false, code: res.errorCode || 'execution_error', error: res.error || res.summary },
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unable to inspect workspace.';
+        const isAbort =
+          opts?.signal?.aborted ||
+          (err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message)));
+        const message = isAbort
+          ? 'Operation stopped.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to inspect workspace.';
         return {
           wasRead: true,
+          ...(isAbort ? { aborted: true } : {}),
           activity: {
             id: makeActionId('actv'),
             phase: 'failed',
-            label: friendly.label,
+            label: isAbort ? 'Stopped' : friendly.label,
             detail: message,
             timestamp: now,
           },
-          resultForModel: { ok: false, error: message },
+          resultForModel: {
+            ok: false,
+            code: isAbort ? 'aborted' : 'execution_error',
+            error: message,
+          },
         };
       }
     }
@@ -659,10 +695,17 @@ export class StudyWebAgentGateway {
     }
 
     // Explicit auto-allowed ordinary_write path (OFF by default)
-    const res = await this.executeToolWithJournal(tool, validation.args, expectedVersion, undefined);
+    const res = await this.executeToolWithJournal(
+      tool,
+      validation.args,
+      expectedVersion,
+      undefined,
+      opts?.signal
+    );
     return {
       wasRead: false,
       affectedCount: estimatedAffected,
+      ...(res.errorCode === 'aborted' ? { aborted: true } : {}),
       activity: {
         id: makeActionId('actv'),
         phase: res.ok ? 'completed' : 'failed',
@@ -680,7 +723,8 @@ export class StudyWebAgentGateway {
     tool: ReturnType<AgentToolRegistry['get']>,
     validatedArgs: Record<string, unknown>,
     expectedVersion: string | undefined,
-    actionId: string | undefined
+    actionId: string | undefined,
+    signal?: AbortSignal
   ): Promise<AgentToolExecutionResult> {
     if (!tool) {
       return {
@@ -690,15 +734,32 @@ export class StudyWebAgentGateway {
         summary: 'Execution failed',
       };
     }
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        errorCode: 'aborted',
+        error: 'Operation stopped before execution.',
+        summary: 'Stopped',
+      };
+    }
     try {
-      const result = await tool.execute(validatedArgs, this.workspaceAccess, { expectedVersion });
-      const journalStatus = result.ok
-        ? 'executed'
-        : result.partialStatus === 'partially_completed'
-          ? 'partially_completed'
-          : result.errorCode === 'conflict'
-            ? 'conflict'
-            : 'failed';
+      const result = await tool.execute(validatedArgs, this.workspaceAccess, {
+        expectedVersion,
+        ...(signal ? { signal } : {}),
+      });
+      const vStatus = result.verification?.status;
+      const journalStatus =
+        result.errorCode === 'aborted'
+          ? 'aborted'
+          : result.partialStatus === 'partially_completed' || vStatus === 'partially_completed'
+            ? 'partially_completed'
+            : result.ok && vStatus === 'saved_unverified'
+              ? 'saved_unverified'
+              : result.ok
+                ? 'executed'
+                : result.errorCode === 'conflict' || vStatus === 'conflict'
+                  ? 'conflict'
+                  : 'failed';
       this.journal.record({
         actionId,
         toolName: tool.name,
@@ -712,21 +773,28 @@ export class StudyWebAgentGateway {
       });
       return result;
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unexpected execution failure.';
+      const isAbort =
+        signal?.aborted ||
+        (err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message)));
+      const message = isAbort
+        ? 'Operation stopped.'
+        : err instanceof Error
+          ? err.message
+          : 'Unexpected execution failure.';
       this.journal.record({
         actionId,
         toolName: tool.name,
         permissionTier: tool.permissionTier,
-        status: 'failed',
-        summary: `Failed: ${tool.name}`,
+        status: isAbort ? 'aborted' : 'failed',
+        summary: isAbort ? `Stopped: ${tool.name}` : `Failed: ${tool.name}`,
         affectedResources: [],
         error: message,
       });
       return {
         ok: false,
-        errorCode: 'execution_error',
+        errorCode: isAbort ? 'aborted' : 'execution_error',
         error: message,
-        summary: 'Execution failed',
+        summary: isAbort ? 'Stopped' : 'Execution failed',
       };
     }
   }
@@ -798,23 +866,33 @@ export class StudyWebAgentGateway {
       tool,
       revalidated.args,
       action.expectedVersion,
-      actionId
+      actionId,
+      approvalToken.signal
     );
 
-    const finalStatus: AgentPendingAction['status'] = result.ok
-      ? 'executed'
-      : result.partialStatus === 'partially_completed'
-        ? 'partially_completed'
-        : result.errorCode === 'conflict'
-          ? 'conflict'
-          : 'failed';
+    const vStatus = result.verification?.status;
+    const finalStatus: AgentPendingAction['status'] =
+      result.errorCode === 'aborted'
+        ? 'aborted'
+        : result.partialStatus === 'partially_completed' || vStatus === 'partially_completed'
+          ? 'partially_completed'
+          : result.ok && vStatus === 'saved_unverified'
+            ? 'saved_unverified'
+            : result.ok
+              ? 'executed'
+              : result.errorCode === 'conflict' || vStatus === 'conflict'
+                ? 'conflict'
+                : 'failed';
 
     const finalized = this.permissions.finalizeAction(actionId, {
       status: finalStatus,
-      ...(result.ok || result.partialStatus === 'partially_completed'
+      ...(result.ok ||
+      result.partialStatus === 'partially_completed' ||
+      finalStatus === 'saved_unverified'
         ? { executedAt: Date.now() }
         : {}),
       resultSummary: result.summary,
+      ...(vStatus ? { verificationStatus: vStatus } : {}),
       verificationMessage: result.verification?.message,
       ...(result.planSteps ? { planSteps: result.planSteps } : {}),
       error: result.error,
@@ -1144,9 +1222,31 @@ export class StudyWebAgentGateway {
             const outcome = await this.processToolCall(call, {
               conversationId: params.conversationId,
               remainingAffectedBudget: Math.max(0, effectiveLimits.maxAffectedResources - totalAffected),
+              signal: turnAbort.signal,
             });
             activities.push(outcome.activity);
             params.onActivity?.([...activities]);
+
+            // If user stopped or deadline expired during an async tool call, exit cleanly
+            if (userAborted || params.signal?.aborted) {
+              const stats = readAttemptCounters();
+              throw new AgentTurnError({
+                name: 'AbortError',
+                message: 'Response stopped.',
+                apiCallCount,
+                endpointAttempts: stats.endpointAttempts,
+                retryAttempts: stats.retryAttempts,
+                failedCalls: stats.failedCalls,
+                partialUsage: { ...usage },
+                activities: [...activities],
+                pendingActions: [...pendingActions],
+              });
+            }
+            if (outcome.aborted && (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs)) {
+              limitReason = 'timeout';
+              stopTurnNow = true;
+              break;
+            }
 
             if (outcome.wasRead) {
               executedReadCount += 1;

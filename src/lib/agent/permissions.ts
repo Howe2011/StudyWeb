@@ -127,15 +127,20 @@ export interface AgentApprovalToken {
   readonly argsHash: string;
   readonly approvedByUser: true;
   readonly at: number;
+  readonly signal?: AbortSignal;
 }
 
 /** Create an explicit confirmation token strictly from a real user UI click (never from Gemini). */
-export function createUserApprovalToken(action: AgentPendingAction): AgentApprovalToken {
+export function createUserApprovalToken(
+  action: AgentPendingAction,
+  opts?: { signal?: AbortSignal }
+): AgentApprovalToken {
   return Object.freeze({
     actionId: action.actionId,
     argsHash: action.argsHash,
     approvedByUser: true as const,
     at: Date.now(),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
 }
 

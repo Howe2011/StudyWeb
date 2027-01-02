@@ -1144,3 +1144,493 @@ export function evaluateAdaptiveThinkingEscalation(params: {
         : 'Escalated thinking for multi-resource reasoning',
   };
 }
+
+// ============================================================================
+// Phase-Based Multi-Model Orchestration (Stage 2.1)
+// ============================================================================
+
+export type ModelExecutionStrategy = 'single_model' | 'adaptive' | 'quality_first';
+
+export type OrchestrationPhaseType =
+  | 'retrieval'
+  | 'analysis'
+  | 'generation'
+  | 'qa_verification'
+  | 'execution';
+
+/** Extensible source provenance reference (ready for future Knowledge Library / Files). */
+export interface OrchestrationSourceRef {
+  kind: 'note' | 'flashcard_deck' | 'mcq_deck' | 'spec_topic' | 'subject' | 'file';
+  id: string;
+  label: string;
+  mimeType?: string;
+  locator?: string;
+}
+
+/**
+ * Model-independent checkpoint passed between phases when switching Gemini models.
+ * Deliberately excludes any provider-specific opaque payloads (thought signatures,
+ * continuation tokens, raw hidden chain-of-thought).
+ */
+export interface SafePhaseCheckpoint {
+  originalRequest: string;
+  fromPhaseId: string;
+  fromPhaseType: OrchestrationPhaseType;
+  structuredSummary: string;
+  sourceRefs: OrchestrationSourceRef[];
+  artifactsSummary?: string[];
+  toolResultsSummary?: string[];
+  pendingApprovalCount?: number;
+  createdAt: number;
+}
+
+export interface OrchestrationPhase {
+  id: string;
+  type: OrchestrationPhaseType;
+  objective: string;
+  inputSummary: string;
+  modelId: string;
+  modelLabel: string;
+  modelSelectionSource: ModelSelectionSource;
+  requiredCapabilities: {
+    toolCalling: boolean;
+    structuredOutput: boolean;
+    minContextTokens: number;
+  };
+  thinkingLevel: GeminiThinkingLevel | null;
+  thinkingSource: ThinkingSelectionSource;
+  tokenBudget: number;
+  timeBudgetMs: number;
+  expectedOutputFormat: 'markdown' | 'structured_json' | 'tool_calls' | 'verification_verdict';
+  selectionReason: string;
+  fallbackNotice?: string;
+  conditional?: boolean;
+  status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed' | 'aborted';
+}
+
+export interface PhasedExecutionPlan {
+  strategy: ModelExecutionStrategy;
+  basePlan: OrchestrationPlan;
+  phases: OrchestrationPhase[];
+  multiModelEnabled: boolean;
+  estimatedApiCalls: number;
+  plannedModelSwitches: number;
+  unavailableReason?: string;
+  fallbackNotice?: string;
+}
+
+export function buildSafePhaseCheckpoint(params: {
+  originalRequest: string;
+  fromPhaseId: string;
+  fromPhaseType: OrchestrationPhaseType;
+  structuredSummary: string;
+  sourceRefs?: OrchestrationSourceRef[];
+  artifactsSummary?: string[];
+  toolResultsSummary?: string[];
+  pendingApprovalCount?: number;
+}): SafePhaseCheckpoint {
+  const sanitizeLine = (s: string, maxLen = 600): string =>
+    String(s || '')
+      .replace(/signature['"]?\s*[:=]\s*['"]?[A-Za-z0-9+/=_-]+['"]?/gi, '[redacted]')
+      .trim()
+      .slice(0, maxLen);
+
+  return {
+    originalRequest: sanitizeLine(params.originalRequest, 2000),
+    fromPhaseId: params.fromPhaseId,
+    fromPhaseType: params.fromPhaseType,
+    structuredSummary: sanitizeLine(params.structuredSummary, 4000),
+    sourceRefs: (params.sourceRefs || []).slice(0, 40).map((r) => ({
+      kind: r.kind,
+      id: String(r.id),
+      label: sanitizeLine(r.label, 140),
+      ...(r.mimeType ? { mimeType: sanitizeLine(r.mimeType, 80) } : {}),
+      ...(r.locator ? { locator: sanitizeLine(r.locator, 120) } : {}),
+    })),
+    ...(params.artifactsSummary?.length
+      ? { artifactsSummary: params.artifactsSummary.slice(0, 20).map((x) => sanitizeLine(x, 300)) }
+      : {}),
+    ...(params.toolResultsSummary?.length
+      ? { toolResultsSummary: params.toolResultsSummary.slice(0, 20).map((x) => sanitizeLine(x, 300)) }
+      : {}),
+    ...(typeof params.pendingApprovalCount === 'number'
+      ? { pendingApprovalCount: params.pendingApprovalCount }
+      : {}),
+    createdAt: Date.now(),
+  };
+}
+
+function pickModelForPhase(params: {
+  phaseType: OrchestrationPhaseType;
+  basePlan: OrchestrationPlan;
+  liveModels: AssistantModelDescriptor[];
+  strategy: ModelExecutionStrategy;
+  preferredModel?: string;
+  needsToolCalling: boolean;
+  needsStructuredOutput: boolean;
+  minContextTokens: number;
+  complexity: OrchestrationComplexity;
+}): {
+  model: AssistantModelDescriptor | null;
+  source: ModelSelectionSource;
+  reason: string;
+  fallbackNotice?: string;
+} {
+  const reqs = {
+    needsToolCalling: params.needsToolCalling,
+    needsStructuredOutput: params.needsStructuredOutput,
+    minContextTokens: params.minContextTokens,
+  };
+  const rawPreferred = (params.preferredModel || '').trim();
+  const isManual = Boolean(rawPreferred && rawPreferred !== 'auto');
+
+  if (params.strategy === 'single_model' || isManual) {
+    const pinned = params.liveModels.find((m) => m.id === params.basePlan.selectedModelId) ?? null;
+    if (pinned && isModelCompatibleWithRequirements(pinned, reqs).compatible) {
+      return {
+        model: pinned,
+        source: params.basePlan.modelSelectionSource,
+        reason: isManual
+          ? `Pinned manual model (${pinned.label})`
+          : `Single-model strategy keeps ${pinned.label} across all phases`,
+      };
+    }
+    const fallback = chooseAutoModel({
+      availableModels: params.liveModels,
+      complexity: params.complexity,
+      needsToolCalling: params.needsToolCalling,
+      needsStructuredOutput: params.needsStructuredOutput,
+      minContextTokens: params.minContextTokens,
+      efficiencyPreset: params.basePlan.efficiencyPreset,
+    });
+    if (fallback) {
+      return {
+        model: fallback,
+        source: 'manual_fallback',
+        reason: `Fallback to ${fallback.label} for phase capability requirements`,
+        fallbackNotice: `${pinned?.label || params.basePlan.selectedModelId || 'Selected model'} does not support required capabilities for ${params.phaseType}; using ${fallback.label}.`,
+      };
+    }
+    return {
+      model: null,
+      source: 'none_compatible',
+      reason: describeMissingCapabilities(reqs),
+      fallbackNotice: describeMissingCapabilities(reqs),
+    };
+  }
+
+  let phasePreset: EfficiencyPreset = params.basePlan.efficiencyPreset;
+  let phaseComplexity: OrchestrationComplexity = params.complexity;
+  let reason = '';
+
+  if (params.phaseType === 'retrieval') {
+    phasePreset = 'usage_optimised';
+    phaseComplexity = 'trivial';
+    reason = 'Fast economical model chosen for retrieval & context gathering';
+  } else if (params.phaseType === 'analysis') {
+    phasePreset =
+      params.strategy === 'quality_first' ? 'quality_first' : params.basePlan.efficiencyPreset;
+    phaseComplexity = params.strategy === 'quality_first' ? 'deep' : 'standard';
+    reason =
+      params.strategy === 'quality_first'
+        ? 'Strong reasoning model chosen for quality-first analysis'
+        : 'Balanced model chosen for analysis & planning';
+  } else if (params.phaseType === 'generation') {
+    if (params.strategy === 'quality_first') {
+      phasePreset = 'quality_first';
+      phaseComplexity = 'deep';
+      reason = 'Strongest capable model chosen for high-quality generation';
+    } else if (params.complexity === 'complex' || params.complexity === 'deep') {
+      phasePreset = 'quality_first';
+      phaseComplexity = params.complexity;
+      reason = 'Upgraded to stronger model for complex structured generation';
+    } else {
+      phasePreset = params.basePlan.efficiencyPreset;
+      phaseComplexity = params.complexity;
+      reason = 'Standard model sufficient for generation phase';
+    }
+  } else if (params.phaseType === 'qa_verification') {
+    phasePreset = params.strategy === 'quality_first' ? 'quality_first' : 'balanced';
+    phaseComplexity = params.strategy === 'quality_first' ? 'deep' : 'standard';
+    reason =
+      params.strategy === 'quality_first'
+        ? 'Strong verifier model chosen to audit accuracy & completeness'
+        : 'Balanced verifier model chosen for quality assurance';
+  } else {
+    phasePreset = 'balanced';
+    phaseComplexity = params.complexity === 'trivial' ? 'trivial' : 'standard';
+    reason = 'Reliable tool-calling model chosen for workspace execution';
+  }
+
+  const picked = chooseAutoModel({
+    availableModels: params.liveModels,
+    complexity: phaseComplexity,
+    needsToolCalling: params.needsToolCalling,
+    needsStructuredOutput: params.needsStructuredOutput,
+    minContextTokens: params.minContextTokens,
+    efficiencyPreset: phasePreset,
+  });
+
+  if (!picked) {
+    return {
+      model: null,
+      source: 'none_compatible',
+      reason: describeMissingCapabilities(reqs),
+      fallbackNotice: describeMissingCapabilities(reqs),
+    };
+  }
+
+  return { model: picked, source: 'auto', reason };
+}
+
+/**
+ * Build a phase-based multi-model execution plan extending `buildOrchestrationPlan()`.
+ * Simple requests stay a single phase / single call with zero unnecessary overhead.
+ */
+export function buildPhasedExecutionPlan(
+  input: OrchestrationPlanInput & {
+    executionStrategy?: ModelExecutionStrategy;
+    hasFilesContext?: boolean;
+  }
+): PhasedExecutionPlan {
+  const basePlan = buildOrchestrationPlan(input);
+  const strategy: ModelExecutionStrategy = input.executionStrategy ?? 'adaptive';
+  const liveModels = input.availableModels.filter((m) => m.available);
+  const prompt = (input.prompt || '').trim();
+  const isSimple = basePlan.complexity === 'trivial';
+  const isComplex = basePlan.complexity === 'complex' || basePlan.complexity === 'deep';
+  const isMultiArtifactOrHybrid = Boolean(
+    basePlan.hybridArtifactWorkflow ||
+      /\b(?:and also|plus|then (?:make|create|generate|save|verify|review)|full revision pack|notes? and (?:flashcards?|mcqs?|quiz))\b/i.test(
+        prompt
+      )
+  );
+  const wantsQa =
+    isComplex ||
+    isMultiArtifactOrHybrid ||
+    (strategy === 'quality_first' && !isSimple) ||
+    /\b(?:double[- ]?check|verify|audit|review accuracy|exam[- ]?ready|mark[- ]?scheme)\b/i.test(
+      prompt
+    );
+
+  const makePhase = (spec: {
+    id: string;
+    type: OrchestrationPhaseType;
+    objective: string;
+    inputSummary: string;
+    needsToolCalling: boolean;
+    needsStructuredOutput: boolean;
+    expectedOutputFormat: OrchestrationPhase['expectedOutputFormat'];
+    tokenBudget: number;
+    timeBudgetMs: number;
+    conditional?: boolean;
+  }): OrchestrationPhase => {
+    const picked = pickModelForPhase({
+      phaseType: spec.type,
+      basePlan,
+      liveModels,
+      strategy,
+      preferredModel: input.preferredModel,
+      needsToolCalling: spec.needsToolCalling,
+      needsStructuredOutput: spec.needsStructuredOutput,
+      minContextTokens: basePlan.requiredCapabilities.minContextTokens,
+      complexity: basePlan.complexity,
+    });
+    const resolvedThinking = picked.model
+      ? input.preferredThinking && input.preferredThinking !== 'auto'
+        ? {
+            level: resolveThinkingLevelForModel(picked.model, input.preferredThinking).level,
+            source: 'manual' as ThinkingSelectionSource,
+          }
+        : chooseAutoThinkingLevel({
+            model: picked.model,
+            complexity:
+              spec.type === 'retrieval'
+                ? 'trivial'
+                : spec.type === 'generation' && isComplex
+                  ? basePlan.complexity
+                  : isSimple
+                    ? 'trivial'
+                    : 'standard',
+            taskType: basePlan.taskType,
+            efficiencyPreset:
+              spec.type === 'retrieval'
+                ? 'usage_optimised'
+                : strategy === 'quality_first'
+                  ? 'quality_first'
+                  : basePlan.efficiencyPreset,
+          })
+      : { level: null, source: 'omitted_unsupported' as ThinkingSelectionSource };
+
+    return {
+      id: spec.id,
+      type: spec.type,
+      objective: spec.objective,
+      inputSummary: spec.inputSummary,
+      modelId: picked.model?.id || basePlan.selectedModelId || '',
+      modelLabel: picked.model?.label || basePlan.selectedModelLabel || 'Unavailable',
+      modelSelectionSource: picked.source,
+      requiredCapabilities: {
+        toolCalling: spec.needsToolCalling,
+        structuredOutput: spec.needsStructuredOutput,
+        minContextTokens: basePlan.requiredCapabilities.minContextTokens,
+      },
+      thinkingLevel: resolvedThinking.level,
+      thinkingSource: resolvedThinking.source,
+      tokenBudget: spec.tokenBudget,
+      timeBudgetMs: spec.timeBudgetMs,
+      expectedOutputFormat: spec.expectedOutputFormat,
+      selectionReason: picked.reason,
+      ...(picked.fallbackNotice ? { fallbackNotice: picked.fallbackNotice } : {}),
+      ...(spec.conditional ? { conditional: true } : {}),
+      status: 'pending',
+    };
+  };
+
+  // Keep simple single-step requests to 1 direct phase (zero unnecessary multi-model calls!)
+  if (isSimple && !basePlan.hybridArtifactWorkflow && !isMultiArtifactOrHybrid) {
+    const singlePhase = makePhase({
+      id: 'phase_direct',
+      type: basePlan.executionMode === 'agent' ? 'execution' : 'generation',
+      objective:
+        basePlan.executionMode === 'agent'
+          ? 'Inspect or propose requested workspace action'
+          : 'Respond directly to the user request',
+      inputSummary: input.hasFilesContext
+        ? 'User request + attached workspace & file context'
+        : 'User request + selected workspace context',
+      needsToolCalling: basePlan.requiredCapabilities.toolCalling,
+      needsStructuredOutput: basePlan.requiredCapabilities.structuredOutput,
+      expectedOutputFormat:
+        basePlan.executionMode === 'agent'
+          ? 'tool_calls'
+          : basePlan.requiredCapabilities.structuredOutput
+            ? 'structured_json'
+            : 'markdown',
+      tokenBudget: basePlan.limits.maxTotalTokens,
+      timeBudgetMs: basePlan.limits.maxExecutionTimeMs,
+    });
+    return {
+      strategy,
+      basePlan,
+      phases: [singlePhase],
+      multiModelEnabled: false,
+      estimatedApiCalls: 1,
+      plannedModelSwitches: 0,
+      ...(basePlan.unavailableReason ? { unavailableReason: basePlan.unavailableReason } : {}),
+      ...(singlePhase.fallbackNotice || basePlan.fallbackNotice
+        ? { fallbackNotice: singlePhase.fallbackNotice || basePlan.fallbackNotice }
+        : {}),
+    };
+  }
+
+  const phases: OrchestrationPhase[] = [];
+
+  if (basePlan.executionMode === 'agent' || input.hasFilesContext || isComplex) {
+    phases.push(
+      makePhase({
+        id: 'phase_retrieval',
+        type: 'retrieval',
+        objective: 'Gather relevant workspace resources and context',
+        inputSummary: 'User request + workspace index metadata (extensible for Files)',
+        needsToolCalling: basePlan.executionMode === 'agent',
+        needsStructuredOutput: false,
+        expectedOutputFormat: basePlan.executionMode === 'agent' ? 'tool_calls' : 'markdown',
+        tokenBudget: Math.round(basePlan.limits.maxTotalTokens * 0.2),
+        timeBudgetMs: Math.round(basePlan.limits.maxExecutionTimeMs * 0.25),
+      })
+    );
+  }
+
+  if (isComplex || isMultiArtifactOrHybrid) {
+    phases.push(
+      makePhase({
+        id: 'phase_analysis',
+        type: 'analysis',
+        objective: 'Structure learning objectives, plan, and relationships',
+        inputSummary: 'Structured checkpoint from retrieval phase',
+        needsToolCalling: false,
+        needsStructuredOutput: false,
+        expectedOutputFormat: 'markdown',
+        tokenBudget: Math.round(basePlan.limits.maxTotalTokens * 0.2),
+        timeBudgetMs: Math.round(basePlan.limits.maxExecutionTimeMs * 0.2),
+      })
+    );
+  }
+
+  phases.push(
+    makePhase({
+      id: 'phase_generation',
+      type: 'generation',
+      objective: basePlan.requiredCapabilities.structuredOutput
+        ? 'Generate validated native StudyWeb resources'
+        : 'Synthesize detailed academic response',
+      inputSummary: 'Safe model-independent checkpoint from prior phase',
+      needsToolCalling: false,
+      needsStructuredOutput: basePlan.requiredCapabilities.structuredOutput,
+      expectedOutputFormat: basePlan.requiredCapabilities.structuredOutput
+        ? 'structured_json'
+        : 'markdown',
+      tokenBudget: Math.round(basePlan.limits.maxTotalTokens * 0.35),
+      timeBudgetMs: Math.round(basePlan.limits.maxExecutionTimeMs * 0.35),
+    })
+  );
+
+  if (wantsQa && strategy !== 'single_model') {
+    phases.push(
+      makePhase({
+        id: 'phase_qa',
+        type: 'qa_verification',
+        objective: 'Verify factual consistency, completeness, and formatting quality',
+        inputSummary: 'Generated output checkpoint + source provenance refs',
+        needsToolCalling: false,
+        needsStructuredOutput: false,
+        expectedOutputFormat: 'verification_verdict',
+        tokenBudget: Math.round(basePlan.limits.maxTotalTokens * 0.15),
+        timeBudgetMs: Math.round(basePlan.limits.maxExecutionTimeMs * 0.15),
+        conditional: true,
+      })
+    );
+  }
+
+  if (basePlan.includeWrites) {
+    phases.push(
+      makePhase({
+        id: 'phase_execution',
+        type: 'execution',
+        objective: 'Propose approval-gated workspace changes safely',
+        inputSummary: 'Verified resource checkpoint + tool registry',
+        needsToolCalling: true,
+        needsStructuredOutput: false,
+        expectedOutputFormat: 'tool_calls',
+        tokenBudget: Math.round(basePlan.limits.maxTotalTokens * 0.25),
+        timeBudgetMs: Math.round(basePlan.limits.maxExecutionTimeMs * 0.3),
+      })
+    );
+  }
+
+  let plannedSwitches = 0;
+  for (let i = 1; i < phases.length; i += 1) {
+    if (phases[i].modelId && phases[i - 1].modelId && phases[i].modelId !== phases[i - 1].modelId) {
+      plannedSwitches += 1;
+    }
+  }
+
+  const firstFallback =
+    phases.find((p) => p.fallbackNotice)?.fallbackNotice || basePlan.fallbackNotice;
+  const firstUnavailable =
+    phases.find((p) => p.modelSelectionSource === 'none_compatible')?.selectionReason ||
+    basePlan.unavailableReason;
+
+  return {
+    strategy,
+    basePlan,
+    phases,
+    multiModelEnabled: strategy !== 'single_model' && phases.length > 1,
+    estimatedApiCalls: phases.length,
+    plannedModelSwitches: plannedSwitches,
+    ...(firstUnavailable ? { unavailableReason: firstUnavailable } : {}),
+    ...(firstFallback ? { fallbackNotice: firstFallback } : {}),
+  };
+}
+

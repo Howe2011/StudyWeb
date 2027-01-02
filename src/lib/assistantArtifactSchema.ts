@@ -9,6 +9,9 @@
  * review and approval inside AssistantArtifactPreview.
  */
 
+import type { NoteBlockV2 } from '../types.ts';
+import { validateGeneratedNoteBlocks } from './notesAiIntelligence.ts';
+
 export type AssistantArtifactMode = 'auto' | 'none' | 'note' | 'flashcards' | 'mcq';
 
 export const AUTO_ARTIFACT_START_TAG = '<<<STUDYWEB_ARTIFACT_JSON>>>';
@@ -32,6 +35,8 @@ export interface StructuredNotePayload {
   keyTerms: StructuredNoteKeyTermPayload[];
   examTip?: string;
   workedExample?: string;
+  blocks?: NoteBlockV2[];
+  blockWarnings?: string[];
 }
 
 export interface StructuredFlashcardItemPayload {
@@ -99,21 +104,41 @@ export function validateStructuredArtifact(raw: unknown): ArtifactValidationResu
   if (type === 'note') {
     const title = cleanText(obj.title, MAX_TITLE_LEN);
     if (!title) return { ok: false, error: 'Note artifact requires a non-empty title.' };
-    if (!Array.isArray(obj.sections)) {
-      return { ok: false, error: 'Note artifact requires a sections array.' };
+
+    // Optional native StudyWeb NoteBlockV2[] blocks (preferred over plain Markdown)
+    let validatedBlocks: NoteBlockV2[] | undefined;
+    let blockWarnings: string[] | undefined;
+    if (obj.blocks !== undefined) {
+      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      if (!checked.ok && checked.errors.length > 0 && checked.blocks.length === 0) {
+        return { ok: false, error: `Invalid note blocks: ${checked.errors[0]}` };
+      }
+      if (checked.errors.length > 0) {
+        return { ok: false, error: `Invalid note blocks: ${checked.errors[0]}` };
+      }
+      if (checked.blocks.length > 0) {
+        validatedBlocks = checked.blocks;
+      }
+      if (checked.warnings.length > 0) {
+        blockWarnings = checked.warnings;
+      }
     }
 
     const sections: StructuredNoteSectionPayload[] = [];
-    for (const rawSec of obj.sections.slice(0, MAX_SECTIONS)) {
-      if (!rawSec || typeof rawSec !== 'object') continue;
-      const s = rawSec as Record<string, unknown>;
-      const heading = cleanText(s.heading, 160);
-      const points = Array.isArray(s.points)
-        ? s.points.map((p) => cleanText(p, MAX_TEXT_LEN)).filter(Boolean).slice(0, MAX_POINTS_PER_SECTION)
-        : [];
-      if (heading && points.length > 0) {
-        sections.push({ heading, points });
+    if (Array.isArray(obj.sections)) {
+      for (const rawSec of obj.sections.slice(0, MAX_SECTIONS)) {
+        if (!rawSec || typeof rawSec !== 'object') continue;
+        const s = rawSec as Record<string, unknown>;
+        const heading = cleanText(s.heading, 160);
+        const points = Array.isArray(s.points)
+          ? s.points.map((p) => cleanText(p, MAX_TEXT_LEN)).filter(Boolean).slice(0, MAX_POINTS_PER_SECTION)
+          : [];
+        if (heading && points.length > 0) {
+          sections.push({ heading, points });
+        }
       }
+    } else if (!validatedBlocks) {
+      return { ok: false, error: 'Note artifact requires either a blocks array or a sections array.' };
     }
 
     const keyTerms: StructuredNoteKeyTermPayload[] = [];
@@ -136,8 +161,8 @@ export function validateStructuredArtifact(raw: unknown): ArtifactValidationResu
     const examTip = cleanText(obj.examTip, 1500) || undefined;
     const workedExample = cleanText(obj.workedExample, 3000) || undefined;
 
-    if (sections.length === 0 && !summary && keyTerms.length === 0) {
-      return { ok: false, error: 'Note artifact must contain at least one section, summary, or key term.' };
+    if (!validatedBlocks && sections.length === 0 && !summary && keyTerms.length === 0) {
+      return { ok: false, error: 'Note artifact must contain native blocks or at least one section, summary, or key term.' };
     }
 
     return {
@@ -150,6 +175,8 @@ export function validateStructuredArtifact(raw: unknown): ArtifactValidationResu
         keyTerms,
         ...(examTip ? { examTip } : {}),
         ...(workedExample ? { workedExample } : {}),
+        ...(validatedBlocks ? { blocks: validatedBlocks } : {}),
+        ...(blockWarnings ? { blockWarnings } : {}),
       },
     };
   }
@@ -314,6 +341,12 @@ export const ARTIFACT_JSON_SCHEMAS = {
       },
       examTip: { type: 'string' },
       workedExample: { type: 'string' },
+      blocks: {
+        type: 'array',
+        description:
+          'Preferred native StudyWeb NoteBlockV2 blocks (heading, paragraph, bullet, numbered, checklist, callout, table, math, code, flow, collapsible, link, divider). Never invent image URLs.',
+        items: { type: 'object' },
+      },
     },
   },
   flashcards: {
@@ -367,7 +400,8 @@ ${AUTO_ARTIFACT_START_TAG}
 ${AUTO_ARTIFACT_END_TAG}
 - If the user asks for BOTH notes and flashcards/MCQs (or asks for "revision resources"), you may emit multiple separate tagged JSON blocks in the same reply.
 - Schemas (use exact "type" value):
-  1. Note: {"type":"note","title":"...","summary":"...","sections":[{"heading":"...","points":["..."]}],"keyTerms":[{"term":"...","definition":"..."}],"examTip":"optional","workedExample":"optional"}
+  1. Note (preferred native blocks): {"type":"note","title":"...","summary":"...","blocks":[{"type":"heading","level":2,"text":"..."},{"type":"paragraph","text":"..."},{"type":"callout","tone":"tip|definition|key-fact|warning|example|formula|quote|important|note","title":"...","body":"..."},{"type":"flow","steps":["Step 1","Step 2"]},{"type":"table","headers":["Col A","Col B"],"rows":[["Cell 1","Cell 2"]]},{"type":"math","latex":"...","display":true},{"type":"code","language":"...","code":"..."},{"type":"collapsible","title":"...","body":"...","defaultOpen":false},{"type":"checklist","text":"...","checked":false}],"sections":[],"keyTerms":[{"term":"...","definition":"..."}]}
+     (Legacy sections/examTip/workedExample remain supported if native blocks are omitted. NEVER invent image URLs.)
   2. Flashcards: {"type":"flashcards","title":"...","deckName":"...","cards":[{"q":"...","a":"..."}]}
   3. MCQ: {"type":"mcq","title":"...","deckTitle":"...","subject":"...","questions":[{"question":"...","options":["...","...","...","..."],"correctIndex":0,"explanation":"...","difficulty":"easy|medium|hard"}]}
 - Do NOT put markdown code fences inside the sentinel tags.`;

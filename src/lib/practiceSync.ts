@@ -602,16 +602,185 @@ export function dedupeExactCards<
   return { kept, skippedCount };
 }
 
+export interface FlashcardDedupeDecision {
+  key: string;
+  survivorId: string;
+  removedId: string;
+  reason: string;
+  preservedUserEdited: boolean;
+  preservedMcqLink: boolean;
+  preservedLearningItemId?: string;
+}
+
+export interface FlashcardDedupeConflict {
+  key: string;
+  cardIds: string[];
+  reason: string;
+}
+
+type DedupeCardLike = {
+  id?: string;
+  q: string;
+  a: string;
+  box?: number;
+  dueAt?: number;
+  lastReviewedAt?: number;
+  intervalDays?: number;
+  ease?: number;
+  reps?: number;
+  lapses?: number;
+  userEdited?: boolean;
+  sourceMcqDeckId?: string;
+  sourceMcqCardId?: string;
+  sourceQuestionSnapshot?: string;
+  sourceAnswerSnapshot?: string;
+  learningItemId?: string;
+};
+
+function cardSourcePairKey(c: DedupeCardLike): string | null {
+  const deck = String(c.sourceMcqDeckId || '').trim();
+  const card = String(c.sourceMcqCardId || '').trim();
+  if (!deck && !card) return null;
+  return `${deck}::${card}`;
+}
+
+function hasUnsafeIdentityConflict(a: DedupeCardLike, b: DedupeCardLike): string | null {
+  const idA = String(a.learningItemId || '').trim();
+  const idB = String(b.learningItemId || '').trim();
+  if (idA && idB && idA !== idB) {
+    return `Conflicting learningItemId ("${idA}" vs "${idB}")`;
+  }
+  const srcA = cardSourcePairKey(a);
+  const srcB = cardSourcePairKey(b);
+  if (srcA && srcB && srcA !== srcB) {
+    return `Conflicting MCQ source relationship ("${srcA}" vs "${srcB}")`;
+  }
+  return null;
+}
+
+function srsStrengthTuple(c: DedupeCardLike): number[] {
+  return [
+    typeof c.box === 'number' ? c.box : 1,
+    typeof c.reps === 'number' ? c.reps : 0,
+    typeof c.intervalDays === 'number' ? c.intervalDays : 0,
+    typeof c.ease === 'number' ? c.ease : 0,
+    typeof c.lastReviewedAt === 'number' ? c.lastReviewedAt : 0,
+    typeof c.dueAt === 'number' ? c.dueAt : 0,
+    -(typeof c.lapses === 'number' ? c.lapses : 0),
+  ];
+}
+
+function compareSrsStrength(a: DedupeCardLike, b: DedupeCardLike): number {
+  const ta = srsStrengthTuple(a);
+  const tb = srsStrengthTuple(b);
+  for (let i = 0; i < ta.length; i += 1) {
+    if (ta[i] !== tb[i]) return ta[i] - tb[i];
+  }
+  return 0;
+}
+
+function mergeSurvivorAndDonor<T extends DedupeCardLike>(
+  existing: T,
+  candidate: T
+): { merged: T; survivorId: string; removedId: string; reason: string } {
+  const existEdited = Boolean(existing.userEdited);
+  const candEdited = Boolean(candidate.userEdited);
+  const srsCmp = compareSrsStrength(candidate, existing);
+
+  // Determine primary survivor: prefer userEdited, then strongest SRS history, then richer text
+  let primary: T = existing;
+  let secondary: T = candidate;
+  let reason = 'Existing card retained (equivalent metadata and SRS history)';
+
+  if (candEdited !== existEdited) {
+    primary = candEdited ? candidate : existing;
+    secondary = candEdited ? existing : candidate;
+    reason = 'Preserved user-edited card over auto-generated duplicate';
+  } else if (srsCmp !== 0) {
+    primary = srsCmp > 0 ? candidate : existing;
+    secondary = srsCmp > 0 ? existing : candidate;
+    reason = 'Preserved card with stronger SRS review history';
+  } else {
+    const existRich = cardRichnessScore({ question: existing.q, answer: existing.a });
+    const candRich = cardRichnessScore({ question: candidate.q, answer: candidate.a });
+    if (candRich > existRich) {
+      primary = candidate;
+      secondary = existing;
+      reason = 'Preserved richer formatted card copy';
+    } else if (cardSourcePairKey(candidate) && !cardSourcePairKey(existing)) {
+      primary = candidate;
+      secondary = existing;
+      reason = 'Preserved card with linked MCQ source relationship';
+    } else if (candidate.learningItemId && !existing.learningItemId) {
+      primary = candidate;
+      secondary = existing;
+      reason = 'Preserved card with canonical learningItemId';
+    }
+  }
+
+  // Merge non-conflicting SRS maxima and missing lineage into the surviving ID
+  const strongerSrs = compareSrsStrength(secondary, primary) > 0 ? secondary : primary;
+  const merged: T = {
+    ...primary,
+    ...(primary.userEdited || secondary.userEdited ? { userEdited: true } : {}),
+    ...(typeof strongerSrs.box === 'number' ? { box: Math.max(primary.box ?? 1, strongerSrs.box) } : {}),
+    ...(typeof strongerSrs.reps === 'number' ? { reps: Math.max(primary.reps ?? 0, strongerSrs.reps) } : {}),
+    ...(typeof strongerSrs.intervalDays === 'number'
+      ? { intervalDays: Math.max(primary.intervalDays ?? 0, strongerSrs.intervalDays) }
+      : {}),
+    ...(typeof strongerSrs.ease === 'number' ? { ease: strongerSrs.ease } : {}),
+    ...(typeof strongerSrs.lastReviewedAt === 'number'
+      ? { lastReviewedAt: Math.max(primary.lastReviewedAt ?? 0, strongerSrs.lastReviewedAt) }
+      : {}),
+    ...(typeof strongerSrs.dueAt === 'number' ? { dueAt: strongerSrs.dueAt } : {}),
+    ...(!primary.learningItemId && secondary.learningItemId
+      ? { learningItemId: secondary.learningItemId }
+      : {}),
+    ...(!primary.sourceMcqDeckId && secondary.sourceMcqDeckId
+      ? { sourceMcqDeckId: secondary.sourceMcqDeckId }
+      : {}),
+    ...(!primary.sourceMcqCardId && secondary.sourceMcqCardId
+      ? { sourceMcqCardId: secondary.sourceMcqCardId }
+      : {}),
+    ...(!primary.sourceQuestionSnapshot && secondary.sourceQuestionSnapshot
+      ? { sourceQuestionSnapshot: secondary.sourceQuestionSnapshot }
+      : {}),
+    ...(!primary.sourceAnswerSnapshot && secondary.sourceAnswerSnapshot
+      ? { sourceAnswerSnapshot: secondary.sourceAnswerSnapshot }
+      : {}),
+  };
+
+  return {
+    merged,
+    survivorId: String(primary.id || ''),
+    removedId: String(secondary.id || ''),
+    reason,
+  };
+}
+
 /**
- * Fast O(n) exact duplicate removal for flashcards ({ q, a }). When two cards
- * have the same question and answer, keeps the copy with higher Leitner box
- * mastery (or richer formatting/answer on a tie).
+ * Safe exact duplicate removal for flashcards ({ q, a }).
+ * - Preserves `userEdited` cards wherever possible.
+ * - Preserves strongest SRS history (`box`, `reps`, `intervalDays`, `ease`,
+ *   `lastReviewedAt`, `dueAt`, lower `lapses`).
+ * - Preserves MCQ source links and canonical `learningItemId`.
+ * - Detects conflicting `learningItemId` or conflicting MCQ source relationships
+ *   and skips unsafe merges instead of guessing.
  */
-export function dedupeExactFlashcards<T extends { q: string; a: string; box?: number }>(
+export function dedupeExactFlashcards<T extends DedupeCardLike>(
   cards: T[]
-): { kept: T[]; skippedCount: number } {
+): {
+  kept: T[];
+  skippedCount: number;
+  removed: T[];
+  decisions: FlashcardDedupeDecision[];
+  skippedConflicts: FlashcardDedupeConflict[];
+} {
   const kept: T[] = [];
-  const indexByKey = new Map<string, number>();
+  const removed: T[] = [];
+  const decisions: FlashcardDedupeDecision[] = [];
+  const skippedConflicts: FlashcardDedupeConflict[] = [];
+  const indicesByKey = new Map<string, number[]>();
   let skippedCount = 0;
 
   for (const candidate of cards) {
@@ -620,27 +789,63 @@ export function dedupeExactFlashcards<T extends { q: string; a: string; box?: nu
     if (!q || !a) continue;
 
     const key = exactCardKey(q, a);
-    const existingIdx = indexByKey.get(key);
-    if (existingIdx === undefined) {
-      indexByKey.set(key, kept.length);
+    const existingIndices = indicesByKey.get(key) || [];
+    if (existingIndices.length === 0) {
+      indicesByKey.set(key, [kept.length]);
       kept.push(candidate);
-    } else {
-      skippedCount += 1;
-      const existing = kept[existingIdx];
-      const candBox = typeof candidate.box === 'number' ? candidate.box : 1;
-      const existBox = typeof existing.box === 'number' ? existing.box : 1;
-      if (
-        candBox > existBox ||
-        (candBox === existBox &&
-          cardRichnessScore({ question: q, answer: a }) >
-            cardRichnessScore({ question: existing.q, answer: existing.a }))
-      ) {
-        kept[existingIdx] = candidate;
-      }
+      continue;
     }
+
+    // Look for a safe (non-conflicting) counterpart with the exact same Q/A
+    let mergedIntoIdx: number | null = null;
+    let lastConflictReason: string | null = null;
+    const conflictIds: string[] = [];
+
+    for (const idx of existingIndices) {
+      const existing = kept[idx];
+      const conflict = hasUnsafeIdentityConflict(existing, candidate);
+      if (conflict) {
+        lastConflictReason = conflict;
+        if (existing.id) conflictIds.push(existing.id);
+        continue;
+      }
+      mergedIntoIdx = idx;
+      break;
+    }
+
+    if (mergedIntoIdx === null) {
+      // Unsafe to merge: keep both cards intact and record conflict transparently
+      if (candidate.id) conflictIds.push(candidate.id);
+      skippedConflicts.push({
+        key,
+        cardIds: conflictIds,
+        reason: lastConflictReason || 'Conflicting card identity metadata',
+      });
+      existingIndices.push(kept.length);
+      indicesByKey.set(key, existingIndices);
+      kept.push(candidate);
+      continue;
+    }
+
+    const existing = kept[mergedIntoIdx];
+    const outcome = mergeSurvivorAndDonor(existing, candidate);
+    const removedCard = outcome.removedId && existing.id === outcome.removedId ? existing : candidate;
+    kept[mergedIntoIdx] = outcome.merged;
+    removed.push(removedCard);
+    skippedCount += 1;
+    decisions.push({
+      key,
+      survivorId: outcome.survivorId,
+      removedId: outcome.removedId,
+      reason: outcome.reason,
+      preservedUserEdited: Boolean(outcome.merged.userEdited),
+      preservedMcqLink: Boolean(outcome.merged.sourceMcqDeckId || outcome.merged.sourceMcqCardId),
+      ...(outcome.merged.learningItemId ? { preservedLearningItemId: outcome.merged.learningItemId } : {}),
+    });
   }
 
-  return { kept, skippedCount };
+  return { kept, skippedCount, removed, decisions, skippedConflicts };
 }
+
 
 

@@ -22,6 +22,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AgentActivityItem, AgentPendingAction } from '../../lib/agent/types';
+import type {
+  AssistantMessageModelSwitch,
+  AssistantMessagePhaseRecord,
+  ModelExecutionStrategy,
+} from '../../lib/assistantStore';
 
 function targetIcon(resourceType: AgentPendingAction['preview']['resourceType']) {
   if (
@@ -195,7 +200,8 @@ export function AgentActionCard({
   const isWarningState =
     action.status === 'conflict' ||
     action.status === 'failed' ||
-    action.status === 'partially_completed';
+    action.status === 'partially_completed' ||
+    action.status === 'saved_unverified';
 
   const borderStyle = isHighImpact && action.status === 'pending'
     ? 'border-[color-mix(in_srgb,#d97706_45%,var(--line))]'
@@ -208,21 +214,25 @@ export function AgentActionCard({
   const statusText =
     action.status === 'executed'
       ? 'Saved & verified'
-      : action.status === 'partially_completed'
-        ? 'Partially applied'
-        : action.status === 'expired'
-          ? 'Preview expired'
-          : action.status === 'rejected'
-            ? 'Cancelled'
-            : action.status === 'conflict'
-              ? 'Workspace changed — nothing overwritten'
-              : action.status === 'failed'
-                ? 'Could not apply'
-                : isExecuting
-                  ? 'Applying…'
-                  : isHighImpact
-                    ? 'High impact · Confirm change'
-                    : 'Approval required';
+      : action.status === 'saved_unverified'
+        ? 'Saved · verification unavailable'
+        : action.status === 'partially_completed'
+          ? 'Partially applied'
+          : action.status === 'aborted'
+            ? 'Stopped'
+            : action.status === 'expired'
+              ? 'Preview expired'
+              : action.status === 'rejected'
+                ? 'Cancelled'
+                : action.status === 'conflict'
+                  ? 'Workspace changed — nothing overwritten'
+                  : action.status === 'failed'
+                    ? 'Could not apply'
+                    : isExecuting
+                      ? 'Applying…'
+                      : isHighImpact
+                        ? 'High impact · Confirm change'
+                        : 'Approval required';
 
   return (
     <div className={`overflow-hidden rounded-xl border bg-[var(--card)] ${borderStyle}`}>
@@ -417,6 +427,139 @@ export function AgentActionCard({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function formatPhaseLabel(type: AssistantMessagePhaseRecord['phaseType']): string {
+  switch (type) {
+    case 'retrieval':
+      return 'Retrieval';
+    case 'analysis':
+      return 'Analysis';
+    case 'generation':
+      return 'Generation';
+    case 'qa_verification':
+      return 'QA verification';
+    case 'execution':
+      return 'Execution';
+    default:
+      return type;
+  }
+}
+
+function formatStrategyLabel(strategy?: ModelExecutionStrategy): string {
+  if (strategy === 'single_model') return 'Single model';
+  if (strategy === 'quality_first') return 'Quality-first multi-model';
+  return 'Adaptive multi-model';
+}
+
+export function AssistantPhaseTrace({
+  phases,
+  modelSwitches,
+  strategy,
+}: {
+  phases?: AssistantMessagePhaseRecord[];
+  modelSwitches?: AssistantMessageModelSwitch[];
+  strategy?: ModelExecutionStrategy;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (!phases || phases.length === 0) return null;
+
+  const switchCount = modelSwitches?.length ?? 0;
+  const completedCount = phases.filter((p) => p.status === 'completed').length;
+  const hasWarning = phases.some(
+    (p) => p.status === 'failed' || p.status === 'aborted' || Boolean(p.fallbackNotice)
+  );
+  const summaryParts = [
+    formatStrategyLabel(strategy),
+    `${completedCount}/${phases.length} ${phases.length === 1 ? 'stage' : 'stages'}`,
+  ];
+  if (switchCount > 0) {
+    summaryParts.push(`${switchCount} model ${switchCount === 1 ? 'switch' : 'switches'}`);
+  }
+
+  return (
+    <div className="rounded-lg border border-[color-mix(in_srgb,var(--line)_78%,transparent)] bg-[var(--card)]">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] text-[var(--mute)] transition-colors hover:text-[var(--ink)]"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          {hasWarning ? (
+            <AlertTriangle className="h-3 w-3 shrink-0 text-[#d97706]" aria-hidden="true" />
+          ) : (
+            <Layers className="h-3 w-3 shrink-0 text-[var(--e3)]" aria-hidden="true" />
+          )}
+          <span className="truncate">{summaryParts.join(' · ')}</span>
+        </span>
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded && (
+        <div className="space-y-1.5 border-t border-[color-mix(in_srgb,var(--line)_65%,transparent)] px-3 py-2 text-[11px]">
+          {phases.map((p) => {
+            const statusCls =
+              p.status === 'completed'
+                ? 'text-[var(--ok)]'
+                : p.status === 'skipped'
+                  ? 'text-[var(--mute)]'
+                  : 'text-[#d97706]';
+            const statusText =
+              p.status === 'completed'
+                ? 'Done'
+                : p.status === 'skipped'
+                  ? 'Skipped'
+                  : p.status === 'aborted'
+                    ? 'Stopped'
+                    : 'Failed';
+            return (
+              <div
+                key={p.phaseId}
+                className="flex items-start justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_45%,transparent)] pb-1.5 last:border-b-0 last:pb-0"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-1.5 text-[var(--ink)]">
+                    <span className="font-medium">{formatPhaseLabel(p.phaseType)}</span>
+                    <span className="text-[var(--mute)]">·</span>
+                    <span className="font-mono text-[10.5px] text-[var(--mute)]">
+                      {p.modelLabel || p.modelId}
+                    </span>
+                    {p.thinkingLevel && (
+                      <span className="text-[10.5px] text-[var(--mute)]">
+                        · {p.thinkingLevel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--mute)]">{p.selectionReason}</div>
+                  {p.fallbackNotice && (
+                    <div className="text-[10.5px] text-[#d97706]">{p.fallbackNotice}</div>
+                  )}
+                  {p.verificationStatus && (
+                    <div className="text-[10.5px] text-[var(--mute)]">
+                      Verification: {p.verificationStatus}
+                    </div>
+                  )}
+                </div>
+                <div className="shrink-0 text-right tabular-nums">
+                  <div className={`font-medium ${statusCls}`}>{statusText}</div>
+                  {p.totalTokens > 0 && (
+                    <div className="text-[10px] text-[var(--mute)]">
+                      ~{p.totalTokens.toLocaleString()} tok
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

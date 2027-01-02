@@ -8,13 +8,23 @@
 
 import {
   KeyTermPair,
+  NoteBlockV2,
   NoteSectionBlock,
   StructuredNoteData,
   StudyFlashcard,
   StudyTopic,
   WorkspaceData,
 } from '../types';
-import { extractPlainTextFromNote, migrateNoteToV2 } from './noteSchema';
+import {
+  extractPlainTextFromNote,
+  insertBlocksIntoList,
+  migrateNoteToV2,
+  structuredNoteToBlocks,
+} from './noteSchema';
+import {
+  buildStructuredNoteFromBlocks,
+  noteBlocksToPreviewMarkdown,
+} from './notesAiIntelligence';
 import { makeNoteId } from './noteFormat';
 import type { CloudQuizDeck } from './liveQuizCloud';
 import {
@@ -344,23 +354,39 @@ export function buildNewNoteTopic(params: {
   title: string;
   subjectId: string;
   folderId?: string;
-  markdown: string;
+  markdown?: string;
+  blocks?: NoteBlockV2[];
+  summary?: string;
+  keyTerms?: Array<{ term: string; definition: string }>;
 }): StudyTopic {
-  const note = markdownToStructuredNote(params.markdown, params.title);
+  const note =
+    params.blocks && params.blocks.length > 0
+      ? buildStructuredNoteFromBlocks({
+          blocks: params.blocks,
+          summary: params.summary,
+          keyTerms: params.keyTerms,
+        })
+      : markdownToStructuredNote(params.markdown || '', params.title);
   return {
     id: makeNoteId('topic'),
     subjectId: params.subjectId,
     ...(params.folderId ? { noteFolderId: params.folderId } : {}),
     name: params.title.trim() || 'Untitled note',
     noteOnly: true,
-    notes: note,
+    notes: {
+      ...note,
+      updatedAt: new Date().toISOString(),
+    },
     createdAt: new Date().toISOString(),
   };
 }
 
-export function appendNoteContent(existing: StudyTopic, markdown: string): StudyTopic {
-  const added = markdownToStructuredNote(markdown, existing.name);
-  const existingNote = existing.notes || {
+export function appendNoteContent(
+  existing: StudyTopic,
+  markdown: string,
+  incomingBlocks?: NoteBlockV2[]
+): StudyTopic {
+  const existingNote: StructuredNoteData = existing.notes || {
     summary: '',
     sections: [],
     keyTerms: [],
@@ -368,6 +394,30 @@ export function appendNoteContent(existing: StudyTopic, markdown: string): Study
     workedExample: '',
     updatedAt: new Date().toISOString(),
   };
+
+  if (incomingBlocks && incomingBlocks.length > 0) {
+    const baseBlocks =
+      Array.isArray(existingNote.blocks) && existingNote.blocks.length > 0
+        ? existingNote.blocks
+        : structuredNoteToBlocks(existingNote);
+    const mergedBlocks = insertBlocksIntoList(baseBlocks, incomingBlocks, 'end');
+    const mergedNote = buildStructuredNoteFromBlocks({
+      blocks: mergedBlocks,
+      summary: existingNote.summary,
+      keyTerms: existingNote.keyTerms,
+      existingBase: existingNote,
+    });
+    return {
+      ...existing,
+      notes: {
+        ...existingNote,
+        ...mergedNote,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  const added = markdownToStructuredNote(markdown, existing.name);
   const existingTermSet = new Set(
     (existingNote.keyTerms || []).map((k) => k.term.trim().toLowerCase())
   );
@@ -383,19 +433,63 @@ export function appendNoteContent(existing: StudyTopic, markdown: string): Study
     examTip: existingNote.examTip || added.examTip,
     workedExample: existingNote.workedExample || added.workedExample,
     updatedAt: new Date().toISOString(),
-    // Reset legacy v2 blocks so migration regenerates cleanly from merged sections
-    blocks: undefined,
+    // Preserve native blocks by appending converted blocks if existing note already used v2 blocks
+    ...(Array.isArray(existingNote.blocks) && existingNote.blocks.length > 0
+      ? { blocks: insertBlocksIntoList(existingNote.blocks, structuredNoteToBlocks(added), 'end') }
+      : { blocks: undefined }),
   };
   return {
     ...existing,
-    notes: migrateNoteToV2(merged).note,
+    notes: Array.isArray(merged.blocks) && merged.blocks.length > 0
+      ? buildStructuredNoteFromBlocks({
+          blocks: merged.blocks,
+          summary: merged.summary,
+          keyTerms: merged.keyTerms,
+          existingBase: merged,
+        })
+      : migrateNoteToV2(merged).note,
   };
 }
 
-export function replaceNoteContent(existing: StudyTopic, markdown: string): StudyTopic {
+export function replaceNoteContent(
+  existing: StudyTopic,
+  markdown: string,
+  incomingBlocks?: NoteBlockV2[],
+  opts?: { summary?: string; keyTerms?: Array<{ term: string; definition: string }> }
+): StudyTopic {
+  if (incomingBlocks && incomingBlocks.length > 0) {
+    const nextNote = buildStructuredNoteFromBlocks({
+      blocks: incomingBlocks,
+      summary: opts?.summary ?? existing.notes?.summary,
+      keyTerms: opts?.keyTerms ?? existing.notes?.keyTerms,
+      existingBase: {
+        accentColor: existing.notes?.accentColor,
+      },
+    });
+    return {
+      ...existing,
+      notes: {
+        ...nextNote,
+        ...(existing.notes?.sourceMeta ? { sourceMeta: existing.notes.sourceMeta } : {}),
+        ...(existing.notes?.originalBackup ? { originalBackup: existing.notes.originalBackup } : {}),
+        ...(existing.notes?.transformSnapshots
+          ? { transformSnapshots: existing.notes.transformSnapshots }
+          : {}),
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
   return {
     ...existing,
-    notes: markdownToStructuredNote(markdown, existing.name),
+    notes: {
+      ...markdownToStructuredNote(markdown, existing.name),
+      ...(existing.notes?.accentColor ? { accentColor: existing.notes.accentColor } : {}),
+      ...(existing.notes?.sourceMeta ? { sourceMeta: existing.notes.sourceMeta } : {}),
+      ...(existing.notes?.originalBackup ? { originalBackup: existing.notes.originalBackup } : {}),
+      ...(existing.notes?.transformSnapshots
+        ? { transformSnapshots: existing.notes.transformSnapshots }
+        : {}),
+    },
   };
 }
 
@@ -626,13 +720,18 @@ export function artifactFromStructuredPayload(
   defaults?: { subjectId?: string; folderId?: string; subjectName?: string }
 ): AssistantArtifact {
   if (payload.type === 'note') {
+    const hasBlocks = Array.isArray(payload.blocks) && payload.blocks.length > 0;
     return {
       type: 'note',
       id: makeAssistantId('art_note'),
       title: payload.title,
       ...(defaults?.subjectId ? { subjectId: defaults.subjectId } : {}),
       ...(defaults?.folderId ? { folderId: defaults.folderId } : {}),
-      markdown: structuredNotePayloadToMarkdown(payload),
+      markdown: hasBlocks
+        ? noteBlocksToPreviewMarkdown(payload.blocks!)
+        : structuredNotePayloadToMarkdown(payload),
+      ...(hasBlocks ? { blocks: payload.blocks } : {}),
+      ...(payload.blockWarnings?.length ? { blockWarnings: payload.blockWarnings } : {}),
     };
   }
   if (payload.type === 'flashcards') {

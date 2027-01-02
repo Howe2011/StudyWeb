@@ -745,12 +745,16 @@ export const mergeDuplicateFlashcardsTool: AgentToolDefinition<{
     if (sectionCards.length === 0) {
       return { ok: false, code: 'not_found', error: `No flashcards found in "${sectionName}".` };
     }
-    const { skippedCount } = dedupeExactFlashcards(sectionCards);
+    const { skippedCount, skippedConflicts } = dedupeExactFlashcards(sectionCards);
     if (skippedCount === 0) {
+      const conflictNote =
+        skippedConflicts.length > 0
+          ? ` Found ${skippedConflicts.length} conflicting duplicate group(s) that were skipped safely (${skippedConflicts[0].reason}).`
+          : '';
       return {
         ok: false,
         code: 'conflict',
-        error: `No exact duplicate flashcards found in "${sectionName}".`,
+        error: `No safely mergeable exact duplicate flashcards found in "${sectionName}".${conflictNote}`,
       };
     }
     return { ok: true, args: { subjectId: subject.id, sectionName } };
@@ -770,27 +774,52 @@ export const mergeDuplicateFlashcardsTool: AgentToolDefinition<{
     const sectionCards = ws.flashcards.filter(
       (c) => c.subjectId === args.subjectId && (c.sectionName || 'General').trim().toLowerCase() === secLower
     );
-    const { kept, skippedCount } = dedupeExactFlashcards(sectionCards);
-    const keptSet = new Set(kept.map((c) => c.id));
-    const removed = sectionCards.filter((c) => !keptSet.has(c.id));
+    const { kept, skippedCount, removed, decisions, skippedConflicts } = dedupeExactFlashcards(sectionCards);
+    const warnings = [
+      `This permanently removes ${skippedCount} duplicate card(s) by ID while preserving the ${kept.length} surviving card(s), user edits, MCQ source links, learningItemId, and strongest SRS history.`,
+    ];
+    if (skippedConflicts.length > 0) {
+      warnings.push(
+        `Skipped ${skippedConflicts.length} conflicting duplicate group(s) safely: ${skippedConflicts.slice(0, 2).map((c) => c.reason).join('; ')}.`
+      );
+    }
     return {
       title: `Merge ${skippedCount} duplicate flashcard${skippedCount === 1 ? '' : 's'}`,
-      summary: `Remove ${skippedCount} exact duplicate copy/copies in "${args.sectionName}", keeping the highest-mastery card for each fact.`,
+      summary: `Merge ${skippedCount} safely matching duplicate copy/copies in "${args.sectionName}", preserving user edits, strongest SRS progress, and source links.${skippedConflicts.length > 0 ? ` ${skippedConflicts.length} conflicting group(s) left untouched.` : ''}`,
       targetLabel: `${subject?.name || args.subjectId} · ${args.sectionName}`,
       resourceType: 'flashcard_deck',
       destructive: true,
-      warnings: [
-        `This permanently removes ${skippedCount} duplicate card(s) by ID while preserving the ${kept.length} kept card(s) and their SRS progress.`,
-      ],
+      warnings,
       changes: [
         {
-          label: `Will remove (${removed.length})`,
+          label: `Merge decisions (${decisions.length})`,
           before: removed
             .slice(0, 6)
-            .map((c) => `• [${c.id}] Box ${c.box}: ${c.q.slice(0, 65)}`)
+            .map((c) => `• Remove [${c.id}] Box ${c.box}${c.userEdited ? ' (edited)' : ''}: ${c.q.slice(0, 50)}`)
             .join('\n'),
-          after: `Keep ${kept.length} unique card(s) with highest Leitner box.`,
+          after: decisions
+            .slice(0, 6)
+            .map((d) => {
+              const tags = [
+                d.preservedUserEdited ? 'userEdited' : '',
+                d.preservedMcqLink ? 'MCQ link' : '',
+                d.preservedLearningItemId ? `item:${d.preservedLearningItemId}` : '',
+              ].filter(Boolean);
+              return `• Keep [${d.survivorId}] — ${d.reason}${tags.length ? ` (${tags.join(', ')})` : ''}`;
+            })
+            .join('\n'),
         },
+        ...(skippedConflicts.length > 0
+          ? [
+              {
+                label: `Skipped conflicts (${skippedConflicts.length})`,
+                after: skippedConflicts
+                  .slice(0, 4)
+                  .map((c) => `• [${c.cardIds.join(', ')}]: ${c.reason}`)
+                  .join('\n'),
+              },
+            ]
+          : []),
       ],
     };
   },
@@ -809,19 +838,29 @@ export const mergeDuplicateFlashcardsTool: AgentToolDefinition<{
       };
     }
 
-    const { kept, skippedCount } = dedupeExactFlashcards(sectionCards);
+    const { kept, skippedCount, removed, decisions, skippedConflicts } = dedupeExactFlashcards(sectionCards);
     if (skippedCount === 0) {
-      return { ok: false, errorCode: 'conflict', error: 'No duplicates remain.', summary: 'No duplicates found' };
+      return {
+        ok: false,
+        errorCode: 'conflict',
+        error: skippedConflicts.length > 0
+          ? `All duplicate groups had identity conflicts and were skipped safely (${skippedConflicts[0].reason}).`
+          : 'No duplicates remain.',
+        summary: 'No safely mergeable duplicates',
+      };
     }
     const sectionIds = new Set(sectionCards.map((c) => c.id));
-    const keptIds = new Set(kept.map((c) => c.id));
-    const removed = sectionCards.filter((c) => !keptIds.has(c.id));
+    const keptById = new Map(kept.map((c) => [c.id, c]));
     const previousSnapshot = { removedCards: removed };
     const nowIso = new Date().toISOString();
 
     ctx.updateWorkspace((prev) => ({
       ...prev,
-      flashcards: prev.flashcards.filter((c) => !sectionIds.has(c.id) || keptIds.has(c.id)),
+      flashcards: prev.flashcards.flatMap((c) => {
+        if (!sectionIds.has(c.id)) return [c];
+        const survivor = keptById.get(c.id);
+        return survivor ? [survivor] : [];
+      }),
       updatedAt: nowIso,
     }));
 
@@ -829,16 +868,24 @@ export const mergeDuplicateFlashcardsTool: AgentToolDefinition<{
     const verified = removed.every((c) => !afterIds.has(c.id)) && kept.every((c) => afterIds.has(c.id));
     return {
       ok: verified,
-      summary: `Merged ${skippedCount} duplicate flashcard${skippedCount === 1 ? '' : 's'}`,
+      summary: `Merged ${skippedCount} duplicate flashcard${skippedCount === 1 ? '' : 's'}${skippedConflicts.length > 0 ? ` (${skippedConflicts.length} conflict${skippedConflicts.length === 1 ? '' : 's'} skipped)` : ''}`,
       affectedResources: removed.map((c) => ({ type: 'flashcard', id: c.id, title: c.q.slice(0, 60) })),
       previousSnapshot,
       verification: {
         verified,
+        status: verified ? 'verified' : 'partially_completed',
         message: verified
-          ? `Verified ${kept.length} unique card(s) kept and ${skippedCount} duplicate(s) removed.`
+          ? `Verified ${kept.length} surviving card(s) kept (preserving user edits, SRS & links) and ${skippedCount} duplicate(s) removed.${skippedConflicts.length > 0 ? ` ${skippedConflicts.length} conflicting group(s) left untouched.` : ''}`
           : 'Deduplication could not be fully verified.',
       },
-      data: { keptCount: kept.length, removedCount: skippedCount },
+      data: {
+        keptCount: kept.length,
+        removedCount: skippedCount,
+        survivorIds: kept.map((c) => c.id),
+        removedIds: removed.map((c) => c.id),
+        decisions,
+        skippedConflicts,
+      },
     };
   },
 };

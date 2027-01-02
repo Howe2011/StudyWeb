@@ -29,6 +29,7 @@ import {
 import {
   AssistantArtifactMode,
 } from '../../lib/assistantArtifactSchema';
+import type { ModelExecutionStrategy } from '../../lib/assistantStore';
 import {
   AssistantUsageLimits,
   AssistantUsageState,
@@ -62,6 +63,7 @@ interface AssistantSettingsViewProps {
   defaultArtifactMode: AssistantArtifactMode;
   preferredThinking: GeminiThinkingLevel | 'auto';
   efficiencyPreset: EfficiencyPreset;
+  executionStrategy: ModelExecutionStrategy;
   onTestConnection: (apiKey: string, preferredModel?: string) => Promise<void>;
   onRefreshModels: () => Promise<void>;
   onRefreshUsage: () => void;
@@ -70,6 +72,7 @@ interface AssistantSettingsViewProps {
   onChangeDefaultArtifactMode: (mode: AssistantArtifactMode) => void;
   onChangePreferredThinking: (level: GeminiThinkingLevel | 'auto') => void;
   onChangeEfficiencyPreset: (preset: EfficiencyPreset) => void;
+  onChangeExecutionStrategy: (strategy: ModelExecutionStrategy) => void;
   onBackToChat: () => void;
 }
 
@@ -154,6 +157,7 @@ export function AssistantSettingsView({
   defaultArtifactMode,
   preferredThinking,
   efficiencyPreset,
+  executionStrategy,
   onTestConnection,
   onRefreshModels,
   onRefreshUsage,
@@ -162,6 +166,7 @@ export function AssistantSettingsView({
   onChangeDefaultArtifactMode,
   onChangePreferredThinking,
   onChangeEfficiencyPreset,
+  onChangeExecutionStrategy,
   onBackToChat,
 }: AssistantSettingsViewProps) {
   const [keyInput, setKeyInput] = useState('');
@@ -659,6 +664,24 @@ export function AssistantSettingsView({
                   <option value="mcq">MCQs</option>
                 </select>
               </label>
+
+              <label className="space-y-1.5 text-[12.5px] sm:col-span-2">
+                <span className="font-medium text-[var(--ink)]">Model execution strategy</span>
+                <select
+                  value={executionStrategy}
+                  onChange={(e) =>
+                    onChangeExecutionStrategy(e.target.value as ModelExecutionStrategy)
+                  }
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                >
+                  <option value="adaptive">Adaptive multi-model (recommended)</option>
+                  <option value="single_model">Single model</option>
+                  <option value="quality_first">Quality-first multi-model</option>
+                </select>
+                <span className="block text-[11px] leading-relaxed text-[var(--mute)]">
+                  Controls whether complex tasks can switch Gemini models across stages (retrieval, analysis, generation, QA). Separate from Efficiency preset, which sets thinking depth and token budgets. Simple requests always stay a single call.
+                </span>
+              </label>
             </div>
           </section>
 
@@ -774,6 +797,42 @@ export function AssistantSettingsView({
                   </strong>
                   <span className="ml-1.5 text-[11px] text-[var(--mute)]">(local estimate)</span>
                 </div>
+              </div>
+            ) : null}
+
+            {(totals.month.modelSwitches ||
+              totals.month.verificationCalls ||
+              totals.month.failedPhases ||
+              totals.month.abortedPhases) ? (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-[12px] text-[var(--mute)]">
+                <span>
+                  Model switches:{' '}
+                  <strong className="font-mono text-[var(--ink)]">
+                    {formatNumber(totals.month.modelSwitches || 0)}
+                  </strong>
+                </span>
+                <span>
+                  QA verification calls:{' '}
+                  <strong className="font-mono text-[var(--ink)]">
+                    {formatNumber(totals.month.verificationCalls || 0)}
+                  </strong>
+                </span>
+                {(totals.month.failedPhases || 0) > 0 && (
+                  <span>
+                    Failed stages:{' '}
+                    <strong className="font-mono text-[#d97706]">
+                      {formatNumber(totals.month.failedPhases || 0)}
+                    </strong>
+                  </span>
+                )}
+                {(totals.month.abortedPhases || 0) > 0 && (
+                  <span>
+                    Stopped stages:{' '}
+                    <strong className="font-mono text-[var(--ink)]">
+                      {formatNumber(totals.month.abortedPhases || 0)}
+                    </strong>
+                  </span>
+                )}
               </div>
             ) : null}
 

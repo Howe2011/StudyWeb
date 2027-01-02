@@ -29,12 +29,20 @@ import {
   syncMcqToFlashcards,
 } from '../../practiceSync.ts';
 import { computeMcqDeckVersion } from '../versioning.ts';
+import {
+  isAbortError,
+  throwIfAborted,
+  verifyMcqDeckContents,
+  verifyMcqDeckDeleted,
+} from '../mcqVerification.ts';
 import type { CloudQuizDeck } from '../../liveQuizCloud.ts';
 import type { AgentToolRegistry } from '../toolRegistry.ts';
 import type {
   AgentMcqCardInput,
   AgentMcqDeckDetail,
   AgentToolDefinition,
+  AgentToolExecutionResult,
+  AgentVerificationStatus,
   AgentWorkspaceAccess,
 } from '../types.ts';
 import type { QuizDeckSummary } from '../../../types.ts';
@@ -68,33 +76,57 @@ function classifyCoverage(deck: QuizDeckSummary): {
 
 async function resolveFullDeck(
   deckId: string,
-  ctx: AgentWorkspaceAccess
+  ctx: AgentWorkspaceAccess,
+  signal?: AbortSignal
 ): Promise<
   | { ok: true; deck: AgentMcqDeckDetail; summary: QuizDeckSummary }
-  | { ok: false; code: 'not_found' | 'conflict' | 'execution_error'; error: string }
+  | { ok: false; code: 'not_found' | 'conflict' | 'execution_error' | 'aborted'; error: string }
 > {
+  if (signal?.aborted) {
+    return { ok: false, code: 'aborted', error: 'Stopped before loading MCQ deck.' };
+  }
   let summary = ctx.getMcqDecks().find((d) => d.id === deckId);
   if (!summary) {
     return { ok: false, code: 'not_found', error: `MCQ deck "${deckId}" not found.` };
   }
 
   if (ctx.loadMcqDeckDetail) {
-    const loaded = await ctx.loadMcqDeckDetail(deckId);
-    if (loaded) {
-      if (loaded.cardCount > 0 && loaded.cards.length < loaded.cardCount) {
-        return {
-          ok: false,
-          code: 'conflict',
-          error: `Only ${loaded.cards.length} of ${loaded.cardCount} questions could be loaded for "${summary.title}". Refusing to mutate a partially loaded deck to prevent data loss.`,
-        };
+    try {
+      const loaded = await ctx.loadMcqDeckDetail(deckId, signal ? { signal } : undefined);
+      if (signal?.aborted) {
+        return { ok: false, code: 'aborted', error: 'Stopped while loading MCQ deck.' };
       }
-      return { ok: true, deck: loaded, summary };
+      if (loaded) {
+        if (loaded.cardCount > 0 && loaded.cards.length < loaded.cardCount) {
+          return {
+            ok: false,
+            code: 'conflict',
+            error: `Only ${loaded.cards.length} of ${loaded.cardCount} questions could be loaded for "${summary.title}". Refusing to mutate a partially loaded deck to prevent data loss.`,
+          };
+        }
+        return { ok: true, deck: loaded, summary };
+      }
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        return { ok: false, code: 'aborted', error: 'Stopped while loading MCQ deck.' };
+      }
+      throw err;
     }
   }
 
   if (ctx.ensureMcqDecksHydrated) {
-    await ctx.ensureMcqDecksHydrated([deckId]);
-    summary = ctx.getMcqDecks().find((d) => d.id === deckId) || summary;
+    try {
+      await ctx.ensureMcqDecksHydrated([deckId], signal ? { signal } : undefined);
+      if (signal?.aborted) {
+        return { ok: false, code: 'aborted', error: 'Stopped while hydrating MCQ deck.' };
+      }
+      summary = ctx.getMcqDecks().find((d) => d.id === deckId) || summary;
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        return { ok: false, code: 'aborted', error: 'Stopped while hydrating MCQ deck.' };
+      }
+      throw err;
+    }
   }
 
   const cov = classifyCoverage(summary);
@@ -120,6 +152,73 @@ async function resolveFullDeck(
       sections: summary.sections || [],
       cards,
     },
+  };
+}
+
+function buildMcqWriteVerification(params: {
+  deckId: string;
+  expectedTitle?: string;
+  expectedSubject?: string;
+  expectedCards: AgentMcqCardInput[];
+  deletedQuestionIds?: string[];
+  saveResult: {
+    readBackDeck?: AgentMcqDeckDetail | null;
+    pendingSync?: boolean;
+    verified?: boolean;
+    verificationStatus?: AgentVerificationStatus;
+    verificationMessage?: string;
+    verificationMismatches?: string[];
+  };
+  suffix?: string;
+}): NonNullable<AgentToolExecutionResult['verification']> {
+  const { saveResult, suffix = '' } = params;
+  // If host returned an actual read-back deck, verify every field content-aware.
+  if (saveResult.readBackDeck !== undefined) {
+    const check = verifyMcqDeckContents({
+      expectedDeckId: params.deckId,
+      expectedTitle: params.expectedTitle,
+      expectedSubject: params.expectedSubject,
+      expectedCards: params.expectedCards,
+      actualDeck: saveResult.readBackDeck,
+      deletedQuestionIds: params.deletedQuestionIds,
+      verificationUnavailableReason:
+        saveResult.readBackDeck === null && saveResult.pendingSync
+          ? 'cloud sync pending'
+          : saveResult.readBackDeck === null && saveResult.verified === false
+            ? saveResult.verificationMessage || 'read-back unavailable'
+            : undefined,
+    });
+    return {
+      verified: check.verified,
+      status: check.status,
+      message: `${check.message}${suffix}`,
+      ...(check.mismatches.length > 0 ? { mismatches: check.mismatches } : {}),
+    };
+  }
+
+  if (saveResult.verificationStatus) {
+    return {
+      verified: saveResult.verificationStatus === 'verified',
+      status: saveResult.verificationStatus,
+      message: `${saveResult.verificationMessage || `Verification status: ${saveResult.verificationStatus}.`}${suffix}`,
+      ...(saveResult.verificationMismatches?.length
+        ? { mismatches: saveResult.verificationMismatches }
+        : {}),
+    };
+  }
+
+  if (saveResult.pendingSync || saveResult.verified === false) {
+    return {
+      verified: false,
+      status: 'saved_unverified',
+      message: `${saveResult.verificationMessage || 'Saved locally; cloud read-back verification unavailable.'}${suffix}`,
+    };
+  }
+
+  return {
+    verified: true,
+    status: 'verified',
+    message: `${saveResult.verificationMessage || `Saved and verified ${params.expectedCards.length} question(s).`}${suffix}`,
   };
 }
 
@@ -275,10 +374,13 @@ export const inspectMcqDeckTool: AgentToolDefinition<{ deckId: string; offset: n
     const limit = Math.max(1, Math.min(50, Math.floor(Number(obj.limit) || 25)));
     return { ok: true, args: { deckId, offset, limit } };
   },
-  async execute(args, ctx) {
-    const loaded = await resolveFullDeck(args.deckId, ctx);
+  async execute(args, ctx, opts) {
+    const loaded = await resolveFullDeck(args.deckId, ctx, opts?.signal);
     const summary = ctx.getMcqDecks().find((d) => d.id === args.deckId);
     if (!loaded.ok) {
+      if (loaded.code === 'aborted') {
+        return { ok: false, errorCode: 'aborted', error: loaded.error, summary: 'Inspection stopped' };
+      }
       if (loaded.code === 'not_found') {
         return { ok: false, errorCode: 'not_found', error: loaded.error, summary: 'MCQ deck not found' };
       }
@@ -350,12 +452,25 @@ export const searchMcqQuestionsTool: AgentToolDefinition<{
     const limit = Math.max(1, Math.min(40, Math.floor(Number(obj.limit) || 20)));
     return { ok: true, args: { query, ...(deckId ? { deckId } : {}), limit } };
   },
-  async execute(args, ctx) {
+  async execute(args, ctx, opts) {
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Search stopped.', summary: 'Search stopped' };
+    }
     const targetIds = args.deckId
       ? [args.deckId]
       : ctx.getMcqDecks().filter((d) => classifyCoverage(d).status !== 'complete').map((d) => d.id);
     if (targetIds.length > 0 && ctx.ensureMcqDecksHydrated) {
-      await ctx.ensureMcqDecksHydrated(targetIds);
+      try {
+        await ctx.ensureMcqDecksHydrated(targetIds, opts?.signal ? { signal: opts.signal } : undefined);
+      } catch (err) {
+        if (isAbortError(err) || opts?.signal?.aborted) {
+          return { ok: false, errorCode: 'aborted', error: 'Search stopped while loading decks.', summary: 'Search stopped' };
+        }
+        throw err;
+      }
+      if (opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Search stopped.', summary: 'Search stopped' };
+      }
     }
 
     const qLower = args.query.toLowerCase();
@@ -496,15 +611,41 @@ export const createMcqDeckTool: AgentToolDefinition<{
       ],
     };
   },
-  async execute(args, ctx) {
+  async execute(args, ctx, opts) {
     if (!ctx.createMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ deck creation service unavailable.', summary: 'Create failed' };
     }
-    const created = await ctx.createMcqDeck({
-      title: args.title,
-      subject: args.subject,
-      cards: args.questions,
-    });
+    try {
+      throwIfAborted(opts?.signal, 'Stopped before creating MCQ deck.');
+    } catch {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before creating MCQ deck.', summary: 'Create stopped' };
+    }
+
+    let created;
+    try {
+      created = await ctx.createMcqDeck(
+        {
+          title: args.title,
+          subject: args.subject,
+          cards: args.questions,
+        },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped during MCQ deck creation.', summary: 'Create stopped' };
+      }
+      return {
+        ok: false,
+        errorCode: 'execution_error',
+        error: err instanceof Error ? err.message : 'Could not create MCQ deck.',
+        summary: 'Failed to create MCQ deck',
+      };
+    }
+
+    if (created.aborted) {
+      return { ok: false, errorCode: 'aborted', error: created.error || 'MCQ deck creation stopped.', summary: 'Create stopped' };
+    }
     if (!created.ok || !created.deck) {
       return {
         ok: false,
@@ -515,7 +656,7 @@ export const createMcqDeckTool: AgentToolDefinition<{
     }
 
     let syncedCount = 0;
-    if (args.syncFlashcards) {
+    if (args.syncFlashcards && !opts?.signal?.aborted) {
       ctx.updateWorkspace((prev) => {
         const res = syncMcqToFlashcards(prev, {
           subjectName: args.subject,
@@ -528,22 +669,29 @@ export const createMcqDeckTool: AgentToolDefinition<{
       });
     }
 
+    const verification = buildMcqWriteVerification({
+      deckId: created.deck.id,
+      expectedTitle: args.title,
+      expectedSubject: args.subject,
+      expectedCards: args.questions,
+      saveResult: created,
+      suffix: syncedCount > 0 ? ` (${syncedCount} linked flashcard${syncedCount === 1 ? '' : 's'} synced)` : '',
+    });
+    const isPartial = verification.status === 'partially_completed';
+
     return {
-      ok: true,
+      ok: verification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Created MCQ deck "${args.title}" (${args.questions.length} questions)`,
       affectedResources: [{ type: 'mcq_deck', id: created.deck.id, title: args.title }],
-      verification: {
-        verified: created.verified !== false,
-        message:
-          created.verified !== false
-            ? `Saved and verified MCQ deck${syncedCount > 0 ? ` (${syncedCount} linked flashcard${syncedCount === 1 ? '' : 's'} synced)` : ''}.`
-            : 'Created locally; cloud read-back verification pending.',
-      },
+      verification,
+      ...(isPartial ? { error: verification.message } : {}),
       data: {
         deckId: created.deck.id,
         title: args.title,
         questionCount: args.questions.length,
         syncedFlashcardCount: syncedCount,
+        verificationStatus: verification.status,
       },
     };
   },
@@ -635,9 +783,17 @@ export const appendMcqQuestionsTool: AgentToolDefinition<{
     if (!ctx.updateMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ update service unavailable.', summary: 'Update failed' };
     }
-    const loaded = await resolveFullDeck(args.deckId, ctx);
+    const loaded = await resolveFullDeck(args.deckId, ctx, opts?.signal);
     if (!loaded.ok) {
-      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: 'Skipped due to incomplete deck' };
+      return {
+        ok: false,
+        errorCode: loaded.code,
+        error: loaded.error,
+        summary: loaded.code === 'aborted' ? 'Update stopped' : 'Skipped due to incomplete deck',
+      };
+    }
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before appending MCQ questions.', summary: 'Update stopped' };
     }
     if (opts?.expectedVersion && computeMcqDeckVersion(loaded.summary, ctx.getWorkspace()) !== opts.expectedVersion) {
       return {
@@ -649,10 +805,24 @@ export const appendMcqQuestionsTool: AgentToolDefinition<{
     }
 
     const nextCards = [...loaded.deck.cards, ...args.questions];
-    const updated = await ctx.updateMcqDeck({
-      deckId: args.deckId,
-      cards: nextCards,
-    });
+    let updated;
+    try {
+      updated = await ctx.updateMcqDeck(
+        {
+          deckId: args.deckId,
+          cards: nextCards,
+        },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while appending MCQ questions.', summary: 'Update stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Failed to update MCQ deck.', summary: 'Failed to append MCQ questions' };
+    }
+    if (updated.aborted) {
+      return { ok: false, errorCode: 'aborted', error: updated.error || 'Stopped while appending MCQ questions.', summary: 'Update stopped' };
+    }
     if (!updated.ok) {
       return {
         ok: false,
@@ -663,7 +833,7 @@ export const appendMcqQuestionsTool: AgentToolDefinition<{
     }
 
     let syncedCount = 0;
-    if (args.syncFlashcards) {
+    if (args.syncFlashcards && !opts?.signal?.aborted) {
       ctx.updateWorkspace((prev) => {
         const res = syncMcqToFlashcards(prev, {
           subjectName: loaded.deck.subject,
@@ -676,22 +846,27 @@ export const appendMcqQuestionsTool: AgentToolDefinition<{
       });
     }
 
+    const verification = buildMcqWriteVerification({
+      deckId: args.deckId,
+      expectedCards: nextCards,
+      saveResult: updated,
+      suffix: syncedCount > 0 ? ` (${syncedCount} flashcard${syncedCount === 1 ? '' : 's'} synced)` : '',
+    });
+    const isPartial = verification.status === 'partially_completed';
+
     return {
-      ok: true,
+      ok: verification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Added ${args.questions.length} question${args.questions.length === 1 ? '' : 's'} to "${loaded.deck.title}"`,
       affectedResources: [{ type: 'mcq_deck', id: args.deckId, title: loaded.deck.title }],
-      verification: {
-        verified: updated.verified !== false,
-        message:
-          updated.pendingSync
-            ? 'Saved locally; cloud sync pending.'
-            : `Verified ${nextCards.length} questions in deck${syncedCount > 0 ? ` (${syncedCount} flashcard${syncedCount === 1 ? '' : 's'} synced)` : ''}.`,
-      },
+      verification,
+      ...(isPartial ? { error: verification.message } : {}),
       data: {
         deckId: args.deckId,
         addedCount: args.questions.length,
         totalQuestions: nextCards.length,
         syncedFlashcardCount: syncedCount,
+        verificationStatus: verification.status,
       },
     };
   },
@@ -793,9 +968,12 @@ export const updateMcqQuestionTool: AgentToolDefinition<{
     if (!ctx.updateMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ update service unavailable.', summary: 'Update failed' };
     }
-    const loaded = await resolveFullDeck(args.deckId, ctx);
+    const loaded = await resolveFullDeck(args.deckId, ctx, opts?.signal);
     if (!loaded.ok) {
-      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: 'Skipped due to incomplete deck' };
+      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: loaded.code === 'aborted' ? 'Update stopped' : 'Skipped due to incomplete deck' };
+    }
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before updating MCQ question.', summary: 'Update stopped' };
     }
     if (opts?.expectedVersion && computeMcqDeckVersion(loaded.summary, ctx.getWorkspace()) !== opts.expectedVersion) {
       return { ok: false, errorCode: 'conflict', error: 'Deck changed since preview generation.', summary: 'Skipped due to conflict' };
@@ -840,36 +1018,64 @@ export const updateMcqQuestionTool: AgentToolDefinition<{
     };
 
     const nextCards = loaded.deck.cards.map((c, i) => (i === idx ? updatedCard : c));
-    const saved = await ctx.updateMcqDeck({ deckId: args.deckId, cards: nextCards });
+    let saved;
+    try {
+      saved = await ctx.updateMcqDeck(
+        { deckId: args.deckId, cards: nextCards },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while saving MCQ update.', summary: 'Update stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Could not save MCQ update.', summary: 'Update failed' };
+    }
+    if (saved.aborted) {
+      return { ok: false, errorCode: 'aborted', error: saved.error || 'Stopped while saving MCQ update.', summary: 'Update stopped' };
+    }
     if (!saved.ok) {
       return { ok: false, errorCode: 'execution_error', error: saved.error || 'Could not save MCQ update.', summary: 'Update failed' };
     }
 
     let syncConflicts = 0;
-    ctx.updateWorkspace((prev) => {
-      const syncRes = syncMcqToFlashcards(prev, {
-        subjectName: loaded.deck.subject,
-        deckTitle: loaded.deck.title,
-        deckId: args.deckId,
-        cards: [updatedCard],
+    if (!opts?.signal?.aborted) {
+      ctx.updateWorkspace((prev) => {
+        const syncRes = syncMcqToFlashcards(prev, {
+          subjectName: loaded.deck.subject,
+          deckTitle: loaded.deck.title,
+          deckId: args.deckId,
+          cards: [updatedCard],
+        });
+        syncConflicts = syncRes.conflictCount;
+        return syncRes.workspace;
       });
-      syncConflicts = syncRes.conflictCount;
-      return syncRes.workspace;
+    }
+
+    const verification = buildMcqWriteVerification({
+      deckId: args.deckId,
+      expectedCards: nextCards,
+      saveResult: saved,
+      suffix:
+        syncConflicts > 0
+          ? ' Linked user-edited flashcard flagged for review (not overwritten).'
+          : '',
     });
+    const isPartial = verification.status === 'partially_completed';
 
     return {
-      ok: true,
+      ok: verification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Updated MCQ question in "${loaded.deck.title}"`,
       affectedResources: [{ type: 'mcq_question', id: args.questionId, title: updatedCard.question.slice(0, 60) }],
       previousSnapshot: { ...prevCard },
-      verification: {
-        verified: saved.verified !== false,
-        message:
-          syncConflicts > 0
-            ? 'MCQ updated; linked user-edited flashcard flagged for review (not overwritten).'
-            : 'Saved and verified MCQ question.',
+      verification,
+      ...(isPartial ? { error: verification.message } : {}),
+      data: {
+        deckId: args.deckId,
+        questionId: args.questionId,
+        syncConflicts,
+        verificationStatus: verification.status,
       },
-      data: { deckId: args.deckId, questionId: args.questionId, syncConflicts },
     };
   },
 };
@@ -920,13 +1126,16 @@ export const reorderMcqQuestionsTool: AgentToolDefinition<{
       changes: [{ label: 'New order IDs', after: args.orderedQuestionIds.slice(0, 10).join(' → ') }],
     };
   },
-  async execute(args, ctx) {
+  async execute(args, ctx, opts) {
     if (!ctx.updateMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ update service unavailable.', summary: 'Reorder failed' };
     }
-    const loaded = await resolveFullDeck(args.deckId, ctx);
+    const loaded = await resolveFullDeck(args.deckId, ctx, opts?.signal);
     if (!loaded.ok) {
-      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: 'Skipped due to incomplete deck' };
+      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: loaded.code === 'aborted' ? 'Reorder stopped' : 'Skipped due to incomplete deck' };
+    }
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before reordering deck.', summary: 'Reorder stopped' };
     }
     const map = new Map(loaded.deck.cards.map((c) => [c.id || '', c]));
     if (
@@ -942,19 +1151,38 @@ export const reorderMcqQuestionsTool: AgentToolDefinition<{
     }
 
     const reordered = args.orderedQuestionIds.map((id) => map.get(id)!);
-    const saved = await ctx.updateMcqDeck({ deckId: args.deckId, cards: reordered });
+    let saved;
+    try {
+      saved = await ctx.updateMcqDeck(
+        { deckId: args.deckId, cards: reordered },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while reordering deck.', summary: 'Reorder stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Could not reorder deck.', summary: 'Reorder failed' };
+    }
+    if (saved.aborted) {
+      return { ok: false, errorCode: 'aborted', error: saved.error || 'Stopped while reordering deck.', summary: 'Reorder stopped' };
+    }
     if (!saved.ok) {
       return { ok: false, errorCode: 'execution_error', error: saved.error || 'Could not reorder deck.', summary: 'Reorder failed' };
     }
+    const verification = buildMcqWriteVerification({
+      deckId: args.deckId,
+      expectedCards: reordered,
+      saveResult: saved,
+    });
+    const isPartial = verification.status === 'partially_completed';
     return {
-      ok: true,
+      ok: verification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Reordered ${reordered.length} questions in "${loaded.deck.title}"`,
       affectedResources: [{ type: 'mcq_deck', id: args.deckId, title: loaded.deck.title }],
-      verification: {
-        verified: saved.verified !== false,
-        message: 'Saved and verified question order.',
-      },
-      data: { deckId: args.deckId, questionCount: reordered.length },
+      verification,
+      ...(isPartial ? { error: verification.message } : {}),
+      data: { deckId: args.deckId, questionCount: reordered.length, verificationStatus: verification.status },
     };
   },
 };
@@ -1021,44 +1249,89 @@ export const mergeMcqDecksTool: AgentToolDefinition<{
       ],
     };
   },
-  async execute(args, ctx) {
+  async execute(args, ctx, opts) {
     if (!ctx.updateMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ update service unavailable.', summary: 'Merge failed' };
     }
-    const srcLoaded = await resolveFullDeck(args.sourceDeckId, ctx);
-    const dstLoaded = await resolveFullDeck(args.targetDeckId, ctx);
-    if (!srcLoaded.ok) return { ok: false, errorCode: srcLoaded.code, error: srcLoaded.error, summary: 'Source deck incomplete' };
-    if (!dstLoaded.ok) return { ok: false, errorCode: dstLoaded.code, error: dstLoaded.error, summary: 'Target deck incomplete' };
+    const srcLoaded = await resolveFullDeck(args.sourceDeckId, ctx, opts?.signal);
+    if (!srcLoaded.ok) return { ok: false, errorCode: srcLoaded.code, error: srcLoaded.error, summary: srcLoaded.code === 'aborted' ? 'Merge stopped' : 'Source deck incomplete' };
+    const dstLoaded = await resolveFullDeck(args.targetDeckId, ctx, opts?.signal);
+    if (!dstLoaded.ok) return { ok: false, errorCode: dstLoaded.code, error: dstLoaded.error, summary: dstLoaded.code === 'aborted' ? 'Merge stopped' : 'Target deck incomplete' };
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before merging MCQ decks.', summary: 'Merge stopped' };
+    }
 
     const { kept, skippedCount } = dedupeExactCards([...dstLoaded.deck.cards, ...srcLoaded.deck.cards]);
-    const saved = await ctx.updateMcqDeck({ deckId: args.targetDeckId, cards: kept });
+    let saved;
+    try {
+      saved = await ctx.updateMcqDeck(
+        { deckId: args.targetDeckId, cards: kept },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while merging MCQ decks.', summary: 'Merge stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Could not merge MCQ decks.', summary: 'Merge failed' };
+    }
+    if (saved.aborted) {
+      return { ok: false, errorCode: 'aborted', error: saved.error || 'Stopped while merging MCQ decks.', summary: 'Merge stopped' };
+    }
     if (!saved.ok) {
       return { ok: false, errorCode: 'execution_error', error: saved.error || 'Could not merge MCQ decks.', summary: 'Merge failed' };
     }
 
+    const mergeVerification = buildMcqWriteVerification({
+      deckId: args.targetDeckId,
+      expectedCards: kept,
+      saveResult: saved,
+      suffix: ` (${skippedCount} duplicate(s) skipped).`,
+    });
+
     let sourceDeleted = false;
-    if (args.deleteSourceAfterMerge && ctx.deleteMcqDeck && saved.verified !== false) {
+    let suffixMsg = '';
+    if (
+      args.deleteSourceAfterMerge &&
+      ctx.deleteMcqDeck &&
+      mergeVerification.status === 'verified' &&
+      !opts?.signal?.aborted
+    ) {
       ctx.updateWorkspace((prev) => detachFlashcardsFromDeletedMcq(prev, args.sourceDeckId).workspace);
-      const del = await ctx.deleteMcqDeck(args.sourceDeckId);
+      const del = await ctx.deleteMcqDeck(
+        args.sourceDeckId,
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
       sourceDeleted = del.ok;
+      suffixMsg = del.ok
+        ? ' Source deck deleted and linked flashcards detached.'
+        : ' Source deck could not be deleted — please review.';
+    } else if (args.deleteSourceAfterMerge && mergeVerification.status !== 'verified') {
+      suffixMsg = ' Source deck kept because target verification did not fully confirm.';
     }
 
+    const isPartial =
+      mergeVerification.status === 'partially_completed' ||
+      (args.deleteSourceAfterMerge && !sourceDeleted && mergeVerification.status === 'verified');
+
     return {
-      ok: true,
+      ok: mergeVerification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Merged "${srcLoaded.deck.title}" into "${dstLoaded.deck.title}"`,
       affectedResources: [
         { type: 'mcq_deck', id: args.targetDeckId, title: dstLoaded.deck.title },
         ...(sourceDeleted ? [{ type: 'mcq_deck' as const, id: args.sourceDeckId, title: srcLoaded.deck.title }] : []),
       ],
       verification: {
-        verified: saved.verified !== false,
-        message: `Target deck now has ${kept.length} unique questions (${skippedCount} duplicate(s) skipped).${sourceDeleted ? ' Source deck deleted and linked flashcards detached.' : ''}`,
+        ...mergeVerification,
+        message: `${mergeVerification.message}${suffixMsg}`,
       },
+      ...(isPartial ? { error: `${mergeVerification.message}${suffixMsg}` } : {}),
       data: {
         targetDeckId: args.targetDeckId,
         totalQuestions: kept.length,
         skippedDuplicates: skippedCount,
         sourceDeleted,
+        verificationStatus: mergeVerification.status,
       },
     };
   },
@@ -1126,9 +1399,12 @@ export const deleteMcqQuestionsTool: AgentToolDefinition<{
     if (!ctx.updateMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ update service unavailable.', summary: 'Delete failed' };
     }
-    const loaded = await resolveFullDeck(args.deckId, ctx);
+    const loaded = await resolveFullDeck(args.deckId, ctx, opts?.signal);
     if (!loaded.ok) {
-      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: 'Skipped due to incomplete deck' };
+      return { ok: false, errorCode: loaded.code, error: loaded.error, summary: loaded.code === 'aborted' ? 'Delete stopped' : 'Skipped due to incomplete deck' };
+    }
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before deleting MCQ questions.', summary: 'Delete stopped' };
     }
     if (opts?.expectedVersion && computeMcqDeckVersion(loaded.summary, ctx.getWorkspace()) !== opts.expectedVersion) {
       return { ok: false, errorCode: 'conflict', error: 'Deck changed since preview generation.', summary: 'Skipped due to conflict' };
@@ -1149,7 +1425,21 @@ export const deleteMcqQuestionsTool: AgentToolDefinition<{
       };
     }
 
-    const saved = await ctx.updateMcqDeck({ deckId: args.deckId, cards: surviving });
+    let saved;
+    try {
+      saved = await ctx.updateMcqDeck(
+        { deckId: args.deckId, cards: surviving, deletedQuestionIds: args.questionIds },
+        opts?.signal ? { signal: opts.signal } : undefined
+      );
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while deleting MCQ questions.', summary: 'Delete stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Could not update deck.', summary: 'Delete failed' };
+    }
+    if (saved.aborted) {
+      return { ok: false, errorCode: 'aborted', error: saved.error || 'Stopped while deleting MCQ questions.', summary: 'Delete stopped' };
+    }
     if (!saved.ok) {
       return { ok: false, errorCode: 'execution_error', error: saved.error || 'Could not update deck.', summary: 'Delete failed' };
     }
@@ -1158,21 +1448,37 @@ export const deleteMcqQuestionsTool: AgentToolDefinition<{
     const survivingCardIds = surviving
       .map((c) => c.cardId || c.id || '')
       .filter(Boolean);
-    ctx.updateWorkspace((prev) => {
-      const det = detachFlashcardsFromDeletedMcq(prev, args.deckId, survivingCardIds);
-      detachedCount = det.detachedCount;
-      return det.workspace;
+    if (!opts?.signal?.aborted) {
+      ctx.updateWorkspace((prev) => {
+        const det = detachFlashcardsFromDeletedMcq(prev, args.deckId, survivingCardIds);
+        detachedCount = det.detachedCount;
+        return det.workspace;
+      });
+    }
+
+    const verification = buildMcqWriteVerification({
+      deckId: args.deckId,
+      expectedCards: surviving,
+      deletedQuestionIds: args.questionIds,
+      saveResult: saved,
+      suffix: detachedCount > 0 ? ` Detached ${detachedCount} linked flashcard(s).` : '',
     });
+    const isPartial = verification.status === 'partially_completed';
 
     return {
-      ok: true,
+      ok: verification.status !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Deleted ${args.questionIds.length} MCQ question${args.questionIds.length === 1 ? '' : 's'}`,
       affectedResources: args.questionIds.map((id) => ({ type: 'mcq_question', id, title: id })),
-      verification: {
-        verified: saved.verified !== false,
-        message: `Verified ${surviving.length} questions remain.${detachedCount > 0 ? ` Detached ${detachedCount} linked flashcard(s).` : ''}`,
+      verification,
+      ...(isPartial ? { error: verification.message } : {}),
+      data: {
+        deckId: args.deckId,
+        deletedCount: args.questionIds.length,
+        remainingCount: surviving.length,
+        detachedCount,
+        verificationStatus: verification.status,
       },
-      data: { deckId: args.deckId, deletedCount: args.questionIds.length, remainingCount: surviving.length, detachedCount },
     };
   },
 };
@@ -1234,6 +1540,9 @@ export const deleteMcqDeckTool: AgentToolDefinition<{ deckId: string }> = {
     if (!ctx.deleteMcqDeck) {
       return { ok: false, errorCode: 'execution_error', error: 'MCQ delete service unavailable.', summary: 'Delete failed' };
     }
+    if (opts?.signal?.aborted) {
+      return { ok: false, errorCode: 'aborted', error: 'Stopped before deleting MCQ deck.', summary: 'Delete stopped' };
+    }
     const existing = ctx.getMcqDecks().find((d) => d.id === args.deckId);
     if (!existing) {
       return { ok: false, errorCode: 'not_found', error: 'MCQ deck no longer exists.', summary: 'Deck not found' };
@@ -1242,33 +1551,64 @@ export const deleteMcqDeckTool: AgentToolDefinition<{ deckId: string }> = {
       return { ok: false, errorCode: 'conflict', error: 'Deck changed since preview generation.', summary: 'Skipped due to conflict' };
     }
 
-    const del = await ctx.deleteMcqDeck(args.deckId);
+    let del;
+    try {
+      del = await ctx.deleteMcqDeck(args.deckId, opts?.signal ? { signal: opts.signal } : undefined);
+    } catch (err) {
+      if (isAbortError(err) || opts?.signal?.aborted) {
+        return { ok: false, errorCode: 'aborted', error: 'Stopped while deleting MCQ deck.', summary: 'Delete stopped' };
+      }
+      return { ok: false, errorCode: 'execution_error', error: err instanceof Error ? err.message : 'Could not delete MCQ deck.', summary: 'Delete failed' };
+    }
+    if (del.aborted) {
+      return { ok: false, errorCode: 'aborted', error: del.error || 'Stopped while deleting MCQ deck.', summary: 'Delete stopped' };
+    }
     if (!del.ok) {
       return { ok: false, errorCode: 'execution_error', error: del.error || 'Could not delete MCQ deck.', summary: 'Delete failed' };
     }
 
     let detachedCount = 0;
-    ctx.updateWorkspace((prev) => {
-      const det = detachFlashcardsFromDeletedMcq(prev, args.deckId);
-      detachedCount = det.detachedCount;
-      return {
-        ...det.workspace,
-        mcqFolders: (det.workspace.mcqFolders || []).map((f) => ({
-          ...f,
-          deckIds: (f.deckIds || []).filter((id) => id !== args.deckId),
-        })),
-      };
-    });
+    if (!opts?.signal?.aborted) {
+      ctx.updateWorkspace((prev) => {
+        const det = detachFlashcardsFromDeletedMcq(prev, args.deckId);
+        detachedCount = det.detachedCount;
+        return {
+          ...det.workspace,
+          mcqFolders: (det.workspace.mcqFolders || []).map((f) => ({
+            ...f,
+            deckIds: (f.deckIds || []).filter((id) => id !== args.deckId),
+          })),
+        };
+      });
+    }
+
+    const delStatus = del.verificationStatus
+      ? del.verificationStatus
+      : del.verified === false
+        ? 'saved_unverified'
+        : verifyMcqDeckDeleted({ deckId: args.deckId, stillPresent: ctx.getMcqDecks().some((d) => d.id === args.deckId) }).status;
+
+    const isPartial = delStatus === 'partially_completed';
+    const message =
+      del.verificationMessage ||
+      (delStatus === 'verified'
+        ? `Verified deck removed.${detachedCount > 0 ? ` Detached ${detachedCount} linked flashcard(s).` : ''}`
+        : delStatus === 'saved_unverified'
+          ? `Delete requested; cloud read-back verification unavailable.${detachedCount > 0 ? ` Detached ${detachedCount} linked flashcard(s).` : ''}`
+          : `Delete returned success, but deck "${args.deckId}" still appeared on read-back.`);
 
     return {
-      ok: true,
+      ok: delStatus !== 'failed' && !isPartial,
+      ...(isPartial ? { partialStatus: 'partially_completed' as const } : {}),
       summary: `Deleted MCQ deck "${existing.title}"`,
       affectedResources: [{ type: 'mcq_deck', id: args.deckId, title: existing.title }],
       verification: {
-        verified: del.verified !== false,
-        message: `Verified deck removed.${detachedCount > 0 ? ` Detached ${detachedCount} linked flashcard(s).` : ''}`,
+        verified: delStatus === 'verified',
+        status: delStatus,
+        message,
       },
-      data: { deletedDeckId: args.deckId, detachedCount },
+      ...(isPartial ? { error: message } : {}),
+      data: { deletedDeckId: args.deckId, detachedCount, verificationStatus: delStatus },
     };
   },
 };

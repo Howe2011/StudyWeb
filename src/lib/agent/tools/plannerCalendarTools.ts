@@ -1067,14 +1067,37 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
     };
     const existingBlocks = ws.calendarBlocks || [];
     const nowTs = Date.now();
+    const referenceDate = args.startDate || todayIso();
+    const refMs = Date.parse(`${referenceDate}T00:00:00Z`);
 
-    // Rank priority items strictly from real workspace data
+    const daysUntil = (isoDate?: string): number | null => {
+      if (!isoDate || !DATE_RE.test(isoDate)) return null;
+      const ms = Date.parse(`${isoDate}T00:00:00Z`);
+      if (!Number.isFinite(ms) || !Number.isFinite(refMs)) return null;
+      return Math.round((ms - refMs) / 86_400_000);
+    };
+
+    const subjectMap = new Map(ws.subjects.map((s) => [s.id, s]));
+    const examBoostFor = (subjectId?: string): { boost: number; label: string | null } => {
+      if (!subjectId) return { boost: 0, label: null };
+      const subj = subjectMap.get(subjectId);
+      const d = daysUntil(subj?.examDate);
+      if (d === null || d < 0) return { boost: 0, label: null };
+      if (d <= 7) return { boost: 35, label: `exam in ${d}d` };
+      if (d <= 14) return { boost: 25, label: `exam in ${d}d` };
+      if (d <= 30) return { boost: 15, label: `exam in ${d}d` };
+      if (d <= 60) return { boost: 8, label: `exam ${subj?.examDate}` };
+      return { boost: 3, label: `exam ${subj?.examDate}` };
+    };
+
     const priorityItems: Array<{
       title: string;
       kind: CalendarStudyBlock['kind'];
       subjectId?: string;
       topicId?: string;
       todoId?: string;
+      priorityScore: number;
+      scoreBreakdown: Record<string, number>;
       reason: string;
     }> = [];
 
@@ -1082,46 +1105,133 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
       existingBlocks.map((b) => b.todoId).filter((x): x is string => Boolean(x))
     );
 
-    // 1. Open unscheduled Planner tasks with high priority or due date
+    // 1. Open unscheduled Planner tasks (scored by priority, overdue, due proximity, exam proximity)
     for (const t of (ws.todos || []).filter((x) => !x.done && !x.subjectOnly && !scheduledTodoIds.has(x.id))) {
+      const breakdown: Record<string, number> = { base: 20 };
+      const reasons: string[] = [];
+
+      const prioBonus = t.priority === 3 ? 30 : t.priority === 2 ? 15 : t.priority === 1 ? 5 : 0;
+      breakdown.taskPriority = prioBonus;
+      if (t.priority === 3) reasons.push('High priority task');
+      else if (t.priority === 2) reasons.push('Medium priority task');
+      else if (t.priority === 1) reasons.push('Low priority task');
+      else reasons.push('General task');
+
+      const dDue = daysUntil(t.dueDate);
+      if (dDue !== null) {
+        if (dDue < 0) {
+          breakdown.overdue = 45;
+          reasons.push(`overdue by ${Math.abs(dDue)}d`);
+        } else if (dDue === 0) {
+          breakdown.dueProximity = 35;
+          reasons.push('due today');
+        } else if (dDue <= 3) {
+          breakdown.dueProximity = 28;
+          reasons.push(`due in ${dDue}d`);
+        } else if (dDue <= 7) {
+          breakdown.dueProximity = 18;
+          reasons.push(`due in ${dDue}d`);
+        } else if (dDue <= 14) {
+          breakdown.dueProximity = 8;
+          reasons.push(`due ${t.dueDate}`);
+        }
+      }
+
+      const exam = examBoostFor(t.subjectId);
+      if (exam.boost > 0) {
+        breakdown.examProximity = exam.boost;
+        if (exam.label) reasons.push(exam.label);
+      }
+
+      const total = Object.values(breakdown).reduce((acc, v) => acc + v, 0);
       priorityItems.push({
         title: t.title,
         kind: 'revision',
         subjectId: t.subjectId,
         topicId: t.topicId,
         todoId: t.id,
-        reason: t.dueDate ? `Task due ${t.dueDate}` : 'Unscheduled planner task',
+        priorityScore: total,
+        scoreBreakdown: breakdown,
+        reason: reasons.join(' · '),
       });
     }
 
-    // 2. Weak specification topics
-    const subjectMap = new Map(ws.subjects.map((s) => [s.id, s]));
-    const weakTopics = (ws.topics || []).filter((t) => !t.noteOnly && t.confidence === 1);
-    for (const t of weakTopics) {
-      const subj = subjectMap.get(t.subjectId);
+    // 2. Specification topics (unassessed 0, weak 1, partial/developing 2, plus incomplete topics)
+    const specTopics = (ws.topics || []).filter(
+      (t) => !t.noteOnly && ((t.confidence ?? 0) <= 2 || !t.completed)
+    );
+    for (const t of specTopics) {
+      const breakdown: Record<string, number> = {};
+      const reasons: string[] = [];
+      const conf = t.confidence ?? 0;
+
+      if (conf === 1) {
+        breakdown.confidence = 40;
+        reasons.push('Weak confidence (1/3)');
+      } else if (conf === 2) {
+        breakdown.confidence = 22;
+        reasons.push('Developing confidence (2/3)');
+      } else if (conf === 0) {
+        breakdown.confidence = 18;
+        reasons.push('Unassessed confidence');
+      } else {
+        breakdown.confidence = 5;
+      }
+
+      if (!t.completed) {
+        breakdown.incomplete = 12;
+        reasons.push('not completed');
+      }
+
+      const exam = examBoostFor(t.subjectId);
+      if (exam.boost > 0) {
+        breakdown.examProximity = exam.boost;
+        if (exam.label) reasons.push(exam.label);
+      }
+
+      const total = Object.values(breakdown).reduce((acc, v) => acc + v, 0);
       priorityItems.push({
         title: `Revise: ${t.name}`,
         kind: 'revision',
         subjectId: t.subjectId,
         topicId: t.id,
-        reason: subj?.examDate ? `Weak topic · exam ${subj.examDate}` : 'Rated weak in specification',
+        priorityScore: total,
+        scoreBreakdown: breakdown,
+        reason: reasons.join(' · '),
       });
     }
 
-    // 3. Subjects with due flashcards
+    // 3. Subjects with due flashcards (weighted by due card backlog + exam proximity)
     for (const subj of ws.subjects || []) {
       const dueCount = (ws.flashcards || []).filter(
         (c) => c.subjectId === subj.id && c.dueAt <= nowTs
       ).length;
       if (dueCount > 0) {
+        const breakdown: Record<string, number> = {
+          dueFlashcards: Math.min(40, 10 + dueCount * 2),
+        };
+        const reasons = [`${dueCount} due flashcard${dueCount === 1 ? '' : 's'}`];
+        const exam = examBoostFor(subj.id);
+        if (exam.boost > 0) {
+          breakdown.examProximity = exam.boost;
+          if (exam.label) reasons.push(exam.label);
+        }
+        const total = Object.values(breakdown).reduce((acc, v) => acc + v, 0);
         priorityItems.push({
           title: `${subj.name} Flashcards (${dueCount} due)`,
           kind: 'flashcards',
           subjectId: subj.id,
-          reason: `${dueCount} due flashcard${dueCount === 1 ? '' : 's'}`,
+          priorityScore: total,
+          scoreBreakdown: breakdown,
+          reason: reasons.join(' · '),
         });
       }
     }
+
+    // Sort deterministically by priorityScore desc, then title asc for reproducible ordering
+    priorityItems.sort(
+      (a, b) => b.priorityScore - a.priorityScore || a.title.localeCompare(b.title)
+    );
 
     const proposals: Array<{
       date: string;
@@ -1132,6 +1242,8 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
       subjectId?: string;
       topicId?: string;
       todoId?: string;
+      priorityScore: number;
+      scoreBreakdown: Record<string, number>;
       reason: string;
     }> = [];
     const conflicts: string[] = [];
@@ -1139,7 +1251,7 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
 
     let itemIdx = 0;
     for (let dayOffset = 0; dayOffset < args.days && itemIdx < priorityItems.length; dayOffset += 1) {
-      const date = addDaysIso(args.startDate!, dayOffset);
+      const date = addDaysIso(referenceDate, dayOffset);
       const monIdx = isoWeekdayIndexMon0(date);
       const availHrs = Number(prefs.availHours?.[monIdx] ?? (monIdx >= 5 ? 4 : 2));
       const maxMins = Math.max(0, Math.round(availHrs * 60));
@@ -1167,6 +1279,8 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
           ...(item.subjectId ? { subjectId: item.subjectId } : {}),
           ...(item.topicId ? { topicId: item.topicId } : {}),
           ...(item.todoId ? { todoId: item.todoId } : {}),
+          priorityScore: item.priorityScore,
+          scoreBreakdown: item.scoreBreakdown,
           reason: item.reason,
         });
         syntheticBlocks.push({
@@ -1191,9 +1305,9 @@ export const proposeRevisionScheduleTool: AgentToolDefinition<{
 
     return {
       ok: true,
-      summary: `Proposed ${proposals.length} conflict-free revision session${proposals.length === 1 ? '' : 's'}`,
+      summary: `Proposed ${proposals.length} conflict-free, priority-ranked revision session${proposals.length === 1 ? '' : 's'}`,
       data: {
-        startDate: args.startDate,
+        startDate: referenceDate,
         days: args.days,
         sessionMins: args.sessionMins,
         proposedSessions: proposals,

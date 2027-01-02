@@ -123,9 +123,9 @@ function mapLegacyCalloutType(raw?: string): NoteCalloutTone {
   return 'note';
 }
 
-function mapToneToLegacyCalloutType(
+export function mapToneToLegacyCalloutType(
   tone: NoteCalloutTone
-): 'tip' | 'warning' | 'important' | 'example' | 'formula' | 'quote' {
+): 'note' | 'tip' | 'warning' | 'important' | 'example' | 'formula' | 'quote' {
   switch (tone) {
     case 'tip':
       return 'tip';
@@ -137,10 +137,11 @@ function mapToneToLegacyCalloutType(
       return 'formula';
     case 'quote':
       return 'quote';
+    case 'note':
+      return 'note';
     case 'important':
     case 'definition':
     case 'key-fact':
-    case 'note':
     default:
       return 'important';
   }

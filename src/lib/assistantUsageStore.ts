@@ -50,6 +50,13 @@ export interface AssistantUsageBucket {
   contextTokensEstimate?: number;
   /** Client-estimated history tokens (kept strictly separate from provider-reported totals). */
   historyTokensEstimate?: number;
+  /** Number of model-switch events between orchestration phases. */
+  modelSwitches?: number;
+  /** Number of QA verification phase calls executed. */
+  verificationCalls?: number;
+  /** Number of individual failed or aborted orchestration phases. */
+  failedPhases?: number;
+  abortedPhases?: number;
 }
 
 export interface AssistantModelUsageSummary {
@@ -333,6 +340,10 @@ function addToBucket(
   const nextThought = (base.thoughtTokens ?? 0) + (delta.thoughtTokens ?? 0);
   const nextLatency = (base.totalLatencyMs ?? 0) + (delta.totalLatencyMs ?? 0);
   const nextSamples = (base.latencySamples ?? 0) + (delta.latencySamples ?? 0);
+  const nextSwitches = (base.modelSwitches ?? 0) + (delta.modelSwitches ?? 0);
+  const nextVerif = (base.verificationCalls ?? 0) + (delta.verificationCalls ?? 0);
+  const nextFailedPhases = (base.failedPhases ?? 0) + (delta.failedPhases ?? 0);
+  const nextAbortedPhases = (base.abortedPhases ?? 0) + (delta.abortedPhases ?? 0);
   return {
     attemptedRequests: base.attemptedRequests + delta.attemptedRequests,
     successfulRequests: base.successfulRequests + delta.successfulRequests,
@@ -352,6 +363,10 @@ function addToBucket(
     estimatedCostUsd: nextCost,
     ...(nextCtx > 0 ? { contextTokensEstimate: nextCtx } : {}),
     ...(nextHist > 0 ? { historyTokensEstimate: nextHist } : {}),
+    ...(nextSwitches > 0 ? { modelSwitches: nextSwitches } : {}),
+    ...(nextVerif > 0 ? { verificationCalls: nextVerif } : {}),
+    ...(nextFailedPhases > 0 ? { failedPhases: nextFailedPhases } : {}),
+    ...(nextAbortedPhases > 0 ? { abortedPhases: nextAbortedPhases } : {}),
   };
 }
 
@@ -493,6 +508,114 @@ export function recordAssistantUsage(
     byModel: nextByModel,
     providerReportedQuota:
       entry.rateLimit !== undefined ? entry.rateLimit : state.providerReportedQuota,
+    updatedAt: now.toISOString(),
+  };
+}
+
+/**
+ * Record a multi-phase orchestration run accurately:
+ * - Increments `logicalRequests` by at most 1 (never double-counted across phases).
+ * - Attributes tokens, latency, and provider call counts to EACH phase's model.
+ * - Tracks `modelSwitches`, `verificationCalls`, `failedPhases`, and `abortedPhases`.
+ * - Never fabricates unverified pricing (`estimatedCostUsd: null` when unverified).
+ */
+export function recordPhasedUsageSummary(
+  state: AssistantUsageState,
+  entry: {
+    provider: AssistantProviderId;
+    phases: Array<{
+      modelId: string;
+      status: 'completed' | 'skipped' | 'failed' | 'aborted';
+      durationMs: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      thoughtTokens?: number;
+    }>;
+    modelSwitches: number;
+    verificationCalls: number;
+    completed: boolean;
+    aborted: boolean;
+    countAttempt?: boolean;
+    now?: Date;
+  }
+): AssistantUsageState {
+  const now = entry.now ?? new Date();
+  const day = todayDayKey(now);
+  const month = currentMonthKey(now);
+  const executedPhases = entry.phases.filter((p) => p.status !== 'skipped');
+  const failedPhases = entry.phases.filter((p) => p.status === 'failed').length;
+  const abortedPhases = entry.phases.filter((p) => p.status === 'aborted').length;
+  const inputTokens = executedPhases.reduce((acc, p) => acc + Math.max(0, Math.round(p.inputTokens)), 0);
+  const outputTokens = executedPhases.reduce((acc, p) => acc + Math.max(0, Math.round(p.outputTokens)), 0);
+  const thoughtTokens = executedPhases.reduce((acc, p) => acc + Math.max(0, Math.round(p.thoughtTokens ?? 0)), 0);
+  const totalTokens = executedPhases.reduce(
+    (acc, p) => acc + Math.max(0, Math.round(p.totalTokens || p.inputTokens + p.outputTokens)),
+    0
+  );
+  const totalLatencyMs = executedPhases.reduce((acc, p) => acc + Math.max(0, Math.round(p.durationMs)), 0);
+
+  const delta: AssistantUsageBucket = {
+    attemptedRequests: entry.countAttempt ? 1 : 0,
+    logicalRequests: entry.countAttempt ? 1 : 0,
+    successfulRequests: entry.completed ? 1 : 0,
+    failedRequests: !entry.completed && !entry.aborted ? 1 : 0,
+    abortedRequests: entry.aborted ? 1 : 0,
+    providerCalls: executedPhases.length,
+    failedProviderCalls: failedPhases,
+    inputTokens,
+    outputTokens,
+    ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+    totalTokens,
+    ...(totalLatencyMs > 0 ? { totalLatencyMs, latencySamples: 1 } : {}),
+    estimatedCostUsd: null,
+    ...(entry.modelSwitches > 0 ? { modelSwitches: entry.modelSwitches } : {}),
+    ...(entry.verificationCalls > 0 ? { verificationCalls: entry.verificationCalls } : {}),
+    ...(failedPhases > 0 ? { failedPhases } : {}),
+    ...(abortedPhases > 0 ? { abortedPhases } : {}),
+  };
+
+  const nextByModel: Record<string, AssistantModelUsageSummary> = { ...(state.byModel || {}) };
+  for (const p of executedPhases) {
+    const mid = (p.modelId || '').trim();
+    if (!mid) continue;
+    const prevM = nextByModel[mid] || {
+      requests: 0,
+      providerCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      lastUsedAt: 0,
+    };
+    const pThought = Math.max(0, Math.round(p.thoughtTokens ?? 0));
+    const pLat = Math.max(0, Math.round(p.durationMs));
+    nextByModel[mid] = {
+      requests: prevM.requests + 1,
+      providerCalls: (prevM.providerCalls ?? prevM.requests) + 1,
+      inputTokens: prevM.inputTokens + Math.max(0, Math.round(p.inputTokens)),
+      outputTokens: prevM.outputTokens + Math.max(0, Math.round(p.outputTokens)),
+      ...(pThought + (prevM.thoughtTokens ?? 0) > 0
+        ? { thoughtTokens: (prevM.thoughtTokens ?? 0) + pThought }
+        : {}),
+      totalTokens:
+        prevM.totalTokens + Math.max(0, Math.round(p.totalTokens || p.inputTokens + p.outputTokens)),
+      ...(pLat + (prevM.totalLatencyMs ?? 0) > 0
+        ? { totalLatencyMs: (prevM.totalLatencyMs ?? 0) + pLat }
+        : {}),
+      latencySamples: (prevM.latencySamples ?? 0) + (pLat > 0 ? 1 : 0),
+      lastUsedAt: now.getTime(),
+    };
+  }
+
+  return {
+    ...state,
+    daily: { ...state.daily, [day]: addToBucket(state.daily[day], delta) },
+    monthly: { ...state.monthly, [month]: addToBucket(state.monthly[month], delta) },
+    byProvider: {
+      ...state.byProvider,
+      [entry.provider]: addToBucket(state.byProvider[entry.provider], delta),
+    },
+    byModel: nextByModel,
     updatedAt: now.toISOString(),
   };
 }

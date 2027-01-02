@@ -54,6 +54,36 @@ export interface AssistantContextRef {
   folderSource?: 'note' | 'flashcard' | 'mcq';
 }
 
+import type { NoteBlockV2 } from '../types.ts';
+
+export type ModelExecutionStrategy = 'single_model' | 'adaptive' | 'quality_first';
+
+export interface AssistantMessagePhaseRecord {
+  phaseId: string;
+  phaseType: 'retrieval' | 'analysis' | 'generation' | 'qa_verification' | 'execution';
+  objective: string;
+  modelId: string;
+  modelLabel: string;
+  thinkingLevel?: GeminiThinkingLevel | null;
+  status: 'completed' | 'skipped' | 'failed' | 'aborted';
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  thoughtTokens?: number;
+  selectionReason: string;
+  fallbackNotice?: string;
+  verificationStatus?: string;
+}
+
+export interface AssistantMessageModelSwitch {
+  fromPhaseId: string;
+  toPhaseId: string;
+  fromModelId: string;
+  toModelId: string;
+  reason: string;
+}
+
 export interface AssistantMessageTokenUsage {
   model: string;
   inputTokens: number;
@@ -64,10 +94,13 @@ export interface AssistantMessageTokenUsage {
   endpointAttempts?: number;
   retryAttempts?: number;
   failedProviderCalls?: number;
+  verificationCalls?: number;
   partial?: boolean;
   latencyMs?: number;
   contextTokensEstimate?: number;
   historyTokensEstimate?: number;
+  phases?: AssistantMessagePhaseRecord[];
+  modelSwitches?: AssistantMessageModelSwitch[];
 }
 
 export interface AssistantMessageDecisionMeta {
@@ -77,9 +110,12 @@ export interface AssistantMessageDecisionMeta {
   thinkingLevel: GeminiThinkingLevel | null;
   thinkingSource: 'auto' | 'manual' | 'omitted_unsupported';
   executionMode: 'direct_chat' | 'agent';
+  executionStrategy?: ModelExecutionStrategy;
   reason: string;
   escalated?: boolean;
   efficiencyPreset?: EfficiencyPreset;
+  phaseCount?: number;
+  modelSwitchCount?: number;
 }
 
 export interface AssistantCoverageByType {
@@ -107,6 +143,8 @@ export interface AssistantNoteArtifact {
   subjectId?: string;
   folderId?: string;
   markdown: string;
+  blocks?: NoteBlockV2[];
+  blockWarnings?: string[];
   targetTopicId?: string;
   saved?: {
     action: 'created' | 'appended' | 'replaced';

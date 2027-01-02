@@ -36,6 +36,7 @@ import {
   AssistantCoverageNotice,
   AssistantMessage,
   AssistantMessageDecisionMeta,
+  ModelExecutionStrategy,
   createConversation,
   deleteConversation,
   groupConversationsByDate,
@@ -66,7 +67,13 @@ import {
   isValidThinkingLevelString,
   THINKING_LEVEL_ORDER,
 } from '../lib/assistant/modelCapabilities';
-import { buildOrchestrationPlan } from '../lib/assistant/modelOrchestrator';
+import {
+  buildOrchestrationPlan,
+  buildPhasedExecutionPlan,
+  type OrchestrationSourceRef,
+} from '../lib/assistant/modelOrchestrator';
+import { runPhasedOrchestration } from '../lib/assistant/phaseRunner';
+import { NATIVE_NOTES_SYSTEM_INSTRUCTION } from '../lib/notesAiIntelligence';
 import {
   AgentMcqCardInput,
   AgentMcqDeckDetail,
@@ -77,6 +84,7 @@ import {
   createUserApprovalToken,
   StudyWebAgentGateway,
 } from '../lib/agent';
+import { isAbortError } from '../lib/agent/mcqVerification';
 import {
   deleteMcqDeckApi,
   fetchMcqDecksApi,
@@ -94,6 +102,7 @@ import {
   recordAssistantAttempt,
   recordAssistantError,
   recordAssistantUsage,
+  recordPhasedUsageSummary,
   saveAssistantUsage,
   updateAssistantLimits,
 } from '../lib/assistantUsageStore';
@@ -114,7 +123,11 @@ import { AssistantMarkdown } from './assistant/AssistantMarkdown';
 import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
 import { AssistantContextPanel } from './assistant/AssistantContextPanel';
 import { AssistantSettingsView } from './assistant/AssistantSettingsView';
-import { AgentActionCard, AgentActivityTrace } from './assistant/AgentActionCard';
+import {
+  AgentActionCard,
+  AgentActivityTrace,
+  AssistantPhaseTrace,
+} from './assistant/AgentActionCard';
 import {
   findCoveringSubjectRef,
   HierarchicalContextPicker,
@@ -135,6 +148,7 @@ interface AssistantPreferences {
   defaultArtifactMode: AssistantArtifactMode;
   preferredThinking: GeminiThinkingLevel | 'auto';
   efficiencyPreset: EfficiencyPreset;
+  executionStrategy: ModelExecutionStrategy;
 }
 
 const PREFS_STORAGE_PREFIX = 'studyweb_assistant_prefs_v1:';
@@ -202,11 +216,18 @@ function loadPreferences(uid?: string | null): AssistantPreferences {
         parsed.efficiencyPreset === 'balanced' || parsed.efficiencyPreset === 'quality_first'
           ? parsed.efficiencyPreset
           : 'usage_optimised';
+      const executionStrategy: ModelExecutionStrategy =
+        parsed.executionStrategy === 'single_model' ||
+        parsed.executionStrategy === 'quality_first' ||
+        parsed.executionStrategy === 'adaptive'
+          ? parsed.executionStrategy
+          : 'adaptive';
       return {
         defaultModel: model,
         defaultArtifactMode: mode,
         preferredThinking,
         efficiencyPreset,
+        executionStrategy,
       };
     }
   } catch {
@@ -217,6 +238,7 @@ function loadPreferences(uid?: string | null): AssistantPreferences {
     defaultArtifactMode: 'auto',
     preferredThinking: 'auto',
     efficiencyPreset: 'usage_optimised',
+    executionStrategy: 'adaptive',
   };
 }
 
@@ -732,21 +754,52 @@ export function AssistantView({
       }
     };
     const ensureMcqDecksHydrated = async (
-      deckIds?: string[]
+      deckIds?: string[],
+      opts?: { signal?: AbortSignal }
     ): Promise<AgentMcqHydrationResult> => {
+      if (opts?.signal?.aborted) {
+        return {
+          hydratedCount: 0,
+          unloadedDeckIds: [],
+          partialDeckIds: [],
+          completeDeckIds: [],
+          fetchFailed: true,
+          note: 'MCQ hydration stopped before starting.',
+        };
+      }
       const mode = getStoredMcqBackendMode();
       let currentDecks = mcqDecksRef.current;
       let fetchFailed = false;
       if (currentDecks.length === 0) {
         try {
           const fetched = await fetchMcqDecksApi(mode);
+          if (opts?.signal?.aborted) {
+            return {
+              hydratedCount: 0,
+              unloadedDeckIds: [],
+              partialDeckIds: [],
+              completeDeckIds: [],
+              fetchFailed: true,
+              note: 'MCQ hydration stopped.',
+            };
+          }
           if (Array.isArray(fetched.decks) && fetched.decks.length > 0) {
             currentDecks = fetched.decks as CloudQuizDeck[];
             mcqDecksRef.current = currentDecks;
             setMcqDecks(currentDecks);
           }
-        } catch {
+        } catch (err) {
           fetchFailed = true;
+          if (isAbortError(err)) {
+            return {
+              hydratedCount: 0,
+              unloadedDeckIds: [],
+              partialDeckIds: [],
+              completeDeckIds: [],
+              fetchFailed: true,
+              note: 'MCQ hydration stopped.',
+            };
+          }
         }
       }
 
@@ -761,13 +814,22 @@ export function AssistantView({
       let hydratedCount = 0;
 
       for (const candidate of candidates) {
+        if (opts?.signal?.aborted) {
+          fetchFailed = true;
+          break;
+        }
         try {
           const cards = await loadMcqDeckCardsApi(mode, candidate.id, {
             expectedCardCount: candidate.cardCount,
           });
+          if (opts?.signal?.aborted) {
+            fetchFailed = true;
+            break;
+          }
           if (Array.isArray(cards) && cards.length > 0) {
             const idx = nextDecks.findIndex((d) => d.id === candidate.id);
-            const prevCount = idx >= 0 && Array.isArray(nextDecks[idx].cards) ? nextDecks[idx].cards.length : 0;
+            const prevCount =
+              idx >= 0 && Array.isArray(nextDecks[idx].cards) ? nextDecks[idx].cards.length : 0;
             if (idx >= 0 && cards.length >= prevCount) {
               nextDecks[idx] = { ...nextDecks[idx], cards };
               if (cards.length > prevCount) hydratedCount += 1;
@@ -778,7 +840,7 @@ export function AssistantView({
         }
       }
 
-      if (hydratedCount > 0) {
+      if (hydratedCount > 0 && !opts?.signal?.aborted) {
         mcqDecksRef.current = nextDecks;
         setMcqDecks(nextDecks);
       }
@@ -799,7 +861,9 @@ export function AssistantView({
       }
 
       const notes: string[] = [];
-      if (fetchFailed) {
+      if (opts?.signal?.aborted) {
+        notes.push('MCQ hydration stopped before all decks were read.');
+      } else if (fetchFailed) {
         notes.push('MCQ deck listing or question storage could not be reached cleanly.');
       }
       if (partialDeckIds.length > 0) {
@@ -840,19 +904,54 @@ export function AssistantView({
           subject: s.subject || existing?.subject || 'General',
           cardCount: s.cardCount,
           sections: s.sections ?? existing?.sections ?? [],
-          createdAt: s.createdAt || existing?.createdAt || s.updatedAt || existing?.updatedAt || new Date().toISOString(),
+          createdAt:
+            s.createdAt || existing?.createdAt || s.updatedAt || existing?.updatedAt || new Date().toISOString(),
           updatedAt: s.updatedAt || existing?.updatedAt || new Date().toISOString(),
           cards: existing?.cards ?? [],
         };
       });
     };
 
-    const loadMcqDeckDetail = async (deckId: string): Promise<AgentMcqDeckDetail | null> => {
+    const mapCardsToAgentDetail = (
+      summary: {
+        id: string;
+        title: string;
+        subject?: string;
+        cardCount: number;
+        sections?: CloudQuizDeck['sections'];
+      },
+      cards: CloudQuizDeck['cards']
+    ): AgentMcqDeckDetail => ({
+      id: summary.id,
+      title: summary.title,
+      subject: summary.subject || 'General',
+      cardCount: Math.max(summary.cardCount || 0, cards.length),
+      sections: summary.sections || [],
+      cards: cards.map((c) => ({
+        ...(c.id ? { id: c.id } : {}),
+        question: c.question,
+        answer: c.answer,
+        section: c.section || 'General',
+        ...(Array.isArray(c.options) ? { options: c.options } : {}),
+        ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+        ...(c.cardId ? { cardId: c.cardId } : {}),
+        ...(c.learningItemId ? { learningItemId: c.learningItemId } : {}),
+        ...(c.explanation ? { explanation: c.explanation } : {}),
+        ...(c.difficulty ? { difficulty: c.difficulty } : {}),
+      })),
+    });
+
+    const loadMcqDeckDetail = async (
+      deckId: string,
+      opts?: { signal?: AbortSignal }
+    ): Promise<AgentMcqDeckDetail | null> => {
+      if (opts?.signal?.aborted) return null;
       const mode = getStoredMcqBackendMode();
       let summary = mcqDecksRef.current.find((d) => d.id === deckId);
       if (!summary) {
         try {
           const fresh = await fetchMcqDecksApi(mode, { force: true });
+          if (opts?.signal?.aborted) return null;
           const nextDecks = mergeCloudDeckSummaries(fresh.decks);
           mcqDecksRef.current = nextDecks;
           setMcqDecks(nextDecks);
@@ -861,11 +960,12 @@ export function AssistantView({
           return null;
         }
       }
-      if (!summary) return null;
+      if (!summary || opts?.signal?.aborted) return null;
       try {
         const cards = await loadMcqDeckCardsApi(mode, deckId, {
           expectedCardCount: summary.cardCount,
         });
+        if (opts?.signal?.aborted) return null;
         if (cards.length > 0) {
           const nextDecks = mcqDecksRef.current.map((d) =>
             d.id === deckId ? { ...d, cards } : d
@@ -873,35 +973,28 @@ export function AssistantView({
           mcqDecksRef.current = nextDecks;
           setMcqDecks(nextDecks);
         }
-        return {
-          id: summary.id,
-          title: summary.title,
-          subject: summary.subject || 'General',
-          cardCount: Math.max(summary.cardCount || 0, cards.length),
-          sections: summary.sections || [],
-          cards: cards.map((c) => ({
-            ...(c.id ? { id: c.id } : {}),
-            question: c.question,
-            answer: c.answer,
-            section: c.section || 'General',
-            ...(Array.isArray(c.options) ? { options: c.options } : {}),
-            ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
-            ...(c.cardId ? { cardId: c.cardId } : {}),
-            ...(c.learningItemId ? { learningItemId: c.learningItemId } : {}),
-            ...(c.explanation ? { explanation: c.explanation } : {}),
-            ...(c.difficulty ? { difficulty: c.difficulty } : {}),
-          })),
-        };
+        return mapCardsToAgentDetail(summary, cards);
       } catch {
         return null;
       }
     };
 
-    const createMcqDeck = async (params: {
-      title: string;
-      subject: string;
-      cards: AgentMcqCardInput[];
-    }) => {
+    const createMcqDeck = async (
+      params: {
+        title: string;
+        subject: string;
+        cards: AgentMcqCardInput[];
+      },
+      opts?: { signal?: AbortSignal }
+    ) => {
+      if (opts?.signal?.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          verified: false,
+          error: 'Stopped before creating MCQ deck.',
+        };
+      }
       const mode = getStoredMcqBackendMode();
       try {
         const res = await persistMcqDeckApi(mode, params.title, {
@@ -918,33 +1011,84 @@ export function AssistantView({
             ...(c.difficulty ? { difficulty: c.difficulty } : {}),
           })),
         });
-        let verified = true;
-        try {
-          const readBack = await fetchMcqDecksApi(mode, { force: true });
-          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
-          mcqDecksRef.current = nextDecks;
-          setMcqDecks(nextDecks);
-          verified = nextDecks.some((d) => d.id === res.deck.id);
-        } catch {
-          verified = false;
+        let readBackDeck: AgentMcqDeckDetail | null = null;
+        let verified = false;
+        let verificationStatus: 'verified' | 'saved_unverified' = 'saved_unverified';
+        let verificationMessage =
+          'Deck was saved, but full content read-back was unavailable to verify.';
+        if (!opts?.signal?.aborted) {
+          try {
+            const readBack = await fetchMcqDecksApi(mode, { force: true });
+            const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+            const found = nextDecks.find((d) => d.id === res.deck.id);
+            if (found && !opts?.signal?.aborted) {
+              const cards = await loadMcqDeckCardsApi(mode, res.deck.id, {
+                expectedCardCount: Math.max(found.cardCount, params.cards.length),
+              });
+              const hydratedDecks = nextDecks.map((d) =>
+                d.id === res.deck.id ? { ...d, cards } : d
+              );
+              mcqDecksRef.current = hydratedDecks;
+              setMcqDecks(hydratedDecks);
+              readBackDeck = mapCardsToAgentDetail(found, cards);
+              verified = true;
+              verificationStatus = 'verified';
+              verificationMessage = 'Read back deck metadata and question contents.';
+            } else {
+              mcqDecksRef.current = nextDecks;
+              setMcqDecks(nextDecks);
+            }
+          } catch {
+            readBackDeck = null;
+            verified = false;
+            verificationStatus = 'saved_unverified';
+          }
         }
         refreshMcqDecks();
-        return { ok: true, deck: res.deck, verified };
+        return {
+          ok: true,
+          deck: res.deck,
+          readBackDeck,
+          verified,
+          verificationStatus,
+          verificationMessage,
+        };
       } catch (err) {
+        if (isAbortError(err) || opts?.signal?.aborted) {
+          return {
+            ok: false,
+            aborted: true,
+            verified: false,
+            error: 'Stopped while creating MCQ deck.',
+          };
+        }
         return {
           ok: false,
           verified: false,
+          verificationStatus: 'failed' as const,
           error: err instanceof Error ? err.message : 'Unable to create MCQ deck.',
         };
       }
     };
 
-    const updateMcqDeck = async (params: {
-      deckId: string;
-      title?: string;
-      subject?: string;
-      cards?: AgentMcqCardInput[];
-    }) => {
+    const updateMcqDeck = async (
+      params: {
+        deckId: string;
+        title?: string;
+        subject?: string;
+        cards?: AgentMcqCardInput[];
+        deletedQuestionIds?: string[];
+      },
+      opts?: { signal?: AbortSignal }
+    ) => {
+      if (opts?.signal?.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          verified: false,
+          error: 'Stopped before updating MCQ deck.',
+        };
+      }
       const mode = getStoredMcqBackendMode();
       try {
         const res = await updateMcqDeckFullApi(mode, params.deckId, {
@@ -967,57 +1111,117 @@ export function AssistantView({
               }
             : {}),
         });
-        let verified = !res.pendingSync;
-        try {
-          const readBack = await fetchMcqDecksApi(mode, { force: true });
-          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
-          mcqDecksRef.current = nextDecks;
-          setMcqDecks(nextDecks);
-          const found = nextDecks.find((d) => d.id === params.deckId);
-          verified = Boolean(
-            found &&
-              !res.pendingSync &&
-              (!params.cards || found.cardCount === params.cards.length)
-          );
-        } catch {
-          verified = false;
+        let readBackDeck: AgentMcqDeckDetail | null = null;
+        let verified = false;
+        let verificationStatus: 'verified' | 'saved_unverified' = 'saved_unverified';
+        let verificationMessage = res.pendingSync
+          ? 'Changes saved locally and pending cloud sync; cloud read-back is not yet verified.'
+          : 'Changes saved, but full content read-back was unavailable to verify.';
+        if (!res.pendingSync && !opts?.signal?.aborted) {
+          try {
+            const readBack = await fetchMcqDecksApi(mode, { force: true });
+            const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+            const found = nextDecks.find((d) => d.id === params.deckId);
+            if (found && !opts?.signal?.aborted) {
+              const cards = await loadMcqDeckCardsApi(mode, params.deckId, {
+                expectedCardCount: params.cards ? params.cards.length : found.cardCount,
+              });
+              const hydratedDecks = nextDecks.map((d) =>
+                d.id === params.deckId ? { ...d, cards } : d
+              );
+              mcqDecksRef.current = hydratedDecks;
+              setMcqDecks(hydratedDecks);
+              readBackDeck = mapCardsToAgentDetail(found, cards);
+              verified = !params.cards || found.cardCount === params.cards.length;
+              verificationStatus = verified ? 'verified' : 'saved_unverified';
+              verificationMessage = verified
+                ? 'Read back updated deck metadata and question contents.'
+                : 'Read-back deck count did not match expected state.';
+            } else {
+              mcqDecksRef.current = nextDecks;
+              setMcqDecks(nextDecks);
+            }
+          } catch {
+            readBackDeck = null;
+            verified = false;
+            verificationStatus = 'saved_unverified';
+          }
         }
         refreshMcqDecks();
         return {
           ok: true,
           deck: res.deck,
+          readBackDeck,
           pendingSync: res.pendingSync,
           verified,
+          verificationStatus,
+          verificationMessage,
         };
       } catch (err) {
+        if (isAbortError(err) || opts?.signal?.aborted) {
+          return {
+            ok: false,
+            aborted: true,
+            verified: false,
+            error: 'Stopped while updating MCQ deck.',
+          };
+        }
         return {
           ok: false,
           verified: false,
+          verificationStatus: 'failed' as const,
           error: err instanceof Error ? err.message : 'Unable to update MCQ deck.',
         };
       }
     };
 
-    const deleteMcqDeck = async (deckId: string) => {
+    const deleteMcqDeck = async (deckId: string, opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal?.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          verified: false,
+          error: 'Stopped before deleting MCQ deck.',
+        };
+      }
       const mode = getStoredMcqBackendMode();
       try {
         await deleteMcqDeckApi(mode, deckId);
         let verified = false;
-        try {
-          const readBack = await fetchMcqDecksApi(mode, { force: true });
-          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
-          mcqDecksRef.current = nextDecks;
-          setMcqDecks(nextDecks);
-          verified = !nextDecks.some((d) => d.id === deckId);
-        } catch {
-          verified = false;
+        let verificationStatus: 'verified' | 'saved_unverified' = 'saved_unverified';
+        let verificationMessage =
+          'Deletion requested, but read-back verification was unavailable.';
+        if (!opts?.signal?.aborted) {
+          try {
+            const readBack = await fetchMcqDecksApi(mode, { force: true });
+            const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+            mcqDecksRef.current = nextDecks;
+            setMcqDecks(nextDecks);
+            verified = !nextDecks.some((d) => d.id === deckId);
+            verificationStatus = verified ? 'verified' : 'saved_unverified';
+            verificationMessage = verified
+              ? 'Confirmed MCQ deck is no longer present.'
+              : 'Deck still appeared in deck listing after deletion.';
+          } catch {
+            verified = false;
+            verificationStatus = 'saved_unverified';
+          }
         }
         refreshMcqDecks();
-        return { ok: true, verified };
+        return { ok: true, verified, verificationStatus, verificationMessage };
       } catch (err) {
+        if (isAbortError(err) || opts?.signal?.aborted) {
+          return {
+            ok: false,
+            aborted: true,
+            verified: false,
+            error: 'Stopped while deleting MCQ deck.',
+          };
+        }
         return {
           ok: false,
           verified: false,
+          verificationStatus: 'failed' as const,
           error: err instanceof Error ? err.message : 'Unable to delete MCQ deck.',
         };
       }
@@ -1253,7 +1457,7 @@ export function AssistantView({
     });
 
     // Zero-API central orchestration plan: selects execution mode, minimal tools, model, and thinking level
-    const plan = buildOrchestrationPlan({
+    const phasedPlan = buildPhasedExecutionPlan({
       prompt: cleanPrompt,
       artifactMode,
       hasAttachments: explicitRefs.length > 0 || bundle.attributions.length > 0,
@@ -1263,7 +1467,9 @@ export function AssistantView({
       preferredModel: selectedModel || 'auto',
       preferredThinking: prefs.preferredThinking,
       efficiencyPreset: prefs.efficiencyPreset,
+      executionStrategy: prefs.executionStrategy,
     });
+    const plan = phasedPlan.basePlan;
 
     if (plan.modelSelectionSource === 'none_compatible' || !plan.selectedModelId) {
       setModelUnavailableNotice(
@@ -1352,8 +1558,11 @@ export function AssistantView({
       thinkingLevel: plan.thinkingLevel,
       thinkingSource: plan.thinkingSource,
       executionMode: plan.executionMode,
+      executionStrategy: phasedPlan.strategy,
       reason: plan.decisionReason,
       efficiencyPreset: plan.efficiencyPreset,
+      phaseCount: phasedPlan.phases.length,
+      modelSwitchCount: phasedPlan.plannedModelSwitches,
     };
 
     const userMsg: AssistantMessage = {
@@ -1449,6 +1658,7 @@ export function AssistantView({
             'NEVER claim a creation, edit, move, merge, or deletion has been saved until the user explicitly approves the action card in the UI.',
             'Scoped high-impact deletions are limited strictly to flashcards, MCQ questions, MCQ decks, tasks, and calendar blocks and always require explicit confirmation. You have NO note deletion, bulk-wipe, purge, credential, encryption, security, or DOM-manipulation tools—refuse politely if asked.',
             'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
+            NATIVE_NOTES_SYSTEM_INSTRUCTION,
           ].join(' '),
           callModelStep: async (stepReq) => {
             try {
@@ -1580,13 +1790,245 @@ export function AssistantView({
           );
         }
         void refreshServerUsage();
+      } else if (phasedPlan.multiModelEnabled) {
+        const sourceRefs: OrchestrationSourceRef[] = displayRefs.map((r) => ({
+          kind:
+            r.kind === 'flashcard_deck'
+              ? 'flashcard_deck'
+              : r.kind === 'mcq_deck'
+                ? 'mcq_deck'
+                : r.kind === 'topic'
+                  ? 'spec_topic'
+                  : r.kind === 'subject'
+                    ? 'subject'
+                    : 'note',
+          id: r.id,
+          label: r.title,
+        }));
+        const directInstructions = [
+          'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
+          artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        let streamedGenerationText = '';
+        const runResult = await runPhasedOrchestration({
+          plan: phasedPlan,
+          originalRequest: cleanPrompt,
+          sourceRefs,
+          signal: controller.signal,
+          onPhaseUpdate: (phaseRecords) => {
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                tokenUsage: {
+                  model: modelId,
+                  inputTokens: phaseRecords.reduce((a, p) => a + p.inputTokens, 0),
+                  outputTokens: phaseRecords.reduce((a, p) => a + p.outputTokens, 0),
+                  totalTokens: phaseRecords.reduce((a, p) => a + p.totalTokens, 0),
+                  phases: phaseRecords,
+                },
+              }))
+            );
+          },
+          executePhase: async (phase, checkpoint, phaseSignal) => {
+            if (phase.type === 'generation') {
+              let genUsage = {
+                inputTokens: 0,
+                outputTokens: 0,
+                totalTokens: 0,
+                thoughtTokens: 0,
+                actualModelId: phase.modelId,
+              };
+              const checkpointBlock = checkpoint?.structuredSummary
+                ? `\n\nStructured context brief from prior stage:\n${checkpoint.structuredSummary}`
+                : '';
+              const genMessages = checkpointBlock
+                ? packedHistory.messages.map((m, idx) =>
+                    idx === packedHistory.messages.length - 1
+                      ? { ...m, content: `${m.content}${checkpointBlock}` }
+                      : m
+                  )
+                : packedHistory.messages;
+              await streamAssistantChat({
+                provider: 'gemini',
+                model: phase.modelId,
+                messages: genMessages,
+                instructions: directInstructions,
+                artifactMode,
+                thinkingLevel: phase.thinkingLevel,
+                userApi: {
+                  provider: 'gemini',
+                  apiKey: byokConfig.apiKey,
+                  model: phase.modelId,
+                  ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+                },
+                signal: phaseSignal,
+                onAttempt: () => {
+                  trackedEndpointAttempts += 1;
+                },
+                onRetry: () => {
+                  trackedRetryAttempts += 1;
+                  trackedFailedCalls += 1;
+                },
+                onDelta: (delta) => {
+                  streamedGenerationText += delta;
+                  setConversations((prev) =>
+                    updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                      ...m,
+                      content: m.content + delta,
+                    }))
+                  );
+                },
+                onArtifact: (validatedPayload) => {
+                  const fallbackSubjId =
+                    explicitRefs[0]?.subjectId ||
+                    bundle.attributions[0]?.subjectId ||
+                    workspace.subjects?.[0]?.id;
+                  const fallbackSubjName =
+                    explicitRefs[0]?.subjectName ||
+                    bundle.attributions[0]?.subjectName ||
+                    workspace.subjects?.[0]?.name;
+                  const artifact = artifactFromStructuredPayload(validatedPayload, {
+                    subjectId: fallbackSubjId,
+                    subjectName: fallbackSubjName,
+                  });
+                  setConversations((prev) =>
+                    updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                      ...m,
+                      artifacts: [...(m.artifacts || []), artifact],
+                    }))
+                  );
+                },
+                onUsage: (u) => {
+                  genUsage = {
+                    inputTokens: u.inputTokens,
+                    outputTokens: u.outputTokens,
+                    totalTokens: u.totalTokens,
+                    thoughtTokens: u.thoughtTokens || 0,
+                    actualModelId: u.model || phase.modelId,
+                  };
+                },
+              });
+              const actualMeta = liveAvailableModels.find((m) => m.id === genUsage.actualModelId);
+              return {
+                summary: streamedGenerationText.slice(0, 3200),
+                inputTokens: genUsage.inputTokens,
+                outputTokens: genUsage.outputTokens,
+                totalTokens: genUsage.totalTokens,
+                thoughtTokens: genUsage.thoughtTokens,
+                actualModelId: genUsage.actualModelId,
+                actualModelLabel: actualMeta?.label || phase.modelLabel,
+              };
+            }
+
+            const phasePrompt =
+              phase.type === 'qa_verification'
+                ? `Audit the drafted StudyWeb answer below for factual accuracy, missing exam points, and formatting issues. Reply with a brief status starting with "PASS:" or "NOTE:" (max 80 words).\n\nUser request: ${cleanPrompt}\n\nDraft excerpt:\n${checkpoint?.structuredSummary || streamedGenerationText.slice(0, 2400)}`
+                : phase.type === 'analysis'
+                  ? `Outline the key learning objectives, structure, and relationships to cover for this request (max 150 words, concise bullet points).\n\nRequest: ${cleanPrompt}\n${checkpoint?.structuredSummary ? `\nContext brief:\n${checkpoint.structuredSummary}` : bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2000)}` : ''}`
+                  : `Identify the most important facts, definitions, and gaps relevant to this request from the provided context (max 150 words).\n\nRequest: ${cleanPrompt}\n${bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2400)}` : ''}`;
+
+            trackedEndpointAttempts += 1;
+            const stepRes = await callAssistantAgentStep({
+              model: phase.modelId,
+              input: [{ role: 'user', content: phasePrompt }],
+              systemInstruction:
+                phase.type === 'qa_verification'
+                  ? 'You are a concise QA verifier. Output only a factual check starting with PASS: or NOTE:.'
+                  : 'You are a concise study planning assistant. Output plain, structured facts without meta-commentary.',
+              thinkingLevel: phase.thinkingLevel,
+              allowTransientRetry: true,
+              tools: [],
+              userApi: {
+                provider: 'gemini',
+                apiKey: byokConfig.apiKey,
+                model: phase.modelId,
+                ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+              },
+              signal: phaseSignal,
+            });
+            const text = (stepRes.outputText || '').trim();
+            const isQaPass = phase.type === 'qa_verification' && /^pass\b/i.test(text);
+            return {
+              summary: text,
+              inputTokens: stepRes.usage?.inputTokens || 0,
+              outputTokens: stepRes.usage?.outputTokens || 0,
+              totalTokens: stepRes.usage?.totalTokens || 0,
+              thoughtTokens: stepRes.usage?.thoughtTokens || 0,
+              ...(phase.type === 'qa_verification'
+                ? { verificationStatus: isQaPass ? 'passed' : 'note' }
+                : {}),
+            };
+          },
+        });
+
+        setUsage((prev) =>
+          recordPhasedUsageSummary(prev, {
+            provider: 'gemini',
+            phases: runResult.phases,
+            modelSwitches: runResult.modelSwitches.length,
+            verificationCalls: runResult.verificationCalls,
+            completed: runResult.completed,
+            aborted: runResult.aborted,
+            countAttempt: false,
+          })
+        );
+        setConversations((prev) =>
+          updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+            ...m,
+            decisionMeta: {
+              ...initialDecisionMeta,
+              phaseCount: runResult.phases.length,
+              modelSwitchCount: runResult.modelSwitches.length,
+            },
+            tokenUsage: {
+              model: modelId,
+              inputTokens: runResult.usage.inputTokens,
+              outputTokens: runResult.usage.outputTokens,
+              totalTokens: runResult.usage.totalTokens,
+              ...(runResult.usage.thoughtTokens > 0
+                ? { thoughtTokens: runResult.usage.thoughtTokens }
+                : {}),
+              providerCalls: runResult.phases.filter((p) => p.status !== 'skipped').length,
+              endpointAttempts: Math.max(1, trackedEndpointAttempts),
+              ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
+              ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
+              ...(runResult.verificationCalls > 0
+                ? { verificationCalls: runResult.verificationCalls }
+                : {}),
+              ...(!runResult.completed ? { partial: true } : {}),
+              latencyMs: runResult.totalDurationMs,
+              contextTokensEstimate: bundle.estimatedTokens,
+              historyTokensEstimate: packedHistory.historyTokensEstimate,
+              phases: runResult.phases,
+              modelSwitches: runResult.modelSwitches,
+            },
+            ...(runResult.error
+              ? {
+                  error: runResult.aborted
+                    ? m.content
+                      ? 'Response stopped — partial output kept.'
+                      : 'Response stopped before completion.'
+                    : runResult.error,
+                  errorCode: runResult.aborted ? 'aborted' : 'provider_error',
+                }
+              : {}),
+          }))
+        );
+        void refreshServerUsage();
       } else {
         await streamAssistantChat({
           provider: 'gemini',
           model: modelId,
           messages: packedHistory.messages,
-          instructions:
+          instructions: [
             'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
+            artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
           artifactMode,
           thinkingLevel: plan.thinkingLevel,
           userApi: {
@@ -2089,6 +2531,7 @@ export function AssistantView({
           defaultArtifactMode={prefs.defaultArtifactMode}
           preferredThinking={prefs.preferredThinking}
           efficiencyPreset={prefs.efficiencyPreset}
+          executionStrategy={prefs.executionStrategy}
           onTestConnection={handleTestConnection}
           onRefreshModels={refreshModels}
           onRefreshUsage={() => void refreshServerUsage()}
@@ -2107,6 +2550,9 @@ export function AssistantView({
           }}
           onChangeEfficiencyPreset={(preset) => {
             setPrefs((p) => ({ ...p, efficiencyPreset: preset }));
+          }}
+          onChangeExecutionStrategy={(executionStrategy) => {
+            setPrefs((p) => ({ ...p, executionStrategy }));
           }}
           onBackToChat={() => setActiveArea('chat')}
         />
@@ -2317,6 +2763,23 @@ export function AssistantView({
                               <option value="usage_optimised">Usage Optimised</option>
                               <option value="balanced">Balanced</option>
                               <option value="quality_first">Quality First</option>
+                            </select>
+                          </label>
+                          <label className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium text-[var(--mute)]">Strategy</span>
+                            <select
+                              value={prefs.executionStrategy}
+                              onChange={(e) =>
+                                setPrefs((p) => ({
+                                  ...p,
+                                  executionStrategy: e.target.value as ModelExecutionStrategy,
+                                }))
+                              }
+                              className="rounded-md border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11.5px] text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                            >
+                              <option value="adaptive">Adaptive multi-model</option>
+                              <option value="single_model">Single model</option>
+                              <option value="quality_first">Quality-first</option>
                             </select>
                           </label>
                         </div>
@@ -2576,6 +3039,14 @@ export function AssistantView({
                             <AgentActivityTrace
                               items={msg.agentActivities}
                               isActive={isLastStreaming}
+                            />
+                          )}
+
+                          {msg.tokenUsage?.phases && msg.tokenUsage.phases.length > 0 && (
+                            <AssistantPhaseTrace
+                              phases={msg.tokenUsage.phases}
+                              modelSwitches={msg.tokenUsage.modelSwitches}
+                              strategy={msg.decisionMeta?.executionStrategy}
                             />
                           )}
 

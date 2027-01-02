@@ -177,29 +177,74 @@ export interface AgentWorkspaceAccess {
     newSubjectName: string
   ) => Promise<{ ok: boolean; error?: string }>;
   /** Optional hook to hydrate MCQ deck questions/options/explanations before search or inspection. */
-  ensureMcqDecksHydrated?: (deckIds?: string[]) => Promise<AgentMcqHydrationResult>;
+  ensureMcqDecksHydrated?: (
+    deckIds?: string[],
+    opts?: { signal?: AbortSignal }
+  ) => Promise<AgentMcqHydrationResult>;
   /** Canonical MCQ CRUD hooks powered by `mcqDeckApi.ts` / `liveQuizCloud.ts`. */
-  loadMcqDeckDetail?: (deckId: string) => Promise<AgentMcqDeckDetail | null>;
-  createMcqDeck?: (params: {
-    title: string;
-    subject: string;
-    cards: AgentMcqCardInput[];
-  }) => Promise<{ ok: boolean; deck?: QuizDeckSummary; verified?: boolean; error?: string }>;
-  updateMcqDeck?: (params: {
-    deckId: string;
-    title?: string;
-    subject?: string;
-    cards?: AgentMcqCardInput[];
-  }) => Promise<{
+  loadMcqDeckDetail?: (
+    deckId: string,
+    opts?: { signal?: AbortSignal }
+  ) => Promise<AgentMcqDeckDetail | null>;
+  createMcqDeck?: (
+    params: {
+      title: string;
+      subject: string;
+      cards: AgentMcqCardInput[];
+    },
+    opts?: { signal?: AbortSignal }
+  ) => Promise<{
+    ok: boolean;
+    deck?: QuizDeckSummary;
+    readBackDeck?: AgentMcqDeckDetail | null;
+    verified?: boolean;
+    verificationStatus?: 'verified' | 'saved_unverified' | 'partially_completed' | 'failed' | 'conflict';
+    verificationMessage?: string;
+    verificationMismatches?: string[];
+    error?: string;
+    aborted?: boolean;
+  }>;
+  updateMcqDeck?: (
+    params: {
+      deckId: string;
+      title?: string;
+      subject?: string;
+      cards?: AgentMcqCardInput[];
+      deletedQuestionIds?: string[];
+    },
+    opts?: { signal?: AbortSignal }
+  ) => Promise<{
     ok: boolean;
     deck?: QuizDeckSummary | null;
+    readBackDeck?: AgentMcqDeckDetail | null;
     pendingSync?: boolean;
     verified?: boolean;
+    verificationStatus?: 'verified' | 'saved_unverified' | 'partially_completed' | 'failed' | 'conflict';
+    verificationMessage?: string;
+    verificationMismatches?: string[];
     error?: string;
+    aborted?: boolean;
   }>;
-  deleteMcqDeck?: (deckId: string) => Promise<{ ok: boolean; verified?: boolean; error?: string }>;
+  deleteMcqDeck?: (
+    deckId: string,
+    opts?: { signal?: AbortSignal }
+  ) => Promise<{
+    ok: boolean;
+    verified?: boolean;
+    verificationStatus?: 'verified' | 'saved_unverified' | 'partially_completed' | 'failed' | 'conflict';
+    verificationMessage?: string;
+    error?: string;
+    aborted?: boolean;
+  }>;
   uid?: string | null;
 }
+
+export type AgentVerificationStatus =
+  | 'verified'
+  | 'saved_unverified'
+  | 'partially_completed'
+  | 'failed'
+  | 'conflict';
 
 export interface AgentToolExecutionResult {
   ok: boolean;
@@ -215,11 +260,20 @@ export interface AgentToolExecutionResult {
   /** Post-execution verification details confirming state actually persisted. */
   verification?: {
     verified: boolean;
+    status?: AgentVerificationStatus;
     message: string;
     newVersion?: string;
+    mismatches?: string[];
   };
   error?: string;
-  errorCode?: 'invalid_arguments' | 'not_found' | 'forbidden' | 'conflict' | 'execution_error';
+  errorCode?:
+    | 'invalid_arguments'
+    | 'not_found'
+    | 'forbidden'
+    | 'conflict'
+    | 'execution_error'
+    | 'aborted'
+    | 'timeout';
 }
 
 export interface AgentToolDefinition<TArgs = Record<string, unknown>> {
@@ -241,7 +295,7 @@ export interface AgentToolDefinition<TArgs = Record<string, unknown>> {
   execute: (
     args: TArgs,
     ctx: AgentWorkspaceAccess,
-    opts?: { expectedVersion?: string }
+    opts?: { expectedVersion?: string; signal?: AbortSignal }
   ) => Promise<AgentToolExecutionResult> | AgentToolExecutionResult;
 }
 
@@ -250,11 +304,13 @@ export type AgentPendingActionStatus =
   | 'approved'
   | 'executing'
   | 'executed'
+  | 'saved_unverified'
   | 'partially_completed'
   | 'rejected'
   | 'expired'
   | 'conflict'
-  | 'failed';
+  | 'failed'
+  | 'aborted';
 
 export interface AgentPendingAction {
   actionId: string;
@@ -275,17 +331,20 @@ export interface AgentPendingAction {
   approvedAt?: number;
   executedAt?: number;
   resultSummary?: string;
+  verificationStatus?: AgentVerificationStatus;
   verificationMessage?: string;
   error?: string;
 }
 
 export type AgentJournalStatus =
   | 'executed'
+  | 'saved_unverified'
   | 'partially_completed'
   | 'rejected'
   | 'conflict'
   | 'failed'
-  | 'blocked';
+  | 'blocked'
+  | 'aborted';
 
 export interface AgentJournalEntry {
   id: string;
@@ -299,8 +358,10 @@ export interface AgentJournalEntry {
   previousSnapshot?: Record<string, unknown> | null;
   verification?: {
     verified: boolean;
+    status?: AgentVerificationStatus;
     message: string;
     newVersion?: string;
+    mismatches?: string[];
   };
   error?: string;
 }

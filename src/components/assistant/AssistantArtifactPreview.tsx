@@ -134,6 +134,7 @@ function NoteArtifactCard({
         subjectId: selectedSubjectId,
         folderId: artifact.folderId,
         markdown: artifact.markdown,
+        ...(artifact.blocks?.length ? { blocks: artifact.blocks } : {}),
       });
       onUpdateWorkspace((prev) => ({
         ...prev,
@@ -158,7 +159,9 @@ function NoteArtifactCard({
       onUpdateWorkspace((prev) => ({
         ...prev,
         topics: prev.topics.map((t) =>
-          t.id === targetTopic.id ? appendNoteContent(t, artifact.markdown) : t
+          t.id === targetTopic.id
+            ? appendNoteContent(t, artifact.markdown, artifact.blocks)
+            : t
         ),
         updatedAt: new Date().toISOString(),
       }));
@@ -179,7 +182,9 @@ function NoteArtifactCard({
       onUpdateWorkspace((prev) => ({
         ...prev,
         topics: prev.topics.map((t) =>
-          t.id === targetTopic.id ? replaceNoteContent(t, artifact.markdown) : t
+          t.id === targetTopic.id
+            ? replaceNoteContent(t, artifact.markdown, artifact.blocks)
+            : t
         ),
         updatedAt: new Date().toISOString(),
       }));
@@ -191,13 +196,21 @@ function NoteArtifactCard({
     });
   };
 
+  const blockTypeSummary = artifact.blocks?.length
+    ? Array.from(
+        artifact.blocks.reduce((acc, b) => acc.set(b.type, (acc.get(b.type) || 0) + 1), new Map<string, number>())
+      )
+        .map(([k, v]) => `${v} ${k}${v === 1 ? '' : 's'}`)
+        .join(' · ')
+    : null;
+
   return (
     <div className="my-3 overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--card)]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <BookOpen className="h-4 w-4 shrink-0 text-[var(--e3)]" aria-hidden="true" />
           <span className="text-[11.5px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-            Note preview
+            {artifact.blocks?.length ? 'Native note preview' : 'Note preview'}
           </span>
           <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
             {artifact.title}
@@ -214,6 +227,16 @@ function NoteArtifactCard({
       </div>
 
       <div className="p-4">
+        {blockTypeSummary && (
+          <div className="mb-2.5 text-[11px] font-medium text-[var(--mute)]">
+            Native blocks: {blockTypeSummary}
+          </div>
+        )}
+        {artifact.blockWarnings && artifact.blockWarnings.length > 0 && (
+          <div className="mb-2.5 rounded-lg border border-[color-mix(in_srgb,#d97706_38%,var(--line))] bg-[color-mix(in_srgb,#d97706_8%,var(--bg))] px-2.5 py-1.5 text-[11.5px] text-[var(--ink)]">
+            {artifact.blockWarnings[0]}
+          </div>
+        )}
         {editing ? (
           <div className="space-y-2.5">
             <input
@@ -226,7 +249,14 @@ function NoteArtifactCard({
             <textarea
               rows={8}
               value={artifact.markdown}
-              onChange={(e) => onChange({ ...artifact, markdown: e.target.value })}
+              onChange={(e) =>
+                onChange({
+                  ...artifact,
+                  markdown: e.target.value,
+                  // If the user edits the Markdown text directly, save their edited Markdown cleanly
+                  blocks: undefined,
+                })
+              }
               className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 font-mono text-[12.5px] leading-relaxed text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
             />
           </div>
