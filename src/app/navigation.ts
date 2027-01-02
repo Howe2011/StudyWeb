@@ -67,8 +67,14 @@ export const PRIMARY_NAV_DESTINATIONS: NavDestinationMeta[] = [
   {
     id: 'planner',
     label: 'Planner',
-    matchTabs: ['planner', 'calendar'],
-    description: 'Tasks, study calendar, and revision scheduling',
+    matchTabs: ['planner'],
+    description: 'Tasks, deadlines, and revision priorities',
+  },
+  {
+    id: 'calendar',
+    label: 'Calendar',
+    matchTabs: ['calendar'],
+    description: 'Month, week, day, and agenda schedule',
   },
   {
     id: 'progress',
@@ -108,7 +114,7 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   practice: 'Practice',
   flashcards: 'Practice',
   mcq: 'Practice',
-  calendar: 'Planner · Calendar',
+  calendar: 'Calendar',
   planner: 'Planner',
   timer: 'Focus Timer',
   community: 'Community',

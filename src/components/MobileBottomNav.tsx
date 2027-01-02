@@ -1,6 +1,7 @@
 import {
   BookMarked,
   BookOpen,
+  CalendarDays,
   CheckSquare,
   Home,
   Layers,
@@ -20,6 +21,7 @@ const MOBILE_ICONS: Partial<Record<WorkspaceTab, typeof Home>> = {
   notes: BookOpen,
   practice: Layers,
   planner: CheckSquare,
+  calendar: CalendarDays,
   progress: TrendingUp,
 };
 
@@ -54,7 +56,7 @@ export function MobileBottomNav({ activeTab, onSelectTab }: MobileBottomNavProps
                 aria-hidden="true"
               />
               <span
-                className={`truncate text-[10px] leading-none ${
+                className={`max-w-full truncate text-[9.5px] sm:text-[10px] leading-none ${
                   isActive ? 'font-bold' : 'font-medium'
                 }`}
               >

@@ -1,6 +1,7 @@
 import {
   BookMarked,
   BookOpen,
+  CalendarDays,
   CheckSquare,
   FolderKanban,
   Globe,
@@ -37,6 +38,7 @@ const DESTINATION_ICONS: Partial<Record<WorkspaceTab, typeof Home>> = {
   notes: BookOpen,
   practice: Layers,
   planner: CheckSquare,
+  calendar: CalendarDays,
   progress: TrendingUp,
   assistant: Sparkles,
   library: FolderKanban,

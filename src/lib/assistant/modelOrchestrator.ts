@@ -212,6 +212,17 @@ export const ANALYSIS_TOOLS: readonly string[] = [
   'propose_revision_schedule',
 ];
 
+export const INTERFACE_PREFS_READ_TOOLS: readonly string[] = [
+  'get_workspace_overview',
+  'get_interface_preferences',
+];
+
+export const INTERFACE_PREFS_WRITE_TOOLS: readonly string[] = [
+  ...INTERFACE_PREFS_READ_TOOLS,
+  'update_home_layout',
+  'update_calendar_planner_preferences',
+];
+
 export const FULL_WORKSPACE_AGENT_TOOLS: readonly string[] = [
   ...new Set([...READ_WORKSPACE_TOOLS, ...NOTE_WRITE_TOOLS, ...ORGANIZATION_WRITE_TOOLS]),
 ];
@@ -221,7 +232,7 @@ export const FULL_WORKSPACE_AGENT_TOOLS: readonly string[] = [
 // ============================================================================
 
 const WORKSPACE_MUTATION_RE =
-  /\b(?:create|make|add|write|save|draft|build|append|insert|edit|update|revise|rewrite|replace|rename|move|relocate|file|put|transfer|sort|organi[sz]e|reorgani[sz]e|restructure|group|clean\s+up|merge|dedupe|deduplicate|reorder|delete|remove|mark|complete|tick|check\s+off|schedule|plan|book|reschedule)\b[\s\S]{0,80}\b(?:note|notes|topic|topics|spec|specification|checklist|folder|folders|sub-?folder|subject|subjects|flashcard|flashcards|card|cards|deck|decks|mcq|mcqs|quiz|quizzes|question|questions|task|tasks|todo|todos|to-?do|calendar|block|blocks|session|sessions|timetable|revision\s+plan|workspace|library|resources?)\b|\b(?:into|to|under)\s+(?:the\s+)?(?:folder|subject)\b/i;
+  /\b(?:create|make|add|write|save|draft|build|append|insert|edit|update|revise|rewrite|replace|rename|move|relocate|file|put|transfer|sort|organi[sz]e|reorgani[sz]e|restructure|group|clean\s+up|merge|dedupe|deduplicate|reorder|delete|remove|mark|complete|tick|check\s+off|schedule|plan|book|reschedule|resize|hide|show|switch|set|change)\b[\s\S]{0,80}\b(?:note|notes|topic|topics|spec|specification|checklist|folder|folders|sub-?folder|subject|subjects|flashcard|flashcards|card|cards|deck|decks|mcq|mcqs|quiz|quizzes|question|questions|task|tasks|todo|todos|to-?do|calendar|block|blocks|session|sessions|timetable|revision\s+plan|workspace|library|resources?|home|dashboard|widget|widgets|layout|default\s+view|compact\s+layout|sort\s+order|group\s+mode|completed\s+tasks|preferences?)\b|\b(?:into|to|under)\s+(?:the\s+)?(?:folder|subject)\b/i;
 
 const WORKSPACE_ORG_TARGET_RE =
   /\b(?:folder|folders|sub-?folder|rename|move|relocate|organi[sz]e|reorgani[sz]e|restructure|group|sort)\b/i;
@@ -243,14 +254,17 @@ const PLANNER_TARGET_RE =
 const CALENDAR_TARGET_RE =
   /\b(?:calendar|schedule|timetable|study\s+blocks?|revision\s+blocks?|revision\s+plan|time\s*slots?|busy\s+blocks?|reschedule|plan\s+my\s+(?:week|day|revision|study))\b/i;
 
+const INTERFACE_PREFS_TARGET_RE =
+  /\b(?:home\s+dashboard|dashboard\s+layout|home\s+layout|widgets?|default\s+view|compact\s+(?:layout|density|mode)|default\s+(?:group|sort)|show\s+completed\s+tasks|hide\s+completed\s+tasks|view\s+preferences?|calendar\s+preferences?|planner\s+preferences?)\b/i;
+
 const ANALYSIS_TARGET_RE =
   /\b(?:weak\s+(?:areas?|topics?|subjects?)|what\s+should\s+I\s+(?:study|revise|focus\s+on)|revision\s+priorit(?:y|ies)|gaps?\s+in\s+(?:my\s+)?(?:notes?|coverage|spec|revision)|how\s+am\s+I\s+doing|study\s+progress\s+summary)\b/i;
 
 const WORKSPACE_READ_INSPECT_RE =
-  /\b(?:in|across|from|inside|check|inspect|search|find|look\s*(?:up|through|in)|list|show|what|which|how\s+many|count|due|compare|analyze|analyse)\b[\s\S]{0,90}\b(?:(?:my|our)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:notes?|topics?|subjects?|specs?|specifications?|folders?|sub-?folders?|flashcards?|flashcard\s+decks?|mcqs?|mcq\s+decks?|quizzes?|questions?|decks?|tasks?|todos?|to-?dos?|calendar|blocks?|schedule|timetable|workspace|library|resources?|study\s+(?:materials?|plan|streak))|(?:notes?|topics?|flashcards?|mcqs?|decks?|folders?|tasks?|todos?|resources?)\s+(?:do\s+I\s+have|are\s+in\s+my|in\s+my|across\s+my|under\s+my)|all\s+(?:of\s+)?my\s+(?:notes?|subjects?|specs?|decks?|flashcards?|mcqs?|tasks?|todos?|calendar|resources?)|due\s+(?:cards?|flashcards?)|linked\s+(?:notes?|flashcards?|mcqs?)|workspace\s+overview)\b/i;
+  /\b(?:in|across|from|inside|check|inspect|search|find|look\s*(?:up|through|in)|list|show|what|which|how\s+many|count|due|compare|analyze|analyse)\b[\s\S]{0,90}\b(?:(?:my|our)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:notes?|topics?|subjects?|specs?|specifications?|folders?|sub-?folders?|flashcards?|flashcard\s+decks?|mcqs?|mcq\s+decks?|quizzes?|questions?|decks?|tasks?|todos?|to-?dos?|calendar|blocks?|schedule|timetable|workspace|library|resources?|study\s+(?:materials?|plan|streak)|dashboard|home\s+layout|widgets?|preferences?)|(?:notes?|topics?|flashcards?|mcqs?|decks?|folders?|tasks?|todos?|resources?)\s+(?:do\s+I\s+have|are\s+in\s+my|in\s+my|across\s+my|under\s+my)|all\s+(?:of\s+)?my\s+(?:notes?|subjects?|specs?|decks?|flashcards?|mcqs?|tasks?|todos?|calendar|resources?)|due\s+(?:cards?|flashcards?)|linked\s+(?:notes?|flashcards?|mcqs?)|workspace\s+overview)\b/i;
 
 const WORKSPACE_READ_SHORT_RE =
-  /\b(?:list|show|inspect|check|find|search|compare)\s+(?:all\s+)?(?:my\s+)?(?:subjects?|specs?|specifications?|flashcards?|mcq\s+decks?|quiz\s+decks?|tasks?|todos?|calendar\s+blocks?|weak\s+areas?|due\s+cards?|folders?|notes?)\b/i;
+  /\b(?:list|show|inspect|check|find|search|compare)\s+(?:all\s+)?(?:my\s+)?(?:subjects?|specs?|specifications?|flashcards?|mcq\s+decks?|quiz\s+decks?|tasks?|todos?|calendar\s+blocks?|weak\s+areas?|due\s+cards?|folders?|notes?|dashboard\s+layout|home\s+layout|widgets?|preferences?)\b/i;
 
 const CAPABILITY_QUERY_RE =
   /\b(?:what\s+can\s+you\s+do|your\s+capabilities|available\s+tools|can\s+you\s+(?:delete|edit|move|rename|schedule|create))\b/i;
@@ -330,6 +344,7 @@ function selectDomainToolSubset(params: {
   mentionsPlanner: boolean;
   mentionsCalendar: boolean;
   mentionsAnalysis: boolean;
+  mentionsInterfacePrefs?: boolean;
   wordCount: number;
 }): {
   taskType: OrchestrationTaskType;
@@ -347,6 +362,7 @@ function selectDomainToolSubset(params: {
     mentionsPlanner,
     mentionsCalendar,
     mentionsAnalysis,
+    mentionsInterfacePrefs = false,
     wordCount,
   } = params;
 
@@ -358,6 +374,7 @@ function selectDomainToolSubset(params: {
   if (mentionsMcq) matchedDomains.push('mcq');
   if (mentionsPlanner || mentionsCalendar) matchedDomains.push('planner');
   if (mentionsAnalysis) matchedDomains.push('analysis');
+  if (mentionsInterfacePrefs) matchedDomains.push('interface_prefs');
 
   const toolSet = new Set<string>(['get_workspace_overview']);
 
@@ -374,6 +391,7 @@ function selectDomainToolSubset(params: {
     if (mentionsFlashcards) for (const t of FLASHCARD_READ_TOOLS) toolSet.add(t);
     if (mentionsMcq) for (const t of MCQ_READ_TOOLS) toolSet.add(t);
     if (mentionsPlanner || mentionsCalendar) for (const t of PLANNER_READ_TOOLS) toolSet.add(t);
+    if (mentionsInterfacePrefs) for (const t of INTERFACE_PREFS_READ_TOOLS) toolSet.add(t);
     if (
       matchedDomains.length === 0 ||
       mentionsNote ||
@@ -417,6 +435,9 @@ function selectDomainToolSubset(params: {
   }
   if (mentionsPlanner || mentionsCalendar) {
     for (const t of PLANNER_CALENDAR_WRITE_TOOLS) toolSet.add(t);
+  }
+  if (mentionsInterfacePrefs) {
+    for (const t of INTERFACE_PREFS_WRITE_TOOLS) toolSet.add(t);
   }
   if (mentionsOrg) {
     for (const t of ORGANIZATION_WRITE_TOOLS) toolSet.add(t);
@@ -488,11 +509,13 @@ export function classifyTaskAndRouting(params: {
   const mentionsPlanner = PLANNER_TARGET_RE.test(clean);
   const mentionsCalendar = CALENDAR_TARGET_RE.test(clean);
   const mentionsAnalysis = ANALYSIS_TARGET_RE.test(clean);
+  const mentionsInterfacePrefs = INTERFACE_PREFS_TARGET_RE.test(clean);
   const wantsReadInspect =
     WORKSPACE_READ_INSPECT_RE.test(clean) ||
     WORKSPACE_READ_SHORT_RE.test(clean) ||
     CAPABILITY_QUERY_RE.test(clean) ||
-    mentionsAnalysis;
+    mentionsAnalysis ||
+    mentionsInterfacePrefs;
 
   const explicitWorkspaceVerb =
     wantsMutation ||
@@ -550,6 +573,7 @@ export function classifyTaskAndRouting(params: {
       mentionsPlanner,
       mentionsCalendar,
       mentionsAnalysis,
+      mentionsInterfacePrefs,
       wordCount,
     });
     const baseComplexity = scoreDeterministicComplexity({
@@ -591,6 +615,7 @@ export function classifyTaskAndRouting(params: {
       mentionsPlanner,
       mentionsCalendar,
       mentionsAnalysis,
+      mentionsInterfacePrefs,
       wordCount,
     });
 

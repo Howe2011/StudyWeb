@@ -100,7 +100,8 @@ export interface AgentAffectedResourceRef {
     | 'mcq_folder'
     | 'task'
     | 'calendar_block'
-    | 'schedule_plan';
+    | 'schedule_plan'
+    | 'workspace';
   id: string;
   title: string;
 }

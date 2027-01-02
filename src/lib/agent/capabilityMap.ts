@@ -199,15 +199,20 @@ export const STUDYWEB_DOMAIN_SPECS: readonly StudyWebCapabilityDomainSpec[] = [
   },
   {
     id: 'navigation_ui',
-    label: 'Navigation & View Routing',
+    label: 'Interface Preferences, Home Layout & Navigation',
     summary:
-      'Declarative routing architecture (`resolveNavigationTarget` / `NavigationIntentContract`); arbitrary DOM manipulation and UI scraping remain permanently prohibited.',
-    status: 'planned',
+      'Declarative preferences for Home Dashboard widgets and Calendar/Planner display modes plus planned navigation routing; arbitrary HTML/CSS/code/DOM manipulation remains permanently prohibited.',
+    status: 'partial',
     domainInvariants: [
+      'Home Dashboard, Calendar, and Planner changes use strictly validated declarative preference schemas — never raw HTML, CSS, code, or DOM selectors.',
+      'Dashboard updates never wipe the final widget or delete underlying user study data.',
       'Agent navigation MUST use declarative navigation intents rather than DOM selectors or synthetic clicks.',
-      'No component state outside explicit gateway APIs can be mutated directly.',
     ],
-    registeredTools: [],
+    registeredTools: [
+      'get_interface_preferences',
+      'update_home_layout',
+      'update_calendar_planner_preferences',
+    ],
     plannedContracts: [
       {
         id: 'open_resource_in_workspace',

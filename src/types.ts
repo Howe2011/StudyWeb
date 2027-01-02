@@ -430,6 +430,13 @@ export interface TodoTaskItem {
   topicId?: string;
   subjectOnly?: boolean; // When true, lives only in the subject's Tasks tab until pushed to Planner
   dueDate: string;
+  /**
+   * Explicit Calendar placement date (separate from `dueDate` deadline):
+   * - `undefined`: legacy compatibility — fall back to `dueDate`
+   * - `YYYY-MM-DD`: explicitly placed on that calendar date
+   * - `null`: explicitly unscheduled from Calendar without deleting the task
+   */
+  calendarDate?: string | null;
   priority: 0 | 1 | 2 | 3; // 0=None, 1=Low, 2=Normal, 3=High
   done: boolean;
   doneAt?: string;
@@ -464,6 +471,24 @@ export interface PlannerSchedulePrefs {
   weekdayStart: string;
   weekendStart: string;
   availHours: number[]; // Mon..Sun 7 numbers
+}
+
+export type CalendarDefaultView = 'month' | 'week' | 'day' | 'agenda';
+
+export interface CalendarPreferences {
+  defaultView?: CalendarDefaultView;
+  compactLayout?: boolean;
+  showCompletedTasks?: boolean;
+}
+
+export type PlannerDefaultGroupMode = 'due' | 'cat' | 'sub' | 'pri' | 'none';
+export type PlannerDefaultSortMode = 'due' | 'pri' | 'new' | 'az';
+
+export interface PlannerPreferences {
+  defaultGroupMode?: PlannerDefaultGroupMode;
+  defaultSortMode?: PlannerDefaultSortMode;
+  compactLayout?: boolean;
+  showCompletedTasks?: boolean;
 }
 
 export interface HomeWidgetPrefs {
@@ -506,7 +531,9 @@ export type HomeWidgetId =
   | 'subjectBreakdown'
   | 'topicChecklist'
   | 'gradeTargetTracker'
-  | 'communityNotes';
+  | 'communityNotes'
+  | 'revisionPriorities'
+  | 'quickActions';
 
 export interface HomeWidgetLayoutItem {
   id: HomeWidgetId;
@@ -606,6 +633,9 @@ export interface WorkspaceData {
   };
   homeWidgets: HomeWidgetPrefs;
   homeLayout?: HomeWidgetLayoutItem[];
+  homeLayoutVersion?: number;
+  calendarPrefs?: CalendarPreferences;
+  plannerViewPrefs?: PlannerPreferences;
   deletedIds?: Record<string, string>;
   updatedAt: string;
 }

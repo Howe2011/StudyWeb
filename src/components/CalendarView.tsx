@@ -20,12 +20,25 @@ import type { AppNavigateFn } from '../app/navigation';
 import { getVisibleNoteTopics, normalizeSubjectRef, UNCATEGORIZED_SUBJECT_ID } from '../domain/resources';
 import {
   isExamCalendarBlock,
-  isExamOrTestTask,
   isExamTitle,
   normalizePlannerGroups,
   resolveCalendarBlockColor,
   resolveTaskGroupInfo,
 } from '../lib/plannerGroups';
+import {
+  buildLinkedBlockMap,
+  createCanonicalTask,
+  deduplicateLinkedCalendarBlocks,
+  getCalendarItemsForDate,
+  isValidIsoDate,
+  isValidTimeHHMM,
+  moveOrUpdateCalendarBlock,
+  removeCalendarBlockAndUnscheduleTask,
+  resolveEffectiveCalendarDate,
+  scheduleTaskOnCalendar,
+  unscheduleTaskFromCalendar,
+  updateCanonicalTask,
+} from '../lib/plannerCalendarSync';
 import {
   autoGenerateStudySchedule,
   DEFAULT_PLANNER_PREFS,
@@ -46,7 +59,7 @@ interface CalendarViewProps {
 }
 
 type CalViewMode = 'month' | 'week' | 'day' | 'agenda';
-type QuickAddTab = 'session' | 'exam' | 'busy';
+type QuickAddTab = 'task' | 'session' | 'exam' | 'busy';
 
 const DAYS_SHORT = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const DURATION_OPTIONS = [15, 25, 30, 45, 60, 75, 90, 120];
@@ -118,11 +131,22 @@ export function CalendarView({
   sidebarOpen = true,
 }: CalendarViewProps) {
   const todayStr = useMemo(() => getLocalTodayIso(), []);
-  const [calMode, setCalMode] = useState<CalViewMode>('week');
+  const calPrefs = workspace.calendarPrefs;
+  const compactLayout = Boolean(calPrefs?.compactLayout);
+  const showCompletedTasks = calPrefs?.showCompletedTasks !== false;
+  const [calMode, setCalMode] = useState<CalViewMode>(
+    () => calPrefs?.defaultView || 'week'
+  );
   const [refDate, setRefDate] = useState<string>(() => focusDate || todayStr);
 
   useEffect(() => {
-    if (focusDate && /^\d{4}-\d{2}-\d{2}$/.test(focusDate)) {
+    if (calPrefs?.defaultView) {
+      setCalMode(calPrefs.defaultView);
+    }
+  }, [calPrefs?.defaultView]);
+
+  useEffect(() => {
+    if (focusDate && isValidIsoDate(focusDate)) {
       setRefDate(focusDate);
     }
   }, [focusDate]);
@@ -187,11 +211,19 @@ export function CalendarView({
   const [qaSubjId, setQaSubjId] = useState<string>(() => workspace.subjects[0]?.id || '');
   const [qaGroupId, setQaGroupId] = useState<string>('');
   const [qaDate, setQaDate] = useState<string>(todayStr);
+  const [qaDueDate, setQaDueDate] = useState<string>('');
   const [qaTime, setQaTime] = useState<string>('17:00');
   const [qaEndTime, setQaEndTime] = useState<string>('18:00');
   const [qaMins, setQaMins] = useState<number>(45);
   const [qaKind, setQaKind] = useState<'revision' | 'flashcards' | 'past-paper'>('revision');
   const [qaTitle, setQaTitle] = useState<string>('');
+  const [qaTaskTimed, setQaTaskTimed] = useState<boolean>(false);
+
+  // Opt-in timed scheduling state for Edit Task modal
+  const [taskEditTimed, setTaskEditTimed] = useState<boolean>(false);
+  const [taskEditCalDate, setTaskEditCalDate] = useState<string>('');
+  const [taskEditTime, setTaskEditTime] = useState<string>('');
+  const [taskEditDur, setTaskEditDur] = useState<string>('');
 
   // Auto-Plan modal state (subject-only!)
   const prefs = workspace.plannerPrefs || DEFAULT_PLANNER_PREFS;
@@ -242,79 +274,77 @@ export function CalendarView({
     return map;
   }, [allExams]);
 
+  const dedupedBlocks = useMemo(
+    () => deduplicateLinkedCalendarBlocks(workspace.calendarBlocks),
+    [workspace.calendarBlocks]
+  );
+
   const blocksByDate = useMemo(() => {
     const map = new Map<string, CalendarStudyBlock[]>();
-    const seenTodoIds = new Set<string>();
-    for (const b of workspace.calendarBlocks) {
+    for (const b of dedupedBlocks) {
       if (isExamCalendarBlock(b)) continue;
-      if (b.todoId) {
-        if (seenTodoIds.has(b.todoId)) continue;
-        seenTodoIds.add(b.todoId);
-      }
+      if (!showCompletedTasks && b.done && b.todoId) continue;
       const list = map.get(b.date) || [];
       list.push(b);
       map.set(b.date, list);
     }
     map.forEach((arr) => arr.sort((a, b) => a.startTime.localeCompare(b.startTime)));
     return map;
-  }, [workspace.calendarBlocks]);
+  }, [dedupedBlocks, showCompletedTasks]);
 
   const plannerGroups = useMemo(
     () => normalizePlannerGroups(workspace.plannerGroups),
     [workspace.plannerGroups]
   );
 
-  const linkedBlockByTodoId = useMemo(() => {
-    const map = new Map<string, CalendarStudyBlock>();
-    for (const b of workspace.calendarBlocks) {
-      if (b.todoId && !map.has(b.todoId)) {
-        map.set(b.todoId, b);
-      }
-    }
-    return map;
-  }, [workspace.calendarBlocks]);
+  const linkedBlockByTodoId = useMemo(
+    () => buildLinkedBlockMap(dedupedBlocks),
+    [dedupedBlocks]
+  );
 
   const openTodos = useMemo(
     () =>
       workspace.todos
         .filter((t) => !t.done && !t.subjectOnly)
-        .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999') || b.priority - a.priority),
+        .sort((a, b) => {
+          const da = resolveEffectiveCalendarDate(a) || a.dueDate || '9999';
+          const db = resolveEffectiveCalendarDate(b) || b.dueDate || '9999';
+          return da.localeCompare(db) || b.priority - a.priority;
+        }),
     [workspace.todos]
   );
 
   const unscheduledTodos = useMemo(
-    () => openTodos.filter((t) => !linkedBlockByTodoId.has(t.id)),
+    () =>
+      openTodos.filter(
+        (t) => !linkedBlockByTodoId.has(t.id) && resolveEffectiveCalendarDate(t) === null
+      ),
     [openTodos, linkedBlockByTodoId]
   );
 
   const todosByDate = useMemo(() => {
     const map = new Map<string, TodoTaskItem[]>();
+    const candidateDates = new Set<string>();
     for (const t of workspace.todos) {
-      if (t.subjectOnly) continue;
-      if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
-      // If a task already has a linked Calendar block on ANY date, never double-render it
-      if (linkedBlockByTodoId.has(t.id)) continue;
-      // Avoid duplicating an exam todo already shown via unifiedExams on the same day
-      if (isExamOrTestTask(t)) {
-        const dayExams = examsByDate.get(t.dueDate) || [];
-        const normTitle = t.title.toLowerCase().trim();
-        const matchesExam = dayExams.some(
-          (ex) =>
-            (t.subjectId && ex.subjectId === t.subjectId) ||
-            ex.title.toLowerCase().trim() === normTitle ||
-            ex.displayLabel.toLowerCase().trim() === normTitle
-        );
-        if (matchesExam) continue;
-      }
-      const list = map.get(t.dueDate) || [];
-      list.push(t);
-      map.set(t.dueDate, list);
+      const eff = resolveEffectiveCalendarDate(t);
+      if (eff) candidateDates.add(eff);
     }
-    map.forEach((arr) =>
-      arr.sort((a, b) => Number(a.done) - Number(b.done) || b.priority - a.priority)
-    );
+    for (const iso of candidateDates) {
+      const { dateOnlyTasks } = getCalendarItemsForDate(
+        workspace.todos,
+        dedupedBlocks,
+        iso,
+        examsByDate.get(iso)
+      );
+      const filtered = showCompletedTasks
+        ? dateOnlyTasks
+        : dateOnlyTasks.filter((t) => !t.done);
+      if (filtered.length > 0) {
+        map.set(iso, filtered);
+      }
+    }
     return map;
-  }, [workspace.todos, linkedBlockByTodoId, examsByDate]);
+  }, [workspace.todos, dedupedBlocks, examsByDate, showCompletedTasks]);
 
   const editingBlock = useMemo(
     () => workspace.calendarBlocks.find((b) => b.id === editingBlockId) || null,
@@ -325,6 +355,16 @@ export function CalendarView({
     () => workspace.todos.find((t) => t.id === editingTodoId) || null,
     [workspace.todos, editingTodoId]
   );
+
+  useEffect(() => {
+    if (!editingTodo) return;
+    const linked = linkedBlockByTodoId.get(editingTodo.id);
+    const effCal = linked?.date || resolveEffectiveCalendarDate(editingTodo) || '';
+    setTaskEditCalDate(effCal);
+    setTaskEditTimed(Boolean(linked));
+    setTaskEditTime(linked?.startTime || '');
+    setTaskEditDur(linked ? String(linked.durationMins) : '');
+  }, [editingTodo?.id]);
 
   const autoPlannedCount = useMemo(
     () =>
@@ -360,6 +400,8 @@ export function CalendarView({
     }
     setQuickAddTab(tab);
     setQaDate(dateIso);
+    setQaDueDate('');
+    setQaTaskTimed(false);
     setQaTime(suggestedStart);
     setQaEndTime(addMinutesToTime(suggestedStart, 60));
     setQaMins(tab === 'exam' ? 90 : 45);
@@ -639,6 +681,42 @@ export function CalendarView({
     e.preventDefault();
     if (!qaDate) return;
 
+    if (quickAddTab === 'task') {
+      const clean = qaTitle.trim();
+      if (!clean) return;
+      const isExam = isExamTitle(clean);
+      const task = createCanonicalTask({
+        title: clean,
+        subjectId: qaSubjId || undefined,
+        dueDate: qaDueDate || '',
+        calendarDate: qaDate,
+        category: isExam ? 'exam' : qaGroupId || plannerGroups[0]?.id || 'oth',
+        priority: 0,
+        done: false,
+        addedToday: qaDate === todayStr ? todayStr : '',
+      });
+      onUpdateWorkspace((prev) => {
+        const withTask: WorkspaceData = {
+          ...prev,
+          todos: [task, ...prev.todos],
+          updatedAt: new Date().toISOString(),
+        };
+        if (qaTaskTimed && isValidTimeHHMM(qaTime) && qaMins >= 5) {
+          return scheduleTaskOnCalendar(withTask, {
+            todoId: task.id,
+            date: qaDate,
+            timed: true,
+            startTime: qaTime,
+            durationMins: qaMins,
+          });
+        }
+        return withTask;
+      });
+      setQuickAddOpen(false);
+      showToast(`Added task "${clean}" on ${formatShortExamDate(qaDate)}`);
+      return;
+    }
+
     if (quickAddTab === 'busy') {
       const sMins = timeToMins(qaTime);
       const eMins = timeToMins(qaEndTime);
@@ -720,47 +798,17 @@ export function CalendarView({
   const handlePatchBlock = (id: string, patch: Partial<CalendarStudyBlock>) => {
     onUpdateWorkspace((prev) => {
       const target = prev.calendarBlocks.find((b) => b.id === id);
-      const nextBlocks = prev.calendarBlocks.map((b) => {
-        if (b.id !== id) return b;
-        const safeKind = isExamCalendarBlock(b) ? 'exam' : patch.kind ?? b.kind;
-        const next: CalendarStudyBlock = {
-          ...b,
-          ...patch,
-          kind: safeKind,
-          manual: true,
-        };
-        if (
-          next.kind === 'busy' &&
-          (patch.startTime !== undefined || patch.durationMins !== undefined)
-        ) {
-          next.endTime = addMinutesToTime(next.startTime, next.durationMins);
-        }
-        return next;
-      });
-      // Sync done/groupId/title/date/subject/duration changes back to linked Planner todo
-      const nextTodos = target?.todoId
-        ? prev.todos.map((t) =>
-            t.id === target.todoId
-              ? {
-                  ...t,
-                  ...(patch.done !== undefined
-                    ? { done: patch.done, doneAt: patch.done ? todayStr : undefined }
-                    : {}),
-                  ...(patch.title !== undefined ? { title: patch.title } : {}),
-                  ...(patch.subjectId !== undefined ? { subjectId: patch.subjectId } : {}),
-                  ...(patch.groupId !== undefined ? { category: patch.groupId } : {}),
-                  ...(patch.date !== undefined ? { dueDate: patch.date } : {}),
-                  ...(patch.durationMins !== undefined ? { estMins: patch.durationMins } : {}),
-                }
-              : t
-          )
-        : prev.todos;
-      return {
-        ...prev,
-        todos: nextTodos,
-        calendarBlocks: nextBlocks,
-        updatedAt: new Date().toISOString(),
-      };
+      const normalizedPatch: Partial<CalendarStudyBlock> = { ...patch };
+      if (
+        target?.kind === 'busy' &&
+        (patch.startTime !== undefined || patch.durationMins !== undefined)
+      ) {
+        normalizedPatch.endTime = addMinutesToTime(
+          patch.startTime ?? target.startTime,
+          patch.durationMins ?? target.durationMins
+        );
+      }
+      return moveOrUpdateCalendarBlock(prev, id, normalizedPatch);
     });
   };
 
@@ -784,71 +832,27 @@ export function CalendarView({
   };
 
   const handleDeleteBlock = (id: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      calendarBlocks: prev.calendarBlocks.filter((b) => b.id !== id),
-      updatedAt: new Date().toISOString(),
-    }));
+    const target = workspace.calendarBlocks.find((b) => b.id === id);
+    onUpdateWorkspace((prev) => removeCalendarBlockAndUnscheduleTask(prev, id));
     if (editingBlockId === id) setEditingBlockId(null);
+    if (target?.todoId) {
+      showToast('Removed from Calendar — task kept in Planner');
+    }
   };
 
   const handleToggleTodo = (todoId: string) => {
     onUpdateWorkspace((prev) => {
       const target = prev.todos.find((t) => t.id === todoId);
       const nextDone = target ? !target.done : true;
-      return {
-        ...prev,
-        todos: prev.todos.map((t) =>
-          t.id === todoId
-            ? { ...t, done: nextDone, doneAt: nextDone ? todayStr : undefined }
-            : t
-        ),
-        calendarBlocks: prev.calendarBlocks.map((b) =>
-          b.todoId === todoId ? { ...b, done: nextDone } : b
-        ),
-        updatedAt: new Date().toISOString(),
-      };
+      return updateCanonicalTask(prev, todoId, {
+        done: nextDone,
+        doneAt: nextDone ? todayStr : undefined,
+      });
     });
   };
 
   const handleUpdateTodo = (todoId: string, patch: Partial<TodoTaskItem>) => {
-    onUpdateWorkspace((prev) => {
-      const nextTodos = prev.todos.map((t) => (t.id === todoId ? { ...t, ...patch } : t));
-      const updated = nextTodos.find((t) => t.id === todoId);
-      const validDue =
-        updated?.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(updated.dueDate)
-          ? updated.dueDate
-          : undefined;
-      const nextBlocks = updated
-        ? prev.calendarBlocks.map((b) => {
-            if (b.todoId !== todoId) return b;
-            const isExam = isExamOrTestTask(updated);
-            const grp = resolveTaskGroupInfo(
-              updated,
-              plannerGroups,
-              updated.subjectId ? subjById.get(updated.subjectId) : undefined
-            );
-            return {
-              ...b,
-              title: updated.title,
-              subjectId: updated.subjectId,
-              groupId: isExam ? 'exam' : grp.id,
-              kind: isExam ? ('exam' as const) : b.kind === 'exam' ? ('revision' as const) : b.kind,
-              done: updated.done,
-              ...(validDue ? { date: validDue } : {}),
-              ...(typeof updated.estMins === 'number' && updated.estMins >= 15
-                ? { durationMins: updated.estMins }
-                : {}),
-            };
-          })
-        : prev.calendarBlocks;
-      return {
-        ...prev,
-        todos: nextTodos,
-        calendarBlocks: nextBlocks,
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    onUpdateWorkspace((prev) => updateCanonicalTask(prev, todoId, patch));
   };
 
   const handleSidebarAddTodo = (e: FormEvent) => {
@@ -859,11 +863,11 @@ export function CalendarView({
     const matchedSubj = workspace.subjects.find(
       (s) => s.name && clean.toLowerCase().includes(s.name.toLowerCase())
     );
-    const item: TodoTaskItem = {
-      id: makeId('todo'),
+    const item = createCanonicalTask({
       title: clean,
       subjectId: matchedSubj?.id,
       dueDate: sidebarQuickDue || '',
+      calendarDate: sidebarQuickDue ? sidebarQuickDue : null,
       priority: 0,
       done: false,
       category: isExam ? 'exam' : plannerGroups[0]?.id || 'oth',
@@ -873,8 +877,7 @@ export function CalendarView({
       steps: [],
       note: '',
       repeat: '',
-      createdAt: new Date().toISOString(),
-    };
+    });
     onUpdateWorkspace((prev) => ({
       ...prev,
       todos: [item, ...prev.todos],
@@ -886,59 +889,25 @@ export function CalendarView({
   };
 
   const handleScheduleTodoToCalendar = (td: TodoTaskItem, targetDate?: string) => {
-    const dateIso = targetDate || (td.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(td.dueDate) ? td.dueDate : refDate);
-    const isExam = isExamOrTestTask(td);
-    const grp = resolveTaskGroupInfo(
-      td,
-      plannerGroups,
-      td.subjectId ? subjById.get(td.subjectId) : undefined
+    const dateIso =
+      targetDate && isValidIsoDate(targetDate)
+        ? targetDate
+        : isValidIsoDate(td.dueDate)
+        ? td.dueDate
+        : refDate;
+    onUpdateWorkspace((prev) =>
+      scheduleTaskOnCalendar(prev, { todoId: td.id, date: dateIso, timed: false })
     );
-    onUpdateWorkspace((prev) => {
-      const existing = prev.calendarBlocks.find((b) => b.todoId === td.id);
-      const nextBlocks = existing
-        ? prev.calendarBlocks
-            .filter((b) => b.todoId !== td.id || b.id === existing.id)
-            .map((b) =>
-              b.id === existing.id
-                ? {
-                    ...b,
-                    date: dateIso,
-                    title: td.title,
-                    subjectId: td.subjectId,
-                    groupId: isExam ? 'exam' : grp.id,
-                    kind: isExam ? ('exam' as const) : ('revision' as const),
-                    done: td.done,
-                    manual: true,
-                  }
-                : b
-            )
-        : [
-            ...prev.calendarBlocks,
-            {
-              id: makeId('blk'),
-              date: dateIso,
-              startTime: isExam ? '09:00' : '17:00',
-              durationMins: td.estMins || (isExam ? 90 : 45),
-              title: td.title,
-              subjectId: td.subjectId,
-              groupId: isExam ? 'exam' : grp.id,
-              todoId: td.id,
-              kind: isExam ? ('exam' as const) : ('revision' as const),
-              done: td.done,
-              manual: true,
-            },
-          ];
-      return {
-        ...prev,
-        todos:
-          !td.dueDate || td.dueDate !== dateIso
-            ? prev.todos.map((t) => (t.id === td.id ? { ...t, dueDate: dateIso } : t))
-            : prev.todos,
-        calendarBlocks: nextBlocks,
-        updatedAt: new Date().toISOString(),
-      };
-    });
-    showToast(`Scheduled "${td.title}" on ${formatShortExamDate(dateIso)}`);
+    showToast(`Added "${td.title}" to ${formatShortExamDate(dateIso)} (all-day)`);
+  };
+
+  const handleUnscheduleTodo = (todoId: string) => {
+    onUpdateWorkspace((prev) => unscheduleTaskFromCalendar(prev, todoId));
+    setTaskEditCalDate('');
+    setTaskEditTimed(false);
+    setTaskEditTime('');
+    setTaskEditDur('');
+    showToast('Removed from Calendar — task kept in Planner');
   };
 
   const handleDropOnDay = (targetIso: string) => {
@@ -1200,6 +1169,7 @@ export function CalendarView({
                       const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
                       const grp = resolveTaskGroupInfo(td, plannerGroups, subj);
                       const linkedBlk = linkedBlockByTodoId.get(td.id);
+                      const effCal = linkedBlk?.date || resolveEffectiveCalendarDate(td);
                       const isOverdue = Boolean(td.dueDate && td.dueDate < todayStr);
                       return (
                         <div
@@ -1254,16 +1224,21 @@ export function CalendarView({
                                 }`}
                               >
                                 {grp.isExam ? 'EXAM' : grp.name}
-                                {td.dueDate ? ` · ${formatShortExamDate(td.dueDate)}` : ''}
+                                {td.dueDate ? ` · due ${formatShortExamDate(td.dueDate)}` : ''}
                               </span>
-                              {linkedBlk ? (
+                              {effCal ? (
                                 <button
                                   type="button"
-                                  onClick={() => setRefDate(linkedBlk.date)}
-                                  title="Jump to scheduled block"
+                                  onClick={() => setRefDate(effCal)}
+                                  title={
+                                    linkedBlk
+                                      ? `Jump to timed block (${linkedBlk.startTime})`
+                                      : 'Jump to scheduled all-day task'
+                                  }
                                   className="font-mono-num cursor-pointer rounded bg-[var(--e3)]/12 px-1.5 py-0.5 text-[10px] font-bold text-[var(--e3)] tabular-nums hover:bg-[var(--e3)]/20"
                                 >
-                                  {formatShortExamDate(linkedBlk.date)}
+                                  {formatShortExamDate(effCal)}
+                                  {linkedBlk ? ` · ${linkedBlk.startTime}` : ''}
                                 </button>
                               ) : (
                                 <button
@@ -1382,7 +1357,9 @@ export function CalendarView({
                       e.preventDefault();
                       handleDropOnDay(iso);
                     }}
-                    className={`flex min-h-[240px] flex-col gap-2 rounded-xl border p-2.5 transition-colors ${
+                    className={`flex flex-col rounded-xl border transition-colors ${
+                      compactLayout ? 'min-h-[190px] gap-1.5 p-2' : 'min-h-[240px] gap-2 p-2.5'
+                    } ${
                       isDropHere
                         ? 'border-[var(--e3)] bg-[color-mix(in_srgb,var(--e3)_10%,var(--bg))] ring-1 ring-[var(--e3)]'
                         : isToday
@@ -1461,102 +1438,128 @@ export function CalendarView({
                       </button>
                     ))}
 
-                    <div className="flex-1 space-y-1.5">
-                      {/* Due Tasks (synced group colors; yellow-black for Exam/Test) */}
-                      {dayTodos.map((td) => {
-                        const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
-                        const grpInfo = resolveTaskGroupInfo(td, plannerGroups, subj);
-                        if (grpInfo.isExam) {
-                          return (
-                            <div
-                              key={td.id}
-                              className={`flex items-start gap-1.5 rounded-lg border border-[#111827] bg-[#FDE047] text-[#111827] ${
-                                oneDay ? 'p-2.5' : 'p-2'
-                              } ${td.done ? 'opacity-55' : ''}`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleToggleTodo(td.id)}
-                                aria-label={td.done ? 'Mark incomplete' : 'Mark complete'}
-                                className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border border-[#111827] ${
-                                  td.done ? 'bg-[#111827] text-[#FDE047]' : 'bg-transparent'
-                                }`}
-                              >
-                                {td.done && <Check className="h-2.5 w-2.5" aria-hidden="true" />}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingTodoId(td.id)}
-                                className="min-w-0 flex-1 cursor-pointer text-left"
-                              >
-                                <span className="font-mono-num mr-1 rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047] tabular-nums">
-                                  EXAM · {formatShortExamDate(td.dueDate)}
-                                </span>
-                                <span
-                                  className={`line-clamp-2 font-extrabold leading-snug text-[#111827] ${
-                                    oneDay ? 'text-[15px]' : 'text-[12.5px]'
-                                  } ${td.done ? 'line-through' : ''}`}
-                                >
-                                  {td.title}
-                                </span>
-                              </button>
-                            </div>
-                          );
-                        }
-                        return (
-                          <div
-                            key={td.id}
-                            style={{
-                              backgroundColor: `color-mix(in srgb, ${grpInfo.color} 8%, var(--card))`,
-                              borderColor: `color-mix(in srgb, ${grpInfo.color} 38%, var(--line))`,
-                            }}
-                            className={`flex items-start gap-1.5 rounded-lg border ${
-                              oneDay ? 'p-2.5' : 'p-2'
-                            } ${td.done ? 'opacity-55' : ''}`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => handleToggleTodo(td.id)}
-                              aria-label={td.done ? 'Mark incomplete' : 'Mark complete'}
-                              style={{
-                                borderColor: td.done ? 'var(--ok)' : grpInfo.color,
-                                backgroundColor: td.done ? 'var(--ok)' : 'transparent',
-                              }}
-                              className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border ${
-                                td.done ? 'text-white' : ''
-                              }`}
-                            >
-                              {td.done && <Check className="h-2.5 w-2.5" aria-hidden="true" />}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingTodoId(td.id)}
-                              className="min-w-0 flex-1 cursor-pointer text-left"
-                            >
-                              <div
-                                className={`line-clamp-2 font-semibold leading-snug text-[var(--ink)] ${
-                                  oneDay ? 'text-[15px]' : 'text-[12.5px]'
-                                } ${td.done ? 'line-through' : ''}`}
-                                title={td.title}
-                              >
-                                {td.title}
-                              </div>
-                              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink)]/75">
-                                <span
-                                  className="h-2 w-2 shrink-0 rounded-full"
-                                  style={{ backgroundColor: grpInfo.color }}
-                                />
-                                <span className="truncate">
-                                  {grpInfo.name}
-                                  {subj ? ` · ${subj.name}` : ''}
-                                </span>
-                              </div>
-                            </button>
+                    <div className="flex-1 space-y-2">
+                      {/* All-day / Date-only Tasks Section (distinct from timed events) */}
+                      {dayTodos.length > 0 && (
+                        <div className="space-y-1.5 rounded-lg border border-dashed border-[var(--line)] bg-[var(--card)]/65 p-1.5">
+                          <div className="px-0.5 text-[10px] font-semibold text-[var(--mute)]">
+                            All-day · Tasks ({dayTodos.length})
                           </div>
-                        );
-                      })}
+                          {dayTodos.map((td) => {
+                            const subj = td.subjectId ? subjById.get(td.subjectId) : undefined;
+                            const grpInfo = resolveTaskGroupInfo(td, plannerGroups, subj);
+                            if (grpInfo.isExam) {
+                              return (
+                                <div
+                                  key={td.id}
+                                  draggable
+                                  onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                    setDragTodoId(td.id);
+                                    setDragBlockId(null);
+                                    e.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  onDragEnd={() => {
+                                    setDragTodoId(null);
+                                    setDragOverDate(null);
+                                  }}
+                                  className={`flex cursor-grab items-start gap-1.5 rounded-md border border-[#111827] bg-[#FDE047] text-[#111827] active:cursor-grabbing ${
+                                    oneDay ? 'p-2.5' : 'p-1.5'
+                                  } ${td.done ? 'opacity-55' : ''}`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleTodo(td.id)}
+                                    aria-label={td.done ? 'Mark incomplete' : 'Mark complete'}
+                                    className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border border-[#111827] ${
+                                      td.done ? 'bg-[#111827] text-[#FDE047]' : 'bg-transparent'
+                                    }`}
+                                  >
+                                    {td.done && <Check className="h-2.5 w-2.5" aria-hidden="true" />}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTodoId(td.id)}
+                                    className="min-w-0 flex-1 cursor-pointer text-left"
+                                  >
+                                    <span className="font-mono-num mr-1 rounded bg-[#111827] px-1 py-px text-[9px] font-black text-[#FDE047] tabular-nums">
+                                      EXAM{td.dueDate ? ` · ${formatShortExamDate(td.dueDate)}` : ''}
+                                    </span>
+                                    <span
+                                      className={`line-clamp-2 font-extrabold leading-snug text-[#111827] ${
+                                        oneDay ? 'text-[14px]' : 'text-[12px]'
+                                      } ${td.done ? 'line-through' : ''}`}
+                                    >
+                                      {td.title}
+                                    </span>
+                                  </button>
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={td.id}
+                                draggable
+                                onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                  setDragTodoId(td.id);
+                                  setDragBlockId(null);
+                                  e.dataTransfer.effectAllowed = 'move';
+                                }}
+                                onDragEnd={() => {
+                                  setDragTodoId(null);
+                                  setDragOverDate(null);
+                                }}
+                                style={{
+                                  backgroundColor: `color-mix(in srgb, ${grpInfo.color} 7%, var(--card))`,
+                                  borderColor: `color-mix(in srgb, ${grpInfo.color} 34%, var(--line))`,
+                                }}
+                                className={`flex cursor-grab items-start gap-1.5 rounded-md border active:cursor-grabbing ${
+                                  oneDay ? 'p-2.5' : 'p-1.5'
+                                } ${td.done ? 'opacity-55' : ''}`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleTodo(td.id)}
+                                  aria-label={td.done ? 'Mark incomplete' : 'Mark complete'}
+                                  style={{
+                                    borderColor: td.done ? 'var(--ok)' : grpInfo.color,
+                                    backgroundColor: td.done ? 'var(--ok)' : 'transparent',
+                                  }}
+                                  className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border ${
+                                    td.done ? 'text-white' : ''
+                                  }`}
+                                >
+                                  {td.done && <Check className="h-2.5 w-2.5" aria-hidden="true" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTodoId(td.id)}
+                                  className="min-w-0 flex-1 cursor-pointer text-left"
+                                >
+                                  <div
+                                    className={`line-clamp-2 font-semibold leading-snug text-[var(--ink)] ${
+                                      oneDay ? 'text-[14px]' : 'text-[12px]'
+                                    } ${td.done ? 'line-through' : ''}`}
+                                    title={td.title}
+                                  >
+                                    {td.title}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-1 text-[10.5px] font-medium text-[var(--mute)]">
+                                    <span
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                      style={{ backgroundColor: grpInfo.color }}
+                                    />
+                                    <span className="truncate">
+                                      {subj ? subj.name : grpInfo.name}
+                                    </span>
+                                  </div>
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
 
-                      {/* Study & Busy Blocks (Draggable + Quick Done Checkbox + Click to Edit) */}
+                      {/* Timed Study & Busy Blocks */}
                       {blocks.map((b) => {
                         const col = blockAccentColor(b);
                         const isBusy = b.kind === 'busy';
@@ -1925,9 +1928,9 @@ export function CalendarView({
                         {dayTodos.map((td) => (
                           <div
                             key={td.id}
-                            className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm ${
-                              td.done ? 'opacity-55' : ''
-                            }`}
+                            className={`flex items-center justify-between gap-3 bg-[var(--bg)]/45 text-sm ${
+                              compactLayout ? 'px-3 py-1.5' : 'px-4 py-2.5'
+                            } ${td.done ? 'opacity-55' : ''}`}
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-2.5">
                               <button
@@ -1951,8 +1954,8 @@ export function CalendarView({
                                 {td.title}
                               </button>
                             </div>
-                            <span className="shrink-0 text-xs font-medium text-[var(--ink)]/70">
-                              Task
+                            <span className="shrink-0 text-xs font-medium text-[var(--mute)]">
+                              All-day · Task
                               {td.subjectId && subjById.get(td.subjectId)
                                 ? ` · ${subjById.get(td.subjectId)?.name}`
                                 : ''}
@@ -2053,12 +2056,13 @@ export function CalendarView({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
+            <div className="grid grid-cols-4 gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
               {(
                 [
+                  ['task', 'Task'],
                   ['session', 'Study'],
-                  ['exam', 'Exam Date'],
-                  ['busy', 'Busy Time'],
+                  ['exam', 'Exam'],
+                  ['busy', 'Busy'],
                 ] as const
               ).map(([tab, label]) => (
                 <button
@@ -2102,7 +2106,7 @@ export function CalendarView({
                   </select>
                 </label>
 
-                {quickAddTab === 'session' ? (
+                {quickAddTab === 'session' || quickAddTab === 'task' ? (
                   <label className="text-xs font-semibold text-[var(--mute)]">
                     Group &amp; Color
                     <select
@@ -2145,76 +2149,161 @@ export function CalendarView({
               </label>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label className="text-xs font-semibold text-[var(--mute)]">
-                Date
-                <input
-                  type="date"
-                  required
-                  value={qaDate}
-                  onChange={(e) => setQaDate(e.target.value)}
-                  className="sd-input mt-1 text-xs"
-                />
-              </label>
-              <label className="text-xs font-semibold text-[var(--mute)]">
-                {quickAddTab === 'busy' ? 'From' : 'Start'}
-                <input
-                  type="time"
-                  required
-                  value={qaTime}
-                  onChange={(e) => setQaTime(e.target.value)}
-                  className="sd-input mt-1 text-xs"
-                />
-              </label>
-              {quickAddTab === 'busy' ? (
-                <label className="text-xs font-semibold text-[var(--mute)]">
-                  Until
+            {quickAddTab === 'task' ? (
+              <div className="space-y-3">
+                <label className="block text-xs font-semibold text-[var(--mute)]">
+                  Task title
                   <input
-                    type="time"
+                    type="text"
                     required
-                    value={qaEndTime}
-                    onChange={(e) => setQaEndTime(e.target.value)}
+                    value={qaTitle}
+                    onChange={(e) => setQaTitle(e.target.value)}
+                    placeholder="e.g. Finish Biology worksheet"
                     className="sd-input mt-1 text-xs"
                   />
                 </label>
-              ) : (
-                <label className="text-xs font-semibold text-[var(--mute)]">
-                  Length
-                  <select
-                    value={qaMins}
-                    onChange={(e) => setQaMins(Number(e.target.value))}
-                    className="sd-input mt-1 text-xs"
-                  >
-                    {DURATION_OPTIONS.map((m) => (
-                      <option key={m} value={m}>
-                        {m} min
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-            </div>
 
-            <label className="block text-xs font-semibold text-[var(--mute)]">
-              {quickAddTab === 'busy'
-                ? 'Label'
-                : quickAddTab === 'exam'
-                ? 'Paper / Label (optional)'
-                : 'Custom label (optional — defaults to subject name)'}
-              <input
-                type="text"
-                value={qaTitle}
-                onChange={(e) => setQaTitle(e.target.value)}
-                placeholder={
-                  quickAddTab === 'busy'
-                    ? 'e.g. Football match, appointment'
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="text-xs font-semibold text-[var(--mute)]">
+                    Calendar date
+                    <input
+                      type="date"
+                      required
+                      value={qaDate}
+                      onChange={(e) => setQaDate(e.target.value)}
+                      className="sd-input mt-1 text-xs"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-[var(--mute)]">
+                    Due date (optional)
+                    <input
+                      type="date"
+                      value={qaDueDate}
+                      onChange={(e) => setQaDueDate(e.target.value)}
+                      className="sd-input mt-1 text-xs"
+                    />
+                  </label>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                  <input
+                    type="checkbox"
+                    checked={qaTaskTimed}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setQaTaskTimed(next);
+                      if (!next) {
+                        setQaTime('');
+                      }
+                    }}
+                    className="accent-[var(--e3)]"
+                  />
+                  <span>Schedule specific time (optional — defaults to all-day task)</span>
+                </label>
+
+                {qaTaskTimed && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="text-xs font-semibold text-[var(--mute)]">
+                      Start time
+                      <input
+                        type="time"
+                        required
+                        value={qaTime}
+                        onChange={(e) => setQaTime(e.target.value)}
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                    <label className="text-xs font-semibold text-[var(--mute)]">
+                      Duration
+                      <select
+                        value={qaMins}
+                        onChange={(e) => setQaMins(Number(e.target.value))}
+                        className="sd-input mt-1 text-xs"
+                      >
+                        {DURATION_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {m} min
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="text-xs font-semibold text-[var(--mute)]">
+                    Date
+                    <input
+                      type="date"
+                      required
+                      value={qaDate}
+                      onChange={(e) => setQaDate(e.target.value)}
+                      className="sd-input mt-1 text-xs"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-[var(--mute)]">
+                    {quickAddTab === 'busy' ? 'From' : 'Start'}
+                    <input
+                      type="time"
+                      required
+                      value={qaTime}
+                      onChange={(e) => setQaTime(e.target.value)}
+                      className="sd-input mt-1 text-xs"
+                    />
+                  </label>
+                  {quickAddTab === 'busy' ? (
+                    <label className="text-xs font-semibold text-[var(--mute)]">
+                      Until
+                      <input
+                        type="time"
+                        required
+                        value={qaEndTime}
+                        onChange={(e) => setQaEndTime(e.target.value)}
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                  ) : (
+                    <label className="text-xs font-semibold text-[var(--mute)]">
+                      Length
+                      <select
+                        value={qaMins}
+                        onChange={(e) => setQaMins(Number(e.target.value))}
+                        className="sd-input mt-1 text-xs"
+                      >
+                        {DURATION_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {m} min
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <label className="block text-xs font-semibold text-[var(--mute)]">
+                  {quickAddTab === 'busy'
+                    ? 'Label'
                     : quickAddTab === 'exam'
-                    ? 'e.g. Paper 1: Non-Calculator'
-                    : subjById.get(qaSubjId)?.name || 'Revision'
-                }
-                className="sd-input mt-1 text-xs"
-              />
-            </label>
+                    ? 'Paper / Label (optional)'
+                    : 'Custom label (optional — defaults to subject name)'}
+                  <input
+                    type="text"
+                    value={qaTitle}
+                    onChange={(e) => setQaTitle(e.target.value)}
+                    placeholder={
+                      quickAddTab === 'busy'
+                        ? 'e.g. Football match, appointment'
+                        : quickAddTab === 'exam'
+                        ? 'e.g. Paper 1: Non-Calculator'
+                        : subjById.get(qaSubjId)?.name || 'Revision'
+                    }
+                    className="sd-input mt-1 text-xs"
+                  />
+                </label>
+              </>
+            )}
 
             <div className="flex justify-end gap-2 border-t border-[var(--line)] pt-3">
               <button
@@ -2225,7 +2314,9 @@ export function CalendarView({
                 Cancel
               </button>
               <button type="submit" className="sd-btn-pri px-4 py-1.5 text-xs">
-                {quickAddTab === 'exam'
+                {quickAddTab === 'task'
+                  ? 'Add Task'
+                  : quickAddTab === 'exam'
                   ? 'Save Exam Date'
                   : quickAddTab === 'busy'
                   ? 'Block Time'
@@ -2753,7 +2844,7 @@ export function CalendarView({
                   className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{editingBlock.todoId ? 'Unschedule' : 'Delete'}</span>
+                  <span>{editingBlock.todoId ? 'Remove from Calendar' : 'Delete'}</span>
                 </button>
               </div>
 
@@ -3022,7 +3113,7 @@ export function CalendarView({
 
               <div className="grid grid-cols-2 gap-2.5">
                 <label className="text-xs font-semibold text-[var(--mute)]">
-                  Due date
+                  Due date (deadline)
                   <input
                     type="date"
                     value={editingTodo.dueDate}
@@ -3030,6 +3121,130 @@ export function CalendarView({
                     className="sd-input mt-1 text-xs"
                   />
                 </label>
+                <label className="text-xs font-semibold text-[var(--mute)]">
+                  Calendar date
+                  <input
+                    type="date"
+                    value={taskEditCalDate}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      setTaskEditCalDate(nextDate);
+                      if (!nextDate) {
+                        handleUnscheduleTodo(editingTodo.id);
+                      } else if (taskEditTimed && isValidTimeHHMM(taskEditTime) && Number(taskEditDur) >= 5) {
+                        onUpdateWorkspace((prev) =>
+                          scheduleTaskOnCalendar(prev, {
+                            todoId: editingTodo.id,
+                            date: nextDate,
+                            timed: true,
+                            startTime: taskEditTime,
+                            durationMins: Number(taskEditDur),
+                          })
+                        );
+                      } else {
+                        onUpdateWorkspace((prev) =>
+                          scheduleTaskOnCalendar(prev, {
+                            todoId: editingTodo.id,
+                            date: nextDate,
+                            timed: false,
+                          })
+                        );
+                      }
+                    }}
+                    className="sd-input mt-1 text-xs"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-2 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 p-2.5">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                  <input
+                    type="checkbox"
+                    checked={taskEditTimed}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setTaskEditTimed(checked);
+                      if (!checked && taskEditCalDate) {
+                        onUpdateWorkspace((prev) =>
+                          scheduleTaskOnCalendar(prev, {
+                            todoId: editingTodo.id,
+                            date: taskEditCalDate,
+                            timed: false,
+                          })
+                        );
+                      }
+                    }}
+                    className="accent-[var(--e3)]"
+                  />
+                  <span>Schedule specific time</span>
+                </label>
+                {taskEditTimed && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[11px] font-semibold text-[var(--mute)]">
+                      Start time
+                      <input
+                        type="time"
+                        value={taskEditTime}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTaskEditTime(val);
+                          const dur = Number(taskEditDur);
+                          const dateIso = taskEditCalDate || editingTodo.dueDate || refDate;
+                          if (isValidIsoDate(dateIso) && isValidTimeHHMM(val) && dur >= 5) {
+                            setTaskEditCalDate(dateIso);
+                            onUpdateWorkspace((prev) =>
+                              scheduleTaskOnCalendar(prev, {
+                                todoId: editingTodo.id,
+                                date: dateIso,
+                                timed: true,
+                                startTime: val,
+                                durationMins: dur,
+                              })
+                            );
+                          }
+                        }}
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                    <label className="text-[11px] font-semibold text-[var(--mute)]">
+                      Duration (min)
+                      <input
+                        type="number"
+                        min={5}
+                        max={720}
+                        placeholder="e.g. 45"
+                        value={taskEditDur}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTaskEditDur(val);
+                          const dur = Number(val);
+                          const dateIso = taskEditCalDate || editingTodo.dueDate || refDate;
+                          if (
+                            isValidIsoDate(dateIso) &&
+                            isValidTimeHHMM(taskEditTime) &&
+                            Number.isFinite(dur) &&
+                            dur >= 5
+                          ) {
+                            setTaskEditCalDate(dateIso);
+                            onUpdateWorkspace((prev) =>
+                              scheduleTaskOnCalendar(prev, {
+                                todoId: editingTodo.id,
+                                date: dateIso,
+                                timed: true,
+                                startTime: taskEditTime,
+                                durationMins: dur,
+                              })
+                            );
+                          }
+                        }}
+                        className="sd-input mt-1 text-xs"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
                 <label className="text-xs font-semibold text-[var(--mute)]">
                   Priority
                   <select
@@ -3047,46 +3262,57 @@ export function CalendarView({
                     <option value={3}>High</option>
                   </select>
                 </label>
-              </div>
 
-              <label className="block text-xs font-semibold text-[var(--mute)]">
-                Linked Note
-                <select
-                  value={editingTodo.topicId || ''}
-                  onChange={(e) =>
-                    handleUpdateTodo(editingTodo.id, { topicId: e.target.value || undefined })
-                  }
-                  className="sd-input mt-1 text-xs"
-                >
-                  <option value="">None</option>
-                  {linkableNotes
-                    .filter(
-                      (n) =>
-                        !editingTodo.subjectId ||
-                        normalizeSubjectRef(n.subjectId) === editingTodo.subjectId
-                    )
-                    .map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.name}
-                      </option>
-                    ))}
-                </select>
-              </label>
+                <label className="block text-xs font-semibold text-[var(--mute)]">
+                  Linked Note
+                  <select
+                    value={editingTodo.topicId || ''}
+                    onChange={(e) =>
+                      handleUpdateTodo(editingTodo.id, { topicId: e.target.value || undefined })
+                    }
+                    className="sd-input mt-1 text-xs"
+                  >
+                    <option value="">None</option>
+                    {linkableNotes
+                      .filter(
+                        (n) =>
+                          !editingTodo.subjectId ||
+                          normalizeSubjectRef(n.subjectId) === editingTodo.subjectId
+                      )
+                      .map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = editingTodo;
-                  setEditingTodoId(null);
-                  handleScheduleTodoToCalendar(target, target.dueDate || refDate);
-                }}
-                className="sd-btn px-3 py-1.5 text-xs"
-              >
-                <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Pin as Time Block</span>
-              </button>
+              {taskEditCalDate || linkedBlockByTodoId.has(editingTodo.id) ? (
+                <button
+                  type="button"
+                  onClick={() => handleUnscheduleTodo(editingTodo.id)}
+                  className="sd-btn px-3 py-1.5 text-xs text-[var(--bad)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Remove from Calendar</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = editingTodo;
+                    setEditingTodoId(null);
+                    handleScheduleTodoToCalendar(target, target.dueDate || refDate);
+                  }}
+                  className="sd-btn px-3 py-1.5 text-xs"
+                >
+                  <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Add to Calendar</span>
+                </button>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 {onNavigate &&
                   editingTodo.topicId &&

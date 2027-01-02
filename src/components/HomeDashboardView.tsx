@@ -46,6 +46,16 @@ import {
 import { syncFlashcardReviewToAdaptive } from '../lib/adaptivePractice';
 import { renderRichInline } from '../lib/inlineRichText';
 import { isNoteEmpty } from '../lib/noteFormat';
+import {
+  createCanonicalTask,
+  deduplicateLinkedCalendarBlocks,
+  deleteCanonicalTask,
+  getCalendarItemsForDate,
+  isTaskActiveForToday,
+  moveOrUpdateCalendarBlock,
+  resolveEffectiveCalendarDate,
+  updateCanonicalTask,
+} from '../lib/plannerCalendarSync';
 import { isExamCalendarBlock, isExamOrTestTask, isExamTitle } from '../lib/plannerGroups';
 import {
   addLoggedStudyMinutes,
@@ -101,17 +111,31 @@ const WIDGET_CATALOG: WidgetMeta[] = [
   // Home & Tasks
   {
     id: 'todayOverview',
-    label: "Today's Overview",
-    desc: 'Daily revision progress bar, mins studied today, exam countdown & streak.',
+    label: 'Daily Overview',
+    desc: 'Task completion, minutes studied today, due flashcards, next exam & streak.',
     category: 'Home & Tasks',
     defaultCols: 12,
   },
   {
     id: 'todayTasks',
-    label: "Today's Tasks",
-    desc: 'Pulls due & active tasks directly from Planner with quick-add and mass delete.',
+    label: "Today's Priorities",
+    desc: 'Consolidated tasks from Planner with overdue alerts, quick-add & calendar status.',
     category: 'Home & Tasks',
-    defaultCols: 8,
+    defaultCols: 7,
+  },
+  {
+    id: 'revisionPriorities',
+    label: 'Revision Priorities',
+    desc: 'Surfaces due flashcards, weak topics, and low-readiness subjects to focus on next.',
+    category: 'Home & Tasks',
+    defaultCols: 6,
+  },
+  {
+    id: 'quickActions',
+    label: 'Quick Actions',
+    desc: 'Fast launches for Focus Timer, Due Cards, New Task, Calendar, and Notes Studio.',
+    category: 'Home & Tasks',
+    defaultCols: 12,
   },
   {
     id: 'timer',
@@ -566,9 +590,14 @@ export function HomeDashboardView({
     return map;
   }, [unifiedExams]);
 
+  const dedupedCalendarBlocks = useMemo(
+    () => deduplicateLinkedCalendarBlocks(workspace.calendarBlocks),
+    [workspace.calendarBlocks]
+  );
+
   const nonExamBlocksByDate = useMemo(() => {
     const map = new Map<string, CalendarStudyBlock[]>();
-    for (const b of workspace.calendarBlocks) {
+    for (const b of dedupedCalendarBlocks) {
       if (isExamCalendarBlock(b)) continue;
       const list = map.get(b.date) || [];
       list.push(b);
@@ -576,46 +605,35 @@ export function HomeDashboardView({
     }
     map.forEach((arr) => arr.sort((a, b) => a.startTime.localeCompare(b.startTime)));
     return map;
-  }, [workspace.calendarBlocks]);
+  }, [dedupedCalendarBlocks]);
 
   const todosByDate = useMemo(() => {
-    const linkedTodoIds = new Set(
-      workspace.calendarBlocks.map((b) => b.todoId).filter((id): id is string => Boolean(id))
-    );
     const map = new Map<string, TodoTaskItem[]>();
+    const candidateDates = new Set<string>();
     for (const t of workspace.todos) {
-      if (t.subjectOnly) continue;
-      if (!t.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate)) continue;
-      // Already represented as a scheduled Calendar block
-      if (linkedTodoIds.has(t.id)) continue;
-      // Avoid duplicating an exam task already displayed via unifiedExams on that same date
-      if (isExamOrTestTask(t)) {
-        const dayExams = examsByDate.get(t.dueDate) || [];
-        const normTitle = t.title.toLowerCase().trim();
-        const matchesExistingExam = dayExams.some(
-          (ex) =>
-            (t.subjectId && ex.subjectId === t.subjectId) ||
-            ex.title.toLowerCase().trim() === normTitle ||
-            ex.displayLabel.toLowerCase().trim() === normTitle
-        );
-        if (matchesExistingExam) continue;
-      }
-      const list = map.get(t.dueDate) || [];
-      list.push(t);
-      map.set(t.dueDate, list);
+      const eff = resolveEffectiveCalendarDate(t);
+      if (eff) candidateDates.add(eff);
     }
-    map.forEach((arr) =>
-      arr.sort((a, b) => Number(a.done) - Number(b.done) || b.priority - a.priority)
-    );
+    for (const iso of candidateDates) {
+      const { dateOnlyTasks } = getCalendarItemsForDate(
+        workspace.todos,
+        dedupedCalendarBlocks,
+        iso,
+        examsByDate.get(iso)
+      );
+      if (dateOnlyTasks.length > 0) {
+        map.set(iso, dateOnlyTasks);
+      }
+    }
     return map;
-  }, [workspace.todos, workspace.calendarBlocks, examsByDate]);
+  }, [workspace.todos, dedupedCalendarBlocks, examsByDate]);
 
   const todaysBlocks = useMemo(
     () =>
-      workspace.calendarBlocks
+      dedupedCalendarBlocks
         .filter((b) => b.date === todayStr && !isExamCalendarBlock(b))
         .sort((a, b) => a.startTime.localeCompare(b.startTime)),
-    [workspace.calendarBlocks, todayStr]
+    [dedupedCalendarBlocks, todayStr]
   );
 
   const studyLog = useMemo(() => workspace.studyLog || [], [workspace.studyLog]);
@@ -755,24 +773,10 @@ export function HomeDashboardView({
       .sort((a, b) => a.readiness - b.readiness);
   }, [workspace.subjects, workspace.topics, workspace.flashcards]);
 
-  // Today's tasks pulled directly from Planner (workspace.todos), not the spec
+  // Today's priorities pulled canonically from Planner (due today, overdue, scheduled today, or added today)
   const plannerTodayTodos: TodoTaskItem[] = useMemo(() => {
     return workspace.todos
-      .filter((t) => {
-        if (t.subjectOnly) return false;
-        if (t.done) {
-          return (
-            t.dueDate === todayStr ||
-            t.addedToday === todayStr ||
-            (t.doneAt || '').slice(0, 10) === todayStr
-          );
-        }
-        return (
-          t.dueDate === todayStr ||
-          t.addedToday === todayStr ||
-          (Boolean(t.dueDate) && t.dueDate < todayStr)
-        );
-      })
+      .filter((t) => isTaskActiveForToday(t, todayStr))
       .sort((a, b) => {
         if (a.done !== b.done) return a.done ? 1 : -1;
         const aOver = Boolean(a.dueDate && a.dueDate < todayStr);
@@ -929,59 +933,50 @@ export function HomeDashboardView({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Workspace mutations from widgets
+  // Workspace mutations from widgets (canonical Planner–Calendar sync)
   const handleQuickAddTodo = (e: FormEvent) => {
     e.preventDefault();
     const title = quickTodoText.trim();
     if (!title) return;
+    const item = createCanonicalTask({
+      title,
+      subjectId: quickTodoSubj || undefined,
+      dueDate: todayStr,
+      calendarDate: todayStr,
+      priority: 2,
+      done: false,
+      category: isExamTitle(title)
+        ? 'exam'
+        : /\b(hw|homework|essay|sheet|assignment)\b/i.test(title)
+        ? 'hw'
+        : 'oth',
+    });
     onUpdateWorkspace((prev) => ({
       ...prev,
-      todos: [
-        {
-          id: makeId('todo'),
-          title,
-          subjectId: quickTodoSubj || undefined,
-          dueDate: todayStr,
-          priority: 2,
-          done: false,
-          category: isExamTitle(title)
-            ? 'exam'
-            : /\b(hw|homework|essay|sheet|assignment)\b/i.test(title)
-            ? 'hw'
-            : 'oth',
-          createdAt: new Date().toISOString(),
-        },
-        ...prev.todos,
-      ],
+      todos: [item, ...prev.todos],
       updatedAt: new Date().toISOString(),
     }));
     setQuickTodoText('');
   };
 
   const toggleTodoDone = (todoId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos: prev.todos.map((t) =>
-        t.id === todoId
-          ? {
-              ...t,
-              done: !t.done,
-              doneAt: !t.done ? new Date().toISOString() : undefined,
-            }
-          : t
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const target = prev.todos.find((t) => t.id === todoId);
+      const nextDone = target ? !target.done : true;
+      return updateCanonicalTask(prev, todoId, {
+        done: nextDone,
+        doneAt: nextDone ? todayStr : undefined,
+      });
+    });
   };
 
   const toggleBlockDone = (blockId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      calendarBlocks: prev.calendarBlocks.map((b) =>
-        b.id === blockId ? { ...b, done: !b.done } : b
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      const target = prev.calendarBlocks.find((b) => b.id === blockId);
+      return moveOrUpdateCalendarBlock(prev, blockId, {
+        done: target ? !target.done : true,
+      });
+    });
   };
 
   const handleAddTodayPlannerTask = (e: FormEvent) => {
@@ -989,17 +984,16 @@ export function HomeDashboardView({
     const title = todayTaskTitle.trim();
     if (!title) return;
     const isExam = isExamOrTestTask({ title });
-    const newTodo: TodoTaskItem = {
-      id: makeId('todo'),
+    const newTodo = createCanonicalTask({
       title,
       subjectId: todayTaskSubjId || undefined,
       dueDate: todayStr,
+      calendarDate: todayStr,
       addedToday: todayStr,
       priority: todayTaskPriority,
       done: false,
       category: isExam ? 'exam' : 'oth',
-      createdAt: new Date().toISOString(),
-    };
+    });
     onUpdateWorkspace((prev) => ({
       ...prev,
       todos: [newTodo, ...prev.todos],
@@ -1009,30 +1003,29 @@ export function HomeDashboardView({
   };
 
   const handlePullPlannerTaskToToday = (todoId: string) => {
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos: prev.todos.map((t) =>
-        t.id === todoId ? { ...t, dueDate: todayStr, addedToday: todayStr } : t
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) =>
+      updateCanonicalTask(prev, todoId, {
+        calendarDate: todayStr,
+        addedToday: todayStr,
+      })
+    );
   };
 
   const handleDeleteTodayTodos = (ids: string[], label: string) => {
     if (ids.length === 0) return;
-    const idSet = new Set(ids);
     setTodayTasksUndo({
       label,
       todos: workspace.todos,
       calendarBlocks: workspace.calendarBlocks,
       dailyStudyTasks: workspace.dailyStudyTasks,
     });
-    onUpdateWorkspace((prev) => ({
-      ...prev,
-      todos: prev.todos.filter((t) => !idSet.has(t.id)),
-      calendarBlocks: prev.calendarBlocks.filter((b) => !b.todoId || !idSet.has(b.todoId)),
-      updatedAt: new Date().toISOString(),
-    }));
+    onUpdateWorkspace((prev) => {
+      let next = prev;
+      for (const id of ids) {
+        next = deleteCanonicalTask(next, id);
+      }
+      return next;
+    });
     setSelectedTodayTodoIds((prev) => {
       const next = new Set(prev);
       ids.forEach((id) => next.delete(id));
@@ -1207,67 +1200,107 @@ export function HomeDashboardView({
       case 'todayOverview': {
         const doneTasksCount = plannerTodayTodos.filter((it) => it.done).length;
         const totalTasksCount = plannerTodayTodos.length;
+        const openOverdueCount = plannerTodayTodos.filter(
+          (it) => !it.done && it.dueDate && it.dueDate < todayStr
+        ).length;
         const pctDone =
           totalTasksCount > 0 ? Math.round((doneTasksCount / totalTasksCount) * 100) : 0;
         const nextExam = allCountdowns[0];
+        const dueCardsNow = dueCount;
         return (
           <div className="flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--e3)]">
-                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Today&apos;s Overview</span>
-                </div>
-                <p className="mt-1 text-sm text-[var(--mute)]">
-                  <strong className="font-mono-num text-[var(--ink)]">{doneTasksCount}</strong> of{' '}
-                  <strong className="font-mono-num text-[var(--ink)]">{totalTasksCount}</strong>{' '}
-                  daily tasks done ·{' '}
-                  <strong className="font-mono-num text-[var(--ink)]">{todayLoggedMins}m</strong>{' '}
-                  revised today
-                  {nextExam && (
+                <h2 className="font-display text-lg font-bold tracking-tight text-[var(--ink)]">
+                  Daily Overview
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--mute)]">
+                  {nextExam ? (
                     <>
-                      {' '}
-                      · Next:{' '}
-                      <strong className="text-[var(--e2)]">
-                        {nextExam.title} ({nextExam.days === 0 ? 'Today' : `${nextExam.days}d`})
-                      </strong>
+                      Next exam: <strong className="text-[var(--ink)]">{nextExam.title}</strong>{' '}
+                      <span className="font-mono-num tabular-nums">
+                        ({nextExam.days === 0 ? 'today' : `in ${nextExam.days}d`})
+                      </span>
                     </>
-                  )}
-                  {workspace.studyStreakDays > 0 && (
-                    <>
-                      {' '}
-                      ·{' '}
-                      <strong className="text-[var(--ok)]">
-                        {workspace.studyStreakDays}d streak
-                      </strong>
-                    </>
+                  ) : (
+                    'Add an exam date in Subjects or Calendar to track countdowns.'
                   )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onNavigate('subjects', { openQuickAdd: true })}
-                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+                  onClick={() => onNavigate('practice')}
+                  className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Add Subject</span>
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Practice{dueCardsNow > 0 ? ` (${dueCardsNow})` : ''}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('practice')}
-                  className="sd-btn-soft px-3 py-1.5 text-xs whitespace-nowrap"
+                  onClick={() => onNavigate('calendar')}
+                  className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
                 >
-                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Practice</span>
+                  <CalendarDays className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                  <span>Calendar</span>
                 </button>
               </div>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--ink)_10%,var(--bg))]">
-              <div
-                className="h-full rounded-full bg-[var(--e3)] transition-all duration-300"
-                style={{ width: `${pctDone}%` }}
-              />
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+                <div className="text-[11px] font-medium text-[var(--mute)]">Tasks today</div>
+                <div className="font-mono-num mt-0.5 text-xl font-bold text-[var(--ink)] tabular-nums">
+                  {doneTasksCount}/{totalTasksCount}
+                </div>
+                {openOverdueCount > 0 && (
+                  <div className="font-mono-num text-[11px] font-semibold text-[var(--bad)] tabular-nums">
+                    {openOverdueCount} overdue
+                  </div>
+                )}
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+                <div className="text-[11px] font-medium text-[var(--mute)]">Revised today</div>
+                <div className="font-mono-num mt-0.5 text-xl font-bold text-[var(--ink)] tabular-nums">
+                  {todayLoggedMins}m
+                </div>
+                <div className="text-[11px] text-[var(--mute)]">
+                  {todaysBlocks.length} timed block{todaysBlocks.length === 1 ? '' : 's'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+                <div className="text-[11px] font-medium text-[var(--mute)]">Cards due</div>
+                <div className="font-mono-num mt-0.5 text-xl font-bold text-[var(--ink)] tabular-nums">
+                  {dueCardsNow}
+                </div>
+                <div className="text-[11px] text-[var(--mute)]">
+                  {workspace.flashcards.length} total cards
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+                <div className="text-[11px] font-medium text-[var(--mute)]">Study streak</div>
+                <div className="font-mono-num mt-0.5 text-xl font-bold text-[var(--ok)] tabular-nums">
+                  {workspace.studyStreakDays || 0}d
+                </div>
+                <div className="font-mono-num text-[11px] text-[var(--mute)] tabular-nums">
+                  {topicMetrics.readinessPct}% syllabus ready
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[var(--mute)]">
+                <span>Daily completion</span>
+                <span className="font-mono-num font-semibold text-[var(--ink)] tabular-nums">
+                  {pctDone}%
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--ink)_10%,var(--bg))]">
+                <div
+                  className="h-full rounded-full bg-[var(--e3)] transition-all duration-300"
+                  style={{ width: `${pctDone}%` }}
+                />
+              </div>
             </div>
           </div>
         );
@@ -1285,10 +1318,10 @@ export function HomeDashboardView({
                 <div>
                   <h2 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
                     <Flame className="h-4 w-4 text-[var(--e2)]" aria-hidden="true" />
-                    <span>Today&apos;s Tasks</span>
+                    <span>Today&apos;s Priorities</span>
                   </h2>
                   <p className="text-xs text-[var(--mute)]">
-                    Pulled from your Planner ({plannerTodayTodos.filter((t) => !t.done).length} open today).
+                    Synced with Planner ({plannerTodayTodos.filter((t) => !t.done).length} open).
                   </p>
                 </div>
 
@@ -1676,15 +1709,173 @@ export function HomeDashboardView({
           </div>
         );
 
+      case 'revisionPriorities': {
+        const dueCardsCount = dueCount;
+        const weakCardsCount = workspace.flashcards.filter((c) => c.box <= 1).length;
+        const weakSubjects = subjectStats
+          .filter((s) => s.topicCount > 0 || s.cardCount > 0)
+          .slice(0, 4);
+        return (
+          <div className="flex h-full flex-col justify-between gap-3">
+            <div>
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+                <h2 className="font-display flex items-center gap-2 text-base font-bold text-[var(--ink)]">
+                  <Target className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+                  <span>Revision Priorities</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('practice')}
+                  className="cursor-pointer text-xs font-semibold text-[var(--e3)] hover:underline whitespace-nowrap"
+                >
+                  Open Practice →
+                </button>
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('practice', { practiceMode: 'flashcards' })}
+                  className="cursor-pointer rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left transition-colors hover:border-[var(--e3)]"
+                >
+                  <div className="text-[11px] font-medium text-[var(--mute)]">Due flashcards</div>
+                  <div className="font-mono-num mt-0.5 text-lg font-bold text-[var(--ink)] tabular-nums">
+                    {dueCardsCount}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('practice', { practiceMode: 'mixed' })}
+                  className="cursor-pointer rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left transition-colors hover:border-[var(--e3)]"
+                >
+                  <div className="text-[11px] font-medium text-[var(--mute)]">Weak items (Box 1)</div>
+                  <div className="font-mono-num mt-0.5 text-lg font-bold text-[var(--ink)] tabular-nums">
+                    {weakCardsCount}
+                  </div>
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-1.5">
+                {weakSubjects.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] p-3 text-xs text-[var(--mute)]">
+                    Add subjects and topics to surface revision priorities here.
+                  </p>
+                ) : (
+                  weakSubjects.map((st) => (
+                    <button
+                      key={st.subj.id}
+                      type="button"
+                      onClick={() => onNavigate('subjects', { subjectId: st.subj.id })}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left text-xs transition-colors hover:border-[var(--e3)]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: st.subj.color }}
+                        />
+                        <span className="truncate font-semibold text-[var(--ink)]">
+                          {st.subj.name}
+                        </span>
+                      </span>
+                      <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)] tabular-nums">
+                        {st.readiness}% ready · {st.c1 + st.c0} to review
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      case 'quickActions': {
+        const dueCardsCount = dueCount;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Zap className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
+              <span className="font-display text-sm font-bold text-[var(--ink)]">
+                Quick Actions
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onToggleTimer}
+                className="sd-btn-pri px-3 py-1.5 text-xs whitespace-nowrap"
+              >
+                {liveTimer.running ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="font-mono-num tabular-nums">
+                      Pause ({mm}:{ss})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Start Focus ({timerDurationMins}m)</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('practice', { practiceMode: 'flashcards' })}
+                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+              >
+                <Layers className="h-3.5 w-3.5 text-[var(--e3)]" aria-hidden="true" />
+                <span>Review Cards{dueCardsCount > 0 ? ` (${dueCardsCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('planner', { plannerTab: 'todo' })}
+                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add Task</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('calendar')}
+                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+              >
+                <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Calendar</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('notes')}
+                className="sd-btn px-3 py-1.5 text-xs whitespace-nowrap"
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Notes Studio</span>
+              </button>
+            </div>
+          </div>
+        );
+      }
+
       case 'schedule': {
         const todaysExams = examsByDate.get(todayStr) || [];
+        const todaysDateOnly = todosByDate.get(todayStr) || [];
+        const upcomingDays = Array.from({ length: 7 }, (_, idx) => isoOffset(idx + 1))
+          .map((d) => ({
+            date: d,
+            exams: examsByDate.get(d) || [],
+            blocks: nonExamBlocksByDate.get(d) || [],
+            tasks: todosByDate.get(d) || [],
+          }))
+          .filter((d) => d.exams.length > 0 || d.blocks.length > 0 || d.tasks.length > 0)
+          .slice(0, 4);
+
         return (
           <div className="flex h-full flex-col justify-between">
             <div>
               <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
                 <h2 className="font-display flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
                   <CalendarDays className="h-4 w-4 text-[var(--e3)]" aria-hidden="true" />
-                  <span>Today&apos;s Schedule</span>
+                  <span>Upcoming Schedule</span>
                 </h2>
                 <div className="flex items-center gap-2">
                   {autoPlannedBlocks.length > 0 && (
@@ -1707,13 +1898,13 @@ export function HomeDashboardView({
                 </div>
               </div>
 
-              <div className="mt-4 space-y-2.5">
+              <div className="mt-3 space-y-3">
                 {todaysExams.length > 0 && (
                   <div className="space-y-1.5">
                     {todaysExams.map((ex) => (
                       <div
                         key={ex.id}
-                        className="flex items-center justify-between gap-2 rounded-xl border-2 border-[#111827] bg-[#FDE047] px-3 py-2 text-xs font-extrabold text-[#111827]"
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[#111827] bg-[#FDE047] px-3 py-2 text-xs font-extrabold text-[#111827]"
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <span className="shrink-0 rounded bg-[#111827] px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-[#FDE047]">
@@ -1721,7 +1912,7 @@ export function HomeDashboardView({
                           </span>
                           <span className="truncate">{ex.displayLabel}</span>
                         </span>
-                        <span className="font-mono-num shrink-0 text-[#111827]/85">
+                        <span className="font-mono-num shrink-0 text-[#111827]/85 tabular-nums">
                           {ex.startTime} · {ex.durationMins}m
                         </span>
                       </div>
@@ -1729,53 +1920,116 @@ export function HomeDashboardView({
                   </div>
                 )}
 
-                <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--mute)]">
-                  Scheduled Sessions Today ({todaysBlocks.length})
-                </div>
-                {todaysBlocks.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-4 text-xs text-[var(--mute)]">
-                    No blocks planned for today. Use{' '}
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('calendar')}
-                      className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
-                    >
-                      Auto-Plan Week
-                    </button>{' '}
-                    to schedule revision around your exams.
+                <div>
+                  <div className="mb-1.5 text-[11px] font-semibold text-[var(--mute)]">
+                    Today ({todaysBlocks.length + todaysDateOnly.length})
                   </div>
-                ) : (
-                  <div className="space-y-2">
-                    {todaysBlocks.map((blk) => (
+                  {todaysBlocks.length === 0 && todaysDateOnly.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] p-3 text-xs text-[var(--mute)]">
+                      Nothing scheduled today.{' '}
                       <button
-                        key={blk.id}
                         type="button"
-                        onClick={() => toggleBlockDone(blk.id)}
-                        className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-left text-xs transition-colors hover:border-[var(--e3)]"
+                        onClick={() => onNavigate('calendar')}
+                        className="cursor-pointer font-semibold text-[var(--e3)] hover:underline"
                       >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <span
-                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                              blk.done
-                                ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
-                                : 'border-[var(--mute)]'
-                            }`}
-                          >
-                            {blk.done && <Check className="h-3 w-3" aria-hidden="true" />}
-                          </span>
-                          <span
-                            className={`truncate font-semibold ${
-                              blk.done ? 'line-through text-[var(--mute)]' : 'text-[var(--ink)]'
-                            }`}
-                          >
-                            {blk.title}
-                          </span>
-                        </span>
-                        <span className="font-mono-num shrink-0 text-[var(--mute)]">
-                          {blk.startTime} · {blk.durationMins}m
-                        </span>
+                        Plan in Calendar
                       </button>
-                    ))}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {todaysDateOnly.map((td) => (
+                        <button
+                          key={td.id}
+                          type="button"
+                          onClick={() => toggleTodoDone(td.id)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left text-xs transition-colors hover:border-[var(--e3)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                td.done
+                                  ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                                  : 'border-[var(--mute)]'
+                              }`}
+                            >
+                              {td.done && <Check className="h-3 w-3" aria-hidden="true" />}
+                            </span>
+                            <span
+                              className={`truncate font-semibold ${
+                                td.done ? 'line-through text-[var(--mute)]' : 'text-[var(--ink)]'
+                              }`}
+                            >
+                              {td.title}
+                            </span>
+                          </span>
+                          <span className="shrink-0 text-[11px] text-[var(--mute)]">All-day</span>
+                        </button>
+                      ))}
+                      {todaysBlocks.map((blk) => (
+                        <button
+                          key={blk.id}
+                          type="button"
+                          onClick={() => toggleBlockDone(blk.id)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-left text-xs transition-colors hover:border-[var(--e3)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                blk.done
+                                  ? 'border-[var(--ok)] bg-[var(--ok)] text-white'
+                                  : 'border-[var(--mute)]'
+                              }`}
+                            >
+                              {blk.done && <Check className="h-3 w-3" aria-hidden="true" />}
+                            </span>
+                            <span
+                              className={`truncate font-semibold ${
+                                blk.done ? 'line-through text-[var(--mute)]' : 'text-[var(--ink)]'
+                              }`}
+                            >
+                              {blk.title}
+                            </span>
+                          </span>
+                          <span className="font-mono-num shrink-0 text-[var(--mute)] tabular-nums">
+                            {blk.startTime} · {blk.durationMins}m
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {upcomingDays.length > 0 && (
+                  <div className="space-y-1.5 border-t border-[var(--line)] pt-2.5">
+                    <div className="text-[11px] font-semibold text-[var(--mute)]">Next 7 days</div>
+                    {upcomingDays.map((day) => {
+                      const itemsCount = day.exams.length + day.blocks.length + day.tasks.length;
+                      const previewTitle =
+                        day.exams[0]?.displayLabel ||
+                        day.blocks[0]?.title ||
+                        day.tasks[0]?.title ||
+                        '';
+                      return (
+                        <button
+                          key={day.date}
+                          type="button"
+                          onClick={() => onNavigate('calendar', { dateIso: day.date })}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-left text-xs transition-colors hover:border-[var(--e3)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="font-mono-num shrink-0 font-semibold text-[var(--ink)] tabular-nums">
+                              {formatShortDate(day.date)}
+                            </span>
+                            <span className="truncate text-[var(--mute)]">{previewTitle}</span>
+                          </span>
+                          <span className="font-mono-num shrink-0 text-[11px] text-[var(--mute)] tabular-nums">
+                            {day.exams.length > 0
+                              ? 'EXAM'
+                              : `${itemsCount} item${itemsCount === 1 ? '' : 's'}`}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -3063,9 +3317,9 @@ export function HomeDashboardView({
           <div className="flex h-full flex-col justify-between">
             <div>
               <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
-                <span className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--e2)]">
-                  <CalendarDays className="h-4 w-4" aria-hidden="true" />
-                  <span>Exam &amp; Goal Countdowns</span>
+                <span className="font-display flex items-center gap-2 text-base font-bold text-[var(--ink)]">
+                  <GraduationCap className="h-4 w-4 text-[var(--e2)]" aria-hidden="true" />
+                  <span>Exam Readiness</span>
                 </span>
                 <button
                   type="button"
@@ -3074,6 +3328,17 @@ export function HomeDashboardView({
                 >
                   Edit exams
                 </button>
+              </div>
+              <div className="mt-2.5 flex items-center gap-3">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--ink)_10%,var(--bg))]">
+                  <div
+                    className="h-full rounded-full bg-[var(--ok)] transition-all duration-300"
+                    style={{ width: `${topicMetrics.readinessPct}%` }}
+                  />
+                </div>
+                <span className="font-mono-num text-[11px] font-semibold text-[var(--mute)] tabular-nums">
+                  {topicMetrics.readinessPct}% ready
+                </span>
               </div>
 
               {allCountdowns.length === 0 ? (
@@ -3175,8 +3440,9 @@ export function HomeDashboardView({
                   day: 'numeric',
                 });
           const blocks = (nonExamBlocksByDate.get(dStr) || []).filter((b) => b.kind !== 'busy');
+          const tasks = todosByDate.get(dStr) || [];
           const exams = examsByDate.get(dStr) || [];
-          return { dStr, label, blocks, exams };
+          return { dStr, label, blocks, tasks, exams };
         });
 
         return (
@@ -3200,7 +3466,7 @@ export function HomeDashboardView({
                   <button
                     key={day.dStr}
                     type="button"
-                    onClick={() => onNavigate('calendar')}
+                    onClick={() => onNavigate('calendar', { dateIso: day.dStr })}
                     className={`flex cursor-pointer flex-col items-center justify-between rounded-xl border p-2 text-center transition-colors hover:border-[var(--e3)] ${
                       day.exams.length > 0
                         ? 'border-[#111827] bg-[color-mix(in_srgb,#FDE047_18%,var(--bg))]'
@@ -3210,16 +3476,18 @@ export function HomeDashboardView({
                     }`}
                   >
                     <span className="text-[10px] font-bold text-[var(--mute)]">{day.label}</span>
-                    <span className="font-mono-num my-1 text-base font-extrabold text-[var(--ink)]">
-                      {day.blocks.length}
+                    <span className="font-mono-num my-1 text-base font-extrabold text-[var(--ink)] tabular-nums">
+                      {day.blocks.length + day.tasks.length}
                     </span>
                     <span className="text-[10px] text-[var(--mute)]">
                       {day.exams.length > 0 ? (
                         <span className="inline-block rounded border border-[#111827] bg-[#FDE047] px-1 text-[9px] font-black uppercase tracking-wider text-[#111827]">
                           {day.exams.length > 1 ? `${day.exams.length} EXAMS` : 'EXAM'}
                         </span>
+                      ) : day.tasks.length > 0 && day.blocks.length === 0 ? (
+                        'tasks'
                       ) : (
-                        'sess.'
+                        'items'
                       )}
                     </span>
                   </button>
@@ -3477,9 +3745,7 @@ export function HomeDashboardView({
                               b.done ? 'line-through opacity-50' : 'text-[var(--ink)]'
                             }`}
                           >
-                            {b.kind === 'busy'
-                              ? b.title
-                              : (b.subjectId && subjectMap.get(b.subjectId)?.name) || b.title}
+                            {b.title}
                           </div>
                         );
                       })}

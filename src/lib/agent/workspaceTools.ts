@@ -12,6 +12,7 @@
  */
 
 import { registerFlashcardTools } from './tools/flashcardTools.ts';
+import { registerInterfacePrefsTools } from './tools/interfacePrefsTools.ts';
 import { registerMcqTools } from './tools/mcqTools.ts';
 import { registerNoteWriteTools } from './tools/noteWriteTools.ts';
 import { registerOrganizationTools } from './tools/organizationTools.ts';
@@ -27,6 +28,8 @@ export {
   computeFlashcardDeckVersion,
   computeFlashcardVersion,
   computeFolderVersion,
+  computeHomeLayoutVersion,
+  computeInterfacePrefsVersion,
   computeMcqDeckVersion,
   computeNoteVersion,
   computePlannerPrefsVersion,
@@ -46,4 +49,5 @@ export function registerDefaultStudyWebTools(registry: AgentToolRegistry): void 
   registerMcqTools(registry);
   registerPlannerCalendarTools(registry);
   registerWorkspaceAnalysisTools(registry);
+  registerInterfacePrefsTools(registry);
 }

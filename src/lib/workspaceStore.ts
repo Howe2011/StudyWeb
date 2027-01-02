@@ -14,11 +14,14 @@ import {
   isPracticeTitle,
   normalizePlannerGroups,
 } from './plannerGroups';
+import { deduplicateLinkedCalendarBlocks } from './plannerCalendarSync';
 import {
   migrateLegacyHierarchyToFolders,
   sanitizeNoteFolders,
 } from './notesExplorer';
 import {
+  CalendarDefaultView,
+  CalendarPreferences,
   CalendarStudyBlock,
   CustomCountdownItem,
   DailyStudyTaskItem,
@@ -34,7 +37,10 @@ import {
   McqFolderGroup,
   NoteFolder,
   PastPaperScore,
+  PlannerDefaultGroupMode,
+  PlannerDefaultSortMode,
   PlannerGroupItem,
+  PlannerPreferences,
   PlannerSchedulePrefs,
   SharedFlashcardLink,
   StudyFlashcard,
@@ -58,7 +64,9 @@ export const DEFAULT_HOME_WIDGETS: HomeWidgetPrefs = {
   mastery: true,
 };
 
-export const DEFAULT_HOME_LAYOUT: HomeWidgetLayoutItem[] = [
+export const HOME_LAYOUT_VERSION = 2;
+
+export const LEGACY_DEFAULT_HOME_LAYOUT_V1: HomeWidgetLayoutItem[] = [
   { id: 'todayOverview', cols: 12, h: null },
   { id: 'todayTasks', cols: 8, h: null },
   { id: 'timer', cols: 4, h: null },
@@ -68,7 +76,16 @@ export const DEFAULT_HOME_LAYOUT: HomeWidgetLayoutItem[] = [
   { id: 'schedule', cols: 6, h: null },
 ];
 
-const VALID_HOME_WIDGET_IDS = new Set<HomeWidgetId>([
+export const DEFAULT_HOME_LAYOUT: HomeWidgetLayoutItem[] = [
+  { id: 'todayOverview', cols: 12, h: null },
+  { id: 'todayTasks', cols: 7, h: null },
+  { id: 'schedule', cols: 5, h: null },
+  { id: 'revisionPriorities', cols: 6, h: null },
+  { id: 'examCountdowns', cols: 6, h: null },
+  { id: 'quickActions', cols: 12, h: null },
+];
+
+export const VALID_HOME_WIDGET_IDS = new Set<HomeWidgetId>([
   'todayOverview',
   'todayTasks',
   'dueCards',
@@ -101,7 +118,58 @@ const VALID_HOME_WIDGET_IDS = new Set<HomeWidgetId>([
   'topicChecklist',
   'gradeTargetTracker',
   'communityNotes',
+  'revisionPriorities',
+  'quickActions',
 ]);
+
+export function isLegacyDefaultHomeLayout(layout: readonly HomeWidgetLayoutItem[]): boolean {
+  if (layout.length !== LEGACY_DEFAULT_HOME_LAYOUT_V1.length) return false;
+  return LEGACY_DEFAULT_HOME_LAYOUT_V1.every((expected, idx) => {
+    const actual = layout[idx];
+    return (
+      actual.id === expected.id &&
+      actual.cols === expected.cols &&
+      (actual.h ?? null) === (expected.h ?? null)
+    );
+  });
+}
+
+const VALID_CAL_DEFAULT_VIEWS = new Set<CalendarDefaultView>(['month', 'week', 'day', 'agenda']);
+const VALID_PLANNER_GROUP_MODES = new Set<PlannerDefaultGroupMode>(['due', 'cat', 'sub', 'pri', 'none']);
+const VALID_PLANNER_SORT_MODES = new Set<PlannerDefaultSortMode>(['due', 'pri', 'new', 'az']);
+
+export function normalizeCalendarPrefs(raw: unknown): CalendarPreferences | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: CalendarPreferences = {};
+  if (typeof obj.defaultView === 'string' && VALID_CAL_DEFAULT_VIEWS.has(obj.defaultView as CalendarDefaultView)) {
+    out.defaultView = obj.defaultView as CalendarDefaultView;
+  }
+  if (typeof obj.compactLayout === 'boolean') out.compactLayout = obj.compactLayout;
+  if (typeof obj.showCompletedTasks === 'boolean') out.showCompletedTasks = obj.showCompletedTasks;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function normalizePlannerViewPrefs(raw: unknown): PlannerPreferences | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: PlannerPreferences = {};
+  if (
+    typeof obj.defaultGroupMode === 'string' &&
+    VALID_PLANNER_GROUP_MODES.has(obj.defaultGroupMode as PlannerDefaultGroupMode)
+  ) {
+    out.defaultGroupMode = obj.defaultGroupMode as PlannerDefaultGroupMode;
+  }
+  if (
+    typeof obj.defaultSortMode === 'string' &&
+    VALID_PLANNER_SORT_MODES.has(obj.defaultSortMode as PlannerDefaultSortMode)
+  ) {
+    out.defaultSortMode = obj.defaultSortMode as PlannerDefaultSortMode;
+  }
+  if (typeof obj.compactLayout === 'boolean') out.compactLayout = obj.compactLayout;
+  if (typeof obj.showCompletedTasks === 'boolean') out.showCompletedTasks = obj.showCompletedTasks;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export function homeWidgetsFromLayout(layout: HomeWidgetLayoutItem[]): HomeWidgetPrefs {
   const ids = new Set(layout.map((w) => w.id));
@@ -116,8 +184,13 @@ export function homeWidgetsFromLayout(layout: HomeWidgetLayoutItem[]): HomeWidge
 
 function normalizeHomeLayout(
   rawLayout: unknown,
-  legacyPrefs: HomeWidgetPrefs
-): HomeWidgetLayoutItem[] {
+  legacyPrefs: HomeWidgetPrefs,
+  rawLayoutVersion?: unknown
+): { layout: HomeWidgetLayoutItem[]; version: number; migratedFromV1: boolean } {
+  const parsedVersion = typeof rawLayoutVersion === 'number' && Number.isFinite(rawLayoutVersion)
+    ? Math.floor(rawLayoutVersion)
+    : 0;
+
   if (Array.isArray(rawLayout)) {
     const seen = new Set<HomeWidgetId>();
     const out: HomeWidgetLayoutItem[] = [];
@@ -138,15 +211,31 @@ function normalizeHomeLayout(
           : null;
       out.push({ id, cols, h });
     }
-    return out;
+    // Migrate ONLY demonstrably unmodified v1 default layouts; keep ALL customised layouts intact
+    if (parsedVersion < HOME_LAYOUT_VERSION && isLegacyDefaultHomeLayout(out)) {
+      return {
+        layout: DEFAULT_HOME_LAYOUT.map((w) => ({ ...w })),
+        version: HOME_LAYOUT_VERSION,
+        migratedFromV1: true,
+      };
+    }
+    return {
+      layout: out,
+      version: Math.max(parsedVersion, HOME_LAYOUT_VERSION),
+      migratedFromV1: false,
+    };
   }
 
-  return DEFAULT_HOME_LAYOUT.filter((w) => {
-    if (w.id in legacyPrefs) {
-      return legacyPrefs[w.id as keyof HomeWidgetPrefs] !== false;
-    }
-    return true;
-  }).map((w) => ({ ...w }));
+  return {
+    layout: DEFAULT_HOME_LAYOUT.filter((w) => {
+      if (w.id in legacyPrefs) {
+        return legacyPrefs[w.id as keyof HomeWidgetPrefs] !== false;
+      }
+      return true;
+    }).map((w) => ({ ...w })),
+    version: HOME_LAYOUT_VERSION,
+    migratedFromV1: false,
+  };
 }
 
 export const DEFAULT_PLANNER_PREFS: PlannerSchedulePrefs = {
@@ -184,6 +273,7 @@ export function createEmptyWorkspace(): WorkspaceData {
     customCountdowns: [],
     homeWidgets: { ...DEFAULT_HOME_WIDGETS },
     homeLayout: DEFAULT_HOME_LAYOUT.map((w) => ({ ...w })),
+    homeLayoutVersion: HOME_LAYOUT_VERSION,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -673,7 +763,15 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
     ...DEFAULT_HOME_WIDGETS,
     ...(r.homeWidgets && typeof r.homeWidgets === 'object' ? r.homeWidgets : {}),
   };
-  const homeLayout = normalizeHomeLayout(r.homeLayout, mergedLegacyWidgets);
+  const normalizedLayoutResult = normalizeHomeLayout(
+    r.homeLayout,
+    mergedLegacyWidgets,
+    r.homeLayoutVersion
+  );
+  const homeLayout = normalizedLayoutResult.layout;
+  const homeLayoutVersion = normalizedLayoutResult.version;
+  const calendarPrefs = normalizeCalendarPrefs(r.calendarPrefs);
+  const plannerViewPrefs = normalizePlannerViewPrefs(r.plannerViewPrefs);
   const normalizedSubjects = Array.isArray(r.subjects) ? r.subjects : [];
   const normalizedDeckGroups: DeckGroup[] = Array.isArray(r.deckGroups)
     ? r.deckGroups.map((g: any) => ({
@@ -828,7 +926,9 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
       : [],
     todos: Array.isArray(r.todos) ? r.todos : [],
     plannerGroups: normalizePlannerGroups(r.plannerGroups),
-    calendarBlocks: Array.isArray(r.calendarBlocks) ? r.calendarBlocks : [],
+    calendarBlocks: Array.isArray(r.calendarBlocks)
+      ? deduplicateLinkedCalendarBlocks(r.calendarBlocks)
+      : [],
     plannerPrefs: {
       weekdayStart:
         rawPrefs && typeof rawPrefs.weekdayStart === 'string' && rawPrefs.weekdayStart
@@ -859,6 +959,9 @@ export function normalizeWorkspace(raw: unknown): WorkspaceData {
       ? homeWidgetsFromLayout(homeLayout)
       : mergedLegacyWidgets,
     homeLayout,
+    homeLayoutVersion,
+    ...(calendarPrefs ? { calendarPrefs } : {}),
+    ...(plannerViewPrefs ? { plannerViewPrefs } : {}),
     ...(normalizeTombstoneMap(r.deletedIds) ? { deletedIds: normalizeTombstoneMap(r.deletedIds) } : {}),
     updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString(),
   };
@@ -2554,7 +2657,18 @@ export function mergeWorkspacesThreeWay(
     remote.dailyStudyTasks
   );
   const homeLayout = pickScalar(base?.homeLayout, local.homeLayout, remote.homeLayout);
+  const homeLayoutVersion = Math.max(
+    local.homeLayoutVersion ?? 0,
+    remote.homeLayoutVersion ?? 0,
+    HOME_LAYOUT_VERSION
+  );
   const homeWidgets = pickScalar(base?.homeWidgets, local.homeWidgets, remote.homeWidgets);
+  const calendarPrefs = pickScalar(base?.calendarPrefs, local.calendarPrefs, remote.calendarPrefs);
+  const plannerViewPrefs = pickScalar(
+    base?.plannerViewPrefs,
+    local.plannerViewPrefs,
+    remote.plannerViewPrefs
+  );
 
   const lastStudyDate =
     remote.lastStudyDate && (!local.lastStudyDate || remote.lastStudyDate > local.lastStudyDate)
@@ -2589,6 +2703,9 @@ export function mergeWorkspacesThreeWay(
     dailyStudyTasks,
     homeWidgets,
     homeLayout,
+    homeLayoutVersion,
+    ...(calendarPrefs ? { calendarPrefs } : {}),
+    ...(plannerViewPrefs ? { plannerViewPrefs } : {}),
     ...(normalizedDeleted ? { deletedIds: normalizedDeleted } : {}),
     updatedAt: new Date().toISOString(),
   });

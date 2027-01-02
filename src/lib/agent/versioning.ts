@@ -14,10 +14,13 @@ import { normalizeFolderPath } from '../folderTreeOps.ts';
 import { normalizeHierarchySubjectId } from '../resourceHierarchy.ts';
 import type { CloudQuizDeck } from '../liveQuizCloud.ts';
 import type {
+  CalendarPreferences,
   CalendarStudyBlock,
   DeckGroup,
+  HomeWidgetLayoutItem,
   McqFolderGroup,
   NoteFolder,
+  PlannerPreferences,
   PlannerSchedulePrefs,
   QuizDeckSummary,
   StudyFlashcard,
@@ -393,6 +396,12 @@ export function computeTaskVersion(task: TodoTaskItem): string {
     topicId: task.topicId || '',
     subjectOnly: Boolean(task.subjectOnly),
     dueDate: task.dueDate || '',
+    calendarDate:
+      task.calendarDate === undefined
+        ? '__legacy__'
+        : task.calendarDate === null
+          ? '__null__'
+          : task.calendarDate,
     priority: task.priority,
     done: Boolean(task.done),
     doneAt: task.doneAt || '',
@@ -436,3 +445,40 @@ export function computePlannerPrefsVersion(prefs?: PlannerSchedulePrefs): string
   });
 }
 
+/**
+ * Canonical version fingerprint for the Home Dashboard layout.
+ */
+export function computeHomeLayoutVersion(ws: Pick<WorkspaceData, 'homeLayout' | 'homeLayoutVersion'>): string {
+  const layout: HomeWidgetLayoutItem[] = Array.isArray(ws.homeLayout) ? ws.homeLayout : [];
+  return computeCanonicalArgsHash('home_layout_v1', {
+    version: ws.homeLayoutVersion ?? 0,
+    layout: layout.map((w) => ({
+      id: w.id,
+      cols: w.cols,
+      h: w.h ?? null,
+    })),
+  });
+}
+
+/**
+ * Canonical version fingerprint for Calendar and Planner view preferences.
+ */
+export function computeInterfacePrefsVersion(
+  ws: Pick<WorkspaceData, 'calendarPrefs' | 'plannerViewPrefs'>
+): string {
+  const cal: CalendarPreferences = ws.calendarPrefs || {};
+  const plan: PlannerPreferences = ws.plannerViewPrefs || {};
+  return computeCanonicalArgsHash('interface_prefs_v1', {
+    calendarPrefs: {
+      defaultView: cal.defaultView ?? null,
+      compactLayout: cal.compactLayout ?? null,
+      showCompletedTasks: cal.showCompletedTasks ?? null,
+    },
+    plannerViewPrefs: {
+      defaultGroupMode: plan.defaultGroupMode ?? null,
+      defaultSortMode: plan.defaultSortMode ?? null,
+      compactLayout: plan.compactLayout ?? null,
+      showCompletedTasks: plan.showCompletedTasks ?? null,
+    },
+  });
+}

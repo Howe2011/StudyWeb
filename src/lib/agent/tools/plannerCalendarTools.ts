@@ -22,6 +22,15 @@
 
 import { makeId } from '../../workspaceStore.ts';
 import {
+  buildLinkedBlockMap,
+  createCanonicalTask,
+  deleteCanonicalTask,
+  moveOrUpdateCalendarBlock,
+  removeCalendarBlockAndUnscheduleTask,
+  resolveEffectiveCalendarDate,
+  updateCanonicalTask,
+} from '../../plannerCalendarSync.ts';
+import {
   computeCalendarBlockVersion,
   computePlannerPrefsVersion,
   computeTaskVersion,
@@ -170,6 +179,7 @@ export const listTasksTool: AgentToolDefinition<{
   execute(args, ctx) {
     const ws = ctx.getWorkspace();
     const subjectNames = new Map(ws.subjects.map((s) => [s.id, s.name]));
+    const linkedBlockMap = buildLinkedBlockMap(ws.calendarBlocks || []);
     const tasks = (ws.todos || [])
       .filter((t) => {
         if (args.subjectId && t.subjectId !== args.subjectId) return false;
@@ -178,23 +188,36 @@ export const listTasksTool: AgentToolDefinition<{
         return true;
       })
       .slice(0, 80)
-      .map((t) => ({
-        id: t.id,
-        title: t.title,
-        subjectId: t.subjectId || undefined,
-        subjectName: t.subjectId ? subjectNames.get(t.subjectId) : undefined,
-        topicId: t.topicId || undefined,
-        subjectOnly: Boolean(t.subjectOnly),
-        dueDate: t.dueDate || undefined,
-        priority: t.priority,
-        done: Boolean(t.done),
-        estMins: t.estMins,
-        repeat: t.repeat || undefined,
-        steps: t.steps || [],
-        tags: t.tags || [],
-        note: t.note || undefined,
-        version: computeTaskVersion(t),
-      }));
+      .map((t) => {
+        const linkedBlock = linkedBlockMap.get(t.id);
+        return {
+          id: t.id,
+          title: t.title,
+          subjectId: t.subjectId || undefined,
+          subjectName: t.subjectId ? subjectNames.get(t.subjectId) : undefined,
+          topicId: t.topicId || undefined,
+          subjectOnly: Boolean(t.subjectOnly),
+          dueDate: t.dueDate || undefined,
+          calendarDate: t.calendarDate === undefined ? undefined : t.calendarDate,
+          effectiveCalendarDate: resolveEffectiveCalendarDate(t),
+          hasTimedBlock: Boolean(linkedBlock),
+          ...(linkedBlock
+            ? {
+                linkedBlockId: linkedBlock.id,
+                scheduledStartTime: linkedBlock.startTime,
+                scheduledDurationMins: linkedBlock.durationMins,
+              }
+            : {}),
+          priority: t.priority,
+          done: Boolean(t.done),
+          estMins: t.estMins,
+          repeat: t.repeat || undefined,
+          steps: t.steps || [],
+          tags: t.tags || [],
+          note: t.note || undefined,
+          version: computeTaskVersion(t),
+        };
+      });
 
     return {
       ok: true,
@@ -215,6 +238,7 @@ export const createTaskTool: AgentToolDefinition<{
   topicId?: string;
   subjectOnly: boolean;
   dueDate: string;
+  calendarDate?: string | null;
   priority: 0 | 1 | 2 | 3;
   estMins?: number;
   repeat?: '' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
@@ -223,7 +247,7 @@ export const createTaskTool: AgentToolDefinition<{
 }> = {
   name: 'create_task',
   description:
-    'Create a Planner task (or a Subject-only task when `subjectOnly: true`) with optional dueDate, priority (0–3), estimated minutes, repeat rule, and sub-steps.',
+    'Create a canonical Planner task (or a Subject-only task when `subjectOnly: true`) with optional dueDate (deadline), optional separate calendarDate (YYYY-MM-DD or null for unscheduled — never invents a start time or duration), priority (0–3), estimated effort minutes, repeat rule, and sub-steps.',
   category: 'planner',
   permissionTier: 'ordinary_write',
   parameters: {
@@ -233,9 +257,13 @@ export const createTaskTool: AgentToolDefinition<{
       subjectId: { type: 'string', description: 'Optional subject ID or name.' },
       topicId: { type: 'string', description: 'Optional linked topic ID.' },
       subjectOnly: { type: 'boolean', description: 'True for Subject Tasks only; false (default) for main Planner.' },
-      dueDate: { type: 'string', description: 'Optional due date (YYYY-MM-DD).' },
+      dueDate: { type: 'string', description: 'Optional deadline date (YYYY-MM-DD).' },
+      calendarDate: {
+        type: 'string',
+        description: 'Optional scheduled Calendar date (YYYY-MM-DD) or null/empty string to explicitly leave unscheduled. Separate from dueDate.',
+      },
       priority: { type: 'integer', description: '0=None, 1=Low, 2=Normal, 3=High.' },
-      estMins: { type: 'integer', description: 'Optional estimated minutes.' },
+      estMins: { type: 'integer', description: 'Optional estimated effort minutes (does not set a timed calendar block).' },
       repeat: { type: 'string', enum: ['', 'daily', 'weekdays', 'weekly', 'monthly'], description: 'Optional repeat rule.' },
       steps: {
         type: 'array',
@@ -268,6 +296,19 @@ export const createTaskTool: AgentToolDefinition<{
     if (dueDate && !DATE_RE.test(dueDate)) {
       return { ok: false, code: 'invalid_arguments', error: 'dueDate must use YYYY-MM-DD format.' };
     }
+    let calendarDate: string | null | undefined;
+    if (obj.calendarDate === null) {
+      calendarDate = null;
+    } else if (typeof obj.calendarDate === 'string') {
+      const cd = asTrimmed(obj.calendarDate, 10);
+      if (cd === '') {
+        calendarDate = null;
+      } else if (!DATE_RE.test(cd)) {
+        return { ok: false, code: 'invalid_arguments', error: 'calendarDate must use YYYY-MM-DD format or null.' };
+      } else {
+        calendarDate = cd;
+      }
+    }
     const priorityRaw = Number(obj.priority);
     const priority = (priorityRaw === 1 || priorityRaw === 2 || priorityRaw === 3 ? priorityRaw : 0) as 0 | 1 | 2 | 3;
     const estMins =
@@ -290,6 +331,7 @@ export const createTaskTool: AgentToolDefinition<{
         ...(topicId ? { topicId } : {}),
         subjectOnly: Boolean(obj.subjectOnly),
         dueDate: dueDate || '',
+        ...(calendarDate !== undefined ? { calendarDate } : {}),
         priority,
         ...(estMins !== undefined ? { estMins } : {}),
         ...(repeat ? { repeat } : {}),
@@ -310,6 +352,9 @@ export const createTaskTool: AgentToolDefinition<{
       changes: [
         { label: 'Task', after: args.title },
         ...(args.dueDate ? [{ label: 'Due date', after: args.dueDate }] : []),
+        ...(args.calendarDate !== undefined
+          ? [{ label: 'Calendar date', after: args.calendarDate || 'Unscheduled' }]
+          : []),
         { label: 'Scope', after: args.subjectOnly ? 'Subject-only task' : 'Planner task' },
         ...(args.estMins ? [{ label: 'Estimated time', after: `${args.estMins} min` }] : []),
       ],
@@ -318,13 +363,14 @@ export const createTaskTool: AgentToolDefinition<{
   execute(args, ctx) {
     const nowIso = new Date().toISOString();
     const id = makeId('todo');
-    const newTask: TodoTaskItem = {
+    const newTask: TodoTaskItem = createCanonicalTask({
       id,
       title: args.title,
       ...(args.subjectId ? { subjectId: args.subjectId } : {}),
       ...(args.topicId ? { topicId: args.topicId } : {}),
       ...(args.subjectOnly ? { subjectOnly: true } : {}),
       dueDate: args.dueDate,
+      ...(args.calendarDate !== undefined ? { calendarDate: args.calendarDate } : {}),
       priority: args.priority,
       done: false,
       ...(args.estMins !== undefined ? { estMins: args.estMins } : {}),
@@ -332,7 +378,7 @@ export const createTaskTool: AgentToolDefinition<{
       ...(args.steps ? { steps: args.steps } : {}),
       ...(args.note ? { note: args.note } : {}),
       createdAt: nowIso,
-    };
+    });
 
     ctx.updateWorkspace((prev) => ({
       ...prev,
@@ -360,6 +406,7 @@ export const updateTaskTool: AgentToolDefinition<{
   taskId: string;
   title?: string;
   dueDate?: string;
+  calendarDate?: string | null;
   priority?: 0 | 1 | 2 | 3;
   done?: boolean;
   subjectOnly?: boolean;
@@ -370,7 +417,7 @@ export const updateTaskTool: AgentToolDefinition<{
 }> = {
   name: 'update_task',
   description:
-    'Update an existing Planner or Subject task by exact taskId. Preserves ID, metadata, and `subjectOnly` unless explicitly changed.',
+    'Update an existing canonical Planner or Subject task by exact taskId and sync safe metadata to any linked calendar block. Setting `calendarDate` never changes `dueDate`; setting `calendarDate: null` unschedules without deleting.',
   category: 'planner',
   permissionTier: 'ordinary_write',
   parameters: {
@@ -378,11 +425,15 @@ export const updateTaskTool: AgentToolDefinition<{
     properties: {
       taskId: { type: 'string', description: 'Exact TodoTaskItem ID.' },
       title: { type: 'string', description: 'Updated title.' },
-      dueDate: { type: 'string', description: 'Updated due date (YYYY-MM-DD or "").' },
+      dueDate: { type: 'string', description: 'Updated deadline date (YYYY-MM-DD or ""). Does not move linked blocks.' },
+      calendarDate: {
+        type: 'string',
+        description: 'Updated scheduled Calendar date (YYYY-MM-DD) or null/empty string to unschedule without deleting the task.',
+      },
       priority: { type: 'integer', description: 'Updated priority (0–3).' },
       done: { type: 'boolean', description: 'Updated completion state.' },
       subjectOnly: { type: 'boolean', description: 'Explicitly toggle Subject-only vs Planner visibility.' },
-      estMins: { type: 'integer', description: 'Updated estimated minutes.' },
+      estMins: { type: 'integer', description: 'Updated estimated effort minutes (does not alter block durationMins).' },
       repeat: { type: 'string', description: 'Updated repeat cadence (or "" to clear).', enum: ['', 'daily', 'weekdays', 'weekly', 'monthly'] },
       steps: {
         type: 'array',
@@ -420,6 +471,18 @@ export const updateTaskTool: AgentToolDefinition<{
       }
       patch.dueDate = d;
     }
+    if (obj.calendarDate === null) {
+      patch.calendarDate = null;
+    } else if (typeof obj.calendarDate === 'string') {
+      const cd = asTrimmed(obj.calendarDate, 10);
+      if (cd === '') {
+        patch.calendarDate = null;
+      } else if (!DATE_RE.test(cd)) {
+        return { ok: false, code: 'invalid_arguments', error: 'calendarDate must use YYYY-MM-DD format or null.' };
+      } else {
+        patch.calendarDate = cd;
+      }
+    }
     if (obj.priority === 0 || obj.priority === 1 || obj.priority === 2 || obj.priority === 3) {
       patch.priority = obj.priority;
     }
@@ -454,6 +517,13 @@ export const updateTaskTool: AgentToolDefinition<{
     const changes: Array<{ label: string; before?: string; after: string }> = [];
     if (args.title !== undefined) changes.push({ label: 'Title', before: t?.title, after: args.title });
     if (args.dueDate !== undefined) changes.push({ label: 'Due date', before: t?.dueDate || '(none)', after: args.dueDate || '(none)' });
+    if (args.calendarDate !== undefined) {
+      changes.push({
+        label: 'Calendar date',
+        before: t ? (resolveEffectiveCalendarDate(t) || 'Unscheduled') : '(none)',
+        after: args.calendarDate || 'Unscheduled',
+      });
+    }
     if (args.done !== undefined) changes.push({ label: 'Status', before: t?.done ? 'Done' : 'Open', after: args.done ? 'Done' : 'Open' });
     if (args.priority !== undefined) changes.push({ label: 'Priority', before: String(t?.priority ?? 0), after: String(args.priority) });
     if (args.subjectOnly !== undefined) {
@@ -481,27 +551,22 @@ export const updateTaskTool: AgentToolDefinition<{
     const previousSnapshot = { ...t };
     const nowIso = new Date().toISOString();
 
-    ctx.updateWorkspace((prev) => ({
-      ...prev,
-      todos: (prev.todos || []).map((item) => {
-        if (item.id !== args.taskId) return item;
-        return {
-          ...item,
-          ...(args.title !== undefined ? { title: args.title } : {}),
-          ...(args.dueDate !== undefined ? { dueDate: args.dueDate } : {}),
-          ...(args.priority !== undefined ? { priority: args.priority } : {}),
-          ...(args.done !== undefined
-            ? { done: args.done, doneAt: args.done ? nowIso : undefined }
-            : {}),
-          ...(args.subjectOnly !== undefined ? { subjectOnly: args.subjectOnly } : {}),
-          ...(args.estMins !== undefined ? { estMins: args.estMins } : {}),
-          ...(args.repeat !== undefined ? { repeat: args.repeat } : {}),
-          ...(args.steps !== undefined ? { steps: args.steps } : {}),
-          ...(args.note !== undefined ? { note: args.note } : {}),
-        };
-      }),
-      updatedAt: nowIso,
-    }));
+    const patch: Partial<TodoTaskItem> = {
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      ...(args.dueDate !== undefined ? { dueDate: args.dueDate } : {}),
+      ...(args.calendarDate !== undefined ? { calendarDate: args.calendarDate } : {}),
+      ...(args.priority !== undefined ? { priority: args.priority } : {}),
+      ...(args.done !== undefined
+        ? { done: args.done, doneAt: args.done ? nowIso : undefined }
+        : {}),
+      ...(args.subjectOnly !== undefined ? { subjectOnly: args.subjectOnly } : {}),
+      ...(args.estMins !== undefined ? { estMins: args.estMins } : {}),
+      ...(args.repeat !== undefined ? { repeat: args.repeat } : {}),
+      ...(args.steps !== undefined ? { steps: args.steps } : {}),
+      ...(args.note !== undefined ? { note: args.note } : {}),
+    };
+
+    ctx.updateWorkspace((prev) => updateCanonicalTask(prev, args.taskId, patch));
 
     const after = (ctx.getWorkspace().todos || []).find((x) => x.id === args.taskId);
     const verified = Boolean(after);
@@ -565,12 +630,7 @@ export const deleteTaskTool: AgentToolDefinition<{ taskId: string }> = {
       return { ok: false, errorCode: 'conflict', error: 'Task changed since preview generation.', summary: 'Skipped due to conflict' };
     }
     const previousSnapshot = { ...t };
-    const nowIso = new Date().toISOString();
-    ctx.updateWorkspace((prev) => ({
-      ...prev,
-      todos: (prev.todos || []).filter((x) => x.id !== args.taskId),
-      updatedAt: nowIso,
-    }));
+    ctx.updateWorkspace((prev) => deleteCanonicalTask(prev, args.taskId));
     const verified = !(ctx.getWorkspace().todos || []).some((x) => x.id === args.taskId);
     return {
       ok: verified,
@@ -806,6 +866,11 @@ export const createCalendarBlockTool: AgentToolDefinition<{
 
     ctx.updateWorkspace((prev) => ({
       ...prev,
+      todos: args.todoId
+        ? (prev.todos || []).map((t) =>
+            t.id === args.todoId ? { ...t, calendarDate: args.date } : t
+          )
+        : prev.todos || [],
       calendarBlocks: [...(prev.calendarBlocks || []), newBlock],
       updatedAt: new Date().toISOString(),
     }));
@@ -935,22 +1000,14 @@ export const updateCalendarBlockTool: AgentToolDefinition<{
     }
 
     const previousSnapshot = { ...existing };
-    ctx.updateWorkspace((prev) => ({
-      ...prev,
-      calendarBlocks: (prev.calendarBlocks || []).map((b) =>
-        b.id === args.blockId
-          ? {
-              ...b,
-              ...(args.title !== undefined ? { title: args.title } : {}),
-              date: nextDate,
-              startTime: nextStart,
-              durationMins: nextDur,
-              ...(args.done !== undefined ? { done: args.done } : {}),
-            }
-          : b
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    const patch: Partial<CalendarStudyBlock> = {
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      date: nextDate,
+      startTime: nextStart,
+      durationMins: nextDur,
+      ...(args.done !== undefined ? { done: args.done } : {}),
+    };
+    ctx.updateWorkspace((prev) => moveOrUpdateCalendarBlock(prev, args.blockId, patch));
     const after = (ctx.getWorkspace().calendarBlocks || []).find((b) => b.id === args.blockId);
     const verified = Boolean(after);
     return {
@@ -1013,11 +1070,7 @@ export const deleteCalendarBlockTool: AgentToolDefinition<{ blockId: string }> =
       return { ok: false, errorCode: 'conflict', error: 'Block changed since preview generation.', summary: 'Skipped due to conflict' };
     }
     const previousSnapshot = { ...b };
-    ctx.updateWorkspace((prev) => ({
-      ...prev,
-      calendarBlocks: (prev.calendarBlocks || []).filter((x) => x.id !== args.blockId),
-      updatedAt: new Date().toISOString(),
-    }));
+    ctx.updateWorkspace((prev) => removeCalendarBlockAndUnscheduleTask(prev, args.blockId));
     const verified = !(ctx.getWorkspace().calendarBlocks || []).some((x) => x.id === args.blockId);
     return {
       ok: verified,
