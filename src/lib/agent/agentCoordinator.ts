@@ -78,6 +78,29 @@ export type AgentLimitReason =
   | 'timeout'
   | 'token_budget';
 
+export interface AgentTurnCheckpoint {
+  conversationSteps: AgentModelStep[];
+  executedSignatures: string[];
+  readCacheEntries: Array<[string, Record<string, unknown>]>;
+  activities: AgentActivityItem[];
+  pendingActions: AgentPendingAction[];
+  totalCalls: number;
+  totalAffected: number;
+  executedReadCount: number;
+  toolErrorCount: number;
+  stepCount: number;
+  apiCallCount: number;
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    thoughtTokens: number;
+  };
+  thinkingLevelUsed: GeminiThinkingLevel | null;
+  thinkingEscalated: boolean;
+  escalationReason?: string;
+}
+
 export interface AgentRunResult {
   finalText: string;
   activities: AgentActivityItem[];
@@ -99,6 +122,8 @@ export interface AgentRunResult {
   };
   hitLoopLimit: boolean;
   limitReason?: AgentLimitReason;
+  canResume?: boolean;
+  checkpoint?: AgentTurnCheckpoint;
 }
 
 export class AgentTurnError extends Error {
@@ -149,8 +174,9 @@ export class AgentTurnError extends Error {
 export const DEFAULT_AGENT_MAX_STEPS = 8;
 export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 16;
 export const DEFAULT_MAX_AFFECTED_RESOURCES = 10;
-export const DEFAULT_MAX_EXECUTION_TIME_MS = 48_000;
+export const DEFAULT_MAX_EXECUTION_TIME_MS = 90_000;
 export const DEFAULT_MAX_TOTAL_TOKENS = 60_000;
+export const DEFAULT_MIN_STEP_HEADROOM_MS = 6_500;
 
 export const DEFAULT_AGENT_EXECUTION_LIMITS: Required<AgentExecutionLimits> = {
   maxSteps: DEFAULT_AGENT_MAX_STEPS,
@@ -230,24 +256,24 @@ function buildLimitExhaustedText(
   executedReadCount: number
 ): string {
   if (pendingCount > 0) {
-    return 'I prepared the proposed action(s) below for your review before reaching the turn limit. Approve or reject them to continue.';
+    return 'I prepared the proposed action(s) below for your review before reaching the turn limit. Approve or reject them above, or continue from where I left off.';
   }
   const progressNote =
     executedReadCount > 0
-      ? `Completed ${executedReadCount} workspace inspection step(s) before stopping.`
+      ? `Completed ${executedReadCount} workspace inspection step(s) before pausing.`
       : '';
   switch (reason) {
     case 'token_budget':
-      return `${progressNote ? `${progressNote} ` : ''}Stopped immediately because the turn token budget was reached. Narrow your query or attach specific topics to continue efficiently.`;
+      return `${progressNote ? `${progressNote} ` : ''}Paused because the turn token budget was reached. You can click Continue to resume without repeating completed work, or narrow your query.`;
     case 'max_tool_calls':
-      return `${progressNote ? `${progressNote} ` : ''}Stopped immediately after reaching the tool-call limit for this turn. Narrow the scope or target a single subject or folder.`;
+      return `${progressNote ? `${progressNote} ` : ''}Paused after reaching the tool-call limit for this turn. You can click Continue to proceed from the saved checkpoint.`;
     case 'max_affected_resources':
-      return `${progressNote ? `${progressNote} ` : ''}Stopped because this request exceeded the per-turn affected-resource limit. Break large edits into smaller batches.`;
+      return `${progressNote ? `${progressNote} ` : ''}Paused because this request reached the per-turn affected-resource limit. Break large edits into smaller batches.`;
     case 'timeout':
-      return `${progressNote ? `${progressNote} ` : ''}Stopped because the turn execution time limit was reached. Try narrowing your request.`;
+      return `${progressNote ? `${progressNote} ` : ''}Paused at the execution time limit before starting another step. You can click Continue to resume safely from where it stopped.`;
     case 'max_steps':
     default:
-      return `${progressNote ? `${progressNote} ` : ''}Reached the step limit while working on your request. Please try narrowing the scope.`;
+      return `${progressNote ? `${progressNote} ` : ''}Paused after reaching the step limit for this turn. You can click Continue to finish the remaining work.`;
   }
 }
 
@@ -831,8 +857,10 @@ export class StudyWebAgentGateway {
       return { ok: false, action: failed, error: failed?.error };
     }
 
-    // Re-validate args against LIVE workspace right before execution (prevents stale target execution)
-    const revalidated = tool.validate(action.validatedArgs, this.workspaceAccess);
+    // Re-validate args against LIVE workspace right before execution while preserving approved block/section IDs
+    const revalidated = tool.validate(action.validatedArgs, this.workspaceAccess, {
+      preserveExistingIds: true,
+    });
     if (!revalidated.ok) {
       const status = revalidated.code === 'conflict' ? 'conflict' : 'failed';
       const finalized = this.permissions.finalizeAction(actionId, {
@@ -945,6 +973,8 @@ export class StudyWebAgentGateway {
     maxSteps?: number;
     limits?: AgentExecutionLimits;
     includeWrites?: boolean;
+    resumeCheckpoint?: AgentTurnCheckpoint;
+    minStepHeadroomMs?: number;
     signal?: AbortSignal;
     onActivity?: (items: AgentActivityItem[]) => void;
     onPendingAction?: (action: AgentPendingAction) => void;
@@ -983,30 +1013,44 @@ export class StudyWebAgentGateway {
       ? `${params.historyTranscript}\n\nUser: ${params.userPrompt}`
       : params.userPrompt;
 
+    const cp = params.resumeCheckpoint;
     // Stateless replay buffer (`store: false` on every request)
-    const conversationSteps: AgentModelStep[] = [
-      { type: 'user_input', content: [{ type: 'text', text: initialText }] },
-    ];
+    const conversationSteps: AgentModelStep[] = cp?.conversationSteps?.length
+      ? [...cp.conversationSteps]
+      : [{ type: 'user_input', content: [{ type: 'text', text: initialText }] }];
 
-    const activities: AgentActivityItem[] = [];
-    const pendingActions: AgentPendingAction[] = [];
-    const executedSignatures = new Set<string>();
-    const readCache = new Map<string, Record<string, unknown>>();
+    const activities: AgentActivityItem[] = cp?.activities?.length ? [...cp.activities] : [];
+    const pendingActions: AgentPendingAction[] = cp?.pendingActions?.length ? [...cp.pendingActions] : [];
+    const executedSignatures = new Set<string>(cp?.executedSignatures || []);
+    const readCache = new Map<string, Record<string, unknown>>(cp?.readCacheEntries || []);
     let totalCalls = 0;
-    let totalAffected = 0;
-    let executedReadCount = 0;
-    let toolErrorCount = 0;
+    let totalAffected = cp?.totalAffected ?? 0;
+    let executedReadCount = cp?.executedReadCount ?? 0;
+    let toolErrorCount = cp?.toolErrorCount ?? 0;
     let stepCount = 0;
     let apiCallCount = 0;
+    const baseStepOffset = cp?.stepCount ?? 0;
+    const baseApiOffset = cp?.apiCallCount ?? 0;
     let failedCalls = 0;
     let finalText = '';
     let limitReason: AgentLimitReason | undefined;
-    let currentThinkingLevel: GeminiThinkingLevel | null = params.thinkingLevel ?? null;
+    let currentThinkingLevel: GeminiThinkingLevel | null =
+      cp?.thinkingLevelUsed !== undefined ? cp.thinkingLevelUsed : params.thinkingLevel ?? null;
     const thinkingSource: ThinkingSelectionSource = params.thinkingSource ?? 'omitted_unsupported';
-    let thinkingEscalated = false;
-    let escalationReason: string | undefined;
+    let thinkingEscalated = cp?.thinkingEscalated ?? false;
+    let escalationReason: string | undefined = cp?.escalationReason;
 
-    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, thoughtTokens: 0 };
+    const usage = {
+      inputTokens: cp?.usage.inputTokens ?? 0,
+      outputTokens: cp?.usage.outputTokens ?? 0,
+      totalTokens: cp?.usage.totalTokens ?? 0,
+      thoughtTokens: cp?.usage.thoughtTokens ?? 0,
+    };
+
+    const minHeadroomMs =
+      effectiveLimits.maxExecutionTimeMs >= 20_000
+        ? Math.max(0, Math.min(params.minStepHeadroomMs ?? DEFAULT_MIN_STEP_HEADROOM_MS, 25_000))
+        : 0;
 
     // Turn-level deadline AbortController combined with caller's external AbortSignal.
     const turnAbort = new AbortController();
@@ -1031,11 +1075,30 @@ export class StudyWebAgentGateway {
 
     const readAttemptCounters = () => {
       const ext = params.getAttemptStats?.();
-      const endpointAttempts = Math.max(apiCallCount, ext?.endpointAttempts ?? apiCallCount);
+      const totalApiCalls = baseApiOffset + apiCallCount;
+      const endpointAttempts = Math.max(totalApiCalls, ext?.endpointAttempts ?? totalApiCalls);
       const retryAttempts = Math.max(0, ext?.retryAttempts ?? 0);
       const totalFailed = Math.max(failedCalls, ext?.failedCalls ?? failedCalls);
-      return { endpointAttempts, retryAttempts, failedCalls: totalFailed };
+      return { endpointAttempts, retryAttempts, failedCalls: totalFailed, totalApiCalls };
     };
+
+    const buildCheckpointSnapshot = (): AgentTurnCheckpoint => ({
+      conversationSteps: [...conversationSteps],
+      executedSignatures: Array.from(executedSignatures),
+      readCacheEntries: Array.from(readCache.entries()),
+      activities: [...activities],
+      pendingActions: [...pendingActions],
+      totalCalls: (cp?.totalCalls ?? 0) + totalCalls,
+      totalAffected,
+      executedReadCount,
+      toolErrorCount,
+      stepCount: baseStepOffset + stepCount,
+      apiCallCount: baseApiOffset + apiCallCount,
+      usage: { ...usage },
+      thinkingLevelUsed: currentThinkingLevel,
+      thinkingEscalated,
+      ...(escalationReason ? { escalationReason } : {}),
+    });
 
     try {
       while (stepCount < effectiveLimits.maxSteps) {
@@ -1044,7 +1107,7 @@ export class StudyWebAgentGateway {
           throw new AgentTurnError({
             name: 'AbortError',
             message: 'Response stopped.',
-            apiCallCount,
+            apiCallCount: stats.totalApiCalls,
             endpointAttempts: stats.endpointAttempts,
             retryAttempts: stats.retryAttempts,
             failedCalls: stats.failedCalls,
@@ -1054,7 +1117,13 @@ export class StudyWebAgentGateway {
           });
         }
 
-        if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = effectiveLimits.maxExecutionTimeMs - elapsedMs;
+        if (
+          deadlineExpired ||
+          remainingMs <= 0 ||
+          (stepCount > 0 && minHeadroomMs > 0 && remainingMs < minHeadroomMs)
+        ) {
           limitReason = 'timeout';
           break;
         }
@@ -1136,8 +1205,8 @@ export class StudyWebAgentGateway {
             activities,
             pendingActions,
             executedReadCount,
-            stepCount,
-            apiCallCount,
+            stepCount: baseStepOffset + stepCount,
+            apiCallCount: stats.totalApiCalls,
             endpointAttempts: stats.endpointAttempts,
             retryAttempts: stats.retryAttempts,
             failedCalls: stats.failedCalls,
@@ -1340,13 +1409,18 @@ export class StudyWebAgentGateway {
     }
 
     const stats = readAttemptCounters();
+    const canResume =
+      limitReason === 'timeout' ||
+      limitReason === 'max_steps' ||
+      limitReason === 'max_tool_calls' ||
+      limitReason === 'token_budget';
     return {
       finalText: finalText || buildLimitExhaustedText(limitReason, pendingActions.length, executedReadCount),
       activities,
       pendingActions,
       executedReadCount,
-      stepCount,
-      apiCallCount,
+      stepCount: baseStepOffset + stepCount,
+      apiCallCount: stats.totalApiCalls,
       endpointAttempts: stats.endpointAttempts,
       retryAttempts: stats.retryAttempts,
       failedCalls: stats.failedCalls,
@@ -1356,6 +1430,8 @@ export class StudyWebAgentGateway {
       usage,
       hitLoopLimit: true,
       ...(limitReason ? { limitReason } : {}),
+      canResume,
+      checkpoint: buildCheckpointSnapshot(),
     };
   }
 }

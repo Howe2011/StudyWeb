@@ -65,8 +65,22 @@ import {
   formatThinkingLevelLabel,
   getSupportedThinkingLevelsForModel,
   isValidThinkingLevelString,
+  type ProjectBillingTier,
   THINKING_LEVEL_ORDER,
 } from '../lib/assistant/modelCapabilities';
+import {
+  applyProviderOutcomeToHealthState,
+  clearKeyHealthState,
+  computeKeyFingerprintSha256,
+  computeKeyFingerprintSync,
+  createEmptyKeyHealthState,
+  evaluateModelEligibility,
+  formatCooldownRemaining,
+  type KeyHealthState,
+  loadKeyHealthState,
+  type ProviderOutcomeInput,
+  saveKeyHealthState,
+} from '../lib/assistant/modelHealthStore';
 import {
   buildOrchestrationPlan,
   buildPhasedExecutionPlan,
@@ -94,7 +108,10 @@ import {
   updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
-import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
+import {
+  AssistantArtifactMode,
+  sanitizeAssistantReplyArtifacts,
+} from '../lib/assistantArtifactSchema';
 import {
   AssistantUsageLimits,
   AssistantUsageState,
@@ -117,7 +134,7 @@ import {
   IndexAttachmentSpec,
 } from '../lib/studywebContextIndex';
 import { buildResourceHierarchy } from '../lib/resourceHierarchy';
-import { saveByokConfig, useByokConfig } from '../lib/byokStore';
+import { normalizeProjectTier, saveByokConfig, useByokConfig } from '../lib/byokStore';
 import { CloudQuizDeck, loadCloudDecks, readCachedCloudDecks } from '../lib/liveQuizCloud';
 import { AssistantMarkdown } from './assistant/AssistantMarkdown';
 import { AssistantArtifactPreview } from './assistant/AssistantArtifactPreview';
@@ -323,6 +340,20 @@ export function AssistantView({
   const hasOtherProviderKey = Boolean(
     byokConfig && byokConfig.provider !== 'gemini' && byokConfig.apiKey.trim()
   );
+  const projectTier: ProjectBillingTier = normalizeProjectTier(byokConfig?.projectTier);
+
+  // Per-(uid, non-reversible key fingerprint) quota & health state (never stores raw API key)
+  const [keyFingerprint, setKeyFingerprint] = useState<string>(() =>
+    hasGeminiKey && byokConfig?.apiKey ? computeKeyFingerprintSync(byokConfig.apiKey) : 'no_key'
+  );
+  const [healthState, setHealthState] = useState<KeyHealthState>(() =>
+    loadKeyHealthState(
+      uid,
+      hasGeminiKey && byokConfig?.apiKey ? computeKeyFingerprintSync(byokConfig.apiKey) : 'no_key'
+    )
+  );
+  const healthStateRef = useRef<KeyHealthState>(healthState);
+  healthStateRef.current = healthState;
 
   // Genuine Gemini models returned by Google's catalogue (empty until fetched — no fakes!)
   const [models, setModels] = useState<AssistantModelOption[]>([]);
@@ -412,7 +443,67 @@ export function AssistantView({
     setPrefs(loadedPrefs);
     setSelectedModel(loadedPrefs.defaultModel);
     setArtifactMode(loadedPrefs.defaultArtifactMode);
+    setAttachedRefs([]);
+    setEditingMsgId(null);
   }, [uid]);
+
+  // Sync non-reversible key fingerprint & persisted cooldown state whenever account or API key changes
+  useEffect(() => {
+    let cancelled = false;
+    const rawKey = hasGeminiKey && byokConfig?.apiKey ? byokConfig.apiKey.trim() : '';
+    if (!rawKey) {
+      setKeyFingerprint('no_key');
+      setHealthState(createEmptyKeyHealthState('no_key'));
+      return;
+    }
+    const syncFp = computeKeyFingerprintSync(rawKey);
+    setKeyFingerprint(syncFp);
+    setHealthState(loadKeyHealthState(uid, syncFp));
+    void computeKeyFingerprintSha256(rawKey).then((shaFp) => {
+      if (cancelled || !shaFp || shaFp === syncFp) return;
+      const loadedSha = loadKeyHealthState(uid, shaFp);
+      setKeyFingerprint(shaFp);
+      setHealthState(loadedSha);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [byokConfig?.apiKey, hasGeminiKey, uid]);
+
+  const recordHealthOutcome = useCallback(
+    (outcome: ProviderOutcomeInput): KeyHealthState => {
+      const next = applyProviderOutcomeToHealthState(healthStateRef.current, outcome);
+      const saved =
+        keyFingerprint && keyFingerprint !== 'no_key'
+          ? saveKeyHealthState(uid, next)
+          : next;
+      healthStateRef.current = saved;
+      setHealthState(saved);
+      return saved;
+    },
+    [keyFingerprint, uid]
+  );
+
+  const handleClearHealthState = useCallback(() => {
+    if (!keyFingerprint || keyFingerprint === 'no_key') return;
+    clearKeyHealthState(uid, keyFingerprint);
+    const empty = createEmptyKeyHealthState(keyFingerprint);
+    healthStateRef.current = empty;
+    setHealthState(empty);
+    setModelUnavailableNotice(null);
+  }, [keyFingerprint, uid]);
+
+  const handleChangeProjectTier = useCallback(
+    (nextTier: ProjectBillingTier) => {
+      if (!byokConfig) return;
+      saveByokConfig({
+        ...byokConfig,
+        projectTier: nextTier,
+      });
+      setModelUnavailableNotice(null);
+    },
+    [byokConfig]
+  );
 
   useEffect(() => {
     saveConversations(conversations, uid);
@@ -489,12 +580,21 @@ export function AssistantView({
 
       const currentId = selectedModel || prefs.defaultModel;
       const isAuto = !currentId || currentId === 'auto';
-      const stillValid = !isAuto && liveModels.some((m) => m.id === currentId);
-      if (isAuto || stillValid) {
+      const matchedModel = !isAuto ? liveModels.find((m) => m.id === currentId) : undefined;
+      const elig = matchedModel
+        ? evaluateModelEligibility({
+            model: matchedModel,
+            projectTier,
+            healthState: healthStateRef.current,
+          })
+        : null;
+      if (isAuto || (matchedModel && elig?.eligible)) {
         setModelUnavailableNotice(null);
       } else if (!isAuto) {
         setModelUnavailableNotice(
-          `Saved model "${currentId}" is not available on your key. Switched to Auto.`
+          elig && !elig.eligible
+            ? `Saved model "${matchedModel?.label || currentId}" is currently excluded (${elig.reason || 'not eligible on this tier/quota'}). Switched to Auto.`
+            : `Saved model "${currentId}" is not available on your key. Switched to Auto.`
         );
         setSelectedModel('');
         setPrefs((p) => ({ ...p, defaultModel: '' }));
@@ -506,7 +606,7 @@ export function AssistantView({
     } finally {
       setModelsLoading(false);
     }
-  }, [byokConfig?.apiKey, hasGeminiKey, prefs.defaultModel, selectedModel]);
+  }, [byokConfig?.apiKey, hasGeminiKey, prefs.defaultModel, projectTier, selectedModel]);
 
   const handleTestConnection = useCallback(
     async (apiKey: string, preferredModel?: string) => {
@@ -522,6 +622,7 @@ export function AssistantView({
         saveByokConfig({
           provider: 'gemini',
           apiKey: apiKey.trim(),
+          projectTier: byokConfig?.projectTier ?? projectTier,
           ...(verifiedModel ? { model: verifiedModel, verifiedModel } : {}),
         });
         if (selectedModel && selectedModel !== 'auto' && !liveModels.some((m) => m.id === selectedModel)) {
@@ -547,7 +648,7 @@ export function AssistantView({
         setConnectionTesting(false);
       }
     },
-    [selectedModel]
+    [byokConfig?.projectTier, projectTier, selectedModel]
   );
 
   const refreshMcqDecks = useCallback(() => {
@@ -629,6 +730,11 @@ export function AssistantView({
     });
   }, [contextIndex, composer, attachedRefs, artifactMode]);
 
+  const knownSubjectNames = useMemo(
+    () => (workspace.subjects || []).map((s) => s.name).filter(Boolean),
+    [workspace.subjects]
+  );
+
   const suggestedRefs = useMemo<AssistantContextRef[]>(() => {
     if (!draftContextPreview || attachedRefs.length > 0) return [];
     return draftContextPreview.attributions.slice(0, 4).map((a) => ({
@@ -639,6 +745,7 @@ export function AssistantView({
       title: a.title,
       heading: a.heading,
       excerpt: '',
+      origin: a.origin || 'auto',
       ...(typeof a.itemCount === 'number' ? { itemCount: a.itemCount } : {}),
     }));
   }, [draftContextPreview, attachedRefs.length]);
@@ -667,6 +774,9 @@ export function AssistantView({
         preferredModel: selectedModel || 'auto',
         preferredThinking: prefs.preferredThinking,
         efficiencyPreset: prefs.efficiencyPreset,
+        projectTier,
+        healthState,
+        knownSubjectNames,
       }),
     [
       activeConversation?.messages.length,
@@ -674,9 +784,12 @@ export function AssistantView({
       attachedRefs.length,
       composer,
       draftContextPreview?.estimatedTokens,
+      healthState,
+      knownSubjectNames,
       liveAvailableModels,
       prefs.efficiencyPreset,
       prefs.preferredThinking,
+      projectTier,
       selectedModel,
     ]
   );
@@ -700,9 +813,17 @@ export function AssistantView({
     }
   }, [activeArea, activeConversation?.messages.length, isStreaming]);
 
+  // Synchronously advance workspaceRef.current BEFORE queuing React state so
+  // immediate post-write verification checks always read the committed workspace state.
   const handleUpdateWorkspace = useCallback(
     (updater: (prev: WorkspaceData) => WorkspaceData) => {
-      if (onUpdateWorkspace) onUpdateWorkspace(updater);
+      const prev = workspaceRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      workspaceRef.current = next;
+      if (onUpdateWorkspace) {
+        onUpdateWorkspace(() => next);
+      }
     },
     [onUpdateWorkspace]
   );
@@ -1357,7 +1478,7 @@ export function AssistantView({
       const exists = prev.some((r) => r.kind === ref.kind && r.id === ref.id);
       if (exists) return prev.filter((r) => !(r.kind === ref.kind && r.id === ref.id));
       if (prev.length >= MAX_ATTACHED_ITEMS) return prev;
-      return [...prev, ref];
+      return [...prev, { ...ref, origin: ref.origin || 'user' }];
     });
   }, []);
 
@@ -1431,6 +1552,19 @@ export function AssistantView({
     [activeId, conversations, currentModelMeta?.id, selectedModel]
   );
 
+  const buildAgentSystemInstruction = () =>
+    [
+      'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
+      'Follow an inspect → propose → approve → execute → verify workflow using only the tools registered for this turn.',
+      'You can inspect and operate across: Notes & Folders (keeping note, flashcard, and MCQ folder stores strictly separate), Subjects & Specifications (list_subjects, inspect_specification, compare_spec_coverage, update_topic_progress, add_spec_topic, update_spec_topic), Flashcards (list_flashcards, analyze_flashcards, create_flashcards, update_flashcard, move_flashcards, merge_duplicate_flashcards, delete_flashcards), MCQ Decks & Questions (list_mcq_decks, inspect_mcq_deck, search_mcq_questions, create_mcq_deck, append_mcq_questions, update_mcq_question, reorder_mcq_questions, merge_mcq_decks, delete_mcq_questions, delete_mcq_deck), Planner Tasks & Calendar (list_tasks, create_task, update_task, delete_task, list_calendar_blocks, create_calendar_block, update_calendar_block, delete_calendar_block, propose_revision_schedule), Home Dashboard & View Preferences (get_interface_preferences, update_home_layout, update_calendar_planner_preferences — inspect first, use declarative preferences only, respect existing customisations, and never remove the last widget), and Cross-Workspace Weak-Area Analysis (analyze_weak_areas).',
+      'When a user asks to generate study content (notes, flashcards, MCQs, or a quiz) AND save/create/update it inside their workspace, inspect the relevant context first, generate the structured content cleanly, and propose the corresponding write tool so the user can review and confirm saving it.',
+      'When search_resources returns exhaustive: false or truncated: true, or get_resource/inspect_mcq_deck reports unloaded or partial content, report those limitations honestly rather than claiming full coverage.',
+      'NEVER claim a creation, edit, move, merge, or deletion has been saved until the user explicitly approves the action card in the UI.',
+      'Scoped high-impact deletions are limited strictly to flashcards, MCQ questions, MCQ decks, tasks, and calendar blocks and always require explicit confirmation. You have NO note deletion, bulk-wipe, purge, credential, encryption, security, or DOM-manipulation tools—refuse politely if asked.',
+      'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
+      NATIVE_NOTES_SYSTEM_INSTRUCTION,
+    ].join(' ');
+
   const sendPrompt = async (
     promptText: string,
     opts?: {
@@ -1456,30 +1590,35 @@ export function AssistantView({
       outputMode: artifactMode,
     });
 
-    // Zero-API central orchestration plan: selects execution mode, minimal tools, model, and thinking level
-    const phasedPlan = buildPhasedExecutionPlan({
-      prompt: cleanPrompt,
-      artifactMode,
-      hasAttachments: explicitRefs.length > 0 || bundle.attributions.length > 0,
-      estimatedContextTokens: bundle.estimatedTokens,
-      historyTurnCount: existingMsgs.length,
-      availableModels: liveAvailableModels,
-      preferredModel: selectedModel || 'auto',
-      preferredThinking: prefs.preferredThinking,
-      efficiencyPreset: prefs.efficiencyPreset,
-      executionStrategy: prefs.executionStrategy,
-    });
-    const plan = phasedPlan.basePlan;
+    const retrievedContentCount = bundle.chunks.length;
+    const buildActivePlan = (preferred: string, health: KeyHealthState) =>
+      buildPhasedExecutionPlan({
+        prompt: cleanPrompt,
+        artifactMode,
+        hasAttachments: explicitRefs.length > 0 || retrievedContentCount > 0,
+        estimatedContextTokens: bundle.estimatedTokens,
+        historyTurnCount: existingMsgs.length,
+        availableModels: liveAvailableModels,
+        preferredModel: preferred,
+        preferredThinking: prefs.preferredThinking,
+        efficiencyPreset: prefs.efficiencyPreset,
+        executionStrategy: prefs.executionStrategy,
+        projectTier,
+        healthState: health,
+        knownSubjectNames,
+      });
+
+    let phasedPlan = buildActivePlan(selectedModel || 'auto', healthStateRef.current);
+    let plan = phasedPlan.basePlan;
 
     if (plan.modelSelectionSource === 'none_compatible' || !plan.selectedModelId) {
       setModelUnavailableNotice(
         plan.unavailableReason ||
-          'No live Gemini model supports this request’s required capabilities and context size. Refresh models in AI Settings or narrow your attached context.'
+          'No eligible Gemini model supports this request under your current billing tier and quota status. Check AI Settings or reset cooldowns.'
       );
       return;
     }
 
-    const modelId = plan.selectedModelId;
     if (plan.modelSelectionSource === 'manual_fallback' && plan.fallbackNotice) {
       setModelUnavailableNotice(plan.fallbackNotice);
     } else if (modelUnavailableNotice) {
@@ -1487,13 +1626,14 @@ export function AssistantView({
     }
 
     if (!chatId || !base.some((c) => c.id === chatId)) {
-      const fresh = createConversation('gemini', modelId);
+      const fresh = createConversation('gemini', plan.selectedModelId);
       base = [fresh, ...base];
       chatId = fresh.id;
       setActiveId(fresh.id);
     }
 
-    // Save compact attribution refs (NO massive duplicated source excerpts stored in chat history!)
+    // Save compact attribution refs distinguishing explicit user attachments,
+    // auto-retrieved resources, and destination-only subject hints.
     const displayRefs: AssistantContextRef[] =
       explicitRefs.length > 0
         ? explicitRefs.map((r) => ({
@@ -1503,6 +1643,7 @@ export function AssistantView({
             subjectName: r.subjectName,
             title: r.title,
             excerpt: '',
+            origin: r.origin || 'user',
             ...(typeof r.itemCount === 'number' ? { itemCount: r.itemCount } : {}),
             ...(r.resourceKeys && r.resourceKeys.length > 0 ? { resourceKeys: r.resourceKeys } : {}),
             ...(r.resourceTypes && r.resourceTypes.length > 0 ? { resourceTypes: r.resourceTypes } : {}),
@@ -1516,6 +1657,7 @@ export function AssistantView({
             title: a.title,
             heading: a.heading,
             excerpt: '',
+            origin: a.origin || 'auto',
             ...(typeof a.itemCount === 'number' ? { itemCount: a.itemCount } : {}),
           }));
 
@@ -1551,19 +1693,24 @@ export function AssistantView({
           }
         : undefined;
 
-    const initialDecisionMeta: AssistantMessageDecisionMeta = {
-      modelId,
-      modelLabel: plan.selectedModelLabel,
-      modelSource: plan.modelSelectionSource,
-      thinkingLevel: plan.thinkingLevel,
-      thinkingSource: plan.thinkingSource,
-      executionMode: plan.executionMode,
-      executionStrategy: phasedPlan.strategy,
-      reason: plan.decisionReason,
-      efficiencyPreset: plan.efficiencyPreset,
-      phaseCount: phasedPlan.phases.length,
-      modelSwitchCount: phasedPlan.plannedModelSwitches,
-    };
+    const toDecisionMeta = (
+      activePhased: typeof phasedPlan,
+      p: typeof plan
+    ): AssistantMessageDecisionMeta => ({
+      modelId: p.selectedModelId,
+      modelLabel: p.selectedModelLabel,
+      modelSource: p.modelSelectionSource === 'none_compatible' ? 'auto' : p.modelSelectionSource,
+      thinkingLevel: p.thinkingLevel,
+      thinkingSource: p.thinkingSource,
+      executionMode: p.executionMode,
+      executionStrategy: activePhased.strategy,
+      reason: p.decisionReason,
+      efficiencyPreset: p.efficiencyPreset,
+      phaseCount: activePhased.phases.length,
+      modelSwitchCount: activePhased.plannedModelSwitches,
+    });
+
+    let initialDecisionMeta = toDecisionMeta(phasedPlan, plan);
 
     const userMsg: AssistantMessage = {
       id: makeAssistantId('usr'),
@@ -1581,7 +1728,7 @@ export function AssistantView({
       content: '',
       createdAt: Date.now(),
       provider: 'gemini',
-      model: modelId,
+      model: plan.selectedModelId,
       outputMode: artifactMode,
       decisionMeta: initialDecisionMeta,
       ...(coverageNotice ? { coverageNotice } : {}),
@@ -1592,7 +1739,7 @@ export function AssistantView({
       chatId,
       placeholder,
       false
-    ).map((c) => (c.id === chatId ? { ...c, provider: 'gemini', model: modelId } : c));
+    ).map((c) => (c.id === chatId ? { ...c, provider: 'gemini', model: plan.selectedModelId } : c));
 
     setConversations(nextList);
     setComposer('');
@@ -1611,610 +1758,948 @@ export function AssistantView({
 
     const controller = new AbortController();
     abortRef.current = controller;
-    const requestStartedAt = Date.now();
-    let trackedEndpointAttempts = 0;
-    let trackedRetryAttempts = 0;
-    let trackedFailedCalls = 0;
     setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini', logicalTask: true }));
 
+    const fallbackSubjId =
+      explicitRefs[0]?.subjectId ||
+      bundle.destinationSubject?.subjectId ||
+      bundle.attributions[0]?.subjectId ||
+      workspaceRef.current.subjects?.[0]?.id;
+    const fallbackSubjName =
+      explicitRefs[0]?.subjectName ||
+      bundle.destinationSubject?.subjectName ||
+      bundle.attributions[0]?.subjectName ||
+      workspaceRef.current.subjects?.[0]?.name;
+
     try {
-      const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
-      if (plan.executionMode === 'agent') {
-        const gateway = ensureGateway();
-        const priorTurns = packedHistory.messages.slice(0, -1);
-        const historyTranscript =
-          priorTurns.length > 0
-            ? priorTurns
-                .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
-                .join('\n\n')
-            : undefined;
-        const userPromptForAgent = bundle.promptBlock
-          ? `${bundle.promptBlock}\n\nUser request:\n${cleanPrompt}`
-          : cleanPrompt;
+      for (let attemptIdx = 0; attemptIdx < 2; attemptIdx += 1) {
+        const modelId = plan.selectedModelId;
+        const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+        const requestStartedAt = Date.now();
+        let trackedEndpointAttempts = 0;
+        let trackedRetryAttempts = 0;
+        let trackedFailedCalls = 0;
+        let receivedAnyPartialOutput = false;
 
-        const agentResult = await gateway.runAgentTurn({
-          model: modelId,
-          modelMeta,
-          userPrompt: userPromptForAgent,
-          historyTranscript,
-          conversationId: chatId,
-          includeWrites: plan.includeWrites,
-          toolNames: plan.selectedToolNames,
-          thinkingLevel: plan.thinkingLevel,
-          thinkingSource: plan.thinkingSource,
-          limits: plan.limits,
-          signal: controller.signal,
-          getAttemptStats: () => ({
-            endpointAttempts: trackedEndpointAttempts,
-            retryAttempts: trackedRetryAttempts,
-            failedCalls: trackedFailedCalls,
-          }),
-          systemInstruction: [
-            'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
-            'Follow an inspect → propose → approve → execute → verify workflow using only the tools registered for this turn.',
-            'You can inspect and operate across: Notes & Folders (keeping note, flashcard, and MCQ folder stores strictly separate), Subjects & Specifications (list_subjects, inspect_specification, compare_spec_coverage, update_topic_progress, add_spec_topic, update_spec_topic), Flashcards (list_flashcards, analyze_flashcards, create_flashcards, update_flashcard, move_flashcards, merge_duplicate_flashcards, delete_flashcards), MCQ Decks & Questions (list_mcq_decks, inspect_mcq_deck, search_mcq_questions, create_mcq_deck, append_mcq_questions, update_mcq_question, reorder_mcq_questions, merge_mcq_decks, delete_mcq_questions, delete_mcq_deck), Planner Tasks & Calendar (list_tasks, create_task, update_task, delete_task, list_calendar_blocks, create_calendar_block, update_calendar_block, delete_calendar_block, propose_revision_schedule), Home Dashboard & View Preferences (get_interface_preferences, update_home_layout, update_calendar_planner_preferences — inspect first, use declarative preferences only, respect existing customisations, and never remove the last widget), and Cross-Workspace Weak-Area Analysis (analyze_weak_areas).',
-            'When a user asks to generate study content (notes, flashcards, MCQs, or a quiz) AND save/create/update it inside their workspace, inspect the relevant context first, generate the structured content cleanly, and propose the corresponding write tool so the user can review and confirm saving it.',
-            'When search_resources returns exhaustive: false or truncated: true, or get_resource/inspect_mcq_deck reports unloaded or partial content, report those limitations honestly rather than claiming full coverage.',
-            'NEVER claim a creation, edit, move, merge, or deletion has been saved until the user explicitly approves the action card in the UI.',
-            'Scoped high-impact deletions are limited strictly to flashcards, MCQ questions, MCQ decks, tasks, and calendar blocks and always require explicit confirmation. You have NO note deletion, bulk-wipe, purge, credential, encryption, security, or DOM-manipulation tools—refuse politely if asked.',
-            'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
-            NATIVE_NOTES_SYSTEM_INSTRUCTION,
-          ].join(' '),
-          callModelStep: async (stepReq) => {
-            try {
-              const res = await callAssistantAgentStep({
-                model: stepReq.model,
-                input: stepReq.input as Array<Record<string, unknown>>,
-                systemInstruction: stepReq.systemInstruction,
-                thinkingLevel: stepReq.thinkingLevel,
-                // Bounded retry ONLY on read-only steps — never risk duplicate write proposals on flaky network.
-                allowTransientRetry: !plan.includeWrites,
-                onAttempt: () => {
-                  trackedEndpointAttempts += 1;
-                },
-                onRetry: () => {
-                  trackedRetryAttempts += 1;
-                  trackedFailedCalls += 1;
-                },
-                tools: stepReq.tools.map((t) => ({
-                  type: 'function',
-                  name: t.name,
-                  description: t.description,
-                  parameters: t.parameters as unknown as Record<string, unknown>,
-                })),
-                userApi: {
-                  provider: 'gemini',
-                  apiKey: byokConfig.apiKey,
-                  model: modelId,
-                  ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
-                },
-                signal: stepReq.signal,
-              });
-              return {
-                id: res.id,
-                status: res.status,
-                outputText: res.outputText,
-                steps: res.steps as AgentModelStep[],
-                functionCalls: res.functionCalls,
-                usage: res.usage,
-              };
-            } catch (stepErr) {
-              trackedFailedCalls += 1;
-              if (stepErr instanceof Error && stepErr.name === 'AbortError') {
-                throw new AssistantProviderError('aborted', 'Response stopped.');
-              }
-              throw stepErr;
-            }
-          },
-          onActivity: (items) => {
-            setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                agentActivities: items,
-              }))
-            );
-          },
-          onPendingAction: (action) => {
-            setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                pendingActions: [...(m.pendingActions || []), action],
-              }))
-            );
-          },
-        });
+        try {
+          if (plan.executionMode === 'agent') {
+            const gateway = ensureGateway();
+            const priorTurns = packedHistory.messages.slice(0, -1);
+            const historyTranscript =
+              priorTurns.length > 0
+                ? priorTurns
+                    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+                    .join('\n\n')
+                : undefined;
+            const destinationHint = bundle.destinationSubject
+              ? `[Target workspace destination: Subject "${bundle.destinationSubject.subjectName}" (id: "${bundle.destinationSubject.subjectId}")]\n\n`
+              : '';
+            const userPromptForAgent = bundle.promptBlock
+              ? `${bundle.promptBlock}\n\n${destinationHint}User request:\n${cleanPrompt}`
+              : `${destinationHint}${cleanPrompt}`;
 
-        const latencyMs = Math.max(1, Date.now() - requestStartedAt);
-        const finalDecisionMeta: AssistantMessageDecisionMeta = {
-          ...initialDecisionMeta,
-          thinkingLevel: agentResult.thinkingLevelUsed,
-          escalated: agentResult.thinkingEscalated,
-          reason:
-            agentResult.thinkingEscalated && agentResult.escalationReason
-              ? `${initialDecisionMeta.reason} (${agentResult.escalationReason})`
-              : initialDecisionMeta.reason,
-        };
-
-        setConversations((prev) =>
-          updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-            ...m,
-            content:
-              agentResult.finalText ||
-              (agentResult.pendingActions.length > 0
-                ? 'I prepared the proposed change below for your review.'
-                : ''),
-            decisionMeta: finalDecisionMeta,
-            ...(agentResult.activities.length > 0 ? { agentActivities: agentResult.activities } : {}),
-            ...(agentResult.pendingActions.length > 0 ? { pendingActions: agentResult.pendingActions } : {}),
-            ...(agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0
-              ? {
-                  tokenUsage: {
-                    model: modelId,
-                    inputTokens: agentResult.usage.inputTokens,
-                    outputTokens: agentResult.usage.outputTokens,
-                    totalTokens: agentResult.usage.totalTokens,
-                    ...(agentResult.usage.thoughtTokens > 0
-                      ? { thoughtTokens: agentResult.usage.thoughtTokens }
-                      : {}),
-                    providerCalls: Math.max(1, agentResult.apiCallCount),
-                    endpointAttempts: Math.max(1, agentResult.endpointAttempts),
-                    ...(agentResult.retryAttempts > 0 ? { retryAttempts: agentResult.retryAttempts } : {}),
-                    ...(agentResult.failedCalls > 0 ? { failedProviderCalls: agentResult.failedCalls } : {}),
-                    latencyMs,
-                    contextTokensEstimate: bundle.estimatedTokens,
-                    historyTokensEstimate: packedHistory.historyTokensEstimate,
-                  },
-                }
-              : {}),
-          }))
-        );
-        if (agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0) {
-          setUsage((prev) =>
-            recordAssistantUsage(prev, {
-              provider: 'gemini',
+            const agentResult = await gateway.runAgentTurn({
               model: modelId,
-              inputTokens: agentResult.usage.inputTokens,
-              outputTokens: agentResult.usage.outputTokens,
-              thoughtTokens: agentResult.usage.thoughtTokens,
-              totalTokens: agentResult.usage.totalTokens,
-              providerCalls: Math.max(1, agentResult.apiCallCount),
-              endpointAttempts: Math.max(1, agentResult.endpointAttempts),
-              retryAttempts: agentResult.retryAttempts,
-              failedProviderCalls: agentResult.failedCalls,
-              latencyMs,
-              contextTokensEstimate: bundle.estimatedTokens,
-              historyTokensEstimate: packedHistory.historyTokensEstimate,
-              pricing: modelMeta,
-              countAttempt: false,
-            })
-          );
-        }
-        void refreshServerUsage();
-      } else if (phasedPlan.multiModelEnabled) {
-        const sourceRefs: OrchestrationSourceRef[] = displayRefs.map((r) => ({
-          kind:
-            r.kind === 'flashcard_deck'
-              ? 'flashcard_deck'
-              : r.kind === 'mcq_deck'
-                ? 'mcq_deck'
-                : r.kind === 'topic'
-                  ? 'spec_topic'
-                  : r.kind === 'subject'
-                    ? 'subject'
-                    : 'note',
-          id: r.id,
-          label: r.title,
-        }));
-        const directInstructions = [
-          'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
-          artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n');
-
-        let streamedGenerationText = '';
-        const runResult = await runPhasedOrchestration({
-          plan: phasedPlan,
-          originalRequest: cleanPrompt,
-          sourceRefs,
-          signal: controller.signal,
-          onPhaseUpdate: (phaseRecords) => {
-            setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                tokenUsage: {
-                  model: modelId,
-                  inputTokens: phaseRecords.reduce((a, p) => a + p.inputTokens, 0),
-                  outputTokens: phaseRecords.reduce((a, p) => a + p.outputTokens, 0),
-                  totalTokens: phaseRecords.reduce((a, p) => a + p.totalTokens, 0),
-                  phases: phaseRecords,
-                },
-              }))
-            );
-          },
-          executePhase: async (phase, checkpoint, phaseSignal) => {
-            if (phase.type === 'generation') {
-              let genUsage = {
-                inputTokens: 0,
-                outputTokens: 0,
-                totalTokens: 0,
-                thoughtTokens: 0,
-                actualModelId: phase.modelId,
-              };
-              const checkpointBlock = checkpoint?.structuredSummary
-                ? `\n\nStructured context brief from prior stage:\n${checkpoint.structuredSummary}`
-                : '';
-              const genMessages = checkpointBlock
-                ? packedHistory.messages.map((m, idx) =>
-                    idx === packedHistory.messages.length - 1
-                      ? { ...m, content: `${m.content}${checkpointBlock}` }
-                      : m
-                  )
-                : packedHistory.messages;
-              await streamAssistantChat({
-                provider: 'gemini',
-                model: phase.modelId,
-                messages: genMessages,
-                instructions: directInstructions,
-                artifactMode,
-                thinkingLevel: phase.thinkingLevel,
-                userApi: {
-                  provider: 'gemini',
-                  apiKey: byokConfig.apiKey,
-                  model: phase.modelId,
-                  ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
-                },
-                signal: phaseSignal,
-                onAttempt: () => {
-                  trackedEndpointAttempts += 1;
-                },
-                onRetry: () => {
-                  trackedRetryAttempts += 1;
-                  trackedFailedCalls += 1;
-                },
-                onDelta: (delta) => {
-                  streamedGenerationText += delta;
-                  setConversations((prev) =>
-                    updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                      ...m,
-                      content: m.content + delta,
-                    }))
-                  );
-                },
-                onArtifact: (validatedPayload) => {
-                  const fallbackSubjId =
-                    explicitRefs[0]?.subjectId ||
-                    bundle.attributions[0]?.subjectId ||
-                    workspace.subjects?.[0]?.id;
-                  const fallbackSubjName =
-                    explicitRefs[0]?.subjectName ||
-                    bundle.attributions[0]?.subjectName ||
-                    workspace.subjects?.[0]?.name;
-                  const artifact = artifactFromStructuredPayload(validatedPayload, {
-                    subjectId: fallbackSubjId,
-                    subjectName: fallbackSubjName,
-                  });
-                  setConversations((prev) =>
-                    updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                      ...m,
-                      artifacts: [...(m.artifacts || []), artifact],
-                    }))
-                  );
-                },
-                onUsage: (u) => {
-                  genUsage = {
-                    inputTokens: u.inputTokens,
-                    outputTokens: u.outputTokens,
-                    totalTokens: u.totalTokens,
-                    thoughtTokens: u.thoughtTokens || 0,
-                    actualModelId: u.model || phase.modelId,
-                  };
-                },
-              });
-              const actualMeta = liveAvailableModels.find((m) => m.id === genUsage.actualModelId);
-              return {
-                summary: streamedGenerationText.slice(0, 3200),
-                inputTokens: genUsage.inputTokens,
-                outputTokens: genUsage.outputTokens,
-                totalTokens: genUsage.totalTokens,
-                thoughtTokens: genUsage.thoughtTokens,
-                actualModelId: genUsage.actualModelId,
-                actualModelLabel: actualMeta?.label || phase.modelLabel,
-              };
-            }
-
-            const phasePrompt =
-              phase.type === 'qa_verification'
-                ? `Audit the drafted StudyWeb answer below for factual accuracy, missing exam points, and formatting issues. Reply with a brief status starting with "PASS:" or "NOTE:" (max 80 words).\n\nUser request: ${cleanPrompt}\n\nDraft excerpt:\n${checkpoint?.structuredSummary || streamedGenerationText.slice(0, 2400)}`
-                : phase.type === 'analysis'
-                  ? `Outline the key learning objectives, structure, and relationships to cover for this request (max 150 words, concise bullet points).\n\nRequest: ${cleanPrompt}\n${checkpoint?.structuredSummary ? `\nContext brief:\n${checkpoint.structuredSummary}` : bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2000)}` : ''}`
-                  : `Identify the most important facts, definitions, and gaps relevant to this request from the provided context (max 150 words).\n\nRequest: ${cleanPrompt}\n${bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2400)}` : ''}`;
-
-            trackedEndpointAttempts += 1;
-            const stepRes = await callAssistantAgentStep({
-              model: phase.modelId,
-              input: phasePrompt,
-              systemInstruction:
-                phase.type === 'qa_verification'
-                  ? 'You are a concise QA verifier. Output only a factual check starting with PASS: or NOTE:.'
-                  : 'You are a concise study planning assistant. Output plain, structured facts without meta-commentary.',
-              thinkingLevel: phase.thinkingLevel,
-              allowTransientRetry: true,
-              tools: [],
-              userApi: {
-                provider: 'gemini',
-                apiKey: byokConfig.apiKey,
-                model: phase.modelId,
-                ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
-              },
-              signal: phaseSignal,
-            });
-            const text = (stepRes.outputText || '').trim();
-            const isQaPass = phase.type === 'qa_verification' && /^pass\b/i.test(text);
-            return {
-              summary: text,
-              inputTokens: stepRes.usage?.inputTokens || 0,
-              outputTokens: stepRes.usage?.outputTokens || 0,
-              totalTokens: stepRes.usage?.totalTokens || 0,
-              thoughtTokens: stepRes.usage?.thoughtTokens || 0,
-              ...(phase.type === 'qa_verification'
-                ? { verificationStatus: isQaPass ? 'passed' : 'note' }
-                : {}),
-            };
-          },
-        });
-
-        setUsage((prev) =>
-          recordPhasedUsageSummary(prev, {
-            provider: 'gemini',
-            phases: runResult.phases,
-            modelSwitches: runResult.modelSwitches.length,
-            verificationCalls: runResult.verificationCalls,
-            completed: runResult.completed,
-            aborted: runResult.aborted,
-            countAttempt: false,
-          })
-        );
-        setConversations((prev) =>
-          updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-            ...m,
-            decisionMeta: {
-              ...initialDecisionMeta,
-              phaseCount: runResult.phases.length,
-              modelSwitchCount: runResult.modelSwitches.length,
-            },
-            tokenUsage: {
-              model: modelId,
-              inputTokens: runResult.usage.inputTokens,
-              outputTokens: runResult.usage.outputTokens,
-              totalTokens: runResult.usage.totalTokens,
-              ...(runResult.usage.thoughtTokens > 0
-                ? { thoughtTokens: runResult.usage.thoughtTokens }
-                : {}),
-              providerCalls: runResult.phases.filter((p) => p.status !== 'skipped').length,
-              endpointAttempts: Math.max(1, trackedEndpointAttempts),
-              ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
-              ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
-              ...(runResult.verificationCalls > 0
-                ? { verificationCalls: runResult.verificationCalls }
-                : {}),
-              ...(!runResult.completed ? { partial: true } : {}),
-              latencyMs: runResult.totalDurationMs,
-              contextTokensEstimate: bundle.estimatedTokens,
-              historyTokensEstimate: packedHistory.historyTokensEstimate,
-              phases: runResult.phases,
-              modelSwitches: runResult.modelSwitches,
-            },
-            ...(runResult.error
-              ? {
-                  error: runResult.aborted
-                    ? m.content
-                      ? 'Response stopped — partial output kept.'
-                      : 'Response stopped before completion.'
-                    : runResult.error,
-                  errorCode: runResult.aborted ? 'aborted' : 'provider_error',
-                }
-              : {}),
-          }))
-        );
-        void refreshServerUsage();
-      } else {
-        await streamAssistantChat({
-          provider: 'gemini',
-          model: modelId,
-          messages: packedHistory.messages,
-          instructions: [
-            'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
-            artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
-          ]
-            .filter(Boolean)
-            .join('\n\n'),
-          artifactMode,
-          thinkingLevel: plan.thinkingLevel,
-          userApi: {
-            provider: 'gemini',
-            apiKey: byokConfig.apiKey,
-            model: modelId,
-            ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
-          },
-          signal: controller.signal,
-          onAttempt: () => {
-            trackedEndpointAttempts += 1;
-          },
-          onRetry: () => {
-            trackedRetryAttempts += 1;
-            trackedFailedCalls += 1;
-          },
-          onDelta: (delta) => {
-            setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                content: m.content + delta,
-              }))
-            );
-          },
-          onArtifact: (validatedPayload) => {
-            const fallbackSubjId =
-              explicitRefs[0]?.subjectId ||
-              bundle.attributions[0]?.subjectId ||
-              workspace.subjects?.[0]?.id;
-            const fallbackSubjName =
-              explicitRefs[0]?.subjectName ||
-              bundle.attributions[0]?.subjectName ||
-              workspace.subjects?.[0]?.name;
-            const artifact = artifactFromStructuredPayload(validatedPayload, {
-              subjectId: fallbackSubjId,
-              subjectName: fallbackSubjName,
-            });
-            setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                artifacts: [...(m.artifacts || []), artifact],
-              }))
-            );
-          },
-          onUsage: (u) => {
-            const latencyMs = Math.max(1, Date.now() - requestStartedAt);
-            const usedModelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? modelMeta;
-            const streamEndpointAttempts = Math.max(1, trackedEndpointAttempts);
-            setUsage((prev) =>
-              recordAssistantUsage(prev, {
-                provider: 'gemini',
-                model: u.model,
-                inputTokens: u.inputTokens,
-                outputTokens: u.outputTokens,
-                thoughtTokens: u.thoughtTokens,
-                totalTokens: u.totalTokens,
-                providerCalls: 1,
-                endpointAttempts: streamEndpointAttempts,
+              modelMeta,
+              userPrompt: userPromptForAgent,
+              historyTranscript,
+              conversationId: chatId,
+              includeWrites: plan.includeWrites,
+              toolNames: plan.selectedToolNames,
+              thinkingLevel: plan.thinkingLevel,
+              thinkingSource: plan.thinkingSource,
+              limits: plan.limits,
+              signal: controller.signal,
+              getAttemptStats: () => ({
+                endpointAttempts: trackedEndpointAttempts,
                 retryAttempts: trackedRetryAttempts,
-                failedProviderCalls: trackedFailedCalls,
-                latencyMs,
-                contextTokensEstimate: bundle.estimatedTokens,
-                historyTokensEstimate: packedHistory.historyTokensEstimate,
-                pricing: usedModelMeta,
-                rateLimit: u.rateLimit,
+                failedCalls: trackedFailedCalls,
+              }),
+              systemInstruction: buildAgentSystemInstruction(),
+              callModelStep: async (stepReq) => {
+                try {
+                  const res = await callAssistantAgentStep({
+                    model: stepReq.model,
+                    input: stepReq.input as Array<Record<string, unknown>>,
+                    systemInstruction: stepReq.systemInstruction,
+                    thinkingLevel: stepReq.thinkingLevel,
+                    // Bounded retry ONLY on read-only steps — never risk duplicate write proposals on flaky network.
+                    allowTransientRetry: !plan.includeWrites,
+                    onAttempt: () => {
+                      trackedEndpointAttempts += 1;
+                    },
+                    onRetry: () => {
+                      trackedRetryAttempts += 1;
+                      trackedFailedCalls += 1;
+                    },
+                    tools: stepReq.tools.map((t) => ({
+                      type: 'function',
+                      name: t.name,
+                      description: t.description,
+                      parameters: t.parameters as unknown as Record<string, unknown>,
+                    })),
+                    userApi: {
+                      provider: 'gemini',
+                      apiKey: byokConfig.apiKey,
+                      model: modelId,
+                      ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+                    },
+                    signal: stepReq.signal,
+                  });
+                  recordHealthOutcome({ modelId: stepReq.model, ok: true });
+                  return {
+                    id: res.id,
+                    status: res.status,
+                    outputText: res.outputText,
+                    steps: res.steps as AgentModelStep[],
+                    functionCalls: res.functionCalls,
+                    usage: res.usage,
+                  };
+                } catch (stepErr) {
+                  trackedFailedCalls += 1;
+                  if (stepErr instanceof Error && stepErr.name === 'AbortError') {
+                    throw new AssistantProviderError('aborted', 'Response stopped.');
+                  }
+                  throw stepErr;
+                }
+              },
+              onActivity: (items) => {
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                    ...m,
+                    agentActivities: items,
+                  }))
+                );
+              },
+              onPendingAction: (action) => {
+                receivedAnyPartialOutput = true;
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                    ...m,
+                    pendingActions: [...(m.pendingActions || []), action],
+                  }))
+                );
+              },
+            });
+
+            const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+            const sanitized = sanitizeAssistantReplyArtifacts(agentResult.finalText);
+            const extractedArtifacts = sanitized.artifacts.map((payload) =>
+              artifactFromStructuredPayload(payload, {
+                subjectId: fallbackSubjId,
+                subjectName: fallbackSubjName,
+              })
+            );
+
+            const incompletePauseNote = agentResult.hitLoopLimit
+              ? agentResult.limitReason === 'timeout'
+                ? 'Execution paused at the turn time limit with progress preserved.'
+                : agentResult.limitReason === 'max_steps'
+                  ? 'Execution paused at the step budget with progress preserved.'
+                  : 'Execution paused before completing all steps.'
+              : '';
+
+            const displayContent =
+              sanitized.cleanText ||
+              (agentResult.pendingActions.length > 0
+                ? agentResult.hitLoopLimit
+                  ? `${incompletePauseNote} Review the proposed action below or click Continue to resume.`
+                  : 'I prepared the proposed change below for your review.'
+                : incompletePauseNote || '');
+
+            const finalDecisionMeta: AssistantMessageDecisionMeta = {
+              ...initialDecisionMeta,
+              thinkingLevel: agentResult.thinkingLevelUsed,
+              escalated: agentResult.thinkingEscalated,
+              reason:
+                agentResult.thinkingEscalated && agentResult.escalationReason
+                  ? `${initialDecisionMeta.reason} (${agentResult.escalationReason})`
+                  : initialDecisionMeta.reason,
+            };
+
+            setConversations((prev) =>
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                ...m,
+                content: displayContent,
+                decisionMeta: finalDecisionMeta,
+                ...(extractedArtifacts.length > 0
+                  ? { artifacts: [...(m.artifacts || []), ...extractedArtifacts] }
+                  : {}),
+                ...(agentResult.activities.length > 0 ? { agentActivities: agentResult.activities } : {}),
+                ...(agentResult.pendingActions.length > 0 ? { pendingActions: agentResult.pendingActions } : {}),
+                canResume: Boolean(agentResult.canResume && agentResult.checkpoint),
+                agentCheckpoint: agentResult.checkpoint,
+                ...(agentResult.hitLoopLimit &&
+                agentResult.pendingActions.length === 0 &&
+                !sanitized.cleanText
+                  ? {
+                      error: `${incompletePauseNote} Click Continue below to resume without repeating completed steps.`,
+                      errorCode: 'agent_paused',
+                    }
+                  : {}),
+                ...(agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0
+                  ? {
+                      tokenUsage: {
+                        model: modelId,
+                        inputTokens: agentResult.usage.inputTokens,
+                        outputTokens: agentResult.usage.outputTokens,
+                        totalTokens: agentResult.usage.totalTokens,
+                        ...(agentResult.usage.thoughtTokens > 0
+                          ? { thoughtTokens: agentResult.usage.thoughtTokens }
+                          : {}),
+                        providerCalls: Math.max(1, agentResult.apiCallCount),
+                        endpointAttempts: Math.max(1, agentResult.endpointAttempts),
+                        ...(agentResult.retryAttempts > 0 ? { retryAttempts: agentResult.retryAttempts } : {}),
+                        ...(agentResult.failedCalls > 0 ? { failedProviderCalls: agentResult.failedCalls } : {}),
+                        ...(agentResult.hitLoopLimit ? { partial: true } : {}),
+                        latencyMs,
+                        contextTokensEstimate: bundle.estimatedTokens,
+                        historyTokensEstimate: packedHistory.historyTokensEstimate,
+                      },
+                    }
+                  : {}),
+              }))
+            );
+            if (agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0) {
+              setUsage((prev) =>
+                recordAssistantUsage(prev, {
+                  provider: 'gemini',
+                  model: modelId,
+                  inputTokens: agentResult.usage.inputTokens,
+                  outputTokens: agentResult.usage.outputTokens,
+                  thoughtTokens: agentResult.usage.thoughtTokens,
+                  totalTokens: agentResult.usage.totalTokens,
+                  providerCalls: Math.max(1, agentResult.apiCallCount),
+                  endpointAttempts: Math.max(1, agentResult.endpointAttempts),
+                  retryAttempts: agentResult.retryAttempts,
+                  failedProviderCalls: agentResult.failedCalls,
+                  latencyMs,
+                  contextTokensEstimate: bundle.estimatedTokens,
+                  historyTokensEstimate: packedHistory.historyTokensEstimate,
+                  pricing: modelMeta,
+                  countAttempt: false,
+                })
+              );
+            }
+            void refreshServerUsage();
+            break;
+          } else if (phasedPlan.multiModelEnabled) {
+            const sourceRefs: OrchestrationSourceRef[] = displayRefs.map((r) => ({
+              kind:
+                r.kind === 'flashcard_deck'
+                  ? 'flashcard_deck'
+                  : r.kind === 'mcq_deck'
+                    ? 'mcq_deck'
+                    : r.kind === 'topic'
+                      ? 'spec_topic'
+                      : r.kind === 'subject'
+                        ? 'subject'
+                        : 'note',
+              id: r.id,
+              label: r.title,
+            }));
+            const directInstructions = [
+              'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
+              artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+
+            let streamedGenerationText = '';
+            const runResult = await runPhasedOrchestration({
+              plan: phasedPlan,
+              originalRequest: cleanPrompt,
+              sourceRefs,
+              signal: controller.signal,
+              onPhaseUpdate: (phaseRecords) => {
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                    ...m,
+                    tokenUsage: {
+                      model: modelId,
+                      inputTokens: phaseRecords.reduce((a, p) => a + p.inputTokens, 0),
+                      outputTokens: phaseRecords.reduce((a, p) => a + p.outputTokens, 0),
+                      totalTokens: phaseRecords.reduce((a, p) => a + p.totalTokens, 0),
+                      phases: phaseRecords,
+                    },
+                  }))
+                );
+              },
+              executePhase: async (phase, checkpoint, phaseSignal) => {
+                if (phase.type === 'generation') {
+                  let genUsage = {
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    totalTokens: 0,
+                    thoughtTokens: 0,
+                    actualModelId: phase.modelId,
+                  };
+                  const checkpointBlock = checkpoint?.structuredSummary
+                    ? `\n\nStructured context brief from prior stage:\n${checkpoint.structuredSummary}`
+                    : '';
+                  const genMessages = checkpointBlock
+                    ? packedHistory.messages.map((m, idx) =>
+                        idx === packedHistory.messages.length - 1
+                          ? { ...m, content: `${m.content}${checkpointBlock}` }
+                          : m
+                      )
+                    : packedHistory.messages;
+                  await streamAssistantChat({
+                    provider: 'gemini',
+                    model: phase.modelId,
+                    messages: genMessages,
+                    instructions: directInstructions,
+                    artifactMode,
+                    thinkingLevel: phase.thinkingLevel,
+                    userApi: {
+                      provider: 'gemini',
+                      apiKey: byokConfig.apiKey,
+                      model: phase.modelId,
+                      ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+                    },
+                    signal: phaseSignal,
+                    onAttempt: () => {
+                      trackedEndpointAttempts += 1;
+                    },
+                    onRetry: () => {
+                      trackedRetryAttempts += 1;
+                      trackedFailedCalls += 1;
+                    },
+                    onDelta: (delta) => {
+                      receivedAnyPartialOutput = true;
+                      streamedGenerationText += delta;
+                      setConversations((prev) =>
+                        updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                          ...m,
+                          content: m.content + delta,
+                        }))
+                      );
+                    },
+                    onArtifact: (validatedPayload) => {
+                      receivedAnyPartialOutput = true;
+                      const artifact = artifactFromStructuredPayload(validatedPayload, {
+                        subjectId: fallbackSubjId,
+                        subjectName: fallbackSubjName,
+                      });
+                      setConversations((prev) =>
+                        updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                          ...m,
+                          artifacts: [...(m.artifacts || []), artifact],
+                        }))
+                      );
+                    },
+                    onUsage: (u) => {
+                      recordHealthOutcome({ modelId: u.model || phase.modelId, ok: true });
+                      genUsage = {
+                        inputTokens: u.inputTokens,
+                        outputTokens: u.outputTokens,
+                        totalTokens: u.totalTokens,
+                        thoughtTokens: u.thoughtTokens || 0,
+                        actualModelId: u.model || phase.modelId,
+                      };
+                    },
+                  });
+                  const actualMeta = liveAvailableModels.find((m) => m.id === genUsage.actualModelId);
+                  return {
+                    summary: streamedGenerationText.slice(0, 3200),
+                    inputTokens: genUsage.inputTokens,
+                    outputTokens: genUsage.outputTokens,
+                    totalTokens: genUsage.totalTokens,
+                    thoughtTokens: genUsage.thoughtTokens,
+                    actualModelId: genUsage.actualModelId,
+                    actualModelLabel: actualMeta?.label || phase.modelLabel,
+                  };
+                }
+
+                const phasePrompt =
+                  phase.type === 'qa_verification'
+                    ? `Audit the drafted StudyWeb answer below for factual accuracy, missing exam points, and formatting issues. Reply with a brief status starting with "PASS:" or "NOTE:" (max 80 words).\n\nUser request: ${cleanPrompt}\n\nDraft excerpt:\n${checkpoint?.structuredSummary || streamedGenerationText.slice(0, 2400)}`
+                    : phase.type === 'analysis'
+                      ? `Outline the key learning objectives, structure, and relationships to cover for this request (max 150 words, concise bullet points).\n\nRequest: ${cleanPrompt}\n${checkpoint?.structuredSummary ? `\nContext brief:\n${checkpoint.structuredSummary}` : bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2000)}` : ''}`
+                      : `Identify the most important facts, definitions, and gaps relevant to this request from the provided context (max 150 words).\n\nRequest: ${cleanPrompt}\n${bundle.promptBlock ? `\n${bundle.promptBlock.slice(0, 2400)}` : ''}`;
+
+                trackedEndpointAttempts += 1;
+                const stepRes = await callAssistantAgentStep({
+                  model: phase.modelId,
+                  input: phasePrompt,
+                  systemInstruction:
+                    phase.type === 'qa_verification'
+                      ? 'You are a concise QA verifier. Output only a factual check starting with PASS: or NOTE:.'
+                      : 'You are a concise study planning assistant. Output plain, structured facts without meta-commentary.',
+                  thinkingLevel: phase.thinkingLevel,
+                  allowTransientRetry: true,
+                  tools: [],
+                  userApi: {
+                    provider: 'gemini',
+                    apiKey: byokConfig.apiKey,
+                    model: phase.modelId,
+                    ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+                  },
+                  signal: phaseSignal,
+                });
+                recordHealthOutcome({ modelId: phase.modelId, ok: true });
+                const text = (stepRes.outputText || '').trim();
+                const isQaPass = phase.type === 'qa_verification' && /^pass\b/i.test(text);
+                return {
+                  summary: text,
+                  inputTokens: stepRes.usage?.inputTokens || 0,
+                  outputTokens: stepRes.usage?.outputTokens || 0,
+                  totalTokens: stepRes.usage?.totalTokens || 0,
+                  thoughtTokens: stepRes.usage?.thoughtTokens || 0,
+                  ...(phase.type === 'qa_verification'
+                    ? { verificationStatus: isQaPass ? 'passed' : 'note' }
+                    : {}),
+                };
+              },
+            });
+
+            setUsage((prev) =>
+              recordPhasedUsageSummary(prev, {
+                provider: 'gemini',
+                phases: runResult.phases,
+                modelSwitches: runResult.modelSwitches.length,
+                verificationCalls: runResult.verificationCalls,
+                completed: runResult.completed,
+                aborted: runResult.aborted,
                 countAttempt: false,
               })
             );
             setConversations((prev) =>
-              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
-                ...m,
-                decisionMeta: {
-                  ...initialDecisionMeta,
-                  thinkingLevel: u.thinkingLevelUsed ?? initialDecisionMeta.thinkingLevel,
-                },
-                tokenUsage: {
-                  model: u.model,
-                  inputTokens: u.inputTokens,
-                  outputTokens: u.outputTokens,
-                  totalTokens: u.totalTokens,
-                  ...(u.thoughtTokens && u.thoughtTokens > 0 ? { thoughtTokens: u.thoughtTokens } : {}),
-                  providerCalls: 1,
-                  endpointAttempts: streamEndpointAttempts,
-                  ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
-                  ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
-                  latencyMs,
-                  contextTokensEstimate: bundle.estimatedTokens,
-                  historyTokensEstimate: packedHistory.historyTokensEstimate,
-                },
-              }))
+              updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => {
+                const san = sanitizeAssistantReplyArtifacts(m.content);
+                const extraArt = san.artifacts.map((p) =>
+                  artifactFromStructuredPayload(p, {
+                    subjectId: fallbackSubjId,
+                    subjectName: fallbackSubjName,
+                  })
+                );
+                return {
+                  ...m,
+                  content: san.cleanText,
+                  ...(extraArt.length > 0 ? { artifacts: [...(m.artifacts || []), ...extraArt] } : {}),
+                  decisionMeta: {
+                    ...initialDecisionMeta,
+                    phaseCount: runResult.phases.length,
+                    modelSwitchCount: runResult.modelSwitches.length,
+                  },
+                  tokenUsage: {
+                    model: modelId,
+                    inputTokens: runResult.usage.inputTokens,
+                    outputTokens: runResult.usage.outputTokens,
+                    totalTokens: runResult.usage.totalTokens,
+                    ...(runResult.usage.thoughtTokens > 0
+                      ? { thoughtTokens: runResult.usage.thoughtTokens }
+                      : {}),
+                    providerCalls: runResult.phases.filter((p) => p.status !== 'skipped').length,
+                    endpointAttempts: Math.max(1, trackedEndpointAttempts),
+                    ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
+                    ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
+                    ...(runResult.verificationCalls > 0
+                      ? { verificationCalls: runResult.verificationCalls }
+                      : {}),
+                    ...(!runResult.completed ? { partial: true } : {}),
+                    latencyMs: runResult.totalDurationMs,
+                    contextTokensEstimate: bundle.estimatedTokens,
+                    historyTokensEstimate: packedHistory.historyTokensEstimate,
+                    phases: runResult.phases,
+                    modelSwitches: runResult.modelSwitches,
+                  },
+                  ...(runResult.error
+                    ? {
+                        error: runResult.aborted
+                          ? m.content
+                            ? 'Response stopped — partial output kept.'
+                            : 'Response stopped before completion.'
+                          : runResult.error,
+                        errorCode: runResult.aborted ? 'aborted' : 'provider_error',
+                      }
+                    : {}),
+                };
+              })
             );
-          },
-        });
-        void refreshServerUsage();
-      }
-    } catch (err) {
-      const turnError = err instanceof AgentTurnError ? err : null;
-      const rootErr = turnError ? turnError.causeError : err;
-      const code =
-        rootErr instanceof AssistantProviderError
-          ? rootErr.code
-          : rootErr instanceof Error && rootErr.name === 'AbortError'
-            ? 'aborted'
-            : 'provider_error';
-      const message =
-        turnError?.message ||
-        (rootErr instanceof Error ? rootErr.message : 'Unable to complete the assistant request.');
-      const usedModelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
-      const latencyMs = Math.max(1, Date.now() - requestStartedAt);
-      const finalProviderCalls = turnError
-        ? Math.max(1, turnError.apiCallCount)
-        : Math.max(1, trackedEndpointAttempts > 0 ? 1 : 0);
-      const finalEndpointAttempts = turnError
-        ? Math.max(finalProviderCalls, turnError.endpointAttempts)
-        : Math.max(finalProviderCalls, trackedEndpointAttempts);
-      const finalRetryAttempts = turnError ? turnError.retryAttempts : trackedRetryAttempts;
-      const finalFailedCalls = turnError
-        ? turnError.failedCalls
-        : Math.max(trackedFailedCalls, code === 'aborted' ? 0 : 1);
-      const partialUsage = turnError?.partialUsage;
+            void refreshServerUsage();
+            break;
+          } else {
+            await streamAssistantChat({
+              provider: 'gemini',
+              model: modelId,
+              messages: packedHistory.messages,
+              instructions: [
+                'You are StudyWeb AI, a clear academic study assistant. Format responses with clean Markdown, tables, syntax-highlighted code blocks, and KaTeX math. Ground answers accurately in any retrieved StudyWeb context provided in the current message and cite topic names naturally when helpful.',
+                artifactMode === 'note' || artifactMode === 'auto' ? NATIVE_NOTES_SYSTEM_INSTRUCTION : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+              artifactMode,
+              thinkingLevel: plan.thinkingLevel,
+              userApi: {
+                provider: 'gemini',
+                apiKey: byokConfig.apiKey,
+                model: modelId,
+                ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+              },
+              signal: controller.signal,
+              onAttempt: () => {
+                trackedEndpointAttempts += 1;
+              },
+              onRetry: () => {
+                trackedRetryAttempts += 1;
+                trackedFailedCalls += 1;
+              },
+              onDelta: (delta) => {
+                receivedAnyPartialOutput = true;
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                    ...m,
+                    content: m.content + delta,
+                  }))
+                );
+              },
+              onArtifact: (validatedPayload) => {
+                receivedAnyPartialOutput = true;
+                const artifact = artifactFromStructuredPayload(validatedPayload, {
+                  subjectId: fallbackSubjId,
+                  subjectName: fallbackSubjName,
+                });
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                    ...m,
+                    artifacts: [...(m.artifacts || []), artifact],
+                  }))
+                );
+              },
+              onUsage: (u) => {
+                const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+                const usedModelId = u.model || modelId;
+                recordHealthOutcome({ modelId: usedModelId, ok: true });
+                const usedModelMeta = liveAvailableModels.find((m) => m.id === usedModelId) ?? modelMeta;
+                const streamEndpointAttempts = Math.max(1, trackedEndpointAttempts);
+                setUsage((prev) =>
+                  recordAssistantUsage(prev, {
+                    provider: 'gemini',
+                    model: usedModelId,
+                    inputTokens: u.inputTokens,
+                    outputTokens: u.outputTokens,
+                    thoughtTokens: u.thoughtTokens,
+                    totalTokens: u.totalTokens,
+                    providerCalls: 1,
+                    endpointAttempts: streamEndpointAttempts,
+                    retryAttempts: trackedRetryAttempts,
+                    failedProviderCalls: trackedFailedCalls,
+                    latencyMs,
+                    contextTokensEstimate: bundle.estimatedTokens,
+                    historyTokensEstimate: packedHistory.historyTokensEstimate,
+                    pricing: usedModelMeta,
+                    rateLimit: u.rateLimit,
+                    countAttempt: false,
+                  })
+                );
+                setConversations((prev) =>
+                  updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => {
+                    const san = sanitizeAssistantReplyArtifacts(m.content);
+                    const extraArt = san.artifacts.map((p) =>
+                      artifactFromStructuredPayload(p, {
+                        subjectId: fallbackSubjId,
+                        subjectName: fallbackSubjName,
+                      })
+                    );
+                    return {
+                      ...m,
+                      content: san.cleanText,
+                      ...(extraArt.length > 0
+                        ? { artifacts: [...(m.artifacts || []), ...extraArt] }
+                        : {}),
+                      decisionMeta: {
+                        ...initialDecisionMeta,
+                        thinkingLevel: u.thinkingLevelUsed ?? initialDecisionMeta.thinkingLevel,
+                      },
+                      tokenUsage: {
+                        model: usedModelId,
+                        inputTokens: u.inputTokens,
+                        outputTokens: u.outputTokens,
+                        totalTokens: u.totalTokens,
+                        ...(u.thoughtTokens && u.thoughtTokens > 0 ? { thoughtTokens: u.thoughtTokens } : {}),
+                        providerCalls: 1,
+                        endpointAttempts: streamEndpointAttempts,
+                        ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
+                        ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
+                        latencyMs,
+                        contextTokensEstimate: bundle.estimatedTokens,
+                        historyTokensEstimate: packedHistory.historyTokensEstimate,
+                      },
+                    };
+                  })
+                );
+              },
+            });
+            void refreshServerUsage();
+            break;
+          }
+        } catch (err) {
+          const turnError = err instanceof AgentTurnError ? err : null;
+          const rootErr = turnError ? turnError.causeError : err;
+          const providerErr = rootErr instanceof AssistantProviderError ? rootErr : null;
+          const code = providerErr
+            ? providerErr.code
+            : rootErr instanceof Error && rootErr.name === 'AbortError'
+              ? 'aborted'
+              : 'provider_error';
+          const message =
+            turnError?.message ||
+            (rootErr instanceof Error ? rootErr.message : 'Unable to complete the assistant request.');
 
-      setUsage((prev) =>
-        recordAssistantError(prev, {
-          provider: 'gemini',
-          model: modelId,
-          code,
-          message,
-          aborted: code === 'aborted',
-          countAttempt: false,
-          providerCalls: finalProviderCalls,
-          endpointAttempts: finalEndpointAttempts,
-          retryAttempts: finalRetryAttempts,
-          failedProviderCalls: finalFailedCalls,
-          ...(partialUsage
-            ? {
-                inputTokens: partialUsage.inputTokens,
-                outputTokens: partialUsage.outputTokens,
-                thoughtTokens: partialUsage.thoughtTokens,
-                totalTokens: partialUsage.totalTokens,
-                pricing: usedModelMeta,
+          const updatedHealth = providerErr?.quotaClassification
+            ? recordHealthOutcome({
+                modelId: providerErr.affectedModelId || modelId,
+                ok: false,
+                classification: providerErr.quotaClassification,
+                reason: message,
+                retryAfterMs: providerErr.retryAfterMs,
+                resetAt: providerErr.resetAt,
+                quotaMetric: providerErr.quotaMetric,
+              })
+            : healthStateRef.current;
+
+          const canAutoFallback =
+            attemptIdx === 0 &&
+            !receivedAnyPartialOutput &&
+            (!turnError || turnError.pendingActions.length === 0) &&
+            !controller.signal.aborted &&
+            providerErr &&
+            (providerErr.quotaClassification === 'model_quota_exhausted' ||
+              providerErr.quotaClassification === 'billing_required' ||
+              providerErr.quotaClassification === 'model_unavailable');
+
+          if (canAutoFallback) {
+            const replan = buildActivePlan('auto', updatedHealth);
+            if (
+              replan.basePlan.selectedModelId &&
+              replan.basePlan.selectedModelId !== modelId &&
+              replan.basePlan.modelSelectionSource !== 'none_compatible'
+            ) {
+              if (selectedModel && selectedModel !== 'auto') {
+                setSelectedModel('');
+                setPrefs((p) => ({ ...p, defaultModel: '' }));
               }
-            : {}),
+              const reasonLabel =
+                providerErr.quotaClassification === 'billing_required'
+                  ? 'requires a Paid billing tier'
+                  : providerErr.quotaClassification === 'model_quota_exhausted'
+                    ? 'reached its model quota limit'
+                    : 'is unavailable for this key';
+              setModelUnavailableNotice(
+                `${plan.selectedModelLabel} ${reasonLabel}. Switched to Auto (${replan.basePlan.selectedModelLabel}).`
+              );
+              phasedPlan = replan;
+              plan = replan.basePlan;
+              initialDecisionMeta = toDecisionMeta(phasedPlan, plan);
+              setConversations((prev) =>
+                updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+                  ...m,
+                  model: plan.selectedModelId,
+                  decisionMeta: initialDecisionMeta,
+                  content: '',
+                }))
+              );
+              continue;
+            }
+          }
+
+          const usedModelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+          const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+          const finalProviderCalls = turnError
+            ? Math.max(1, turnError.apiCallCount)
+            : Math.max(1, trackedEndpointAttempts > 0 ? 1 : 0);
+          const finalEndpointAttempts = turnError
+            ? Math.max(finalProviderCalls, turnError.endpointAttempts)
+            : Math.max(finalProviderCalls, trackedEndpointAttempts);
+          const finalRetryAttempts = turnError ? turnError.retryAttempts : trackedRetryAttempts;
+          const finalFailedCalls = turnError
+            ? turnError.failedCalls
+            : Math.max(trackedFailedCalls, code === 'aborted' ? 0 : 1);
+          const partialUsage = turnError?.partialUsage;
+
+          setUsage((prev) =>
+            recordAssistantError(prev, {
+              provider: 'gemini',
+              model: modelId,
+              code,
+              message,
+              aborted: code === 'aborted',
+              countAttempt: false,
+              providerCalls: finalProviderCalls,
+              endpointAttempts: finalEndpointAttempts,
+              retryAttempts: finalRetryAttempts,
+              failedProviderCalls: finalFailedCalls,
+              ...(partialUsage
+                ? {
+                    inputTokens: partialUsage.inputTokens,
+                    outputTokens: partialUsage.outputTokens,
+                    thoughtTokens: partialUsage.thoughtTokens,
+                    totalTokens: partialUsage.totalTokens,
+                    pricing: usedModelMeta,
+                  }
+                : {}),
+            })
+          );
+          setConversations((prev) =>
+            updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+              ...m,
+              ...(turnError && turnError.activities.length > 0
+                ? { agentActivities: turnError.activities }
+                : {}),
+              ...(turnError && turnError.pendingActions.length > 0
+                ? { pendingActions: turnError.pendingActions }
+                : {}),
+              ...(partialUsage && (partialUsage.totalTokens > 0 || finalEndpointAttempts > 0)
+                ? {
+                    tokenUsage: {
+                      model: modelId,
+                      inputTokens: partialUsage.inputTokens,
+                      outputTokens: partialUsage.outputTokens,
+                      totalTokens: partialUsage.totalTokens,
+                      ...(partialUsage.thoughtTokens > 0
+                        ? { thoughtTokens: partialUsage.thoughtTokens }
+                        : {}),
+                      providerCalls: finalProviderCalls,
+                      endpointAttempts: finalEndpointAttempts,
+                      ...(finalRetryAttempts > 0 ? { retryAttempts: finalRetryAttempts } : {}),
+                      ...(finalFailedCalls > 0 ? { failedProviderCalls: finalFailedCalls } : {}),
+                      partial: true,
+                      latencyMs,
+                      contextTokensEstimate: bundle.estimatedTokens,
+                      historyTokensEstimate: packedHistory.historyTokensEstimate,
+                    },
+                  }
+                : {}),
+              error:
+                code === 'aborted'
+                  ? m.content || (turnError && turnError.pendingActions.length > 0)
+                    ? 'Response stopped — partial output kept.'
+                    : 'Response stopped before completion.'
+                  : code === 'stream_interrupted' && m.content
+                    ? 'Stream ended unexpectedly — partial output kept.'
+                    : message,
+              errorCode: providerErr?.quotaClassification === 'rate_limit_temporary' ? 'rate_limited' : code,
+            }))
+          );
+          void refreshServerUsage();
+          break;
+        }
+      }
+    } finally {
+      abortRef.current = null;
+      setIsStreaming(false);
+    }
+  };
+
+  const handleContinueAgentTurn = async (assistantMsg: AssistantMessage) => {
+    if (
+      isStreaming ||
+      !hasGeminiKey ||
+      !byokConfig ||
+      !activeId ||
+      !assistantMsg.agentCheckpoint
+    ) {
+      return;
+    }
+
+    const plan = buildOrchestrationPlan({
+      prompt: 'Continue previous agent workflow',
+      artifactMode,
+      hasAttachments: true,
+      availableModels: liveAvailableModels,
+      preferredModel: selectedModel || 'auto',
+      preferredThinking: prefs.preferredThinking,
+      efficiencyPreset: prefs.efficiencyPreset,
+      projectTier,
+      healthState: healthStateRef.current,
+      knownSubjectNames,
+    });
+
+    if (plan.modelSelectionSource === 'none_compatible' || !plan.selectedModelId) {
+      setModelUnavailableNotice(
+        plan.unavailableReason || 'No eligible model is currently available to resume this task.'
+      );
+      return;
+    }
+
+    const modelId = plan.selectedModelId;
+    const modelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setIsStreaming(true);
+
+    setConversations((prev) =>
+      updateMessageInConversation(prev, activeId, assistantMsg.id, (m) => ({
+        ...m,
+        canResume: false,
+        error: undefined,
+        errorCode: undefined,
+      }))
+    );
+
+    const requestStartedAt = Date.now();
+    let trackedEndpointAttempts = 0;
+    let trackedRetryAttempts = 0;
+    let trackedFailedCalls = 0;
+
+    try {
+      const gateway = ensureGateway();
+      const agentResult = await gateway.runAgentTurn({
+        model: modelId,
+        modelMeta,
+        userPrompt: 'Continue and finish the paused request concisely.',
+        conversationId: activeId,
+        includeWrites: true,
+        toolNames: plan.selectedToolNames.length > 0 ? plan.selectedToolNames : undefined,
+        thinkingLevel: plan.thinkingLevel,
+        thinkingSource: plan.thinkingSource,
+        limits: plan.limits,
+        resumeCheckpoint: assistantMsg.agentCheckpoint,
+        signal: controller.signal,
+        getAttemptStats: () => ({
+          endpointAttempts: trackedEndpointAttempts,
+          retryAttempts: trackedRetryAttempts,
+          failedCalls: trackedFailedCalls,
+        }),
+        systemInstruction: buildAgentSystemInstruction(),
+        callModelStep: async (stepReq) => {
+          const res = await callAssistantAgentStep({
+            model: stepReq.model,
+            input: stepReq.input as Array<Record<string, unknown>>,
+            systemInstruction: stepReq.systemInstruction,
+            thinkingLevel: stepReq.thinkingLevel,
+            allowTransientRetry: false,
+            onAttempt: () => {
+              trackedEndpointAttempts += 1;
+            },
+            onRetry: () => {
+              trackedRetryAttempts += 1;
+              trackedFailedCalls += 1;
+            },
+            tools: stepReq.tools.map((t) => ({
+              type: 'function',
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters as unknown as Record<string, unknown>,
+            })),
+            userApi: {
+              provider: 'gemini',
+              apiKey: byokConfig.apiKey,
+              model: modelId,
+              ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
+            },
+            signal: stepReq.signal,
+          });
+          recordHealthOutcome({ modelId: stepReq.model, ok: true });
+          return {
+            id: res.id,
+            status: res.status,
+            outputText: res.outputText,
+            steps: res.steps as AgentModelStep[],
+            functionCalls: res.functionCalls,
+            usage: res.usage,
+          };
+        },
+        onActivity: (items) => {
+          setConversations((prev) =>
+            updateMessageInConversation(prev, activeId, assistantMsg.id, (m) => ({
+              ...m,
+              agentActivities: items,
+            }))
+          );
+        },
+        onPendingAction: (action) => {
+          setConversations((prev) =>
+            updateMessageInConversation(prev, activeId, assistantMsg.id, (m) => ({
+              ...m,
+              pendingActions: (m.pendingActions || []).some((a) => a.actionId === action.actionId)
+                ? m.pendingActions
+                : [...(m.pendingActions || []), action],
+            }))
+          );
+        },
+      });
+
+      const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+      const san = sanitizeAssistantReplyArtifacts(agentResult.finalText);
+      const extraArtifacts = san.artifacts.map((payload) =>
+        artifactFromStructuredPayload(payload, {
+          subjectId: workspaceRef.current.subjects?.[0]?.id,
+          subjectName: workspaceRef.current.subjects?.[0]?.name,
         })
       );
+
       setConversations((prev) =>
-        updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
+        updateMessageInConversation(prev, activeId, assistantMsg.id, (m) => ({
           ...m,
-          ...(turnError && turnError.activities.length > 0
-            ? { agentActivities: turnError.activities }
+          content:
+            san.cleanText ||
+            m.content ||
+            (agentResult.pendingActions.length > 0
+              ? 'Resumed and prepared the proposed change below for your review.'
+              : 'Resumed workflow.'),
+          ...(extraArtifacts.length > 0
+            ? { artifacts: [...(m.artifacts || []), ...extraArtifacts] }
             : {}),
-          ...(turnError && turnError.pendingActions.length > 0
-            ? { pendingActions: turnError.pendingActions }
-            : {}),
-          ...(partialUsage && (partialUsage.totalTokens > 0 || finalEndpointAttempts > 0)
+          agentActivities: agentResult.activities,
+          pendingActions: agentResult.pendingActions,
+          canResume: Boolean(agentResult.canResume && agentResult.checkpoint),
+          agentCheckpoint: agentResult.checkpoint,
+          ...(agentResult.hitLoopLimit && !san.cleanText && agentResult.pendingActions.length === 0
             ? {
-                tokenUsage: {
-                  model: modelId,
-                  inputTokens: partialUsage.inputTokens,
-                  outputTokens: partialUsage.outputTokens,
-                  totalTokens: partialUsage.totalTokens,
-                  ...(partialUsage.thoughtTokens > 0
-                    ? { thoughtTokens: partialUsage.thoughtTokens }
-                    : {}),
-                  providerCalls: finalProviderCalls,
-                  endpointAttempts: finalEndpointAttempts,
-                  ...(finalRetryAttempts > 0 ? { retryAttempts: finalRetryAttempts } : {}),
-                  ...(finalFailedCalls > 0 ? { failedProviderCalls: finalFailedCalls } : {}),
-                  partial: true,
-                  latencyMs,
-                  contextTokensEstimate: bundle.estimatedTokens,
-                  historyTokensEstimate: packedHistory.historyTokensEstimate,
-                },
+                error: 'Still running at the step/time budget — click Continue to finish.',
+                errorCode: 'agent_paused',
               }
-            : {}),
-          error:
-            code === 'aborted'
-              ? m.content || (turnError && turnError.pendingActions.length > 0)
-                ? 'Response stopped — partial output kept.'
-                : 'Response stopped before completion.'
-              : code === 'stream_interrupted' && m.content
-                ? 'Stream ended unexpectedly — partial output kept.'
-                : message,
-          errorCode: code,
+            : { error: undefined, errorCode: undefined }),
+          tokenUsage: {
+            model: modelId,
+            inputTokens: (m.tokenUsage?.inputTokens || 0) + agentResult.usage.inputTokens,
+            outputTokens: (m.tokenUsage?.outputTokens || 0) + agentResult.usage.outputTokens,
+            totalTokens: (m.tokenUsage?.totalTokens || 0) + agentResult.usage.totalTokens,
+            ...(agentResult.usage.thoughtTokens > 0
+              ? { thoughtTokens: (m.tokenUsage?.thoughtTokens || 0) + agentResult.usage.thoughtTokens }
+              : {}),
+            providerCalls: (m.tokenUsage?.providerCalls || 0) + Math.max(1, agentResult.apiCallCount),
+            endpointAttempts:
+              (m.tokenUsage?.endpointAttempts || 0) + Math.max(1, agentResult.endpointAttempts),
+            ...(agentResult.hitLoopLimit ? { partial: true } : { partial: false }),
+            latencyMs: (m.tokenUsage?.latencyMs || 0) + latencyMs,
+          },
         }))
       );
+      if (agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0) {
+        setUsage((prev) =>
+          recordAssistantUsage(prev, {
+            provider: 'gemini',
+            model: modelId,
+            inputTokens: agentResult.usage.inputTokens,
+            outputTokens: agentResult.usage.outputTokens,
+            thoughtTokens: agentResult.usage.thoughtTokens,
+            totalTokens: agentResult.usage.totalTokens,
+            providerCalls: Math.max(1, agentResult.apiCallCount),
+            endpointAttempts: Math.max(1, agentResult.endpointAttempts),
+            retryAttempts: agentResult.retryAttempts,
+            failedProviderCalls: agentResult.failedCalls,
+            latencyMs,
+            pricing: modelMeta,
+            countAttempt: false,
+          })
+        );
+      }
       void refreshServerUsage();
+    } catch (err) {
+      const msgText =
+        err instanceof Error ? err.message : 'Unable to resume the paused workflow.';
+      setConversations((prev) =>
+        updateMessageInConversation(prev, activeId, assistantMsg.id, (m) => ({
+          ...m,
+          canResume: Boolean(m.agentCheckpoint),
+          error: msgText,
+          errorCode: 'provider_error',
+        }))
+      );
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
@@ -2412,6 +2897,10 @@ export function AssistantView({
                       <button
                         type="button"
                         onClick={() => {
+                          if (chat.id !== activeId) {
+                            setAttachedRefs([]);
+                            setEditingMsgId(null);
+                          }
                           setActiveId(chat.id);
                           setActiveArea('chat');
                           setMobileSidebarOpen(false);
@@ -2532,6 +3021,8 @@ export function AssistantView({
           preferredThinking={prefs.preferredThinking}
           efficiencyPreset={prefs.efficiencyPreset}
           executionStrategy={prefs.executionStrategy}
+          projectTier={projectTier}
+          healthState={healthState}
           onTestConnection={handleTestConnection}
           onRefreshModels={refreshModels}
           onRefreshUsage={() => void refreshServerUsage()}
@@ -2554,6 +3045,8 @@ export function AssistantView({
           onChangeExecutionStrategy={(executionStrategy) => {
             setPrefs((p) => ({ ...p, executionStrategy }));
           }}
+          onChangeProjectTier={handleChangeProjectTier}
+          onClearHealthState={handleClearHealthState}
           onBackToChat={() => setActiveArea('chat')}
         />
       ) : (
@@ -2676,22 +3169,40 @@ export function AssistantView({
                             </button>
                             {liveAvailableModels.map((m) => {
                               const isSelected = !isAutoModelSelected && m.id === currentModelMeta?.id;
+                              const elig = evaluateModelEligibility({
+                                model: m,
+                                projectTier,
+                                healthState,
+                              });
+                              const eligNote = !elig.eligible
+                                ? elig.healthStatus === 'billing_required'
+                                  ? 'Paid tier required'
+                                  : elig.healthStatus === 'quota_exhausted'
+                                    ? `Quota exhausted${elig.cooldownUntil ? ` (${formatCooldownRemaining(elig.cooldownUntil)})` : ''}`
+                                    : elig.healthStatus === 'rate_limited'
+                                      ? `Rate limited${elig.cooldownUntil ? ` (${formatCooldownRemaining(elig.cooldownUntil)})` : ''}`
+                                      : 'Unavailable'
+                                : null;
                               return (
                                 <button
                                   key={m.id}
                                   type="button"
                                   role="option"
                                   aria-selected={isSelected}
+                                  disabled={!elig.eligible}
                                   onClick={() => {
+                                    if (!elig.eligible) return;
                                     setSelectedModel(m.id);
                                     setPrefs((p) => ({ ...p, defaultModel: m.id }));
                                     setModelUnavailableNotice(null);
                                     setModelMenuOpen(false);
                                   }}
-                                  className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                    isSelected
-                                      ? 'bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
-                                      : 'hover:bg-[var(--bg)]'
+                                  className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                    !elig.eligible
+                                      ? 'cursor-not-allowed opacity-55'
+                                      : isSelected
+                                        ? 'cursor-pointer bg-[color-mix(in_srgb,var(--e3)_12%,var(--card))]'
+                                        : 'cursor-pointer hover:bg-[var(--bg)]'
                                   }`}
                                 >
                                   <span className="min-w-0 flex-1 space-y-0.5">
@@ -2709,6 +3220,9 @@ export function AssistantView({
                                         {speedBadge(m.speed)}
                                       </span>
                                       <span>· {reasoningBadge(m.reasoning)}</span>
+                                      {eligNote && (
+                                        <span className="text-[#d97706]">· {eligNote}</span>
+                                      )}
                                     </span>
                                   </span>
                                 </button>
@@ -2921,13 +3435,29 @@ export function AssistantView({
                             <div className="flex flex-wrap justify-end gap-1.5 text-[11px] text-[var(--mute)]">
                               {msg.contextRefs.map((ref) => {
                                 const Icon = contextIcon(ref.kind);
+                                const prefix =
+                                  ref.origin === 'destination'
+                                    ? 'Destination: '
+                                    : ref.origin === 'auto'
+                                      ? 'Auto: '
+                                      : '';
                                 return (
                                   <span
                                     key={`${ref.kind}:${ref.id}`}
+                                    title={
+                                      ref.origin === 'destination'
+                                        ? 'Target destination subject'
+                                        : ref.origin === 'auto'
+                                          ? 'Auto-retrieved by StudyWeb'
+                                          : 'Attached by user'
+                                    }
                                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 bg-[color-mix(in_srgb,var(--line)_35%,transparent)]"
                                   >
                                     <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                    <span className="max-w-[160px] truncate">{ref.title}</span>
+                                    <span className="max-w-[180px] truncate">
+                                      {prefix}
+                                      {ref.title}
+                                    </span>
                                   </span>
                                 );
                               })}
@@ -3112,7 +3642,15 @@ export function AssistantView({
                                   )}
                                 </div>
                               </div>
-                              {msg.errorCode === 'user_api_not_connected' ||
+                              {msg.canResume && msg.agentCheckpoint && !isStreaming ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleContinueAgentTurn(msg)}
+                                  className="sd-btn sd-btn-pri gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
+                                >
+                                  <span>Continue</span>
+                                </button>
+                              ) : msg.errorCode === 'user_api_not_connected' ||
                               msg.errorCode === 'user_api_invalid' ||
                               msg.errorCode === 'invalid_model' ? (
                                 <button
@@ -3142,9 +3680,20 @@ export function AssistantView({
                             </div>
                           )}
 
-                          {(msg.content || (msg.artifacts && msg.artifacts.length > 0)) &&
+                          {(msg.content ||
+                            (msg.artifacts && msg.artifacts.length > 0) ||
+                            (msg.canResume && msg.agentCheckpoint)) &&
                             !isStreaming && (
                               <div className="flex items-center gap-1">
+                                {msg.canResume && msg.agentCheckpoint && !msg.error && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleContinueAgentTurn(msg)}
+                                    className="sd-btn sd-btn-pri mr-1 gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-semibold"
+                                  >
+                                    <span>Continue</span>
+                                  </button>
+                                )}
                                 {msg.content && (
                                   <button
                                     type="button"
@@ -3340,7 +3889,12 @@ export function AssistantView({
                       <button
                         type="button"
                         onClick={() => void sendPrompt(composer)}
-                        disabled={!hasGeminiKey || !composer.trim() || !currentModelMeta}
+                        disabled={
+                          !hasGeminiKey ||
+                          !composer.trim() ||
+                          !previewOrchestration.selectedModelId ||
+                          previewOrchestration.modelSelectionSource === 'none_compatible'
+                        }
                         className="sd-btn sd-btn-pri gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <SendHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
@@ -3359,8 +3913,8 @@ export function AssistantView({
                   <span>
                     {composer.trim() || attachedRefs.length > 0
                       ? `Est. ~${estimatedDraftInputTokens.total.toLocaleString()} input tok`
-                      : hasGeminiKey && currentModelMeta
-                        ? currentModelMeta.label
+                      : hasGeminiKey && previewOrchestration.selectedModelId
+                        ? previewOrchestration.selectedModelLabel
                         : 'Gemini BYOK only'}
                   </span>
                 </div>

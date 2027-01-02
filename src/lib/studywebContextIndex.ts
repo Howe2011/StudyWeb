@@ -141,8 +141,16 @@ export interface ContextRetrievalOptions {
   coverageAware?: boolean;
   /** Minimum relevance score when querying across the whole workspace. */
   minScore?: number;
+  /** Enforce minScore even when subjectIds scoping is inferred automatically from the prompt. */
+  strictMinScore?: boolean;
   /** Include compact outline of topics when retrieving for a subject scope. */
   includeSubjectOutline?: boolean;
+}
+
+export interface ResolvedSubjectDestination {
+  subjectId: string;
+  subjectName: string;
+  matchedBy: 'id' | 'exact_name' | 'preposition_name';
 }
 
 export interface ResourceTypeCoverage {
@@ -188,17 +196,19 @@ export interface BuiltContextBundle {
   promptBlock: string;
   chunks: RetrievedChunkResult[];
   subjectOutline?: string;
+  destinationSubject?: ResolvedSubjectDestination;
   coverage: ContextCoverageReport;
   estimatedTokens: number;
   /** Lightweight source attribution refs safe to persist in chat messages (NO huge excerpts!). */
   attributions: Array<{
-    kind: IndexedResourceKind;
+    kind: IndexedResourceKind | 'subject';
     id: string;
     subjectId: string;
     subjectName: string;
     title: string;
     heading?: string;
     itemCount?: number;
+    origin?: 'user' | 'auto' | 'destination';
   }>;
 }
 
@@ -240,7 +250,112 @@ const STOP_WORDS = new Set([
   'had', 'are', 'was', 'were', 'been', 'being', 'will', 'would', 'could', 'should',
   'does', 'did', 'not', 'but', 'its', 'their', 'there', 'then', 'than', 'them',
   'they', 'these', 'those', 'each', 'other', 'such', 'over', 'under', 'between',
+  'add', 'saying', 'put', 'save', 'update', 'find', 'show', 'tell', 'new', 'quick',
+  'successful', 'folder', 'folders', 'inside', 'onto', 'draft', 'build', 'append',
+  'insert', 'jot', 'record', 'edit', 'revise', 'rewrite', 'replace', 'rename',
+  'move', 'organise', 'organize', 'list', 'check', 'inspect', 'my', 'me',
 ]);
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Resolve a canonical destination subject from a natural-language user prompt
+ * (e.g., "add a note saying successful to biology"). Subject names themselves
+ * are kept out of STOP_WORDS so matching remains accurate across subjects.
+ */
+export function resolveSubjectDestinationFromPrompt(
+  index: StudyWebContextIndex,
+  query: string
+): ResolvedSubjectDestination | null {
+  const clean = String(query || '').trim();
+  if (!clean) return null;
+
+  const subjects = Array.from(index.subjects.values())
+    .filter((s) => s.name.trim().length >= 2)
+    .sort((a, b) => b.name.trim().length - a.name.trim().length);
+
+  // Pass 1: Explicit destination preposition ("to biology", "in Biology folder", "under Physics")
+  for (const subj of subjects) {
+    const escapedName = escapeRegexLiteral(subj.name.trim());
+    const prepRe = new RegExp(
+      `(?:^|\\s)(?:to|in|into|under|inside|for)\\s+(?:my\\s+|the\\s+)?${escapedName}(?:\\s+(?:subject|folder|notes?))?(?=$|[^a-z0-9])`,
+      'i'
+    );
+    if (prepRe.test(clean)) {
+      return {
+        subjectId: subj.id,
+        subjectName: subj.name,
+        matchedBy: 'preposition_name',
+      };
+    }
+  }
+
+  // Pass 2: Direct subject name mention anywhere in the prompt
+  for (const subj of subjects) {
+    const escapedName = escapeRegexLiteral(subj.name.trim());
+    const nameRe = new RegExp(`(^|[^a-z0-9])${escapedName}(?=$|[^a-z0-9])`, 'i');
+    if (nameRe.test(clean)) {
+      return {
+        subjectId: subj.id,
+        subjectName: subj.name,
+        matchedBy: 'exact_name',
+      };
+    }
+  }
+
+  // Pass 3: Canonical subject ID match if provided verbatim
+  for (const subj of subjects) {
+    if (subj.id.trim().length < 4) continue;
+    const escapedId = escapeRegexLiteral(subj.id.trim());
+    const idRe = new RegExp(`(^|[^a-z0-9_])${escapedId}(?=$|[^a-z0-9_])`, 'i');
+    if (idRe.test(clean)) {
+      return {
+        subjectId: subj.id,
+        subjectName: subj.name,
+        matchedBy: 'id',
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns true when a prompt is a self-contained write/creation instruction with
+ * a destination (e.g. "add a note saying successful to biology") that must NOT
+ * auto-attach unrelated workspace notes from other subjects or folders.
+ */
+export function isDestinationOnlyWritePrompt(
+  query: string,
+  index?: StudyWebContextIndex
+): boolean {
+  const clean = String(query || '').trim();
+  if (!clean) return false;
+
+  const hasWriteVerb =
+    /\b(?:add|create|make|write|save|draft|jot|record|put|insert)\b/i.test(clean);
+  if (!hasWriteVerb) return false;
+
+  const asksToInspectOrSynthesizeExisting =
+    /\b(?:based\s+on|from\s+my|using\s+my|existing|summari[sz]e|explain|compare|contrast|analy[sz]e|review|search|find|inspect|check|list|show|what|which|how\s+many|append\s+to|update\s+(?:my\s+)?note|edit\s+(?:my\s+)?note)\b/i.test(
+      clean
+    );
+  if (asksToInspectOrSynthesizeExisting) return false;
+
+  const hasLiteralContentCue = /\b(?:saying|titled|called|with\s+text|containing)\b/i.test(clean);
+  if (hasLiteralContentCue) return true;
+
+  const resolvedDest = index ? resolveSubjectDestinationFromPrompt(index, clean) : null;
+  const hasTargetNoun = /\b(?:note|notes|task|todo|calendar\s+block|flashcard|flashcards)\b/i.test(
+    clean
+  );
+  const hasDestinationPrep = /\b(?:to|in|into|under|inside)\s+(?:my\s+|the\s+)?[a-z]/i.test(clean);
+  const hasSynthesisAbout = /\b(?:about|covering|on\s+the\s+topic)\b/i.test(clean);
+
+  return hasTargetNoun && (Boolean(resolvedDest) || hasDestinationPrep) && !hasSynthesisAbout;
+}
 
 const TARGET_CHUNK_CHARS = 1_100; // ~275 tokens per chunk — crisp heading-aligned passages
 const MAX_CHUNK_CHARS = 1_900; // Hard cap when a single paragraph/table runs long
@@ -1208,18 +1323,22 @@ export function retrieveChunksFromIndex(
         idfMap,
         index.avgChunkLength
       );
-      if (hasExplicitScope || score >= minScore) {
+      if (opts.strictMinScore) {
+        if (score >= minScore && matchedTerms.length > 0) {
+          scored.push({ chunk, score, matchedTerms });
+        }
+      } else if (hasExplicitScope || score >= minScore) {
         scored.push({ chunk, score, matchedTerms });
       }
     }
   }
 
-  // If explicit scope had a query where no chunks matched terms strongly, keep all scoped chunks
-  // with baseline score so whole-subject/note attachments remain useful!
+  // If explicit user attachment had a query where no chunks matched terms strongly, keep scoped chunks
+  // with baseline score so whole-subject/note attachments remain useful (skip when strictMinScore is set).
   const pool =
     scored.length > 0
       ? scored
-      : hasExplicitScope
+      : hasExplicitScope && !opts.strictMinScore
         ? candidates.map((chunk) => ({ chunk, score: 0.1, matchedTerms: [] }))
         : [];
 
@@ -1520,6 +1639,65 @@ export function buildContextBundleForPrompt(params: {
   // -------------------------------------------------------------------------
   // 3. Gather deduplicated candidate pool across ALL active scopes
   // -------------------------------------------------------------------------
+  const resolvedDestination =
+    attachments.length === 0
+      ? resolveSubjectDestinationFromPrompt(params.index, params.query)
+      : null;
+
+  if (attachments.length === 0 && isDestinationOnlyWritePrompt(params.query, params.index)) {
+    const destAttr: BuiltContextBundle['attributions'] = resolvedDestination
+      ? [
+          {
+            kind: 'subject',
+            id: resolvedDestination.subjectId,
+            subjectId: resolvedDestination.subjectId,
+            subjectName: resolvedDestination.subjectName,
+            title: resolvedDestination.subjectName,
+            origin: 'destination',
+          },
+        ]
+      : [];
+    return {
+      promptBlock: '',
+      chunks: [],
+      ...(resolvedDestination ? { destinationSubject: resolvedDestination } : {}),
+      coverage: {
+        scope: 'workspace',
+        ...(resolvedDestination
+          ? {
+              subjectId: resolvedDestination.subjectId,
+              subjectName: resolvedDestination.subjectName,
+            }
+          : {}),
+        budgetProfile,
+        budgetTokens,
+        usedEstimatedTokens: 0,
+        outlineEstimatedTokens: 0,
+        chunkEstimatedTokens: 0,
+        totalAvailableTopics: 0,
+        coveredTopicIds: [],
+        coveredTopicNames: [],
+        omittedTopicIds: [],
+        omittedTopicNames: [],
+        omittedResourceKeys: [],
+        byType: {
+          note: { covered: 0, total: 0, omittedNames: [] },
+          flashcard_deck: { covered: 0, total: 0, omittedNames: [] },
+          mcq_deck: { covered: 0, total: 0, omittedNames: [] },
+        },
+        overlappingAttachmentsSkipped: 0,
+        truncated: false,
+        needsStagedReview: false,
+        duplicateChunksSkipped: 0,
+        summary: resolvedDestination
+          ? `Destination subject: ${resolvedDestination.subjectName} (no unrelated context retrieved).`
+          : 'No matching StudyWeb context included.',
+      },
+      estimatedTokens: 0,
+      attributions: destAttr,
+    };
+  }
+
   const queryTerms = Array.from(new Set(tokenizeText(params.query, true)));
   const maxPoolChunks =
     budgetProfile === 'definition'
@@ -1532,13 +1710,40 @@ export function buildContextBundleForPrompt(params: {
 
   const candidateScoreMap = new Map<string, RetrievedChunkResult>();
   if (attachments.length === 0) {
-    const res = retrieveChunksFromIndex(params.index, params.query, {
-      maxChunks: maxPoolChunks,
-      budgetTokens: Number.MAX_SAFE_INTEGER,
-      coverageAware: true,
-      minScore: 1.6,
-    });
-    for (const r of res.results) candidateScoreMap.set(r.chunk.id, r);
+    // If prompt names an existing subject, restrict unattached retrieval strictly to that subject
+    // and drop chunks whose only overlap is the subject name itself unless user asked for subject overview.
+    const subjectNameTokens = resolvedDestination
+      ? new Set(tokenizeText(resolvedDestination.subjectName))
+      : null;
+    const nonSubjectTerms = subjectNameTokens
+      ? queryTerms.filter((t) => !subjectNameTokens.has(t))
+      : queryTerms;
+    const wantsBroadOverview =
+      /\b(?:entire\s+subject|whole\s+subject|all\s+topics|overview|summary\s+of|what\s+notes)\b/i.test(
+        params.query
+      );
+
+    if (!resolvedDestination || nonSubjectTerms.length > 0 || wantsBroadOverview) {
+      const res = retrieveChunksFromIndex(params.index, params.query, {
+        ...(resolvedDestination ? { subjectIds: [resolvedDestination.subjectId] } : {}),
+        maxChunks: maxPoolChunks,
+        budgetTokens: Number.MAX_SAFE_INTEGER,
+        coverageAware: Boolean(resolvedDestination),
+        minScore: resolvedDestination ? 1.8 : 2.1,
+        strictMinScore: true,
+      });
+      for (const r of res.results) {
+        if (
+          resolvedDestination &&
+          !wantsBroadOverview &&
+          nonSubjectTerms.length > 0 &&
+          !r.matchedTerms.some((t) => nonSubjectTerms.includes(t))
+        ) {
+          continue;
+        }
+        candidateScoreMap.set(r.chunk.id, r);
+      }
+    }
   } else {
     const filterBuckets: ContextRetrievalOptions[] = [];
     if (subjectIds.size > 0) {
@@ -1805,6 +2010,7 @@ export function buildContextBundleForPrompt(params: {
 
   // Build compact unique source attributions (no large duplicated excerpts!)
   const attrMap = new Map<string, BuiltContextBundle['attributions'][number]>();
+  const refOrigin: 'user' | 'auto' = attachments.length > 0 ? 'user' : 'auto';
   for (const r of finalSelected) {
     const ch = r.chunk;
     const k = `${ch.sourceKind}:${ch.sourceId}`;
@@ -1817,6 +2023,7 @@ export function buildContextBundleForPrompt(params: {
         subjectName: ch.subjectName,
         title: ch.topicName,
         heading: ch.subheading ? `${ch.heading} › ${ch.subheading}` : ch.heading,
+        origin: refOrigin,
         ...(typeof resMeta?.itemCount === 'number' ? { itemCount: resMeta.itemCount } : {}),
       });
     }
@@ -1826,6 +2033,7 @@ export function buildContextBundleForPrompt(params: {
     promptBlock,
     chunks: finalSelected,
     subjectOutline,
+    ...(resolvedDestination ? { destinationSubject: resolvedDestination } : {}),
     coverage: {
       scope: scopeKind,
       ...(primarySubjectId ? { subjectId: primarySubjectId } : {}),

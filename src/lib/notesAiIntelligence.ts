@@ -103,6 +103,10 @@ export interface NoteBlockValidationResult {
   countsByType: Partial<Record<NoteBlockV2Type, number>>;
 }
 
+export interface ValidateGeneratedNoteBlocksOptions {
+  preserveExistingIds?: boolean;
+}
+
 function asObj(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
@@ -179,7 +183,11 @@ function normalizeImageWidth(raw: unknown): 'sm' | 'md' | 'lg' | 'full' | undefi
  * - Flags/drops empty headings, empty content, broken tables, invalid math,
  *   unknown callout tones, duplicate blocks, unsafe/fabricated links, and empty/fabricated images.
  */
-export function validateGeneratedNoteBlocks(rawBlocks: unknown): NoteBlockValidationResult {
+export function validateGeneratedNoteBlocks(
+  rawBlocks: unknown,
+  opts?: ValidateGeneratedNoteBlocksOptions
+): NoteBlockValidationResult {
+  const preserveIds = opts?.preserveExistingIds === true;
   const errors: string[] = [];
   const warnings: string[] = [];
   const blocks: NoteBlockV2[] = [];
@@ -212,8 +220,11 @@ export function validateGeneratedNoteBlocks(rawBlocks: unknown): NoteBlockValida
       continue;
     }
     const type = rawType as NoteBlockV2Type;
-    const id = makeNoteId('blk');
-    const secMeta = currentSectionId ? { sectionId: currentSectionId } : {};
+    const existingBlockId = preserveIds ? asStr(obj.id, 120) : '';
+    const existingSecId = preserveIds ? asStr(obj.sectionId, 120) : '';
+    const id = existingBlockId || makeNoteId('blk');
+    const resolvedSecId = existingSecId || currentSectionId;
+    const secMeta = resolvedSecId ? { sectionId: resolvedSecId } : {};
 
     if (type === 'heading') {
       const text = asStr(obj.text, 200);
@@ -224,14 +235,15 @@ export function validateGeneratedNoteBlocks(rawBlocks: unknown): NoteBlockValida
       const lvl = Number(obj.level);
       const level: 1 | 2 | 3 = lvl === 1 ? 1 : lvl === 3 ? 3 : 2;
       if (level <= 2) {
-        currentSectionId = makeNoteId('sec');
+        currentSectionId = existingSecId || makeNoteId('sec');
       }
+      const headingSectionId = existingSecId || currentSectionId;
       const b: NoteBlockV2 = {
         id,
         type: 'heading',
         level,
         text,
-        ...(currentSectionId ? { sectionId: currentSectionId } : {}),
+        ...(headingSectionId ? { sectionId: headingSectionId } : {}),
       };
       const fp = blockFingerprint(b);
       if (fp && seenFingerprints.has(fp)) {
@@ -271,7 +283,8 @@ export function validateGeneratedNoteBlocks(rawBlocks: unknown): NoteBlockValida
           const itemText =
             typeof rawItem === 'string' ? asStr(rawItem, 1200) : asStr(itemObj?.text, 1200);
           if (!itemText) continue;
-          const itemId = makeNoteId('blk');
+          const preservedItemId = preserveIds ? asStr(itemObj?.id, 120) : '';
+          const itemId = preservedItemId || makeNoteId('blk');
           if (type === 'bullet') {
             blocks.push({ id: itemId, type: 'bullet', text: itemText, ...secMeta });
           } else if (type === 'numbered') {

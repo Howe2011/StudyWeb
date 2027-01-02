@@ -29,6 +29,7 @@ import {
   ARTIFACT_JSON_SCHEMAS,
   AUTO_OUTPUT_SYSTEM_INSTRUCTION,
   AssistantArtifactMode,
+  type StructuredArtifactPayload,
   createAutoArtifactStreamParser,
   validateStructuredArtifact,
 } from '../src/lib/assistantArtifactSchema.ts';
@@ -46,6 +47,10 @@ import {
   isValidThinkingLevelString,
   resolveThinkingLevelForModel,
 } from '../src/lib/assistant/modelCapabilities.ts';
+import {
+  type QuotaErrorClassification,
+  computeNextPacificMidnightMs,
+} from '../src/lib/assistant/modelHealthStore.ts';
 import {
   HttpSecurityError,
   MAX_FETCH_JSON_BYTES,
@@ -267,6 +272,11 @@ function descriptorFromCatalogItem(id: string, raw: RawGeminiModelItem): Assista
           ? Math.round(raw.outputTokenLimit)
           : verified.maxOutputTokens,
       tier: verified.tier,
+      freeTierEligible: verified.freeTierEligible,
+      paidTierEligible: verified.paidTierEligible,
+      verificationStatus: verified.verificationStatus,
+      tierSource: verified.tierSource,
+      tierVerifiedAt: verified.tierVerifiedAt,
       pricingVerified: verified.pricingVerified,
       available: true,
       inputCostPerMillionUsd: verified.inputCostPerMillionUsd,
@@ -656,64 +666,215 @@ export function sanitizeUserGeminiModel(raw: string | undefined): string {
   return m;
 }
 
-function extractProviderErrorDetail(err: unknown): {
+export interface MappedProviderError {
+  statusCode: number;
+  code: string;
+  message: string;
+  quotaClassification?: QuotaErrorClassification;
+  retryAfterMs?: number;
+  resetAt?: number;
+  quotaMetric?: string;
+  quotaId?: string;
+  affectedModelId?: string;
+  billingRequired?: boolean;
+}
+
+function parseDurationMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw * 1000);
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  const secMatch = /^(\d+(?:\.\d+)?)s$/i.exec(trimmed);
+  if (secMatch) {
+    const val = Number(secMatch[1]);
+    if (Number.isFinite(val) && val > 0) return Math.round(val * 1000);
+  }
+  const msMatch = /^(\d+(?:\.\d+)?)ms$/i.exec(trimmed);
+  if (msMatch) {
+    const val = Number(msMatch[1]);
+    if (Number.isFinite(val) && val > 0) return Math.round(val);
+  }
+  const plainSec = /^(\d+(?:\.\d+)?)$/.exec(trimmed);
+  if (plainSec) {
+    const val = Number(plainSec[1]);
+    if (Number.isFinite(val) && val > 0) return Math.round(val * 1000);
+  }
+  return undefined;
+}
+
+function extractEmbeddedErrorPayload(err: unknown): {
   status: number;
+  rpcStatus: string;
   detailMessage: string;
+  details: Array<Record<string, unknown>>;
 } {
   let status = NaN;
+  let rpcStatus = '';
   let nestedMessage = '';
+  const details: Array<Record<string, unknown>> = [];
+
+  const absorbErrorObj = (obj: Record<string, unknown>) => {
+    const inner =
+      obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+        ? (obj.error as Record<string, unknown>)
+        : obj;
+    const codeNum = Number(inner.code ?? obj.code ?? obj.status ?? obj.statusCode);
+    if (Number.isNaN(status) && Number.isFinite(codeNum) && codeNum >= 400 && codeNum < 600) {
+      status = codeNum;
+    }
+    if (!rpcStatus && typeof inner.status === 'string') {
+      rpcStatus = inner.status.trim();
+    }
+    if (!nestedMessage && typeof inner.message === 'string' && inner.message.trim()) {
+      nestedMessage = inner.message.trim();
+    }
+    const rawDetails = Array.isArray(inner.details)
+      ? inner.details
+      : Array.isArray(obj.details)
+        ? obj.details
+        : Array.isArray(obj.errorDetails)
+          ? obj.errorDetails
+          : [];
+    for (const d of rawDetails) {
+      if (d && typeof d === 'object' && !Array.isArray(d)) {
+        details.push(d as Record<string, unknown>);
+      }
+    }
+  };
+
   if (typeof err === 'object' && err !== null) {
-    const e = err as {
+    const e = err as Record<string, unknown> & {
       status?: unknown;
       statusCode?: unknown;
       rawResponse?: { status?: unknown };
-      error?: { message?: unknown; code?: unknown };
-      data$?: { error?: { message?: unknown } };
+      error?: Record<string, unknown>;
+      data$?: { error?: Record<string, unknown> };
       message?: unknown;
     };
-    const candidates = [e.status, e.statusCode, e.rawResponse?.status, e.error?.code];
-    for (const c of candidates) {
+    for (const c of [e.status, e.statusCode, e.rawResponse?.status, e.error?.code]) {
       const n = Number(c);
       if (Number.isFinite(n) && n >= 400 && n < 600) {
         status = n;
         break;
       }
     }
-    if (typeof e.error?.message === 'string' && e.error.message.trim()) {
-      nestedMessage = e.error.message.trim();
-    } else if (typeof e.data$?.error?.message === 'string' && e.data$.error.message.trim()) {
-      nestedMessage = e.data$.error.message.trim();
+    absorbErrorObj(e);
+    if (e.data$?.error && typeof e.data$.error === 'object') {
+      absorbErrorObj(e.data$.error);
+    }
+    if (typeof e.message === 'string') {
+      const idx = e.message.indexOf('{');
+      if (idx >= 0) {
+        try {
+          const parsed = JSON.parse(e.message.slice(idx)) as Record<string, unknown>;
+          absorbErrorObj(parsed);
+        } catch {
+          // Ignore non-JSON tail
+        }
+      }
+    }
+  } else if (typeof err === 'string') {
+    const idx = err.indexOf('{');
+    if (idx >= 0) {
+      try {
+        const parsed = JSON.parse(err.slice(idx)) as Record<string, unknown>;
+        absorbErrorObj(parsed);
+      } catch {
+        // ignore
+      }
     }
   }
+
   const fallbackMsg = `Your connected Gemini API request failed.`;
   const detailMessage = sanitizeErrorMessage(nestedMessage || err, fallbackMsg);
-  return { status, detailMessage };
+  return { status, rpcStatus, detailMessage, details };
 }
 
-export function mapUserProviderError(err: unknown, providerLabel: string): {
-  statusCode: number;
-  code: string;
-  message: string;
-} {
-  const { status, detailMessage } = extractProviderErrorDetail(err);
+export function mapUserProviderError(
+  err: unknown,
+  providerLabel: string,
+  requestedModelId?: string
+): MappedProviderError {
+  const { status, rpcStatus, detailMessage, details } = extractEmbeddedErrorPayload(err);
   const raw =
     detailMessage || sanitizeErrorMessage(err, `Your connected ${providerLabel} API request failed.`);
   const upper = raw.toUpperCase();
+  const upperRpc = rpcStatus.toUpperCase();
+
+  let quotaMetric: string | undefined;
+  let quotaId: string | undefined;
+  let affectedModelId: string | undefined = requestedModelId?.trim() || undefined;
+  let quotaLimitZero = false;
+  let retryAfterMs: number | undefined;
+  let errorInfoReason = '';
+
+  for (const d of details) {
+    const typeStr = typeof d['@type'] === 'string' ? d['@type'] : '';
+    if (typeStr.includes('RetryInfo') || d.retryDelay !== undefined) {
+      const parsedDelay = parseDurationMs(d.retryDelay);
+      if (parsedDelay) retryAfterMs = parsedDelay;
+    }
+    if (typeStr.includes('QuotaFailure') && Array.isArray(d.violations)) {
+      for (const rawV of d.violations) {
+        if (!rawV || typeof rawV !== 'object') continue;
+        const v = rawV as Record<string, unknown>;
+        if (!quotaMetric && typeof v.quotaMetric === 'string') quotaMetric = v.quotaMetric;
+        if (!quotaId && typeof v.quotaId === 'string') quotaId = v.quotaId;
+        const dims =
+          v.quotaDimensions && typeof v.quotaDimensions === 'object'
+            ? (v.quotaDimensions as Record<string, unknown>)
+            : null;
+        if (dims && typeof dims.model === 'string' && dims.model.trim()) {
+          affectedModelId = dims.model.replace(/^models\//, '').trim();
+        }
+        const qVal = v.quotaValue !== undefined ? String(v.quotaValue).trim() : '';
+        if (qVal === '0') quotaLimitZero = true;
+      }
+    }
+    if (typeStr.includes('ErrorInfo')) {
+      if (typeof d.reason === 'string') errorInfoReason = d.reason.toUpperCase();
+      const meta =
+        d.metadata && typeof d.metadata === 'object'
+          ? (d.metadata as Record<string, unknown>)
+          : null;
+      if (meta) {
+        if (!affectedModelId && typeof meta.model === 'string' && meta.model.trim()) {
+          affectedModelId = meta.model.replace(/^models\//, '').trim();
+        }
+        if (!quotaMetric && typeof meta.quota_metric === 'string') {
+          quotaMetric = meta.quota_metric;
+        }
+        if (meta.quota_limit_value === '0' || meta.quota_limit === '0') {
+          quotaLimitZero = true;
+        }
+      }
+    }
+  }
+
+  if (!retryAfterMs) {
+    const retryInMatch = /retry\s+in\s+(\d+(?:\.\d+)?)\s*(s|sec|seconds|ms|m|min)?/i.exec(raw);
+    if (retryInMatch) {
+      const val = Number(retryInMatch[1]);
+      const unit = (retryInMatch[2] || 's').toLowerCase();
+      if (Number.isFinite(val) && val > 0) {
+        retryAfterMs =
+          unit === 'ms'
+            ? Math.round(val)
+            : unit.startsWith('m')
+              ? Math.round(val * 60_000)
+              : Math.round(val * 1000);
+      }
+    }
+  }
+
+  if (!affectedModelId) {
+    const modelInMsg = /(?:model[:\s]+|models\/)(gemini-[a-z0-9._-]+)/i.exec(raw);
+    if (modelInMsg) affectedModelId = modelInMsg[1];
+  }
 
   if (
-    status === 400 &&
-    (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID'))
-  ) {
-    return {
-      statusCode: 403,
-      code: 'user_api_invalid',
-      message: `Your connected ${providerLabel} API key is invalid. Check and replace it in AI Settings.`,
-    };
-  }
-  if (
-    status === 401 ||
-    status === 403 ||
-    upper.includes('PERMISSION_DENIED') ||
+    errorInfoReason.includes('API_KEY_INVALID') ||
     upper.includes('API_KEY_INVALID') ||
     upper.includes('INVALID_API_KEY') ||
     upper.includes('API KEY NOT VALID')
@@ -721,29 +882,153 @@ export function mapUserProviderError(err: unknown, providerLabel: string): {
     return {
       statusCode: 403,
       code: 'user_api_invalid',
-      message: `Your connected ${providerLabel} API key was rejected or lacks access to this model. Update it in AI Settings.`,
+      quotaClassification: 'invalid_key',
+      message: `Your connected ${providerLabel} API key is invalid. Check and replace it in AI Settings.`,
     };
   }
-  if (status === 429 || upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA')) {
+
+  const mentionsBilling =
+    upper.includes('BILLING') ||
+    upper.includes('PAID PLAN') ||
+    upper.includes('PAID TIER') ||
+    upper.includes('FREE TIER') ||
+    upper.includes('FREETIER') ||
+    errorInfoReason.includes('BILLING');
+  const limitZeroInText = /\blimit\s*:\s*0\b/i.test(raw);
+  const metricAndIdText = `${quotaMetric || ''} ${quotaId || ''} ${raw}`.toUpperCase();
+
+  if (
+    status === 402 ||
+    errorInfoReason.includes('BILLING_DISABLED') ||
+    ((quotaLimitZero || limitZeroInText) && mentionsBilling) ||
+    (upper.includes('ENABLE BILLING') && upper.includes('GEMINI'))
+  ) {
     return {
-      statusCode: 429,
-      code: 'rate_limited',
-      message: `Temporary quota or rate limit reached on your connected ${providerLabel} API key. This model is still available — wait briefly and retry, or check Google AI Studio usage.`,
+      statusCode: 403,
+      code: 'invalid_model',
+      quotaClassification: 'billing_required',
+      billingRequired: true,
+      ...(affectedModelId ? { affectedModelId } : {}),
+      ...(quotaMetric ? { quotaMetric } : {}),
+      ...(quotaId ? { quotaId } : {}),
+      message: affectedModelId
+        ? `${affectedModelId} is not available on the Gemini API free tier (limit: 0) or requires a paid billing project. Select an eligible model or enable billing in Google AI Studio.`
+        : `This Gemini request requires paid billing on your Google AI Studio project.`,
     };
   }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    upperRpc === 'PERMISSION_DENIED' ||
+    upper.includes('PERMISSION_DENIED')
+  ) {
+    return {
+      statusCode: 403,
+      code: 'user_api_invalid',
+      quotaClassification: 'permission_denied',
+      ...(affectedModelId ? { affectedModelId } : {}),
+      message: `Your connected ${providerLabel} API key lacks permission for this model or project. Check your key or switch models in AI Settings.`,
+    };
+  }
+
   if (
     status === 404 ||
+    upperRpc === 'NOT_FOUND' ||
     upper.includes('NOT_FOUND') ||
     upper.includes('MODEL IS NOT FOUND') ||
-    upper.includes('DOES NOT EXIST')
+    upper.includes('DOES NOT EXIST') ||
+    upper.includes('IS NOT SUPPORTED FOR')
   ) {
     return {
       statusCode: 404,
       code: 'invalid_model',
-      message: `The selected model is currently unavailable for your connected ${providerLabel} API key. Refresh models in AI Settings and pick another available model.`,
+      quotaClassification: 'model_unavailable',
+      ...(affectedModelId ? { affectedModelId } : {}),
+      message: affectedModelId
+        ? `Model "${affectedModelId}" is currently unavailable for your connected ${providerLabel} API key. Refresh models in AI Settings and choose an available model.`
+        : `The selected model is currently unavailable for your connected ${providerLabel} API key. Refresh models in AI Settings and pick another available model.`,
     };
   }
+
   if (
+    status === 429 ||
+    upperRpc === 'RESOURCE_EXHAUSTED' ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA') ||
+    upper.includes('RATE LIMIT')
+  ) {
+    const isPerMinute =
+      metricAndIdText.includes('PERMINUTE') ||
+      metricAndIdText.includes('PER_MINUTE') ||
+      metricAndIdText.includes('RPM') ||
+      metricAndIdText.includes('TPM') ||
+      errorInfoReason === 'RATE_LIMIT_EXCEEDED';
+    const isPerDayOrDaily =
+      metricAndIdText.includes('PERDAY') ||
+      metricAndIdText.includes('PER_DAY') ||
+      metricAndIdText.includes('RPD') ||
+      metricAndIdText.includes('DAILY') ||
+      quotaLimitZero ||
+      limitZeroInText;
+    const isProjectWide =
+      (metricAndIdText.includes('PROJECT') && !affectedModelId) ||
+      upper.includes('SPENDING LIMIT') ||
+      upper.includes('PROJECT QUOTA');
+
+    if (isProjectWide && !isPerMinute) {
+      const resetAt = retryAfterMs ? Date.now() + retryAfterMs : computeNextPacificMidnightMs();
+      return {
+        statusCode: 429,
+        code: 'rate_limited',
+        quotaClassification: 'project_quota_exhausted',
+        ...(retryAfterMs ? { retryAfterMs } : {}),
+        resetAt,
+        ...(quotaMetric ? { quotaMetric } : {}),
+        ...(quotaId ? { quotaId } : {}),
+        message: `Project-wide Gemini API quota appears exhausted for your connected key. Check usage and billing in Google AI Studio before retrying.`,
+      };
+    }
+
+    if (isPerDayOrDaily || (quotaId && quotaId.toUpperCase().includes('PERPROJECTPERMODEL'))) {
+      const resetAt = retryAfterMs && retryAfterMs > 180_000
+        ? Date.now() + retryAfterMs
+        : computeNextPacificMidnightMs();
+      return {
+        statusCode: 429,
+        code: 'rate_limited',
+        quotaClassification: 'model_quota_exhausted',
+        ...(retryAfterMs ? { retryAfterMs } : {}),
+        resetAt,
+        ...(affectedModelId ? { affectedModelId } : {}),
+        ...(quotaMetric ? { quotaMetric } : {}),
+        ...(quotaId ? { quotaId } : {}),
+        message: affectedModelId
+          ? `Quota for ${affectedModelId} appears exhausted (${quotaId || 'daily quota limit'}). Exclude or switch to an eligible alternative model.`
+          : `Model quota appears exhausted for this request. Switch to an eligible alternative model or check Google AI Studio usage.`,
+      };
+    }
+
+    return {
+      statusCode: 429,
+      code: 'rate_limited',
+      quotaClassification: 'rate_limit_temporary',
+      retryAfterMs: retryAfterMs ?? 30_000,
+      ...(affectedModelId ? { affectedModelId } : {}),
+      ...(quotaMetric ? { quotaMetric } : {}),
+      ...(quotaId ? { quotaId } : {}),
+      message: affectedModelId
+        ? `Temporary rate limit reached on ${affectedModelId}${retryAfterMs ? ` (retry in ~${Math.ceil(retryAfterMs / 1000)}s)` : ''}.`
+        : `Temporary rate limit reached on your connected ${providerLabel} API key. Wait briefly and retry.`,
+    };
+  }
+
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    upperRpc === 'UNAVAILABLE' ||
+    upperRpc === 'INTERNAL' ||
     upper.includes('FETCH FAILED') ||
     upper.includes('ETIMEDOUT') ||
     upper.includes('ECONNRESET') ||
@@ -754,59 +1039,82 @@ export function mapUserProviderError(err: unknown, providerLabel: string): {
     return {
       statusCode: 503,
       code: 'provider_error',
+      quotaClassification: 'server_transient',
+      ...(affectedModelId ? { affectedModelId } : {}),
       message: `Temporarily unable to reach the ${providerLabel} API endpoint. Please retry shortly.`,
     };
   }
+
   if (status === 400) {
     return {
       statusCode: 400,
       code: 'invalid_request',
+      quotaClassification: 'invalid_request',
+      ...(affectedModelId ? { affectedModelId } : {}),
       message: raw,
     };
   }
+
   return {
     statusCode: status >= 400 && status < 600 ? (status >= 500 ? 502 : status) : 502,
     code: 'provider_error',
+    ...(affectedModelId ? { affectedModelId } : {}),
     message: raw,
   };
 }
 
-function emitValidatedArtifact(params: {
-  rawJson: string;
-  artifactMode: Exclude<AssistantArtifactMode, 'none' | 'auto'>;
-  onDelta: (text: string) => void;
-  onArtifact?: (rawArtifact: unknown) => void;
-}) {
-  const trimmed = params.rawJson
+function parseStructuredArtifactDraft(
+  rawJson: string,
+  expectedMode?: Exclude<AssistantArtifactMode, 'none' | 'auto'>
+):
+  | { ok: true; payload: StructuredArtifactPayload }
+  | { ok: false; cleaned: string; error: string } {
+  const cleaned = rawJson
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '');
+    .replace(/\s*```$/, '')
+    .trim();
+  if (!cleaned) {
+    return { ok: false, cleaned: '', error: 'Empty structured JSON response.' };
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = JSON.parse(cleaned);
   } catch {
-    throw Object.assign(
-      new Error('The model did not return valid structured JSON. Try again or switch to Chat reply.'),
-      { statusCode: 502, code: 'provider_error' }
-    );
+    return { ok: false, cleaned, error: 'Malformed JSON syntax.' };
   }
   const validated = validateStructuredArtifact(parsed);
   if (!validated.ok) {
-    throw Object.assign(
-      new Error(`Generated ${params.artifactMode} did not pass validation: ${validated.error}`),
-      { statusCode: 502, code: 'provider_error' }
+    return { ok: false, cleaned, error: validated.error };
+  }
+  if (expectedMode && validated.payload.type !== expectedMode) {
+    return {
+      ok: false,
+      cleaned,
+      error: `Expected "${expectedMode}" artifact but received "${validated.payload.type}".`,
+    };
+  }
+  return { ok: true, payload: validated.payload };
+}
+
+function emitValidatedPayload(params: {
+  payload: StructuredArtifactPayload;
+  onDelta: (text: string) => void;
+  onArtifact?: (rawArtifact: unknown) => void;
+  emitIntro?: boolean;
+}) {
+  if (params.emitIntro !== false) {
+    const label =
+      params.payload.type === 'note'
+        ? 'note'
+        : params.payload.type === 'flashcards'
+          ? 'flashcard set'
+          : 'MCQ set';
+    params.onDelta(
+      `Generated a structured ${label} preview below. Review and edit before saving.`
     );
   }
-  const label =
-    params.artifactMode === 'note'
-      ? 'note'
-      : params.artifactMode === 'flashcards'
-        ? 'flashcard set'
-        : 'MCQ set';
-  params.onDelta(
-    `Generated a structured ${label} preview below. Review and edit before saving.`
-  );
-  params.onArtifact?.(validated.payload);
+  params.onArtifact?.(params.payload);
 }
 
 /**
@@ -868,12 +1176,62 @@ async function streamWithUserGemini(params: {
   let totalTokens = 0;
   let thoughtTokens = 0;
   let jsonBuffer = '';
+  const invalidAutoDrafts: Array<{ raw: string; error: string }> = [];
   const autoParser = isAutoMode
     ? createAutoArtifactStreamParser({
         onText: (text) => params.onDelta(text),
         onArtifact: (payload) => params.onArtifact?.(payload),
+        onInvalidArtifact: (raw, error) => {
+          invalidAutoDrafts.push({ raw, error });
+        },
       })
     : null;
+
+  const runSingleBoundedRepair = async (
+    draftText: string,
+    validationErr: string,
+    targetMode: Exclude<AssistantArtifactMode, 'none' | 'auto'>
+  ): Promise<StructuredArtifactPayload | null> => {
+    if (params.signal.aborted) return null;
+    try {
+      const repairInteraction = await ai.interactions.create(
+        {
+          model: selectedModel,
+          input: `Repair the following invalid StudyWeb "${targetMode}" JSON draft so it strictly passes validation.\nValidation error: ${validationErr}\nOriginal user request summary: ${input.slice(0, 600)}\nInvalid draft:\n${draftText.slice(0, 12_000)}\n\nReturn ONLY valid JSON matching the "${targetMode}" schema.`,
+          system_instruction: `Return ONLY valid JSON matching the StudyWeb ${targetMode} schema. No prose, no markdown fences.`,
+          ...(resolvedThinking.level
+            ? { generation_config: { thinking_level: resolvedThinking.level } }
+            : {}),
+          response_format: {
+            type: 'text' as const,
+            mime_type: 'application/json' as const,
+            schema: buildArtifactSchema(targetMode),
+          },
+          store: false,
+        },
+        { signal: params.signal }
+      );
+      const ru = ((repairInteraction as { usage?: Record<string, unknown> }).usage || {}) as Record<
+        string,
+        unknown
+      >;
+      const rIn = readUsageNumber(ru, ['total_input_tokens', 'input_tokens', 'prompt_tokens']);
+      const rOut = readUsageNumber(ru, ['total_output_tokens', 'output_tokens', 'candidates_tokens']);
+      const rThought = readUsageNumber(ru, ['total_thought_tokens', 'thought_tokens']);
+      const rTot = readUsageNumber(ru, ['total_tokens']) || rIn + rOut;
+      inputTokens += rIn;
+      outputTokens += rOut;
+      thoughtTokens += rThought;
+      totalTokens = (totalTokens || inputTokens + outputTokens - rIn - rOut) + rTot;
+
+      const repairedText =
+        typeof repairInteraction.output_text === 'string' ? repairInteraction.output_text : '';
+      const rechecked = parseStructuredArtifactDraft(repairedText, targetMode);
+      return rechecked.ok ? rechecked.payload : null;
+    } catch {
+      return null;
+    }
+  };
 
   try {
     const stream = await ai.interactions.create(
@@ -938,13 +1296,58 @@ async function streamWithUserGemini(params: {
 
     if (autoParser) {
       autoParser.flush();
+      if (invalidAutoDrafts.length > 0 && !params.signal.aborted) {
+        const firstInvalid = invalidAutoDrafts[0];
+        const inferTypeMatch = /"type"\s*:\s*"(note|flashcards|mcq)"/i.exec(firstInvalid.raw);
+        const targetMode: Exclude<AssistantArtifactMode, 'none' | 'auto'> =
+          inferTypeMatch?.[1] === 'flashcards' || inferTypeMatch?.[1] === 'mcq'
+            ? (inferTypeMatch[1] as 'flashcards' | 'mcq')
+            : /\bflashcards?\b/i.test(input)
+              ? 'flashcards'
+              : /\bmcq|multiple[\s-]choice|quiz\b/i.test(input)
+                ? 'mcq'
+                : 'note';
+        const repaired = await runSingleBoundedRepair(firstInvalid.raw, firstInvalid.error, targetMode);
+        if (repaired) {
+          emitValidatedPayload({
+            payload: repaired,
+            onDelta: params.onDelta,
+            onArtifact: params.onArtifact,
+            emitIntro: false,
+          });
+        } else {
+          params.onDelta(
+            '\n\n_A structured preview draft could not be validated cleanly. Ask me to try generating that preview again._'
+          );
+        }
+      }
     } else if (structuredMode) {
-      emitValidatedArtifact({
-        rawJson: jsonBuffer,
-        artifactMode: structuredMode,
-        onDelta: params.onDelta,
-        onArtifact: params.onArtifact,
-      });
+      const initialCheck = parseStructuredArtifactDraft(jsonBuffer, structuredMode);
+      if (initialCheck.ok) {
+        emitValidatedPayload({
+          payload: initialCheck.payload,
+          onDelta: params.onDelta,
+          onArtifact: params.onArtifact,
+        });
+      } else {
+        const repaired = await runSingleBoundedRepair(
+          initialCheck.cleaned || jsonBuffer,
+          initialCheck.error,
+          structuredMode
+        );
+        if (repaired) {
+          emitValidatedPayload({
+            payload: repaired,
+            onDelta: params.onDelta,
+            onArtifact: params.onArtifact,
+          });
+        } else {
+          throw Object.assign(
+            new Error(`Generated ${structuredMode} did not pass validation: ${initialCheck.error}`),
+            { statusCode: 502, code: 'provider_error' }
+          );
+        }
+      }
     }
 
     return {
@@ -960,10 +1363,17 @@ async function streamWithUserGemini(params: {
     if (typeof err === 'object' && err !== null && 'code' in err && 'statusCode' in err) {
       throw err;
     }
-    const mapped = mapUserProviderError(err, 'Gemini');
+    const mapped = mapUserProviderError(err, 'Gemini', selectedModel);
     throw Object.assign(new Error(mapped.message), {
       statusCode: mapped.statusCode,
       code: mapped.code,
+      ...(mapped.quotaClassification ? { quotaClassification: mapped.quotaClassification } : {}),
+      ...(mapped.retryAfterMs ? { retryAfterMs: mapped.retryAfterMs } : {}),
+      ...(mapped.resetAt ? { resetAt: mapped.resetAt } : {}),
+      ...(mapped.quotaMetric ? { quotaMetric: mapped.quotaMetric } : {}),
+      ...(mapped.quotaId ? { quotaId: mapped.quotaId } : {}),
+      ...(mapped.affectedModelId ? { affectedModelId: mapped.affectedModelId } : {}),
+      ...(mapped.billingRequired ? { billingRequired: mapped.billingRequired } : {}),
     });
   }
 }
@@ -1562,7 +1972,19 @@ export async function handleAssistantChatStream(
       return;
     }
 
-    const e = err as { statusCode?: number; code?: string; message?: string; name?: string };
+    const e = err as {
+      statusCode?: number;
+      code?: string;
+      message?: string;
+      name?: string;
+      quotaClassification?: QuotaErrorClassification;
+      retryAfterMs?: number;
+      resetAt?: number;
+      quotaMetric?: string;
+      quotaId?: string;
+      affectedModelId?: string;
+      billingRequired?: boolean;
+    };
     const aborted = Boolean(abortController?.signal.aborted || e?.name === 'AbortError');
     if (verifiedUser && attemptRecorded) {
       usageLedger.recordFailure(verifiedUser.uid, aborted, getNow());
@@ -1577,13 +1999,22 @@ export async function handleAssistantChatStream(
       e?.statusCode && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 500;
     const code = e?.code || 'provider_error';
     const message = sanitizeErrorMessage(err, e?.message || 'Unable to process assistant request.');
+    const errorMeta = {
+      ...(e?.quotaClassification ? { quotaClassification: e.quotaClassification } : {}),
+      ...(e?.retryAfterMs ? { retryAfterMs: e.retryAfterMs } : {}),
+      ...(e?.resetAt ? { resetAt: e.resetAt } : {}),
+      ...(e?.quotaMetric ? { quotaMetric: e.quotaMetric } : {}),
+      ...(e?.quotaId ? { quotaId: e.quotaId } : {}),
+      ...(e?.affectedModelId ? { affectedModelId: e.affectedModelId } : {}),
+      ...(e?.billingRequired ? { billingRequired: e.billingRequired } : {}),
+    };
     if (res.headersSent) {
       if (!res.writableEnded) {
-        writeSse(res, 'error', { code, message });
+        writeSse(res, 'error', { code, message, ...errorMeta });
         res.end();
       }
     } else {
-      res.status(statusCode).json({ error: { code, message } });
+      res.status(statusCode).json({ error: { code, message, ...errorMeta } });
     }
   } finally {
     if (onResponseClose) {
@@ -1913,10 +2344,17 @@ async function runUserGeminiAgentStep(params: {
       abortErr.name = 'AbortError';
       throw abortErr;
     }
-    const mapped = mapUserProviderError(err, 'Gemini');
+    const mapped = mapUserProviderError(err, 'Gemini', selectedModel);
     throw Object.assign(new Error(mapped.message), {
       statusCode: mapped.statusCode,
       code: mapped.code,
+      ...(mapped.quotaClassification ? { quotaClassification: mapped.quotaClassification } : {}),
+      ...(mapped.retryAfterMs ? { retryAfterMs: mapped.retryAfterMs } : {}),
+      ...(mapped.resetAt ? { resetAt: mapped.resetAt } : {}),
+      ...(mapped.quotaMetric ? { quotaMetric: mapped.quotaMetric } : {}),
+      ...(mapped.quotaId ? { quotaId: mapped.quotaId } : {}),
+      ...(mapped.affectedModelId ? { affectedModelId: mapped.affectedModelId } : {}),
+      ...(mapped.billingRequired ? { billingRequired: mapped.billingRequired } : {}),
     });
   }
 }
@@ -2068,7 +2506,19 @@ export async function handleAssistantAgentStep(
       });
       return;
     }
-    const e = err as { statusCode?: number; code?: string; message?: string; name?: string };
+    const e = err as {
+      statusCode?: number;
+      code?: string;
+      message?: string;
+      name?: string;
+      quotaClassification?: QuotaErrorClassification;
+      retryAfterMs?: number;
+      resetAt?: number;
+      quotaMetric?: string;
+      quotaId?: string;
+      affectedModelId?: string;
+      billingRequired?: boolean;
+    };
     const isTimeout = timedOut && !clientClosed;
     const aborted = !isTimeout && Boolean(abortController.signal.aborted || e?.name === 'AbortError');
     if (verifiedUser && attemptRecorded) {
@@ -2095,7 +2545,19 @@ export async function handleAssistantAgentStep(
     const code = e?.code || 'provider_error';
     const message = sanitizeErrorMessage(err, e?.message || 'Unable to complete agent step.');
     if (!res.writableEnded && !res.headersSent) {
-      res.status(statusCode).json({ error: { code, message } });
+      res.status(statusCode).json({
+        error: {
+          code,
+          message,
+          ...(e?.quotaClassification ? { quotaClassification: e.quotaClassification } : {}),
+          ...(e?.retryAfterMs ? { retryAfterMs: e.retryAfterMs } : {}),
+          ...(e?.resetAt ? { resetAt: e.resetAt } : {}),
+          ...(e?.quotaMetric ? { quotaMetric: e.quotaMetric } : {}),
+          ...(e?.quotaId ? { quotaId: e.quotaId } : {}),
+          ...(e?.affectedModelId ? { affectedModelId: e.affectedModelId } : {}),
+          ...(e?.billingRequired ? { billingRequired: e.billingRequired } : {}),
+        },
+      });
     }
   } finally {
     globalThis.clearTimeout(timeoutHandle);

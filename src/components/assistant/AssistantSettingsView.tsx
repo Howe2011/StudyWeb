@@ -24,8 +24,14 @@ import {
   EfficiencyPreset,
   formatThinkingLevelLabel,
   getSupportedThinkingLevelsForModel,
+  type ProjectBillingTier,
   THINKING_LEVEL_ORDER,
 } from '../../lib/assistant/modelCapabilities';
+import {
+  evaluateModelEligibility,
+  formatCooldownRemaining,
+  type KeyHealthState,
+} from '../../lib/assistant/modelHealthStore';
 import {
   AssistantArtifactMode,
 } from '../../lib/assistantArtifactSchema';
@@ -64,6 +70,8 @@ interface AssistantSettingsViewProps {
   preferredThinking: GeminiThinkingLevel | 'auto';
   efficiencyPreset: EfficiencyPreset;
   executionStrategy: ModelExecutionStrategy;
+  projectTier: ProjectBillingTier;
+  healthState: KeyHealthState | null;
   onTestConnection: (apiKey: string, preferredModel?: string) => Promise<void>;
   onRefreshModels: () => Promise<void>;
   onRefreshUsage: () => void;
@@ -73,6 +81,8 @@ interface AssistantSettingsViewProps {
   onChangePreferredThinking: (level: GeminiThinkingLevel | 'auto') => void;
   onChangeEfficiencyPreset: (preset: EfficiencyPreset) => void;
   onChangeExecutionStrategy: (strategy: ModelExecutionStrategy) => void;
+  onChangeProjectTier: (tier: ProjectBillingTier) => void;
+  onClearHealthState?: () => void;
   onBackToChat: () => void;
 }
 
@@ -158,6 +168,8 @@ export function AssistantSettingsView({
   preferredThinking,
   efficiencyPreset,
   executionStrategy,
+  projectTier,
+  healthState,
   onTestConnection,
   onRefreshModels,
   onRefreshUsage,
@@ -167,6 +179,8 @@ export function AssistantSettingsView({
   onChangePreferredThinking,
   onChangeEfficiencyPreset,
   onChangeExecutionStrategy,
+  onChangeProjectTier,
+  onClearHealthState,
   onBackToChat,
 }: AssistantSettingsViewProps) {
   const [keyInput, setKeyInput] = useState('');
@@ -182,6 +196,18 @@ export function AssistantSettingsView({
   const history = getUsageHistory(usage, 14);
   const localTz = getLocalTimezoneLabel();
   const availableModels = models.filter((m) => m.available);
+  const modelEligibilities = new Map(
+    availableModels.map((m) => [
+      m.id,
+      evaluateModelEligibility({ model: m, projectTier, healthState }),
+    ])
+  );
+  const eligibleModels = availableModels.filter((m) => modelEligibilities.get(m.id)?.eligible);
+  const hasActiveCooldowns = Boolean(
+    healthState &&
+      (Object.keys(healthState.models || {}).length > 0 ||
+        (healthState.projectStatus && healthState.projectStatus !== 'healthy'))
+  );
   const isAutoModel = !defaultModel || defaultModel === 'auto';
   const selectedModelDescriptor = !isAutoModel
     ? availableModels.find((m) => m.id === defaultModel) ?? null
@@ -189,7 +215,9 @@ export function AssistantSettingsView({
   const selectableThinkingLevels: readonly GeminiThinkingLevel[] = selectedModelDescriptor
     ? getSupportedThinkingLevelsForModel(selectedModelDescriptor)
     : THINKING_LEVEL_ORDER.filter((lvl) =>
-        availableModels.some((m) => getSupportedThinkingLevelsForModel(m).includes(lvl))
+        (eligibleModels.length > 0 ? eligibleModels : availableModels).some((m) =>
+          getSupportedThinkingLevelsForModel(m).includes(lvl)
+        )
       );
 
   const showKeyEditor = !hasGeminiKey || replacingKey;
@@ -204,6 +232,7 @@ export function AssistantSettingsView({
     saveByokConfig({
       provider: 'gemini',
       apiKey: trimmed,
+      projectTier: byokConfig?.projectTier ?? projectTier,
       ...(defaultModel ? { model: defaultModel } : {}),
     });
     setKeyInput('');
@@ -467,6 +496,37 @@ export function AssistantSettingsView({
               </div>
             )}
 
+            <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                    Google Gemini project billing tier
+                  </div>
+                  <p className="text-[11.5px] text-[var(--mute)]">
+                    Google&apos;s model list API returns models your project cannot run on the Free
+                    tier. Keep this on Free unless Cloud Billing is enabled for your API key.
+                  </p>
+                </div>
+                <select
+                  aria-label="Project billing tier"
+                  value={projectTier}
+                  onChange={(e) => onChangeProjectTier(e.target.value as ProjectBillingTier)}
+                  className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
+                >
+                  <option value="free">Free tier (default)</option>
+                  <option value="paid">Paid tier (billing enabled)</option>
+                </select>
+              </div>
+              {healthState?.projectStatus && healthState.projectStatus !== 'healthy' && (
+                <div className="text-[11.5px] text-[#d97706]">
+                  {healthState.projectReason || 'Key-level quota/billing issue recorded.'}
+                  {healthState.projectCooldownUntil
+                    ? ` (cooldown ${formatCooldownRemaining(healthState.projectCooldownUntil)})`
+                    : ''}
+                </div>
+              )}
+            </div>
+
             <div className="space-y-1 rounded-xl border border-[color-mix(in_srgb,var(--line)_68%,transparent)] bg-[var(--bg)] px-3.5 py-3 text-[11.5px] leading-relaxed text-[var(--mute)]">
               <div>
                 <strong className="text-[var(--ink)]">How your key is protected:</strong> Stored
@@ -493,25 +553,36 @@ export function AssistantSettingsView({
                   </h2>
                   <p className="text-[12px] text-[var(--mute)]">
                     {modelsCheckedAt
-                      ? `Last checked ${new Date(modelsCheckedAt).toLocaleTimeString()} · ${availableModels.length} available on your key`
+                      ? `Last checked ${new Date(modelsCheckedAt).toLocaleTimeString()} · ${eligibleModels.length} eligible of ${availableModels.length} listed`
                       : hasGeminiKey
                         ? 'Click Check models to verify live availability for your key.'
                         : 'Connect your Gemini API key above to check which models your account can access.'}
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void onRefreshModels()}
-                disabled={!hasGeminiKey || modelsLoading}
-                className="sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${modelsLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>Check models</span>
-              </button>
+              <div className="flex items-center gap-2">
+                {hasActiveCooldowns && onClearHealthState && (
+                  <button
+                    type="button"
+                    onClick={onClearHealthState}
+                    className="sd-btn rounded-lg px-2.5 py-1.5 text-[12px]"
+                  >
+                    Reset quota cooldowns
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void onRefreshModels()}
+                  disabled={!hasGeminiKey || modelsLoading}
+                  className="sd-btn gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${modelsLoading ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Check models</span>
+                </button>
+              </div>
             </div>
 
             {modelsError && (
@@ -533,10 +604,23 @@ export function AssistantSettingsView({
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {availableModels.map((m) => {
                   const thinkingList = getSupportedThinkingLevelsForModel(m);
+                  const elig = modelEligibilities.get(m.id);
+                  const statusBadge =
+                    elig && !elig.eligible
+                      ? elig.healthStatus === 'billing_required'
+                        ? 'Paid tier required'
+                        : elig.healthStatus === 'quota_exhausted'
+                          ? `Quota exhausted${elig.cooldownUntil ? ` · ${formatCooldownRemaining(elig.cooldownUntil)}` : ''}`
+                          : elig.healthStatus === 'rate_limited'
+                            ? `Rate limited${elig.cooldownUntil ? ` · ${formatCooldownRemaining(elig.cooldownUntil)}` : ''}`
+                            : 'Unavailable'
+                      : null;
                   return (
                     <div
                       key={m.id}
-                      className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5"
+                      className={`flex flex-col justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5 ${
+                        elig && !elig.eligible ? 'opacity-65' : ''
+                      }`}
                     >
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
@@ -550,6 +634,12 @@ export function AssistantSettingsView({
                         <p className="text-[11.5px] leading-relaxed text-[var(--mute)]">
                           {m.description}
                         </p>
+                        {statusBadge && (
+                          <div className="text-[11px] font-medium text-[#d97706]">
+                            {statusBadge}
+                            {elig?.reason ? ` — ${elig.reason}` : ''}
+                          </div>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-1 text-[11px] text-[var(--mute)]">
                         <span className="inline-flex items-center gap-1">
@@ -580,7 +670,7 @@ export function AssistantSettingsView({
               <div>
                 <h2 className="text-[15px] font-semibold text-[var(--ink)]">Preferences</h2>
                 <p className="text-[12px] text-[var(--mute)]">
-                  Auto mode selects the leanest verified Gemini model and thinking depth for each task without extra API calls.
+                  Auto mode selects the leanest verified, eligible Gemini model and thinking depth for each task without extra API calls.
                 </p>
               </div>
             </div>
@@ -598,11 +688,28 @@ export function AssistantSettingsView({
                   ) : (
                     <>
                       <option value="">Auto (recommended)</option>
-                      {availableModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} ({speedLabel(m.speed)})
-                        </option>
-                      ))}
+                      {availableModels.map((m) => {
+                        const elig = modelEligibilities.get(m.id);
+                        const ineligibleSuffix =
+                          elig && !elig.eligible
+                            ? elig.healthStatus === 'billing_required'
+                              ? ' — Paid tier required'
+                              : elig.healthStatus === 'quota_exhausted'
+                                ? ' — Quota exhausted'
+                                : elig.healthStatus === 'rate_limited'
+                                  ? ' — Rate limited'
+                                  : ' — Unavailable'
+                            : '';
+                        return (
+                          <option
+                            key={m.id}
+                            value={m.id}
+                            disabled={Boolean(elig && !elig.eligible)}
+                          >
+                            {m.label} ({speedLabel(m.speed)}){ineligibleSuffix}
+                          </option>
+                        );
+                      })}
                     </>
                   )}
                 </select>

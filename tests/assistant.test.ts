@@ -248,7 +248,7 @@ test('dynamic Gemini model catalog filters deprecated and non-text models accura
   assert.equal(helium?.available, true);
   assert.equal(helium?.supportsStructuredOutput, true);
   assert.equal(neon, undefined);
-  assert.equal(models.every((m) => m.available === true && m.tier === 'unknown'), true);
+  assert.equal(models.every((m) => m.available === true && m.tier === 'free-and-paid' && m.freeTierEligible === true), true);
 });
 
 test('Vercel serverless handlers exist and respond properly instead of 404', async () => {

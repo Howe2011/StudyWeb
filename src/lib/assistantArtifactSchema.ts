@@ -312,7 +312,7 @@ export function structuredNotePayloadToMarkdown(payload: StructuredNotePayload):
 export const ARTIFACT_JSON_SCHEMAS = {
   note: {
     type: 'object',
-    required: ['type', 'title', 'summary', 'sections', 'keyTerms'],
+    required: ['type', 'title'],
     properties: {
       type: { const: 'note' },
       title: { type: 'string' },
@@ -351,6 +351,8 @@ export const ARTIFACT_JSON_SCHEMAS = {
             type: { type: 'string' },
             text: { type: 'string' },
             level: { type: 'integer' },
+            indent: { type: 'integer' },
+            index: { type: 'integer' },
             tone: { type: 'string' },
             title: { type: 'string' },
             body: { type: 'string' },
@@ -362,6 +364,8 @@ export const ARTIFACT_JSON_SCHEMAS = {
             display: { type: 'boolean' },
             url: { type: 'string' },
             label: { type: 'string' },
+            note: { type: 'string' },
+            caption: { type: 'string' },
             steps: { type: 'array', items: { type: 'string' } },
             headers: { type: 'array', items: { type: 'string' } },
             rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
@@ -470,11 +474,17 @@ export function createAutoArtifactStreamParser(callbacks: {
         callbacks.onArtifact(validated.payload);
         return;
       }
-      callbacks.onInvalidArtifact?.(cleaned, validated.error);
-      callbacks.onText(`\n\n\`\`\`json\n${cleaned}\n\`\`\`\n\n`);
+      if (callbacks.onInvalidArtifact) {
+        callbacks.onInvalidArtifact(cleaned, validated.error);
+      } else {
+        callbacks.onText('\n\n_Could not validate a structured preview card from this reply._\n\n');
+      }
     } catch {
-      callbacks.onInvalidArtifact?.(cleaned, 'Invalid JSON inside artifact block.');
-      callbacks.onText(`\n\n\`\`\`json\n${cleaned}\n\`\`\`\n\n`);
+      if (callbacks.onInvalidArtifact) {
+        callbacks.onInvalidArtifact(cleaned, 'Invalid JSON inside artifact block.');
+      } else {
+        callbacks.onText('\n\n_Could not validate a structured preview card from this reply._\n\n');
+      }
     }
   };
 
@@ -534,5 +544,43 @@ export function createAutoArtifactStreamParser(callbacks: {
       processBuffer(true);
     },
   };
+}
+
+/**
+ * Strip/parse any `<<<STUDYWEB_ARTIFACT_JSON>>>` tagged blocks out of an arbitrary
+ * assistant reply (including non-streaming agent replies) so raw tags or JSON
+ * never leak to the chat transcript.
+ */
+export function sanitizeAssistantReplyArtifacts(text: string): {
+  cleanText: string;
+  artifacts: StructuredArtifactPayload[];
+  invalidErrors: string[];
+} {
+  const artifacts: StructuredArtifactPayload[] = [];
+  const invalidErrors: string[] = [];
+  const chunks: string[] = [];
+
+  const parser = createAutoArtifactStreamParser({
+    onText: (t) => chunks.push(t),
+    onArtifact: (payload) => artifacts.push(payload),
+    onInvalidArtifact: (_raw, error) => invalidErrors.push(error),
+  });
+  parser.push(String(text || ''));
+  parser.flush();
+
+  let cleanText = chunks
+    .join('')
+    .replaceAll(AUTO_ARTIFACT_START_TAG, '')
+    .replaceAll(AUTO_ARTIFACT_END_TAG, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleanText && artifacts.length > 0) {
+    cleanText = `Prepared ${artifacts.length} structured study preview${artifacts.length === 1 ? '' : 's'} below.`;
+  } else if (!cleanText && invalidErrors.length > 0) {
+    cleanText = `Could not validate a structured draft (${invalidErrors[0]}). Ask me to regenerate it cleanly.`;
+  }
+
+  return { cleanText, artifacts, invalidErrors };
 }
 

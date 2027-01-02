@@ -757,6 +757,7 @@ describe('Part 3: Multi-model orchestration, safe checkpoints, and usage account
       availableModels: models,
       executionStrategy: 'adaptive',
       efficiencyPreset: 'balanced',
+      projectTier: 'paid',
     });
     assert.equal(complexPlan.multiModelEnabled, true);
     assert.ok(complexPlan.phases.length >= 3);
@@ -767,6 +768,19 @@ describe('Part 3: Multi-model orchestration, safe checkpoints, and usage account
     assert.equal(retrieval.modelId, FAST_MODEL.id);
     assert.equal(generation.modelId, STRONG_MODEL.id);
     assert.ok(complexPlan.plannedModelSwitches >= 1);
+
+    const freePlan = buildPhasedExecutionPlan({
+      prompt:
+        'Analyze my Biology notes, then make structured revision notes and flashcards covering enzyme kinetics and inhibition mechanisms, and double-check for exam-ready accuracy.',
+      artifactMode: 'auto',
+      hasAttachments: true,
+      estimatedContextTokens: 3200,
+      availableModels: models,
+      executionStrategy: 'adaptive',
+      efficiencyPreset: 'balanced',
+      projectTier: 'free',
+    });
+    assert.ok(freePlan.phases.every((p) => p.modelId !== STRONG_MODEL.id));
   });
 
   it('redacts opaque signatures in SafePhaseCheckpoint and preserves extensible file sourceRefs', () => {

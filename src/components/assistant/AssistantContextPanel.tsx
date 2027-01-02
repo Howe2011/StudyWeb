@@ -222,6 +222,13 @@ export function AssistantContextPanel({
         subtitleParts.push(`${item.itemCount}`);
       }
     }
+    const originLabel =
+      item.origin === 'destination'
+        ? 'Destination subject'
+        : item.origin === 'auto'
+          ? 'Auto-retrieved by StudyWeb'
+          : 'Attached by user';
+    subtitleParts.unshift(originLabel);
     if (parentSubj) subtitleParts.push(`via ${parentSubj.title}`);
 
     return (
@@ -264,6 +271,7 @@ export function AssistantContextPanel({
           : item.kind === 'flashcard_deck'
             ? Layers
             : ListChecks;
+    const isDest = item.origin === 'destination';
     return (
       <button
         key={`${item.kind}:${item.id}`}
@@ -275,7 +283,7 @@ export function AssistantContextPanel({
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{item.title}</span>
           <span className="block truncate text-[10.5px] text-[var(--mute)]">
-            {item.subjectName}
+            {isDest ? 'Destination subject' : 'Auto-retrieved by StudyWeb'} · {item.subjectName}
             {typeof item.itemCount === 'number' ? ` · ${item.itemCount}` : ''}
           </span>
         </span>
@@ -355,7 +363,9 @@ export function AssistantContextPanel({
             {suggestedRefs.length > 0 && attachedRefs.length === 0 && (
               <div className="space-y-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--mute)]">
-                  Suggested from draft
+                  {suggestedRefs.every((r) => r.origin === 'destination')
+                    ? 'Destination subject'
+                    : 'Auto-retrieved / Suggested'}
                 </div>
                 <div className="space-y-0.5">
                   {suggestedRefs.map((r) => renderSuggestedRow(r))}

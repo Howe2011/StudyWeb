@@ -234,8 +234,9 @@ test('auto stream parser falls back cleanly on malformed JSON and unclosed tag a
   parser.flush();
 
   assert.equal(invalidErrors.length, 1);
-  assert.ok(out.includes('```json'));
-  assert.ok(out.includes('{not valid json'));
+  assert.ok(!out.includes('```json'));
+  assert.ok(!out.includes('{not valid json'));
+  assert.ok(!out.includes(AUTO_ARTIFACT_START_TAG));
   assert.equal(artifacts.length, 1);
   assert.equal(artifacts[0].type, 'flashcards');
 });
@@ -609,7 +610,8 @@ test('genuine model discovery returns only live text models with unknown tier an
   assert.equal(models.length, 1);
   assert.equal(models[0].id, 'gemini-3.5-flash-lite');
   assert.equal(models[0].available, true);
-  assert.equal(models[0].tier, 'unknown');
+  assert.equal(models[0].tier, 'free-and-paid');
+  assert.equal(models[0].freeTierEligible, true);
 });
 
 test('HTTP routes distinguish 429 quota exhaustion (rate_limited) from 404 model unavailability (invalid_model)', async () => {

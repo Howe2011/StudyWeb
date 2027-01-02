@@ -21,12 +21,17 @@ import {
   type AssistantModelDescriptor,
   type EfficiencyPreset,
   type GeminiThinkingLevel,
+  type ProjectBillingTier,
   THINKING_LEVEL_ORDER,
   formatThinkingLevelLabel,
   getSupportedThinkingLevelsForModel,
   getVerifiedModelSpec,
   resolveThinkingLevelForModel,
 } from './modelCapabilities.ts';
+import {
+  evaluateModelEligibility,
+  type KeyHealthState,
+} from './modelHealthStore.ts';
 
 export type OrchestrationExecutionMode = 'direct_chat' | 'agent';
 
@@ -60,6 +65,9 @@ export interface OrchestrationPlanInput {
   preferredModel?: string; // '' or 'auto' = Auto
   preferredThinking?: GeminiThinkingLevel | 'auto';
   efficiencyPreset?: EfficiencyPreset;
+  projectTier?: ProjectBillingTier;
+  healthState?: KeyHealthState | null;
+  knownSubjectNames?: readonly string[];
 }
 
 export interface OrchestrationPlan {
@@ -232,7 +240,33 @@ export const FULL_WORKSPACE_AGENT_TOOLS: readonly string[] = [
 // ============================================================================
 
 const WORKSPACE_MUTATION_RE =
-  /\b(?:create|make|add|write|save|draft|build|append|insert|edit|update|revise|rewrite|replace|rename|move|relocate|file|put|transfer|sort|organi[sz]e|reorgani[sz]e|restructure|group|clean\s+up|merge|dedupe|deduplicate|reorder|delete|remove|mark|complete|tick|check\s+off|schedule|plan|book|reschedule|resize|hide|show|switch|set|change)\b[\s\S]{0,80}\b(?:note|notes|topic|topics|spec|specification|checklist|folder|folders|sub-?folder|subject|subjects|flashcard|flashcards|card|cards|deck|decks|mcq|mcqs|quiz|quizzes|question|questions|task|tasks|todo|todos|to-?do|calendar|block|blocks|session|sessions|timetable|revision\s+plan|workspace|library|resources?|home|dashboard|widget|widgets|layout|default\s+view|compact\s+layout|sort\s+order|group\s+mode|completed\s+tasks|preferences?)\b|\b(?:into|to|under)\s+(?:the\s+)?(?:folder|subject)\b/i;
+  /\b(?:create|make|add|write|save|draft|build|append|insert|jot|record|edit|update|revise|rewrite|replace|rename|move|relocate|file|put|transfer|sort|organi[sz]e|reorgani[sz]e|restructure|group|clean\s+up|merge|dedupe|deduplicate|reorder|delete|remove|mark|complete|tick|check\s+off|schedule|plan|book|reschedule|resize|hide|show|switch|set|change)\b[\s\S]{0,140}\b(?:note|notes|topic|topics|spec|specification|checklist|folder|folders|sub-?folder|subject|subjects|flashcard|flashcards|card|cards|deck|decks|mcq|mcqs|quiz|quizzes|question|questions|task|tasks|todo|todos|to-?do|calendar|block|blocks|session|sessions|timetable|revision\s+plan|workspace|library|resources?|home|dashboard|widget|widgets|layout|default\s+view|compact\s+layout|sort\s+order|group\s+mode|completed\s+tasks|preferences?)\b|\b(?:into|to|under|in|inside)\s+(?:my\s+|the\s+)?(?:folder|subject|notes?|library|workspace|planner|calendar)\b/i;
+
+const GENERIC_WRITE_VERB_RE =
+  /\b(?:add|create|make|write|save|draft|append|insert|put|jot|record)\b/i;
+
+const DESTINATION_PREP_SUBJECT_RE =
+  /\b(?:to|in|into|under|inside|for)\s+(?:my\s+|the\s+)?([a-z][a-z0-9 &/-]{1,36})(?:\s+(?:subject|folder|notes?))?\b/i;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findMentionedSubjectName(
+  cleanPrompt: string,
+  knownSubjectNames?: readonly string[]
+): string | null {
+  if (!cleanPrompt || !knownSubjectNames || knownSubjectNames.length === 0) return null;
+  const sorted = [...knownSubjectNames]
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  for (const name of sorted) {
+    const re = new RegExp(`(^|[^a-z0-9])${escapeRegexLiteral(name)}(?=$|[^a-z0-9])`, 'i');
+    if (re.test(cleanPrompt)) return name;
+  }
+  return null;
+}
 
 const WORKSPACE_ORG_TARGET_RE =
   /\b(?:folder|folders|sub-?folder|rename|move|relocate|organi[sz]e|reorgani[sz]e|restructure|group|sort)\b/i;
@@ -489,6 +523,7 @@ export function classifyTaskAndRouting(params: {
   hasAttachments?: boolean;
   estimatedContextTokens?: number;
   historyTurnCount?: number;
+  knownSubjectNames?: readonly string[];
 }): {
   executionMode: OrchestrationExecutionMode;
   taskType: OrchestrationTaskType;
@@ -502,9 +537,9 @@ export function classifyTaskAndRouting(params: {
   const estTokens = params.estimatedContextTokens ?? 0;
   const hasAttachments = Boolean(params.hasAttachments);
 
-  const wantsMutation = WORKSPACE_MUTATION_RE.test(clean);
+  const mentionedSubject = findMentionedSubjectName(clean, params.knownSubjectNames);
+  const hasExplicitDestination = Boolean(mentionedSubject) || DESTINATION_PREP_SUBJECT_RE.test(clean);
   const mentionsOrg = WORKSPACE_ORG_TARGET_RE.test(clean);
-  const mentionsNote = WORKSPACE_NOTE_TARGET_RE.test(clean);
   const mentionsSubjectSpec = SUBJECT_SPEC_TARGET_RE.test(clean);
   const mentionsFlashcards = FLASHCARD_TARGET_RE.test(clean);
   const mentionsMcq = MCQ_TARGET_RE.test(clean);
@@ -512,6 +547,18 @@ export function classifyTaskAndRouting(params: {
   const mentionsCalendar = CALENDAR_TARGET_RE.test(clean);
   const mentionsAnalysis = ANALYSIS_TARGET_RE.test(clean);
   const mentionsInterfacePrefs = INTERFACE_PREFS_TARGET_RE.test(clean);
+  const inferredDestinationNoteWrite =
+    GENERIC_WRITE_VERB_RE.test(clean) &&
+    Boolean(mentionedSubject) &&
+    !mentionsFlashcards &&
+    !mentionsMcq &&
+    !mentionsPlanner &&
+    !mentionsCalendar &&
+    !mentionsSubjectSpec &&
+    !mentionsOrg;
+
+  const wantsMutation = WORKSPACE_MUTATION_RE.test(clean) || inferredDestinationNoteWrite;
+  const mentionsNote = WORKSPACE_NOTE_TARGET_RE.test(clean) || inferredDestinationNoteWrite;
   const wantsReadInspect =
     WORKSPACE_READ_INSPECT_RE.test(clean) ||
     WORKSPACE_READ_SHORT_RE.test(clean) ||
@@ -533,18 +580,19 @@ export function classifyTaskAndRouting(params: {
 
   // Hybrid artifact + workspace workflow:
   // If user chose an explicit artifact mode (`note` / `flashcards` / `mcq`) AND also asked
-  // to inspect/search/organize/mutate the workspace (e.g., "Inspect all my Biology notes,
-  // organise the relevant material into a folder, and create flashcards from it"),
-  // route through the agent instead of blindly forcing standalone direct_chat!
+  // to inspect/search/organize/mutate the workspace (or save to a named subject/folder),
+  // route through the agent instead of forcing standalone direct_chat.
   if (isExplicitArtifactMode) {
     const needsWorkspaceOps =
       explicitWorkspaceVerb &&
       (wantsReadInspect ||
         mentionsOrg ||
         (wantsMutation &&
-          /\b(?:folder|move|rename|organi[sz]e|reorgani[sz]e|all\s+my|across\s+my|inspect|search|find|compare|spec|task|calendar|schedule|save|append|insert|store|into\s+(?:my|the)|to\s+my)\b/i.test(
-            clean
-          )));
+          (Boolean(mentionedSubject) ||
+            /\b(?:folder|move|rename|organi[sz]e|reorgani[sz]e|all\s+my|across\s+my|inspect|search|find|compare|spec|task|calendar|schedule|save|append|insert|store|into\s+(?:my|the)|to\s+(?:my|the)|under\s+(?:my|the))\b/i.test(
+              clean
+            ) ||
+            (hasExplicitDestination && /\b(?:to|in|into|under)\s+[a-z]/i.test(clean)))));
 
     if (!needsWorkspaceOps) {
       const complexity = scoreDeterministicComplexity({
@@ -595,7 +643,7 @@ export function classifyTaskAndRouting(params: {
     };
   }
 
-  // Ordinary workspace inspection or mutation
+  // Ordinary workspace inspection or mutation (in BOTH 'auto' and 'none' chat modes)
   if (
     explicitWorkspaceVerb &&
     !(
@@ -605,7 +653,7 @@ export function classifyTaskAndRouting(params: {
       !wantsReadInspect
     )
   ) {
-    const allowWrites = params.artifactMode === 'auto' && wantsMutation;
+    const allowWrites = wantsMutation;
     const subset = selectDomainToolSubset({
       clean,
       allowWrites,
@@ -692,10 +740,20 @@ export function isModelCompatibleWithRequirements(
     needsToolCalling: boolean;
     needsStructuredOutput: boolean;
     minContextTokens: number;
+    projectTier?: ProjectBillingTier;
+    healthState?: KeyHealthState | null;
   }
 ): { compatible: boolean; reason?: string } {
-  if (!model.available) {
-    return { compatible: false, reason: `${model.label} is not currently available.` };
+  const eligibility = evaluateModelEligibility({
+    model,
+    projectTier: reqs.projectTier ?? 'free',
+    healthState: reqs.healthState ?? null,
+    requireToolCalling: reqs.needsToolCalling,
+    requireStructuredOutput: reqs.needsStructuredOutput,
+    estimatedInputTokens: reqs.minContextTokens,
+  });
+  if (!eligibility.eligible) {
+    return { compatible: false, reason: eligibility.reason };
   }
   if (reqs.needsToolCalling && model.supportsToolCalling !== true) {
     return {
@@ -777,17 +835,21 @@ function chooseAutoModel(params: {
   needsStructuredOutput: boolean;
   minContextTokens: number;
   efficiencyPreset: EfficiencyPreset;
+  projectTier?: ProjectBillingTier;
+  healthState?: KeyHealthState | null;
 }): AssistantModelDescriptor | null {
   const live = params.availableModels.filter((m) => m.available);
   if (live.length === 0) return null;
 
-  // Strictly enforce verified capability requirements — NEVER fall back to incompatible models!
+  // Strictly enforce billing tier, active quota health, and verified capabilities!
   const eligible = live.filter(
     (m) =>
       isModelCompatibleWithRequirements(m, {
         needsToolCalling: params.needsToolCalling,
         needsStructuredOutput: params.needsStructuredOutput,
         minContextTokens: params.minContextTokens,
+        projectTier: params.projectTier,
+        healthState: params.healthState,
       }).compatible
   );
 
@@ -844,12 +906,21 @@ function buildLimitsForPlan(
   complexity: OrchestrationComplexity,
   preset: EfficiencyPreset
 ): Required<AgentExecutionLimits> {
+  // Decouple per-step API timeout (48s server / 50s client) from total turn budget
+  // (~90s simple tasks, 120-150s complex multi-step workflows, user-cancellable).
+  const maxExecutionTimeMs =
+    complexity === 'deep'
+      ? 150_000
+      : complexity === 'complex'
+        ? 120_000
+        : 90_000;
+
   if (preset === 'usage_optimised') {
     return {
-      maxSteps: complexity === 'complex' || complexity === 'deep' ? 6 : 5,
-      maxToolCalls: complexity === 'complex' || complexity === 'deep' ? 12 : 8,
+      maxSteps: complexity === 'complex' || complexity === 'deep' ? 7 : 6,
+      maxToolCalls: complexity === 'complex' || complexity === 'deep' ? 14 : 10,
       maxAffectedResources: 10,
-      maxExecutionTimeMs: 45_000,
+      maxExecutionTimeMs,
       maxTotalTokens: complexity === 'complex' || complexity === 'deep' ? 42_000 : 28_000,
     };
   }
@@ -858,7 +929,7 @@ function buildLimitsForPlan(
       maxSteps: complexity === 'complex' || complexity === 'deep' ? 8 : 6,
       maxToolCalls: 14,
       maxAffectedResources: 10,
-      maxExecutionTimeMs: 48_000,
+      maxExecutionTimeMs,
       maxTotalTokens: complexity === 'complex' || complexity === 'deep' ? 64_000 : 45_000,
     };
   }
@@ -866,7 +937,7 @@ function buildLimitsForPlan(
     maxSteps: 8,
     maxToolCalls: 16,
     maxAffectedResources: 10,
-    maxExecutionTimeMs: 48_000,
+    maxExecutionTimeMs,
     maxTotalTokens: 85_000,
   };
 }
@@ -935,6 +1006,7 @@ function describeMissingCapabilities(reqs: {
   needsToolCalling: boolean;
   needsStructuredOutput: boolean;
   minContextTokens: number;
+  projectTier?: ProjectBillingTier;
 }): string {
   const missing: string[] = [];
   if (reqs.needsToolCalling) missing.push('verified tool calling');
@@ -942,18 +1014,27 @@ function describeMissingCapabilities(reqs: {
   if (reqs.minContextTokens > 0) {
     missing.push(`a context window of at least ${reqs.minContextTokens.toLocaleString()} tokens`);
   }
-  if (missing.length === 0) return 'No live Gemini model is available on your API key.';
-  return `No live Gemini model on your API key supports ${missing.join(' and ')}. Refresh models in AI Settings or choose a smaller request.`;
+  const tierHint =
+    (reqs.projectTier ?? 'free') === 'free'
+      ? ' Free-tier filtering or active quota cooldowns may also exclude some models.'
+      : ' Active quota cooldowns may currently exclude some models.';
+  if (missing.length === 0) {
+    return `No eligible Gemini model is currently available for your project tier and quota health.${tierHint}`;
+  }
+  return `No eligible live Gemini model on your API key supports ${missing.join(' and ')}.${tierHint} Refresh models in AI Settings or wait for quota cooldowns to reset.`;
 }
 
 export function buildOrchestrationPlan(input: OrchestrationPlanInput): OrchestrationPlan {
   const preset: EfficiencyPreset = input.efficiencyPreset ?? 'usage_optimised';
+  const projectTier: ProjectBillingTier = input.projectTier ?? 'free';
+  const healthState: KeyHealthState | null = input.healthState ?? null;
   const routing = classifyTaskAndRouting({
     prompt: input.prompt,
     artifactMode: input.artifactMode,
     hasAttachments: input.hasAttachments,
     estimatedContextTokens: input.estimatedContextTokens,
     historyTurnCount: input.historyTurnCount,
+    knownSubjectNames: input.knownSubjectNames,
   });
 
   const minContextTokens = Math.max(0, Math.round(input.estimatedContextTokens ?? 0));
@@ -964,7 +1045,7 @@ export function buildOrchestrationPlan(input: OrchestrationPlanInput): Orchestra
       input.artifactMode === 'flashcards' ||
       input.artifactMode === 'mcq');
 
-  const reqs = { needsToolCalling, needsStructuredOutput, minContextTokens };
+  const reqs = { needsToolCalling, needsStructuredOutput, minContextTokens, projectTier, healthState };
   const liveModels = input.availableModels.filter((m) => m.available);
   const rawPreferredModel = (input.preferredModel || '').trim();
   const isManualModel = Boolean(rawPreferredModel && rawPreferredModel !== 'auto');
@@ -989,13 +1070,15 @@ export function buildOrchestrationPlan(input: OrchestrationPlanInput): Orchestra
           needsStructuredOutput,
           minContextTokens,
           efficiencyPreset: preset,
+          projectTier,
+          healthState,
         });
         if (chosenModel) {
           modelSelectionSource = 'manual_fallback';
-          fallbackNotice = `${compat.reason || `${manualFound.label} is not compatible with this request.`} Using ${chosenModel.label} instead.`;
+          fallbackNotice = `${manualFound.label} cannot be used for this request (${compat.reason || 'not eligible'}). Using ${chosenModel.label} (Auto) instead.`;
         } else {
           modelSelectionSource = 'none_compatible';
-          unavailableReason = `${compat.reason || `${manualFound.label} is not compatible with this request.`} ${describeMissingCapabilities(reqs)}`;
+          unavailableReason = `${manualFound.label} cannot be used for this request (${compat.reason || 'not eligible'}). ${describeMissingCapabilities(reqs)}`;
           fallbackNotice = unavailableReason;
         }
       }
@@ -1007,6 +1090,8 @@ export function buildOrchestrationPlan(input: OrchestrationPlanInput): Orchestra
         needsStructuredOutput,
         minContextTokens,
         efficiencyPreset: preset,
+        projectTier,
+        healthState,
       });
       if (chosenModel) {
         modelSelectionSource = 'manual_fallback';
@@ -1025,6 +1110,8 @@ export function buildOrchestrationPlan(input: OrchestrationPlanInput): Orchestra
       needsStructuredOutput,
       minContextTokens,
       efficiencyPreset: preset,
+      projectTier,
+      healthState,
     });
     if (chosenModel) {
       modelSelectionSource = 'auto';
@@ -1297,6 +1384,8 @@ function pickModelForPhase(params: {
   needsStructuredOutput: boolean;
   minContextTokens: number;
   complexity: OrchestrationComplexity;
+  projectTier?: ProjectBillingTier;
+  healthState?: KeyHealthState | null;
 }): {
   model: AssistantModelDescriptor | null;
   source: ModelSelectionSource;
@@ -1307,6 +1396,8 @@ function pickModelForPhase(params: {
     needsToolCalling: params.needsToolCalling,
     needsStructuredOutput: params.needsStructuredOutput,
     minContextTokens: params.minContextTokens,
+    projectTier: params.projectTier ?? 'free',
+    healthState: params.healthState ?? null,
   };
   const rawPreferred = (params.preferredModel || '').trim();
   const isManual = Boolean(rawPreferred && rawPreferred !== 'auto');
@@ -1329,13 +1420,15 @@ function pickModelForPhase(params: {
       needsStructuredOutput: params.needsStructuredOutput,
       minContextTokens: params.minContextTokens,
       efficiencyPreset: params.basePlan.efficiencyPreset,
+      projectTier: params.projectTier,
+      healthState: params.healthState,
     });
     if (fallback) {
       return {
         model: fallback,
         source: 'manual_fallback',
         reason: `Fallback to ${fallback.label} for phase capability requirements`,
-        fallbackNotice: `${pinned?.label || params.basePlan.selectedModelId || 'Selected model'} does not support required capabilities for ${params.phaseType}; using ${fallback.label}.`,
+        fallbackNotice: `${pinned?.label || params.basePlan.selectedModelId || 'Selected model'} does not satisfy tier, quota, or capability requirements for ${params.phaseType}; using ${fallback.label}.`,
       };
     }
     return {
@@ -1396,6 +1489,8 @@ function pickModelForPhase(params: {
     needsStructuredOutput: params.needsStructuredOutput,
     minContextTokens: params.minContextTokens,
     efficiencyPreset: phasePreset,
+    projectTier: params.projectTier,
+    healthState: params.healthState,
   });
 
   if (!picked) {
@@ -1421,6 +1516,8 @@ export function buildPhasedExecutionPlan(
   }
 ): PhasedExecutionPlan {
   const basePlan = buildOrchestrationPlan(input);
+  const projectTier: ProjectBillingTier = input.projectTier ?? 'free';
+  const healthState: KeyHealthState | null = input.healthState ?? null;
   const strategy: ModelExecutionStrategy = input.executionStrategy ?? 'adaptive';
   const liveModels = input.availableModels.filter((m) => m.available);
   const prompt = (input.prompt || '').trim();
@@ -1462,6 +1559,8 @@ export function buildPhasedExecutionPlan(
       needsStructuredOutput: spec.needsStructuredOutput,
       minContextTokens: basePlan.requiredCapabilities.minContextTokens,
       complexity: basePlan.complexity,
+      projectTier,
+      healthState,
     });
     const resolvedThinking = picked.model
       ? input.preferredThinking && input.preferredThinking !== 'auto'

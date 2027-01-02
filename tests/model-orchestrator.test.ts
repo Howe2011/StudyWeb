@@ -287,24 +287,39 @@ test('Orchestrator selects appropriate models across EfficiencyPresets and respe
   assert.equal(trivialPlan.selectedModelId, 'gemini-3.5-flash-lite');
   assert.equal(trivialPlan.thinkingLevel, 'minimal');
 
-  // Deep STEM derivation in quality_first picks deep reasoning model + high/xhigh
+  // Deep STEM derivation in quality_first with paid project tier picks deep reasoning model + high
   const deepPlan = buildOrchestrationPlan({
     prompt: 'Derive from first principles the differential equation for damped quantum harmonic oscillators.',
     artifactMode: 'none',
     availableModels: catalog,
     preferredModel: 'auto',
     efficiencyPreset: 'quality_first',
+    projectTier: 'paid',
   });
   assert.equal(deepPlan.selectedModelId, 'gemini-4-argon');
   assert.equal(deepPlan.thinkingLevel, 'high'); // argon max is 'high'
 
-  // Manual override + unsupported thinking level clamped cleanly
+  // Free project tier (default) must NOT select paid-only models like gemini-4-argon / gemini-4-neon
+  const deepFreePlan = buildOrchestrationPlan({
+    prompt: 'Derive from first principles the differential equation for damped quantum harmonic oscillators.',
+    artifactMode: 'none',
+    availableModels: catalog,
+    preferredModel: 'auto',
+    efficiencyPreset: 'quality_first',
+  });
+  assert.notEqual(deepFreePlan.selectedModelId, 'gemini-4-argon');
+  assert.notEqual(deepFreePlan.selectedModelId, 'gemini-4-neon');
+  assert.notEqual(deepFreePlan.selectedModelId, 'gemini-4-carbon');
+  assert.notEqual(deepFreePlan.selectedModelId, 'gemini-3.1-pro-preview');
+
+  // Manual override + unsupported thinking level clamped cleanly (on paid tier)
   const manualClamped = buildOrchestrationPlan({
     prompt: 'Explain mitosis.',
     artifactMode: 'none',
     availableModels: catalog,
     preferredModel: 'gemini-4-neon',
     preferredThinking: 'minimal',
+    projectTier: 'paid',
   });
   assert.equal(manualClamped.modelSelectionSource, 'manual');
   assert.equal(manualClamped.selectedModelId, 'gemini-4-neon');

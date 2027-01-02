@@ -24,6 +24,7 @@ import type {
   ModelReasoningTier,
   ModelSpeedTier,
 } from './assistant/modelCapabilities';
+import type { QuotaErrorClassification } from './assistant/modelHealthStore';
 
 export type AssistantProviderId = 'gemini';
 
@@ -168,15 +169,44 @@ export type AssistantProviderErrorCode =
   | 'offline'
   | 'provider_error';
 
+export interface AssistantProviderErrorDetails {
+  quotaClassification?: QuotaErrorClassification;
+  retryAfterMs?: number;
+  resetAt?: number;
+  quotaMetric?: string;
+  quotaId?: string;
+  affectedModelId?: string;
+  billingRequired?: boolean;
+}
+
 export class AssistantProviderError extends Error {
   readonly code: AssistantProviderErrorCode;
   readonly status?: number;
+  readonly quotaClassification?: QuotaErrorClassification;
+  readonly retryAfterMs?: number;
+  readonly resetAt?: number;
+  readonly quotaMetric?: string;
+  readonly quotaId?: string;
+  readonly affectedModelId?: string;
+  readonly billingRequired?: boolean;
 
-  constructor(code: AssistantProviderErrorCode, message: string, status?: number) {
+  constructor(
+    code: AssistantProviderErrorCode,
+    message: string,
+    status?: number,
+    details?: AssistantProviderErrorDetails
+  ) {
     super(message);
     this.name = 'AssistantProviderError';
     this.code = code;
     this.status = status;
+    this.quotaClassification = details?.quotaClassification;
+    this.retryAfterMs = details?.retryAfterMs;
+    this.resetAt = details?.resetAt;
+    this.quotaMetric = details?.quotaMetric;
+    this.quotaId = details?.quotaId;
+    this.affectedModelId = details?.affectedModelId;
+    this.billingRequired = details?.billingRequired;
   }
 }
 
@@ -294,11 +324,22 @@ function mapErrorCode(rawCode: string | undefined, status: number): AssistantPro
   return 'provider_error';
 }
 
-export const AGENT_STEP_CLIENT_TIMEOUT_MS = 52_000;
+export const AGENT_STEP_CLIENT_TIMEOUT_MS = 50_000;
 
 export function isTransientRetryableError(err: unknown): boolean {
   if (!(err instanceof AssistantProviderError)) return false;
   if (err.code === 'aborted' || err.code === 'provider_timeout') return false;
+  if (
+    err.quotaClassification === 'model_quota_exhausted' ||
+    err.quotaClassification === 'project_quota_exhausted' ||
+    err.quotaClassification === 'billing_required' ||
+    err.quotaClassification === 'permission_denied' ||
+    err.quotaClassification === 'model_unavailable' ||
+    err.quotaClassification === 'invalid_key' ||
+    err.quotaClassification === 'invalid_request'
+  ) {
+    return false;
+  }
   if (err.code === 'rate_limited') return true;
   if (err.code === 'provider_error' && (err.status === 502 || err.status === 503 || err.status === 429)) {
     return true;
@@ -476,14 +517,28 @@ export async function fetchAvailableGeminiModelsClient(params: {
       if (!res.ok) {
         let rawCode: string | undefined;
         let message = formatHttpErrorMessage(res.status, 'Gemini model check');
+        let errDetails: AssistantProviderErrorDetails | undefined;
         try {
-          const json = (await res.json()) as { error?: { code?: string; message?: string } };
+          const json = (await res.json()) as {
+            error?: { code?: string; message?: string } & AssistantProviderErrorDetails;
+          };
           if (json?.error?.message) message = json.error.message;
           rawCode = json?.error?.code;
+          if (json?.error) {
+            errDetails = {
+              quotaClassification: json.error.quotaClassification,
+              retryAfterMs: json.error.retryAfterMs,
+              resetAt: json.error.resetAt,
+              quotaMetric: json.error.quotaMetric,
+              quotaId: json.error.quotaId,
+              affectedModelId: json.error.affectedModelId,
+              billingRequired: json.error.billingRequired,
+            };
+          }
         } catch {
           // keep formatted HTTP error
         }
-        throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+        throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status, errDetails);
       }
 
       return (await res.json()) as GeminiModelsResponse;
@@ -574,14 +629,33 @@ export async function streamAssistantChat(params: {
       if (!response.ok) {
         let rawCode: string | undefined;
         let message = formatHttpErrorMessage(response.status, 'AI chat');
+        let errDetails: AssistantProviderErrorDetails | undefined;
         try {
-          const json = (await response.json()) as { error?: { code?: string; message?: string } };
+          const json = (await response.json()) as {
+            error?: { code?: string; message?: string } & AssistantProviderErrorDetails;
+          };
           if (json?.error?.message) message = json.error.message;
           rawCode = json?.error?.code;
+          if (json?.error) {
+            errDetails = {
+              quotaClassification: json.error.quotaClassification,
+              retryAfterMs: json.error.retryAfterMs,
+              resetAt: json.error.resetAt,
+              quotaMetric: json.error.quotaMetric,
+              quotaId: json.error.quotaId,
+              affectedModelId: json.error.affectedModelId,
+              billingRequired: json.error.billingRequired,
+            };
+          }
         } catch {
           // keep formatted HTTP error
         }
-        throw new AssistantProviderError(mapErrorCode(rawCode, response.status), message, response.status);
+        throw new AssistantProviderError(
+          mapErrorCode(rawCode, response.status),
+          message,
+          response.status,
+          errDetails
+        );
       }
 
       return response;
@@ -634,14 +708,27 @@ export async function streamAssistantChat(params: {
         } else if (ev.event === 'error') {
           let message = 'Streaming interrupted.';
           let code: AssistantProviderErrorCode = 'provider_error';
+          let errDetails: AssistantProviderErrorDetails | undefined;
           try {
-            const payload = JSON.parse(ev.data) as { code?: string; message?: string };
+            const payload = JSON.parse(ev.data) as {
+              code?: string;
+              message?: string;
+            } & AssistantProviderErrorDetails;
             if (payload.message) message = payload.message;
             code = mapErrorCode(payload.code, 502);
+            errDetails = {
+              quotaClassification: payload.quotaClassification,
+              retryAfterMs: payload.retryAfterMs,
+              resetAt: payload.resetAt,
+              quotaMetric: payload.quotaMetric,
+              quotaId: payload.quotaId,
+              affectedModelId: payload.affectedModelId,
+              billingRequired: payload.billingRequired,
+            };
           } catch {
             message = ev.data;
           }
-          throw new AssistantProviderError(code, message);
+          throw new AssistantProviderError(code, message, undefined, errDetails);
         } else if (ev.event === 'done') {
           receivedDone = true;
           return;
@@ -783,14 +870,33 @@ export async function callAssistantAgentStep(
       if (!res.ok) {
         let rawCode: string | undefined;
         let message = formatHttpErrorMessage(res.status, 'AI agent step');
+        let errDetails: AssistantProviderErrorDetails | undefined;
         try {
-          const json = (await res.json()) as { error?: { code?: string; message?: string } };
+          const json = (await res.json()) as {
+            error?: { code?: string; message?: string } & AssistantProviderErrorDetails;
+          };
           if (json?.error?.message) message = json.error.message;
           rawCode = json?.error?.code;
+          if (json?.error) {
+            errDetails = {
+              quotaClassification: json.error.quotaClassification,
+              retryAfterMs: json.error.retryAfterMs,
+              resetAt: json.error.resetAt,
+              quotaMetric: json.error.quotaMetric,
+              quotaId: json.error.quotaId,
+              affectedModelId: json.error.affectedModelId,
+              billingRequired: json.error.billingRequired,
+            };
+          }
         } catch {
           // keep default formatted error
         }
-        throw new AssistantProviderError(mapErrorCode(rawCode, res.status), message, res.status);
+        throw new AssistantProviderError(
+          mapErrorCode(rawCode, res.status),
+          message,
+          res.status,
+          errDetails
+        );
       }
 
       const data = (await res.json()) as AssistantAgentStepClientResponse;

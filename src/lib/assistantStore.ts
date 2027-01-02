@@ -26,6 +26,7 @@ import type {
   AgentPendingActionStatus,
   AgentPlanStepStatusItem,
 } from './agent/types.ts';
+import type { AgentTurnCheckpoint } from './agent/agentCoordinator.ts';
 
 export type AssistantContextKind =
   | 'note'
@@ -52,6 +53,8 @@ export interface AssistantContextRef {
   resourceTypes?: AssistantContextResourceType[];
   /** Provenance label when referencing a folder/section from a specific store. */
   folderSource?: 'note' | 'flashcard' | 'mcq';
+  /** Distinguishes explicit user attachments, auto-retrieved references, and write destinations. */
+  origin?: 'user' | 'auto' | 'destination';
 }
 
 import type { NoteBlockV2 } from '../types.ts';
@@ -223,6 +226,8 @@ export interface AssistantMessage {
   coverageNotice?: AssistantCoverageNotice;
   agentActivities?: AgentActivityItem[];
   pendingActions?: AgentPendingAction[];
+  canResume?: boolean;
+  agentCheckpoint?: AgentTurnCheckpoint;
 }
 
 export interface AssistantConversation {
@@ -300,6 +305,10 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
     r.folderSource === 'note' || r.folderSource === 'flashcard' || r.folderSource === 'mcq'
       ? r.folderSource
       : undefined;
+  const origin =
+    r.origin === 'user' || r.origin === 'auto' || r.origin === 'destination'
+      ? r.origin
+      : undefined;
   return {
     kind,
     id,
@@ -312,6 +321,7 @@ function sanitizeContextRef(raw: unknown): AssistantContextRef | null {
     ...(resourceKeys && resourceKeys.length > 0 ? { resourceKeys } : {}),
     ...(resourceTypes && resourceTypes.length > 0 ? { resourceTypes } : {}),
     ...(folderSource ? { folderSource } : {}),
+    ...(origin ? { origin } : {}),
   };
 }
 
@@ -321,6 +331,12 @@ function sanitizeArtifact(raw: unknown): AssistantArtifact | null {
   if (typeof a.id !== 'string' || typeof a.title !== 'string') return null;
 
   if (a.type === 'note' && typeof a.markdown === 'string') {
+    const blocks = Array.isArray(a.blocks)
+      ? (a.blocks.filter((b) => Boolean(b && typeof b === 'object')).slice(0, 120) as NoteBlockV2[])
+      : undefined;
+    const blockWarnings = Array.isArray(a.blockWarnings)
+      ? a.blockWarnings.filter((w): w is string => typeof w === 'string').slice(0, 10)
+      : undefined;
     return {
       type: 'note',
       id: a.id,
@@ -328,6 +344,8 @@ function sanitizeArtifact(raw: unknown): AssistantArtifact | null {
       ...(typeof a.subjectId === 'string' ? { subjectId: a.subjectId } : {}),
       ...(typeof a.folderId === 'string' ? { folderId: a.folderId } : {}),
       markdown: a.markdown.slice(0, 60_000),
+      ...(blocks && blocks.length > 0 ? { blocks } : {}),
+      ...(blockWarnings && blockWarnings.length > 0 ? { blockWarnings } : {}),
       ...(typeof a.targetTopicId === 'string' ? { targetTopicId: a.targetTopicId } : {}),
       ...(a.saved && typeof a.saved === 'object'
         ? { saved: a.saved as AssistantNoteArtifact['saved'] }
@@ -779,6 +797,10 @@ function sanitizeMessage(
     ...(coverageNotice ? { coverageNotice } : {}),
     ...(agentActivities && agentActivities.length > 0 ? { agentActivities } : {}),
     ...(pendingActions && pendingActions.length > 0 ? { pendingActions } : {}),
+    ...(m.canResume === true ? { canResume: true } : {}),
+    ...(!opts.redactForStorage && m.agentCheckpoint && typeof m.agentCheckpoint === 'object'
+      ? { agentCheckpoint: m.agentCheckpoint as AgentTurnCheckpoint }
+      : {}),
   };
 }
 

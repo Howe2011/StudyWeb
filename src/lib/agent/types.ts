@@ -287,7 +287,11 @@ export interface AgentToolDefinition<TArgs = Record<string, unknown>> {
   /** Optionally escalate permission tier based on validated args (e.g., destructive replace -> high_impact). */
   classifyPermission?: (args: TArgs, ctx: AgentWorkspaceAccess) => AgentPermissionTier;
   /** Independent server-grade validation of untrusted Gemini arguments against live state. */
-  validate: (rawArgs: unknown, ctx: AgentWorkspaceAccess) => AgentToolValidationResult<TArgs>;
+  validate: (
+    rawArgs: unknown,
+    ctx: AgentWorkspaceAccess,
+    opts?: { preserveExistingIds?: boolean }
+  ) => AgentToolValidationResult<TArgs>;
   /** Compute an optimistic concurrency version fingerprint for write targets. */
   getExpectedVersion?: (args: TArgs, ctx: AgentWorkspaceAccess) => string | undefined;
   /** Generate a human-readable preview for approval-gated actions. */

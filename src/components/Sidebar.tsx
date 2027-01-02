@@ -84,11 +84,21 @@ export function Sidebar({
       <div className="sd-sidebar-inner flex h-full flex-col bg-[var(--card)] text-[var(--ink)]">
         {/* Sidebar Brand Header */}
         <div
-          className={`flex h-14 shrink-0 items-center border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] ${
-            compact ? 'justify-center px-2' : 'justify-between px-4'
+          className={`flex shrink-0 items-center border-b border-[color-mix(in_srgb,var(--line)_72%,transparent)] ${
+            compact ? 'flex-col gap-1.5 px-2 py-2.5' : 'h-14 justify-between px-4'
           }`}
         >
-          {!compact && (
+          {compact ? (
+            <button
+              type="button"
+              onClick={() => handleSelect('home')}
+              title="StudyWeb Home"
+              aria-label="StudyWeb Home"
+              className="group inline-flex cursor-pointer items-center justify-center rounded-lg p-0.5 transition-opacity duration-150 hover:opacity-85"
+            >
+              <StudyWebLogo size="xs" />
+            </button>
+          ) : (
             <button
               type="button"
               onClick={() => handleSelect('home')}

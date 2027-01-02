@@ -45,7 +45,14 @@ function findSubjectByIdOrName(ws: WorkspaceData, idOrName: string) {
   const exactId = (ws.subjects || []).find((s) => s.id === q);
   if (exactId) return exactId;
   const lower = q.toLowerCase();
-  return (ws.subjects || []).find((s) => s.name.trim().toLowerCase() === lower);
+  const exactName = (ws.subjects || []).find((s) => s.name.trim().toLowerCase() === lower);
+  if (exactName) return exactName;
+  const cleaned = lower.replace(/\s+(?:notes?|subject|folder)$/i, '').trim();
+  if (cleaned && cleaned !== lower) {
+    const matches = (ws.subjects || []).filter((s) => s.name.trim().toLowerCase() === cleaned);
+    if (matches.length === 1) return matches[0];
+  }
+  return undefined;
 }
 
 function formatNoteAsReadablePreview(topic: StudyTopic, maxChars = 420): string {
@@ -85,7 +92,7 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
     },
     required: ['title', 'subjectId'],
   },
-  validate(rawArgs, ctx) {
+  validate(rawArgs, ctx, opts) {
     const obj = asObj(rawArgs);
     const title = asTrimmedString(obj.title, 180);
     const rawSubj = asTrimmedString(obj.subjectId, 160);
@@ -100,7 +107,9 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
     let blocks: NoteBlockV2[] | undefined;
     let blockWarnings: string[] | undefined;
     if (obj.blocks !== undefined) {
-      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      const checked = validateGeneratedNoteBlocks(obj.blocks, {
+        preserveExistingIds: Boolean(opts?.preserveExistingIds),
+      });
       if (checked.errors.length > 0 || checked.blocks.length === 0) {
         return {
           ok: false,
@@ -252,9 +261,11 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
     }
 
     const topic = createdTopic as StudyTopic;
-    const live = ctx.getWorkspace().topics.find((t) => t.id === topic.id);
-    const verified = live ? live.name === topic.name : true;
     const newVersion = computeNoteVersion(topic);
+    const live = ctx.getWorkspace().topics.find((t) => t.id === topic.id);
+    const verified = Boolean(
+      live && live.name === topic.name && computeNoteVersion(live) === newVersion
+    );
 
     return {
       ok: true,
@@ -263,7 +274,10 @@ export const createNoteTool: AgentToolDefinition<CreateNoteArgs> = {
       previousSnapshot: null,
       verification: {
         verified,
-        message: verified ? 'Saved and verified in Notes Studio.' : 'Queued for save.',
+        status: verified ? 'verified' : 'saved_unverified',
+        message: verified
+          ? 'Saved and verified in Notes Studio.'
+          : 'Note creation was queued, but live workspace verification could not confirm it yet.',
         newVersion,
       },
       data: {
@@ -303,7 +317,7 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
     },
     required: ['topicId'],
   },
-  validate(rawArgs, ctx) {
+  validate(rawArgs, ctx, opts) {
     const obj = asObj(rawArgs);
     const topicId = asTrimmedString(obj.topicId, 200);
     const rawMarkdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
@@ -314,7 +328,9 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
     let blocks: NoteBlockV2[] | undefined;
     let blockWarnings: string[] | undefined;
     if (obj.blocks !== undefined) {
-      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      const checked = validateGeneratedNoteBlocks(obj.blocks, {
+        preserveExistingIds: Boolean(opts?.preserveExistingIds),
+      });
       if (checked.errors.length > 0 || checked.blocks.length === 0) {
         return {
           ok: false,
@@ -407,7 +423,7 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
     const topic = updatedTopic as StudyTopic;
     const newVersion = computeNoteVersion(topic);
     const live = ctx.getWorkspace().topics.find((t) => t.id === topic.id);
-    const verified = live ? computeNoteVersion(live) === newVersion : true;
+    const verified = Boolean(live && computeNoteVersion(live) === newVersion);
 
     return {
       ok: true,
@@ -416,9 +432,10 @@ export const appendToNoteTool: AgentToolDefinition<AppendToNoteArgs> = {
       previousSnapshot,
       verification: {
         verified,
+        status: verified ? 'verified' : 'saved_unverified',
         message: verified
           ? 'Saved and verified — original note content and metadata preserved.'
-          : 'Saved pending sync.',
+          : 'Note update was queued, but live workspace verification could not confirm it yet.',
         newVersion,
       },
       data: {
@@ -464,7 +481,7 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
     },
     required: ['topicId'],
   },
-  validate(rawArgs, ctx) {
+  validate(rawArgs, ctx, opts) {
     const obj = asObj(rawArgs);
     const topicId = asTrimmedString(obj.topicId, 200);
     const rawMarkdown = typeof obj.markdown === 'string' ? obj.markdown.trim() : '';
@@ -477,7 +494,9 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
     let blocks: NoteBlockV2[] | undefined;
     let blockWarnings: string[] | undefined;
     if (obj.blocks !== undefined) {
-      const checked = validateGeneratedNoteBlocks(obj.blocks);
+      const checked = validateGeneratedNoteBlocks(obj.blocks, {
+        preserveExistingIds: Boolean(opts?.preserveExistingIds),
+      });
       if (checked.errors.length > 0 || checked.blocks.length === 0) {
         return {
           ok: false,
@@ -592,7 +611,7 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
     const topic = updatedTopic as StudyTopic;
     const newVersion = computeNoteVersion(topic);
     const live = ctx.getWorkspace().topics.find((t) => t.id === topic.id);
-    const verified = live ? computeNoteVersion(live) === newVersion : true;
+    const verified = Boolean(live && computeNoteVersion(live) === newVersion);
 
     return {
       ok: true,
@@ -601,9 +620,10 @@ export const updateNoteTool: AgentToolDefinition<UpdateNoteArgs> = {
       previousSnapshot,
       verification: {
         verified,
+        status: verified ? 'verified' : 'saved_unverified',
         message: verified
           ? 'Updated and verified. Previous version recorded in journal.'
-          : 'Saved pending sync.',
+          : 'Note update was queued, but live workspace verification could not confirm it yet.',
         newVersion,
       },
       data: {

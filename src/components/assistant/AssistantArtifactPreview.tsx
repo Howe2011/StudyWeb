@@ -4,15 +4,19 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  CheckSquare,
+  ChevronRight,
   Edit3,
+  ExternalLink,
   Layers,
   ListChecks,
   Plus,
   Replace,
   Save,
+  Square,
   Trash2,
 } from 'lucide-react';
-import { StudyTopic, WorkspaceData } from '../../types';
+import { NoteBlockV2, NoteCalloutTone, StudyTopic, WorkspaceData } from '../../types';
 import {
   AssistantArtifact,
   AssistantFlashcardsArtifact,
@@ -260,6 +264,10 @@ function NoteArtifactCard({
               className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2 font-mono text-[12.5px] leading-relaxed text-[var(--ink)] focus:border-[var(--e3)] focus:outline-none"
             />
           </div>
+        ) : artifact.blocks && artifact.blocks.length > 0 ? (
+          <div className="max-h-[340px] overflow-y-auto pr-1">
+            <NativeNoteBlocksPreview blocks={artifact.blocks} />
+          </div>
         ) : (
           <div className="max-h-[300px] overflow-y-auto pr-1">
             <AssistantMarkdown content={artifact.markdown} />
@@ -409,6 +417,222 @@ function NoteArtifactCard({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+const CALLOUT_ACCENTS: Record<NoteCalloutTone, { border: string; label: string }> = {
+  tip: { border: '#10b981', label: 'Tip' },
+  definition: { border: '#6366f1', label: 'Definition' },
+  'key-fact': { border: '#0ea5e9', label: 'Key Fact' },
+  warning: { border: '#d97706', label: 'Warning' },
+  example: { border: '#8b5cf6', label: 'Example' },
+  formula: { border: '#3b82f6', label: 'Formula' },
+  quote: { border: '#64748b', label: 'Quote' },
+  important: { border: '#ef4444', label: 'Important' },
+  note: { border: '#6b7280', label: 'Note' },
+};
+
+function NativeNoteBlocksPreview({ blocks }: { blocks: NoteBlockV2[] }) {
+  return (
+    <div className="space-y-2.5 text-[13px] leading-relaxed text-[var(--ink)]">
+      {blocks.map((block) => {
+        switch (block.type) {
+          case 'heading': {
+            const cls =
+              block.level === 1
+                ? 'text-[16px] font-bold pt-1 text-[var(--ink)]'
+                : block.level === 2
+                  ? 'text-[14.5px] font-semibold pt-1 text-[var(--ink)]'
+                  : 'text-[13.5px] font-semibold text-[var(--mute)]';
+            return (
+              <div key={block.id} className={cls}>
+                {block.text}
+              </div>
+            );
+          }
+          case 'paragraph':
+            return (
+              <div key={block.id}>
+                <AssistantMarkdown content={block.text} />
+              </div>
+            );
+          case 'bullet':
+            return (
+              <div
+                key={block.id}
+                className="flex items-start gap-2"
+                style={{ paddingLeft: `${(block.indent || 0) * 16}px` }}
+              >
+                <span className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--e3)]" />
+                <div className="min-w-0 flex-1">
+                  <AssistantMarkdown content={block.text} />
+                </div>
+              </div>
+            );
+          case 'numbered':
+            return (
+              <div key={block.id} className="flex items-start gap-2">
+                <span className="w-5 shrink-0 font-mono text-[12px] font-semibold text-[var(--mute)]">
+                  {block.index ?? 1}.
+                </span>
+                <div className="min-w-0 flex-1">
+                  <AssistantMarkdown content={block.text} />
+                </div>
+              </div>
+            );
+          case 'checklist':
+            return (
+              <div key={block.id} className="flex items-start gap-2">
+                {block.checked ? (
+                  <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ok)]" aria-hidden="true" />
+                ) : (
+                  <Square className="mt-0.5 h-4 w-4 shrink-0 text-[var(--mute)]" aria-hidden="true" />
+                )}
+                <span className={block.checked ? 'line-through text-[var(--mute)]' : 'text-[var(--ink)]'}>
+                  {block.text}
+                </span>
+              </div>
+            );
+          case 'callout': {
+            const accent = CALLOUT_ACCENTS[block.tone] ?? CALLOUT_ACCENTS.note;
+            return (
+              <div
+                key={block.id}
+                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5"
+                style={{ borderLeftWidth: '3px', borderLeftColor: accent.border }}
+              >
+                <div
+                  className="mb-1 text-[11px] font-bold uppercase tracking-wide"
+                  style={{ color: accent.border }}
+                >
+                  {block.title || accent.label}
+                </div>
+                <AssistantMarkdown content={block.body} />
+              </div>
+            );
+          }
+          case 'table':
+            return (
+              <div key={block.id} className="overflow-x-auto rounded-xl border border-[var(--line)]">
+                <table className="w-full border-collapse text-left text-[12px]">
+                  <thead>
+                    <tr className="border-b border-[var(--line)] bg-[var(--bg)]">
+                      {block.headers.map((h, i) => (
+                        <th key={i} className="px-2.5 py-1.5 font-semibold text-[var(--ink)]">
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {block.rows.map((row, ri) => (
+                      <tr key={ri} className="border-b border-[color-mix(in_srgb,var(--line)_55%,transparent)] last:border-b-0">
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="px-2.5 py-1.5 text-[var(--ink)]">
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {block.caption && (
+                  <div className="border-t border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11px] text-[var(--mute)]">
+                    {block.caption}
+                  </div>
+                )}
+              </div>
+            );
+          case 'math':
+            return (
+              <div key={block.id} className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2">
+                {block.label && (
+                  <div className="mb-1 text-[11px] font-semibold text-[var(--mute)]">{block.label}</div>
+                )}
+                <AssistantMarkdown content={block.display !== false ? `$$\n${block.latex}\n$$` : `$${block.latex}$`} />
+              </div>
+            );
+          case 'code':
+            return (
+              <div key={block.id} className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                {(block.language || block.caption) && (
+                  <div className="border-b border-[var(--line)] px-3 py-1 text-[11px] font-mono text-[var(--mute)]">
+                    {[block.language, block.caption].filter(Boolean).join(' · ')}
+                  </div>
+                )}
+                <pre className="overflow-x-auto p-3 font-mono text-[12px] text-[var(--ink)]">
+                  <code>{block.code}</code>
+                </pre>
+              </div>
+            );
+          case 'flow':
+            return (
+              <div key={block.id} className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {block.steps.map((step, idx) => (
+                    <div key={idx} className="inline-flex items-center gap-1.5">
+                      <span className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[12px] font-medium text-[var(--ink)]">
+                        {step}
+                      </span>
+                      {idx < block.steps.length - 1 && (
+                        <ChevronRight className="h-3.5 w-3.5 text-[var(--mute)]" aria-hidden="true" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {block.caption && (
+                  <div className="mt-1.5 text-[11px] text-[var(--mute)]">{block.caption}</div>
+                )}
+              </div>
+            );
+          case 'collapsible':
+            return (
+              <details
+                key={block.id}
+                open={Boolean(block.defaultOpen)}
+                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2"
+              >
+                <summary className="cursor-pointer text-[12.5px] font-semibold text-[var(--ink)]">
+                  {block.title}
+                </summary>
+                <div className="mt-2 border-t border-[var(--line)] pt-2">
+                  <AssistantMarkdown content={block.body} />
+                </div>
+              </details>
+            );
+          case 'link':
+            return (
+              <div key={block.id} className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
+                <a
+                  href={block.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-[var(--e3)] hover:underline"
+                >
+                  <span>{block.label}</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                {block.note && <span className="text-[var(--mute)]">— {block.note}</span>}
+              </div>
+            );
+          case 'divider':
+            return <hr key={block.id} className="border-[var(--line)]" />;
+          case 'image':
+            return (
+              <figure key={block.id} className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2">
+                <img
+                  src={block.src}
+                  alt={block.alt || block.caption || 'Note illustration'}
+                  className="max-h-60 rounded-lg object-contain"
+                />
+                {block.caption && (
+                  <figcaption className="mt-1 text-[11px] text-[var(--mute)]">{block.caption}</figcaption>
+                )}
+              </figure>
+            );
+        }
+      })}
     </div>
   );
 }

@@ -2,12 +2,15 @@ import { useEffect, useState } from 'react';
 
 export type ByokProvider = 'gemini' | 'grok' | 'openai-compatible';
 
+export type ProjectTierSetting = 'free' | 'paid';
+
 export interface ByokConfig {
   provider: ByokProvider;
   apiKey: string;
   baseUrl?: string;
   model?: string;
   verifiedModel?: string;
+  projectTier?: ProjectTierSetting;
   updatedAt?: string;
 }
 
@@ -24,6 +27,10 @@ function normalizeProvider(raw: unknown): ByokProvider {
   if (raw === 'grok') return 'grok';
   if (raw === 'openai-compatible') return 'openai-compatible';
   return 'gemini';
+}
+
+export function normalizeProjectTier(raw: unknown): ProjectTierSetting {
+  return raw === 'paid' ? 'paid' : 'free';
 }
 
 function migrateLegacyGeminiModel(raw: unknown): string {
@@ -57,6 +64,7 @@ export function getByokConfig(): ByokConfig | null {
           : typeof parsed.verifiedModel === 'string'
           ? parsed.verifiedModel.trim() || undefined
           : undefined,
+      projectTier: normalizeProjectTier(parsed.projectTier),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
     };
   } catch {
@@ -79,6 +87,7 @@ export function saveByokConfig(next: ByokConfig | null): void {
             : undefined,
         model: (next.model || '').trim() || undefined,
         verifiedModel: (next.verifiedModel || '').trim() || undefined,
+        projectTier: normalizeProjectTier(next.projectTier),
         updatedAt: new Date().toISOString(),
       };
       localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(payload));
