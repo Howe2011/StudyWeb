@@ -19,6 +19,12 @@ export type AgentToolCategory =
   | 'search'
   | 'notes'
   | 'organization'
+  | 'subjects'
+  | 'flashcards'
+  | 'mcq'
+  | 'planner'
+  | 'calendar'
+  | 'analysis'
   | 'meta';
 
 export interface AgentJsonSchemaProperty {
@@ -62,11 +68,17 @@ export interface AgentActionPreview {
   resourceType:
     | 'note'
     | 'subject'
+    | 'spec_topic'
     | 'note_folder'
+    | 'flashcard'
     | 'flashcard_deck'
     | 'flashcard_folder'
+    | 'mcq_question'
     | 'mcq_deck'
     | 'mcq_folder'
+    | 'task'
+    | 'calendar_block'
+    | 'schedule_plan'
     | 'workspace';
   resourceId?: string;
   changes: AgentActionDiffItem[];
@@ -78,11 +90,17 @@ export interface AgentAffectedResourceRef {
   type:
     | 'note'
     | 'subject'
+    | 'spec_topic'
     | 'note_folder'
+    | 'flashcard'
     | 'flashcard_deck'
     | 'flashcard_folder'
+    | 'mcq_question'
     | 'mcq_deck'
-    | 'mcq_folder';
+    | 'mcq_folder'
+    | 'task'
+    | 'calendar_block'
+    | 'schedule_plan';
   id: string;
   title: string;
 }
@@ -124,6 +142,28 @@ export interface AgentMcqHydrationResult {
   note?: string;
 }
 
+export interface AgentMcqCardInput {
+  id?: string;
+  question: string;
+  answer: string;
+  section: string;
+  options?: string[];
+  correctIndex?: number;
+  cardId?: string;
+  learningItemId?: string;
+  explanation?: string;
+  difficulty?: 'easy' | 'medium' | 'hard';
+}
+
+export interface AgentMcqDeckDetail {
+  id: string;
+  title: string;
+  subject: string;
+  cardCount: number;
+  sections: QuizDeckSummary['sections'];
+  cards: AgentMcqCardInput[];
+}
+
 export interface AgentWorkspaceAccess {
   getWorkspace: () => WorkspaceData;
   getMcqDecks: () => QuizDeckSummary[];
@@ -138,6 +178,26 @@ export interface AgentWorkspaceAccess {
   ) => Promise<{ ok: boolean; error?: string }>;
   /** Optional hook to hydrate MCQ deck questions/options/explanations before search or inspection. */
   ensureMcqDecksHydrated?: (deckIds?: string[]) => Promise<AgentMcqHydrationResult>;
+  /** Canonical MCQ CRUD hooks powered by `mcqDeckApi.ts` / `liveQuizCloud.ts`. */
+  loadMcqDeckDetail?: (deckId: string) => Promise<AgentMcqDeckDetail | null>;
+  createMcqDeck?: (params: {
+    title: string;
+    subject: string;
+    cards: AgentMcqCardInput[];
+  }) => Promise<{ ok: boolean; deck?: QuizDeckSummary; verified?: boolean; error?: string }>;
+  updateMcqDeck?: (params: {
+    deckId: string;
+    title?: string;
+    subject?: string;
+    cards?: AgentMcqCardInput[];
+  }) => Promise<{
+    ok: boolean;
+    deck?: QuizDeckSummary | null;
+    pendingSync?: boolean;
+    verified?: boolean;
+    error?: string;
+  }>;
+  deleteMcqDeck?: (deckId: string) => Promise<{ ok: boolean; verified?: boolean; error?: string }>;
   uid?: string | null;
 }
 

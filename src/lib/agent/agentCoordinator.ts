@@ -85,6 +85,9 @@ export interface AgentRunResult {
   executedReadCount: number;
   stepCount: number;
   apiCallCount: number;
+  endpointAttempts: number;
+  retryAttempts: number;
+  failedCalls: number;
   thinkingLevelUsed: GeminiThinkingLevel | null;
   thinkingEscalated: boolean;
   escalationReason?: string;
@@ -96,6 +99,51 @@ export interface AgentRunResult {
   };
   hitLoopLimit: boolean;
   limitReason?: AgentLimitReason;
+}
+
+export class AgentTurnError extends Error {
+  readonly causeError: unknown;
+  readonly apiCallCount: number;
+  readonly endpointAttempts: number;
+  readonly retryAttempts: number;
+  readonly failedCalls: number;
+  readonly partialUsage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    thoughtTokens: number;
+  };
+  readonly activities: AgentActivityItem[];
+  readonly pendingActions: AgentPendingAction[];
+
+  constructor(params: {
+    message: string;
+    name?: string;
+    causeError?: unknown;
+    apiCallCount: number;
+    endpointAttempts: number;
+    retryAttempts: number;
+    failedCalls: number;
+    partialUsage: {
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      thoughtTokens: number;
+    };
+    activities: AgentActivityItem[];
+    pendingActions: AgentPendingAction[];
+  }) {
+    super(params.message);
+    this.name = params.name || 'AgentTurnError';
+    this.causeError = params.causeError;
+    this.apiCallCount = params.apiCallCount;
+    this.endpointAttempts = params.endpointAttempts;
+    this.retryAttempts = params.retryAttempts;
+    this.failedCalls = params.failedCalls;
+    this.partialUsage = params.partialUsage;
+    this.activities = params.activities;
+    this.pendingActions = params.pendingActions;
+  }
 }
 
 export const DEFAULT_AGENT_MAX_STEPS = 8;
@@ -236,6 +284,72 @@ function friendlyPhaseForTool(toolName: string): {
       return { phase: 'preparing', label: 'Preparing rename' };
     case 'organize_resources':
       return { phase: 'preparing', label: 'Preparing organization plan' };
+    case 'list_subjects':
+      return { phase: 'inspecting', label: 'Listing subjects' };
+    case 'inspect_specification':
+      return { phase: 'inspecting', label: 'Inspecting specification' };
+    case 'compare_spec_coverage':
+      return { phase: 'inspecting', label: 'Checking specification coverage' };
+    case 'update_topic_progress':
+      return { phase: 'preparing', label: 'Preparing topic progress update' };
+    case 'add_spec_topic':
+      return { phase: 'preparing', label: 'Preparing new specification topic' };
+    case 'update_spec_topic':
+      return { phase: 'preparing', label: 'Preparing specification update' };
+    case 'list_flashcards':
+      return { phase: 'inspecting', label: 'Inspecting flashcards' };
+    case 'analyze_flashcards':
+      return { phase: 'inspecting', label: 'Analyzing flashcard progress' };
+    case 'create_flashcards':
+      return { phase: 'preparing', label: 'Preparing new flashcards' };
+    case 'update_flashcard':
+      return { phase: 'preparing', label: 'Preparing flashcard edit' };
+    case 'move_flashcards':
+      return { phase: 'preparing', label: 'Preparing flashcard move' };
+    case 'merge_duplicate_flashcards':
+      return { phase: 'preparing', label: 'Preparing flashcard merge' };
+    case 'delete_flashcards':
+      return { phase: 'preparing', label: 'Preparing flashcard deletion' };
+    case 'list_mcq_decks':
+      return { phase: 'inspecting', label: 'Listing MCQ decks' };
+    case 'inspect_mcq_deck':
+      return { phase: 'inspecting', label: 'Inspecting MCQ deck' };
+    case 'search_mcq_questions':
+      return { phase: 'searching', label: 'Searching MCQ questions' };
+    case 'create_mcq_deck':
+      return { phase: 'preparing', label: 'Preparing new MCQ deck' };
+    case 'append_mcq_questions':
+      return { phase: 'preparing', label: 'Preparing new MCQ questions' };
+    case 'update_mcq_question':
+      return { phase: 'preparing', label: 'Preparing MCQ question edit' };
+    case 'reorder_mcq_questions':
+      return { phase: 'preparing', label: 'Preparing MCQ reorder' };
+    case 'merge_mcq_decks':
+      return { phase: 'preparing', label: 'Preparing MCQ deck merge' };
+    case 'delete_mcq_questions':
+      return { phase: 'preparing', label: 'Preparing MCQ question deletion' };
+    case 'delete_mcq_deck':
+      return { phase: 'preparing', label: 'Preparing MCQ deck deletion' };
+    case 'list_tasks':
+      return { phase: 'inspecting', label: 'Inspecting planner tasks' };
+    case 'create_task':
+      return { phase: 'preparing', label: 'Preparing new task' };
+    case 'update_task':
+      return { phase: 'preparing', label: 'Preparing task update' };
+    case 'delete_task':
+      return { phase: 'preparing', label: 'Preparing task deletion' };
+    case 'list_calendar_blocks':
+      return { phase: 'inspecting', label: 'Inspecting calendar schedule' };
+    case 'create_calendar_block':
+      return { phase: 'preparing', label: 'Preparing calendar session' };
+    case 'update_calendar_block':
+      return { phase: 'preparing', label: 'Preparing calendar update' };
+    case 'delete_calendar_block':
+      return { phase: 'preparing', label: 'Preparing calendar deletion' };
+    case 'propose_revision_schedule':
+      return { phase: 'inspecting', label: 'Building conflict-free revision schedule' };
+    case 'analyze_weak_areas':
+      return { phase: 'inspecting', label: 'Analyzing weak areas' };
     default:
       return { phase: 'inspecting', label: 'Working on request' };
   }
@@ -247,6 +361,25 @@ function estimateAffectedResourceCount(
 ): number {
   if (toolName === 'organize_resources' && Array.isArray(validatedArgs.steps)) {
     return Math.max(1, validatedArgs.steps.length);
+  }
+  if (
+    (toolName === 'create_flashcards' || toolName === 'append_mcq_questions') &&
+    Array.isArray(validatedArgs.cards || validatedArgs.questions)
+  ) {
+    const arr = (validatedArgs.cards || validatedArgs.questions) as unknown[];
+    return Math.max(1, arr.length);
+  }
+  if (
+    (toolName === 'move_flashcards' ||
+      toolName === 'delete_flashcards' ||
+      toolName === 'delete_mcq_questions') &&
+    Array.isArray(validatedArgs.cardIds || validatedArgs.questionIds)
+  ) {
+    const arr = (validatedArgs.cardIds || validatedArgs.questionIds) as unknown[];
+    return Math.max(1, arr.length);
+  }
+  if (toolName === 'create_mcq_deck' && Array.isArray(validatedArgs.questions)) {
+    return Math.max(1, validatedArgs.questions.length);
   }
   return 1;
 }
@@ -737,6 +870,7 @@ export class StudyWebAgentGateway {
     signal?: AbortSignal;
     onActivity?: (items: AgentActivityItem[]) => void;
     onPendingAction?: (action: AgentPendingAction) => void;
+    getAttemptStats?: () => { endpointAttempts: number; retryAttempts: number; failedCalls?: number };
   }): Promise<AgentRunResult> {
     const effectiveLimits: Required<AgentExecutionLimits> = {
       maxSteps: Math.max(
@@ -786,6 +920,7 @@ export class StudyWebAgentGateway {
     let toolErrorCount = 0;
     let stepCount = 0;
     let apiCallCount = 0;
+    let failedCalls = 0;
     let finalText = '';
     let limitReason: AgentLimitReason | undefined;
     let currentThinkingLevel: GeminiThinkingLevel | null = params.thinkingLevel ?? null;
@@ -795,182 +930,308 @@ export class StudyWebAgentGateway {
 
     const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, thoughtTokens: 0 };
 
-    while (stepCount < effectiveLimits.maxSteps) {
-      if (params.signal?.aborted) {
-        const err = new Error('Response stopped.');
-        err.name = 'AbortError';
-        throw err;
+    // Turn-level deadline AbortController combined with caller's external AbortSignal.
+    const turnAbort = new AbortController();
+    let deadlineExpired = false;
+    let userAborted = Boolean(params.signal?.aborted);
+    const onExternalAbort = () => {
+      userAborted = true;
+      turnAbort.abort();
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        userAborted = true;
+        turnAbort.abort();
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true });
       }
+    }
+    const deadlineTimer = globalThis.setTimeout(() => {
+      deadlineExpired = true;
+      turnAbort.abort();
+    }, effectiveLimits.maxExecutionTimeMs);
 
-      if (Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
-        limitReason = 'timeout';
-        break;
-      }
+    const readAttemptCounters = () => {
+      const ext = params.getAttemptStats?.();
+      const endpointAttempts = Math.max(apiCallCount, ext?.endpointAttempts ?? apiCallCount);
+      const retryAttempts = Math.max(0, ext?.retryAttempts ?? 0);
+      const totalFailed = Math.max(failedCalls, ext?.failedCalls ?? failedCalls);
+      return { endpointAttempts, retryAttempts, failedCalls: totalFailed };
+    };
 
-      if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
-        limitReason = 'token_budget';
-        break;
-      }
-
-      stepCount += 1;
-      apiCallCount += 1;
-      const compactedInput = compactReplaySteps(conversationSteps);
-      const response = await params.callModelStep({
-        model: params.model,
-        input: compactedInput,
-        systemInstruction: params.systemInstruction,
-        tools,
-        ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
-        signal: params.signal,
-      });
-
-      usage.inputTokens += response.usage.inputTokens;
-      usage.outputTokens += response.usage.outputTokens;
-      usage.totalTokens +=
-        response.usage.totalTokens || response.usage.inputTokens + response.usage.outputTokens;
-      if (typeof response.usage.thoughtTokens === 'number' && response.usage.thoughtTokens > 0) {
-        usage.thoughtTokens += response.usage.thoughtTokens;
-      }
-
-      if (Array.isArray(response.steps) && response.steps.length > 0) {
-        conversationSteps.push(...response.steps);
-      }
-
-      const calls = response.functionCalls || [];
-      if (calls.length === 0) {
-        finalText = response.outputText || '';
-        return {
-          finalText,
-          activities,
-          pendingActions,
-          executedReadCount,
-          stepCount,
-          apiCallCount,
-          thinkingLevelUsed: currentThinkingLevel,
-          thinkingEscalated,
-          ...(escalationReason ? { escalationReason } : {}),
-          usage,
-          hitLoopLimit: false,
-        };
-      }
-
-      // Enforce token budget right after receiving model step before dispatching more tools/calls.
-      if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
-        limitReason = 'token_budget';
-        break;
-      }
-
-      const resultSteps: AgentModelStep[] = [];
-      let stopTurnNow = false;
-      let hasMultiStepPlan = false;
-
-      for (const call of calls) {
-        if (Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
-          limitReason = 'timeout';
-          stopTurnNow = true;
-          break;
-        }
-
-        if (totalCalls >= effectiveLimits.maxToolCalls) {
-          limitReason = 'max_tool_calls';
-          stopTurnNow = true;
-          break;
-        }
-        totalCalls += 1;
-
-        const callSig = computeCanonicalArgsHash(call.name, call.arguments || {});
-        if (executedSignatures.has(callSig)) {
-          const cached = readCache.get(callSig);
-          resultSteps.push({
-            type: 'function_result',
-            call_id: call.id,
-            name: call.name,
-            result: JSON.stringify(
-              cached
-                ? {
-                    ...cached,
-                    cachedFromCurrentTurn: true,
-                    note: 'Duplicate call avoided using cached result from earlier in this turn.',
-                  }
-                : {
-                    ok: false,
-                    duplicate: true,
-                    error:
-                      'Identical tool call already ran in this turn. Reuse the previous result instead of repeating it.',
-                  }
-            ),
+    try {
+      while (stepCount < effectiveLimits.maxSteps) {
+        if (userAborted || params.signal?.aborted) {
+          const stats = readAttemptCounters();
+          throw new AgentTurnError({
+            name: 'AbortError',
+            message: 'Response stopped.',
+            apiCallCount,
+            endpointAttempts: stats.endpointAttempts,
+            retryAttempts: stats.retryAttempts,
+            failedCalls: stats.failedCalls,
+            partialUsage: { ...usage },
+            activities: [...activities],
+            pendingActions: [...pendingActions],
           });
-          continue;
         }
-        executedSignatures.add(callSig);
 
-        const outcome = await this.processToolCall(call, {
-          conversationId: params.conversationId,
-          remainingAffectedBudget: Math.max(0, effectiveLimits.maxAffectedResources - totalAffected),
-        });
-        activities.push(outcome.activity);
-        params.onActivity?.([...activities]);
+        if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+          limitReason = 'timeout';
+          break;
+        }
 
-        if (outcome.wasRead) {
-          executedReadCount += 1;
-          if (outcome.resultForModel.ok) {
-            readCache.set(callSig, outcome.resultForModel);
+        if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
+          limitReason = 'token_budget';
+          break;
+        }
+
+        stepCount += 1;
+        apiCallCount += 1;
+        const compactedInput = compactReplaySteps(conversationSteps);
+
+        let response: AgentStepResponsePayload;
+        try {
+          response = await params.callModelStep({
+            model: params.model,
+            input: compactedInput,
+            systemInstruction: params.systemInstruction,
+            tools,
+            ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
+            signal: turnAbort.signal,
+          });
+        } catch (stepErr) {
+          if (userAborted || params.signal?.aborted) {
+            const stats = readAttemptCounters();
+            throw new AgentTurnError({
+              name: 'AbortError',
+              message: 'Response stopped.',
+              causeError: stepErr,
+              apiCallCount,
+              endpointAttempts: stats.endpointAttempts,
+              retryAttempts: stats.retryAttempts,
+              failedCalls: stats.failedCalls,
+              partialUsage: { ...usage },
+              activities: [...activities],
+              pendingActions: [...pendingActions],
+            });
+          }
+          if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+            limitReason = 'timeout';
+            break;
+          }
+          failedCalls += 1;
+          const stats = readAttemptCounters();
+          const msg = stepErr instanceof Error ? stepErr.message : 'Unable to complete the agent step.';
+          throw new AgentTurnError({
+            name: stepErr instanceof Error ? stepErr.name : 'AgentTurnError',
+            message: msg,
+            causeError: stepErr,
+            apiCallCount,
+            endpointAttempts: stats.endpointAttempts,
+            retryAttempts: stats.retryAttempts,
+            failedCalls: stats.failedCalls,
+            partialUsage: { ...usage },
+            activities: [...activities],
+            pendingActions: [...pendingActions],
+          });
+        }
+
+        usage.inputTokens += response.usage.inputTokens;
+        usage.outputTokens += response.usage.outputTokens;
+        usage.totalTokens +=
+          response.usage.totalTokens || response.usage.inputTokens + response.usage.outputTokens;
+        if (typeof response.usage.thoughtTokens === 'number' && response.usage.thoughtTokens > 0) {
+          usage.thoughtTokens += response.usage.thoughtTokens;
+        }
+
+        if (Array.isArray(response.steps) && response.steps.length > 0) {
+          conversationSteps.push(...response.steps);
+        }
+
+        const calls = response.functionCalls || [];
+        if (calls.length === 0) {
+          finalText = response.outputText || '';
+          const stats = readAttemptCounters();
+          return {
+            finalText,
+            activities,
+            pendingActions,
+            executedReadCount,
+            stepCount,
+            apiCallCount,
+            endpointAttempts: stats.endpointAttempts,
+            retryAttempts: stats.retryAttempts,
+            failedCalls: stats.failedCalls,
+            thinkingLevelUsed: currentThinkingLevel,
+            thinkingEscalated,
+            ...(escalationReason ? { escalationReason } : {}),
+            usage,
+            hitLoopLimit: false,
+          };
+        }
+
+        // Enforce token budget right after receiving model step before dispatching more tools/calls.
+        if (usage.totalTokens >= effectiveLimits.maxTotalTokens) {
+          limitReason = 'token_budget';
+          break;
+        }
+
+        // Check if deadline expired while waiting for model response.
+        if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+          limitReason = 'timeout';
+          break;
+        }
+
+        const resultSteps: AgentModelStep[] = [];
+        let stopTurnNow = false;
+        let hasMultiStepPlan = false;
+
+        for (const call of calls) {
+          if (userAborted || params.signal?.aborted) {
+            const stats = readAttemptCounters();
+            throw new AgentTurnError({
+              name: 'AbortError',
+              message: 'Response stopped.',
+              apiCallCount,
+              endpointAttempts: stats.endpointAttempts,
+              retryAttempts: stats.retryAttempts,
+              failedCalls: stats.failedCalls,
+              partialUsage: { ...usage },
+              activities: [...activities],
+              pendingActions: [...pendingActions],
+            });
+          }
+
+          if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+            limitReason = 'timeout';
+            stopTurnNow = true;
+            break;
+          }
+
+          if (totalCalls >= effectiveLimits.maxToolCalls) {
+            limitReason = 'max_tool_calls';
+            stopTurnNow = true;
+            break;
+          }
+          totalCalls += 1;
+
+          const callSig = computeCanonicalArgsHash(call.name, call.arguments || {});
+          if (executedSignatures.has(callSig)) {
+            const cached = readCache.get(callSig);
+            resultSteps.push({
+              type: 'function_result',
+              call_id: call.id,
+              name: call.name,
+              result: JSON.stringify(
+                cached
+                  ? {
+                      ...cached,
+                      cachedFromCurrentTurn: true,
+                      note: 'Duplicate call avoided using cached result from earlier in this turn.',
+                    }
+                  : {
+                      ok: false,
+                      duplicate: true,
+                      error:
+                        'Identical tool call already ran in this turn. Reuse the previous result instead of repeating it.',
+                    }
+              ),
+            });
+          } else {
+            executedSignatures.add(callSig);
+
+            const outcome = await this.processToolCall(call, {
+              conversationId: params.conversationId,
+              remainingAffectedBudget: Math.max(0, effectiveLimits.maxAffectedResources - totalAffected),
+            });
+            activities.push(outcome.activity);
+            params.onActivity?.([...activities]);
+
+            if (outcome.wasRead) {
+              executedReadCount += 1;
+              if (outcome.resultForModel.ok) {
+                readCache.set(callSig, outcome.resultForModel);
+              }
+            }
+            if (outcome.resultForModel.ok === false) {
+              toolErrorCount += 1;
+            }
+            if (call.name === 'organize_resources') {
+              hasMultiStepPlan = true;
+            }
+
+            if (outcome.affectedCount) {
+              totalAffected += outcome.affectedCount;
+            } else if (outcome.resultForModel.code === 'limit_reached') {
+              limitReason = 'max_affected_resources';
+              stopTurnNow = true;
+            }
+
+            if (outcome.pendingAction) {
+              pendingActions.push(outcome.pendingAction);
+              params.onPendingAction?.(outcome.pendingAction);
+            }
+
+            resultSteps.push({
+              type: 'function_result',
+              call_id: call.id,
+              name: call.name,
+              result: JSON.stringify(outcome.resultForModel),
+            });
+          }
+
+          // Exact-boundary hard stop: once the final allowed tool call, affected-resource
+          // budget, or deadline is consumed, stop immediately so NO follow-up model call runs!
+          if (totalCalls >= effectiveLimits.maxToolCalls) {
+            limitReason = 'max_tool_calls';
+            stopTurnNow = true;
+            break;
+          }
+          if (totalAffected >= effectiveLimits.maxAffectedResources) {
+            limitReason = 'max_affected_resources';
+            stopTurnNow = true;
+            break;
+          }
+          if (deadlineExpired || Date.now() - startedAt >= effectiveLimits.maxExecutionTimeMs) {
+            limitReason = 'timeout';
+            stopTurnNow = true;
+            break;
+          }
+          if (stopTurnNow) break;
+        }
+
+        if (resultSteps.length > 0) {
+          conversationSteps.push(...resultSteps);
+        }
+
+        // Immediately stop BOTH tool execution and further model calls when any limit/budget is hit!
+        if (stopTurnNow || limitReason) {
+          break;
+        }
+
+        // Mid-turn adaptive thinking escalation (zero extra API calls)
+        if (!thinkingEscalated) {
+          const escalation = evaluateAdaptiveThinkingEscalation({
+            model: params.modelMeta ?? params.model,
+            currentLevel: currentThinkingLevel,
+            thinkingSource,
+            stepCount,
+            toolErrorCount,
+            hasMultiStepPlan,
+            readCount: executedReadCount,
+          });
+          if (escalation.shouldEscalate && escalation.nextLevel) {
+            currentThinkingLevel = escalation.nextLevel;
+            thinkingEscalated = true;
+            escalationReason = escalation.reason;
           }
         }
-        if (outcome.resultForModel.ok === false) {
-          toolErrorCount += 1;
-        }
-        if (call.name === 'organize_resources') {
-          hasMultiStepPlan = true;
-        }
-
-        if (outcome.affectedCount) {
-          totalAffected += outcome.affectedCount;
-        } else if (outcome.resultForModel.code === 'limit_reached') {
-          limitReason = 'max_affected_resources';
-          stopTurnNow = true;
-        }
-
-        if (outcome.pendingAction) {
-          pendingActions.push(outcome.pendingAction);
-          params.onPendingAction?.(outcome.pendingAction);
-        }
-
-        resultSteps.push({
-          type: 'function_result',
-          call_id: call.id,
-          name: call.name,
-          result: JSON.stringify(outcome.resultForModel),
-        });
-
-        if (stopTurnNow) break;
       }
-
-      if (resultSteps.length > 0) {
-        conversationSteps.push(...resultSteps);
-      }
-
-      // Immediately stop BOTH tool execution and further model calls when any limit/budget is hit!
-      if (stopTurnNow || limitReason) {
-        break;
-      }
-
-      // Mid-turn adaptive thinking escalation (zero extra API calls)
-      if (!thinkingEscalated) {
-        const escalation = evaluateAdaptiveThinkingEscalation({
-          model: params.modelMeta ?? params.model,
-          currentLevel: currentThinkingLevel,
-          thinkingSource,
-          stepCount,
-          toolErrorCount,
-          hasMultiStepPlan,
-          readCount: executedReadCount,
-        });
-        if (escalation.shouldEscalate && escalation.nextLevel) {
-          currentThinkingLevel = escalation.nextLevel;
-          thinkingEscalated = true;
-          escalationReason = escalation.reason;
-        }
+    } finally {
+      globalThis.clearTimeout(deadlineTimer);
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
       }
     }
 
@@ -978,6 +1239,7 @@ export class StudyWebAgentGateway {
       limitReason = 'max_steps';
     }
 
+    const stats = readAttemptCounters();
     return {
       finalText: finalText || buildLimitExhaustedText(limitReason, pendingActions.length, executedReadCount),
       activities,
@@ -985,6 +1247,9 @@ export class StudyWebAgentGateway {
       executedReadCount,
       stepCount,
       apiCallCount,
+      endpointAttempts: stats.endpointAttempts,
+      retryAttempts: stats.retryAttempts,
+      failedCalls: stats.failedCalls,
       thinkingLevelUsed: currentThinkingLevel,
       thinkingEscalated,
       ...(escalationReason ? { escalationReason } : {}),

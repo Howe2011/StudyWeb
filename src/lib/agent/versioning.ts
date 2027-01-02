@@ -14,12 +14,16 @@ import { normalizeFolderPath } from '../folderTreeOps.ts';
 import { normalizeHierarchySubjectId } from '../resourceHierarchy.ts';
 import type { CloudQuizDeck } from '../liveQuizCloud.ts';
 import type {
+  CalendarStudyBlock,
   DeckGroup,
   McqFolderGroup,
   NoteFolder,
+  PlannerSchedulePrefs,
   QuizDeckSummary,
+  StudyFlashcard,
   StudySubject,
   StudyTopic,
+  TodoTaskItem,
   WorkspaceData,
 } from '../../types.ts';
 
@@ -330,3 +334,105 @@ export function computeDestinationVersion(
     folderPart,
   });
 }
+
+/**
+ * Full canonical version fingerprint for a specification topic (progress + hierarchy + metadata).
+ */
+export function computeSpecTopicVersion(topic: StudyTopic): string {
+  return computeCanonicalArgsHash('spec_topic_v1', {
+    id: topic.id,
+    subjectId: topic.subjectId || '',
+    parentTopicId: topic.parentTopicId || '',
+    name: topic.name,
+    subtitle: topic.subtitle || '',
+    specCode: topic.specCode || '',
+    completed: Boolean(topic.completed),
+    confidence: topic.confidence ?? 0,
+    taskOnly: Boolean(topic.taskOnly),
+    noteOnly: Boolean(topic.noteOnly),
+    tags: [...(topic.tags || [])].sort(),
+  });
+}
+
+/**
+ * Full canonical version fingerprint for an individual flashcard including SRS history & MCQ sync lineage.
+ */
+export function computeFlashcardVersion(card: StudyFlashcard): string {
+  return computeCanonicalArgsHash('flashcard_v1', {
+    id: card.id,
+    subjectId: card.subjectId || '',
+    topicId: card.topicId || '',
+    sectionName: card.sectionName || '',
+    q: card.q,
+    a: card.a,
+    box: card.box,
+    dueAt: card.dueAt,
+    lastReviewedAt: card.lastReviewedAt ?? null,
+    intervalDays: card.intervalDays ?? null,
+    ease: card.ease ?? null,
+    lapses: card.lapses ?? null,
+    reps: card.reps ?? null,
+    flagged: Boolean(card.flagged),
+    learningItemId: card.learningItemId || '',
+    sourceMcqDeckId: card.sourceMcqDeckId || '',
+    sourceMcqCardId: card.sourceMcqCardId || '',
+    userEdited: Boolean(card.userEdited),
+    sourceDetached: Boolean(card.sourceDetached),
+    sourceSyncConflict: Boolean(card.sourceSyncConflict),
+  });
+}
+
+/**
+ * Full canonical version fingerprint for a Planner / Subject task.
+ */
+export function computeTaskVersion(task: TodoTaskItem): string {
+  return computeCanonicalArgsHash('task_v1', {
+    id: task.id,
+    title: task.title,
+    subjectId: task.subjectId || '',
+    topicId: task.topicId || '',
+    subjectOnly: Boolean(task.subjectOnly),
+    dueDate: task.dueDate || '',
+    priority: task.priority,
+    done: Boolean(task.done),
+    doneAt: task.doneAt || '',
+    category: task.category || '',
+    starred: Boolean(task.starred),
+    addedToday: task.addedToday || '',
+    tags: [...(task.tags || [])].sort(),
+    estMins: task.estMins ?? null,
+    repeat: task.repeat || '',
+    steps: (task.steps || []).map((s) => ({ text: s.text, done: Boolean(s.done) })),
+    note: task.note || '',
+  });
+}
+
+/**
+ * Full canonical version fingerprint for a Calendar study/busy block.
+ */
+export function computeCalendarBlockVersion(block: CalendarStudyBlock): string {
+  return computeCanonicalArgsHash('cal_block_v1', {
+    id: block.id,
+    date: block.date,
+    startTime: block.startTime,
+    durationMins: block.durationMins,
+    endTime: block.endTime || '',
+    title: block.title,
+    subjectId: block.subjectId || '',
+    topicId: block.topicId || '',
+    groupId: block.groupId || '',
+    todoId: block.todoId || '',
+    kind: block.kind,
+    done: Boolean(block.done),
+    manual: Boolean(block.manual),
+  });
+}
+
+export function computePlannerPrefsVersion(prefs?: PlannerSchedulePrefs): string {
+  return computeCanonicalArgsHash('planner_prefs_v1', {
+    weekdayStart: prefs?.weekdayStart || '16:30',
+    weekendStart: prefs?.weekendStart || '10:00',
+    availHours: Array.isArray(prefs?.availHours) ? prefs.availHours : [2, 2, 2, 2, 2, 4, 4],
+  });
+}
+

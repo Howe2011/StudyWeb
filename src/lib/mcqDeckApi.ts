@@ -80,6 +80,10 @@ export interface SanitizedMcqCard {
   section: string;
   options?: string[];
   correctIndex?: number;
+  cardId?: string;
+  learningItemId?: string;
+  explanation?: string;
+  difficulty?: 'easy' | 'medium' | 'hard';
 }
 
 export function validateMcqEditorCards(
@@ -151,6 +155,10 @@ function sanitizeIncomingCards(
     section: string;
     options?: string[];
     correctIndex?: number;
+    cardId?: string;
+    learningItemId?: string;
+    explanation?: string;
+    difficulty?: 'easy' | 'medium' | 'hard';
   }>
 ): SanitizedMcqCard[] {
   return rawCards
@@ -182,6 +190,16 @@ function sanitizeIncomingCards(
         answer: resolvedAnswer,
         section: String(c.section || '').trim() || 'General',
         ...(opts && opts.length >= 2 ? { options: opts, correctIndex: validIdx ?? 0 } : {}),
+        ...(typeof c.cardId === 'string' && c.cardId.trim() ? { cardId: c.cardId.trim() } : {}),
+        ...(typeof c.learningItemId === 'string' && c.learningItemId.trim()
+          ? { learningItemId: c.learningItemId.trim() }
+          : {}),
+        ...(typeof c.explanation === 'string' && c.explanation.trim()
+          ? { explanation: c.explanation.trim() }
+          : {}),
+        ...(c.difficulty === 'easy' || c.difficulty === 'medium' || c.difficulty === 'hard'
+          ? { difficulty: c.difficulty }
+          : {}),
       };
     })
     .filter((c) => c.question && c.answer);
@@ -246,6 +264,10 @@ export async function persistMcqDeckApi(
       section: string;
       options?: string[];
       correctIndex?: number;
+      cardId?: string;
+      learningItemId?: string;
+      explanation?: string;
+      difficulty?: 'easy' | 'medium' | 'hard';
     }>;
   },
   options?: { suppressEvent?: boolean }
@@ -289,6 +311,10 @@ export async function updateMcqDeckFullApi(
       section: string;
       options?: string[];
       correctIndex?: number;
+      cardId?: string;
+      learningItemId?: string;
+      explanation?: string;
+      difficulty?: 'easy' | 'medium' | 'hard';
     }>;
   }
 ): Promise<{ deck: QuizDeckSummary | null; mode: McqBackendMode; pendingSync?: boolean }> {

@@ -32,6 +32,12 @@ export interface AssistantUsageBucket {
   logicalRequests?: number;
   /** Total actual provider HTTP/model API calls recorded. */
   providerCalls?: number;
+  /** Total HTTP endpoint invocations including transient retries. */
+  endpointAttempts?: number;
+  /** Total retry attempts triggered after transient errors. */
+  retryAttempts?: number;
+  /** Total individual failed provider invocations. */
+  failedProviderCalls?: number;
   inputTokens: number;
   outputTokens: number;
   thoughtTokens?: number;
@@ -156,6 +162,9 @@ function sanitizeBucket(raw: unknown): AssistantUsageBucket {
   );
   const logicalRequests = n(b.logicalRequests) || attemptedRequests;
   const providerCalls = n(b.providerCalls) || attemptedRequests;
+  const endpointAttempts = n(b.endpointAttempts) || providerCalls;
+  const retryAttempts = n(b.retryAttempts);
+  const failedProviderCalls = n(b.failedProviderCalls);
   const totalLatencyMs = n(b.totalLatencyMs);
   const latencySamples = n(b.latencySamples);
   return {
@@ -165,6 +174,9 @@ function sanitizeBucket(raw: unknown): AssistantUsageBucket {
     abortedRequests,
     logicalRequests,
     providerCalls,
+    ...(endpointAttempts > 0 ? { endpointAttempts } : {}),
+    ...(retryAttempts > 0 ? { retryAttempts } : {}),
+    ...(failedProviderCalls > 0 ? { failedProviderCalls } : {}),
     inputTokens,
     outputTokens,
     ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
@@ -315,6 +327,9 @@ function addToBucket(
   const nextHist = (base.historyTokensEstimate ?? 0) + (delta.historyTokensEstimate ?? 0);
   const nextLogical = (base.logicalRequests ?? 0) + (delta.logicalRequests ?? 0);
   const nextProviderCalls = (base.providerCalls ?? 0) + (delta.providerCalls ?? 0);
+  const nextEndpointAttempts = (base.endpointAttempts ?? 0) + (delta.endpointAttempts ?? 0);
+  const nextRetryAttempts = (base.retryAttempts ?? 0) + (delta.retryAttempts ?? 0);
+  const nextFailedProviderCalls = (base.failedProviderCalls ?? 0) + (delta.failedProviderCalls ?? 0);
   const nextThought = (base.thoughtTokens ?? 0) + (delta.thoughtTokens ?? 0);
   const nextLatency = (base.totalLatencyMs ?? 0) + (delta.totalLatencyMs ?? 0);
   const nextSamples = (base.latencySamples ?? 0) + (delta.latencySamples ?? 0);
@@ -325,6 +340,9 @@ function addToBucket(
     abortedRequests: base.abortedRequests + delta.abortedRequests,
     logicalRequests: nextLogical,
     providerCalls: nextProviderCalls,
+    ...(nextEndpointAttempts > 0 ? { endpointAttempts: nextEndpointAttempts } : {}),
+    ...(nextRetryAttempts > 0 ? { retryAttempts: nextRetryAttempts } : {}),
+    ...(nextFailedProviderCalls > 0 ? { failedProviderCalls: nextFailedProviderCalls } : {}),
     inputTokens: base.inputTokens + delta.inputTokens,
     outputTokens: base.outputTokens + delta.outputTokens,
     ...(nextThought > 0 ? { thoughtTokens: nextThought } : {}),
@@ -376,6 +394,9 @@ export function recordAssistantUsage(
     thoughtTokens?: number;
     totalTokens?: number;
     providerCalls?: number;
+    endpointAttempts?: number;
+    retryAttempts?: number;
+    failedProviderCalls?: number;
     latencyMs?: number;
     contextTokensEstimate?: number;
     historyTokensEstimate?: number;
@@ -397,6 +418,9 @@ export function recordAssistantUsage(
   const thoughtTokens = Math.max(0, Math.round(entry.thoughtTokens ?? 0));
   const totalTokens = Math.max(0, Math.round(entry.totalTokens ?? inputTokens + outputTokens));
   const providerCalls = Math.max(1, Math.round(entry.providerCalls ?? 1));
+  const endpointAttempts = Math.max(providerCalls, Math.round(entry.endpointAttempts ?? providerCalls));
+  const retryAttempts = Math.max(0, Math.round(entry.retryAttempts ?? 0));
+  const failedProviderCalls = Math.max(0, Math.round(entry.failedProviderCalls ?? 0));
   const latencyMs =
     typeof entry.latencyMs === 'number' && Number.isFinite(entry.latencyMs) && entry.latencyMs > 0
       ? Math.round(entry.latencyMs)
@@ -418,6 +442,9 @@ export function recordAssistantUsage(
     abortedRequests: 0,
     logicalRequests: entry.countAttempt ? 1 : 0,
     providerCalls,
+    endpointAttempts,
+    retryAttempts,
+    failedProviderCalls,
     inputTokens,
     outputTokens,
     ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
@@ -474,25 +501,90 @@ export function recordAssistantError(
   state: AssistantUsageState,
   entry: {
     provider?: AssistantProviderId;
+    model?: string;
     code: string;
     message: string;
     aborted?: boolean;
     countAttempt?: boolean;
     providerCalls?: number;
+    endpointAttempts?: number;
+    retryAttempts?: number;
+    failedProviderCalls?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    thoughtTokens?: number;
+    totalTokens?: number;
+    pricing?: {
+      inputCostPerMillionUsd: number | null;
+      outputCostPerMillionUsd: number | null;
+      pricingVerified?: boolean;
+    } | null;
     now?: Date;
   }
 ): AssistantUsageState {
   const now = entry.now ?? new Date();
   const day = todayDayKey(now);
   const month = currentMonthKey(now);
+  const inputTokens = Math.max(0, Math.round(entry.inputTokens ?? 0));
+  const outputTokens = Math.max(0, Math.round(entry.outputTokens ?? 0));
+  const thoughtTokens = Math.max(0, Math.round(entry.thoughtTokens ?? 0));
+  const totalTokens = Math.max(
+    0,
+    Math.round(entry.totalTokens ?? (inputTokens + outputTokens))
+  );
+  const providerCalls = Math.max(0, Math.round(entry.providerCalls ?? (entry.countAttempt ? 1 : 0)));
+  const endpointAttempts = Math.max(
+    providerCalls,
+    Math.round(entry.endpointAttempts ?? providerCalls)
+  );
+  const retryAttempts = Math.max(0, Math.round(entry.retryAttempts ?? 0));
+  const failedProviderCalls = Math.max(
+    0,
+    Math.round(entry.failedProviderCalls ?? (entry.aborted ? 0 : 1))
+  );
+  const estimatedCostUsd =
+    totalTokens > 0 ? estimateTokenCostUsd(inputTokens, outputTokens, entry.pricing) : null;
+
   const delta: AssistantUsageBucket = {
     ...createEmptyUsageBucket(),
     attemptedRequests: entry.countAttempt ? 1 : 0,
     logicalRequests: entry.countAttempt ? 1 : 0,
-    providerCalls: Math.max(0, Math.round(entry.providerCalls ?? (entry.countAttempt ? 1 : 0))),
+    providerCalls,
+    endpointAttempts,
+    retryAttempts,
+    failedProviderCalls,
     failedRequests: entry.aborted ? 0 : 1,
     abortedRequests: entry.aborted ? 1 : 0,
+    inputTokens,
+    outputTokens,
+    ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+    totalTokens,
+    estimatedCostUsd,
   };
+
+  const nextByModel: Record<string, AssistantModelUsageSummary> = { ...(state.byModel || {}) };
+  if (entry.model && entry.model.trim() && (totalTokens > 0 || providerCalls > 0)) {
+    const mid = entry.model.trim();
+    const prevM = nextByModel[mid] || {
+      requests: 0,
+      providerCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      lastUsedAt: 0,
+    };
+    const nextModelThought = (prevM.thoughtTokens ?? 0) + thoughtTokens;
+    nextByModel[mid] = {
+      requests: prevM.requests,
+      providerCalls: (prevM.providerCalls ?? prevM.requests) + providerCalls,
+      inputTokens: prevM.inputTokens + inputTokens,
+      outputTokens: prevM.outputTokens + outputTokens,
+      ...(nextModelThought > 0 ? { thoughtTokens: nextModelThought } : {}),
+      totalTokens: prevM.totalTokens + totalTokens,
+      lastUsedAt: now.getTime(),
+    };
+  }
+
   return {
     ...state,
     daily: { ...state.daily, [day]: addToBucket(state.daily[day], delta) },
@@ -505,6 +597,7 @@ export function recordAssistantError(
           },
         }
       : {}),
+    byModel: nextByModel,
     ...(entry.aborted
       ? {}
       : {
@@ -560,6 +653,9 @@ export function getUsageTotals(state: AssistantUsageState, now = new Date()) {
     allTime.abortedRequests += bucket.abortedRequests;
     allTime.logicalRequests = (allTime.logicalRequests ?? 0) + (bucket.logicalRequests ?? bucket.attemptedRequests);
     allTime.providerCalls = (allTime.providerCalls ?? 0) + (bucket.providerCalls ?? bucket.attemptedRequests);
+    allTime.endpointAttempts = (allTime.endpointAttempts ?? 0) + (bucket.endpointAttempts ?? bucket.providerCalls ?? bucket.attemptedRequests);
+    allTime.retryAttempts = (allTime.retryAttempts ?? 0) + (bucket.retryAttempts ?? 0);
+    allTime.failedProviderCalls = (allTime.failedProviderCalls ?? 0) + (bucket.failedProviderCalls ?? 0);
     allTime.inputTokens += bucket.inputTokens;
     allTime.outputTokens += bucket.outputTokens;
     if (bucket.thoughtTokens) {

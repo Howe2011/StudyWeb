@@ -2,17 +2,22 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
+  Calendar,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  HelpCircle,
+  Layers,
   ListChecks,
   Loader2,
   PencilLine,
   Search,
   ShieldAlert,
   Sparkles,
+  Target,
   X,
   XCircle,
 } from 'lucide-react';
@@ -27,7 +32,12 @@ function targetIcon(resourceType: AgentPendingAction['preview']['resourceType'])
   ) {
     return FolderOpen;
   }
+  if (resourceType === 'spec_topic') return Target;
+  if (resourceType === 'flashcard') return Layers;
+  if (resourceType === 'mcq_question') return HelpCircle;
   if (resourceType === 'mcq_deck' || resourceType === 'flashcard_deck') return ListChecks;
+  if (resourceType === 'task') return CheckSquare;
+  if (resourceType === 'calendar_block' || resourceType === 'schedule_plan') return Calendar;
   if (resourceType === 'note') return BookOpen;
   return PencilLine;
 }

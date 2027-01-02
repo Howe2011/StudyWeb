@@ -61,6 +61,10 @@ export interface AssistantMessageTokenUsage {
   totalTokens: number;
   thoughtTokens?: number;
   providerCalls?: number;
+  endpointAttempts?: number;
+  retryAttempts?: number;
+  failedProviderCalls?: number;
+  partial?: boolean;
   latencyMs?: number;
   contextTokensEstimate?: number;
   historyTokensEstimate?: number;

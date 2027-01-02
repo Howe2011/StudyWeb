@@ -68,16 +68,22 @@ import {
 } from '../lib/assistant/modelCapabilities';
 import { buildOrchestrationPlan } from '../lib/assistant/modelOrchestrator';
 import {
+  AgentMcqCardInput,
+  AgentMcqDeckDetail,
   AgentMcqHydrationResult,
   AgentModelStep,
   AgentPendingAction,
+  AgentTurnError,
   createUserApprovalToken,
   StudyWebAgentGateway,
 } from '../lib/agent';
 import {
+  deleteMcqDeckApi,
   fetchMcqDecksApi,
   getStoredMcqBackendMode,
   loadMcqDeckCardsApi,
+  persistMcqDeckApi,
+  updateMcqDeckFullApi,
   updateMcqDeckMetaApi,
 } from '../lib/mcqDeckApi';
 import { AssistantArtifactMode } from '../lib/assistantArtifactSchema';
@@ -813,6 +819,210 @@ export function AssistantView({
       };
     };
 
+    const mergeCloudDeckSummaries = (
+      summaries: Array<{
+        id: string;
+        title: string;
+        subject?: string;
+        cardCount: number;
+        sections?: CloudQuizDeck['sections'];
+        updatedAt?: string;
+        createdAt?: string;
+      }>
+    ): CloudQuizDeck[] => {
+      const existingById = new Map(mcqDecksRef.current.map((d) => [d.id, d]));
+      return summaries.map((s) => {
+        const existing = existingById.get(s.id);
+        return {
+          ...existing,
+          id: s.id,
+          title: s.title,
+          subject: s.subject || existing?.subject || 'General',
+          cardCount: s.cardCount,
+          sections: s.sections ?? existing?.sections ?? [],
+          createdAt: s.createdAt || existing?.createdAt || s.updatedAt || existing?.updatedAt || new Date().toISOString(),
+          updatedAt: s.updatedAt || existing?.updatedAt || new Date().toISOString(),
+          cards: existing?.cards ?? [],
+        };
+      });
+    };
+
+    const loadMcqDeckDetail = async (deckId: string): Promise<AgentMcqDeckDetail | null> => {
+      const mode = getStoredMcqBackendMode();
+      let summary = mcqDecksRef.current.find((d) => d.id === deckId);
+      if (!summary) {
+        try {
+          const fresh = await fetchMcqDecksApi(mode, { force: true });
+          const nextDecks = mergeCloudDeckSummaries(fresh.decks);
+          mcqDecksRef.current = nextDecks;
+          setMcqDecks(nextDecks);
+          summary = nextDecks.find((d) => d.id === deckId);
+        } catch {
+          return null;
+        }
+      }
+      if (!summary) return null;
+      try {
+        const cards = await loadMcqDeckCardsApi(mode, deckId, {
+          expectedCardCount: summary.cardCount,
+        });
+        if (cards.length > 0) {
+          const nextDecks = mcqDecksRef.current.map((d) =>
+            d.id === deckId ? { ...d, cards } : d
+          );
+          mcqDecksRef.current = nextDecks;
+          setMcqDecks(nextDecks);
+        }
+        return {
+          id: summary.id,
+          title: summary.title,
+          subject: summary.subject || 'General',
+          cardCount: Math.max(summary.cardCount || 0, cards.length),
+          sections: summary.sections || [],
+          cards: cards.map((c) => ({
+            ...(c.id ? { id: c.id } : {}),
+            question: c.question,
+            answer: c.answer,
+            section: c.section || 'General',
+            ...(Array.isArray(c.options) ? { options: c.options } : {}),
+            ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+            ...(c.cardId ? { cardId: c.cardId } : {}),
+            ...(c.learningItemId ? { learningItemId: c.learningItemId } : {}),
+            ...(c.explanation ? { explanation: c.explanation } : {}),
+            ...(c.difficulty ? { difficulty: c.difficulty } : {}),
+          })),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const createMcqDeck = async (params: {
+      title: string;
+      subject: string;
+      cards: AgentMcqCardInput[];
+    }) => {
+      const mode = getStoredMcqBackendMode();
+      try {
+        const res = await persistMcqDeckApi(mode, params.title, {
+          subject: params.subject,
+          cards: params.cards.map((c) => ({
+            question: c.question,
+            answer: c.answer ?? '',
+            section: c.section || 'General',
+            ...(c.options ? { options: c.options } : {}),
+            ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+            ...(c.cardId ? { cardId: c.cardId } : {}),
+            ...(c.learningItemId ? { learningItemId: c.learningItemId } : {}),
+            ...(c.explanation ? { explanation: c.explanation } : {}),
+            ...(c.difficulty ? { difficulty: c.difficulty } : {}),
+          })),
+        });
+        let verified = true;
+        try {
+          const readBack = await fetchMcqDecksApi(mode, { force: true });
+          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+          mcqDecksRef.current = nextDecks;
+          setMcqDecks(nextDecks);
+          verified = nextDecks.some((d) => d.id === res.deck.id);
+        } catch {
+          verified = false;
+        }
+        refreshMcqDecks();
+        return { ok: true, deck: res.deck, verified };
+      } catch (err) {
+        return {
+          ok: false,
+          verified: false,
+          error: err instanceof Error ? err.message : 'Unable to create MCQ deck.',
+        };
+      }
+    };
+
+    const updateMcqDeck = async (params: {
+      deckId: string;
+      title?: string;
+      subject?: string;
+      cards?: AgentMcqCardInput[];
+    }) => {
+      const mode = getStoredMcqBackendMode();
+      try {
+        const res = await updateMcqDeckFullApi(mode, params.deckId, {
+          ...(typeof params.title === 'string' ? { title: params.title } : {}),
+          ...(typeof params.subject === 'string' ? { subject: params.subject } : {}),
+          ...(Array.isArray(params.cards)
+            ? {
+                cards: params.cards.map((c) => ({
+                  ...(c.id ? { id: c.id } : {}),
+                  question: c.question,
+                  answer: c.answer ?? '',
+                  section: c.section || 'General',
+                  ...(c.options ? { options: c.options } : {}),
+                  ...(typeof c.correctIndex === 'number' ? { correctIndex: c.correctIndex } : {}),
+                  ...(c.cardId ? { cardId: c.cardId } : {}),
+                  ...(c.learningItemId ? { learningItemId: c.learningItemId } : {}),
+                  ...(c.explanation ? { explanation: c.explanation } : {}),
+                  ...(c.difficulty ? { difficulty: c.difficulty } : {}),
+                })),
+              }
+            : {}),
+        });
+        let verified = !res.pendingSync;
+        try {
+          const readBack = await fetchMcqDecksApi(mode, { force: true });
+          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+          mcqDecksRef.current = nextDecks;
+          setMcqDecks(nextDecks);
+          const found = nextDecks.find((d) => d.id === params.deckId);
+          verified = Boolean(
+            found &&
+              !res.pendingSync &&
+              (!params.cards || found.cardCount === params.cards.length)
+          );
+        } catch {
+          verified = false;
+        }
+        refreshMcqDecks();
+        return {
+          ok: true,
+          deck: res.deck,
+          pendingSync: res.pendingSync,
+          verified,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          verified: false,
+          error: err instanceof Error ? err.message : 'Unable to update MCQ deck.',
+        };
+      }
+    };
+
+    const deleteMcqDeck = async (deckId: string) => {
+      const mode = getStoredMcqBackendMode();
+      try {
+        await deleteMcqDeckApi(mode, deckId);
+        let verified = false;
+        try {
+          const readBack = await fetchMcqDecksApi(mode, { force: true });
+          const nextDecks = mergeCloudDeckSummaries(readBack.decks);
+          mcqDecksRef.current = nextDecks;
+          setMcqDecks(nextDecks);
+          verified = !nextDecks.some((d) => d.id === deckId);
+        } catch {
+          verified = false;
+        }
+        refreshMcqDecks();
+        return { ok: true, verified };
+      } catch (err) {
+        return {
+          ok: false,
+          verified: false,
+          error: err instanceof Error ? err.message : 'Unable to delete MCQ deck.',
+        };
+      }
+    };
+
     const access = {
       getWorkspace: () => workspaceRef.current,
       getMcqDecks: () => mcqDecksRef.current,
@@ -820,6 +1030,10 @@ export function AssistantView({
       renameMcqDeck,
       moveMcqDeckSubject,
       ensureMcqDecksHydrated,
+      loadMcqDeckDetail,
+      createMcqDeck,
+      updateMcqDeck,
+      deleteMcqDeck,
       uid,
     };
     if (!gatewayRef.current || gatewayUidRef.current !== uid) {
@@ -1051,16 +1265,19 @@ export function AssistantView({
       efficiencyPreset: prefs.efficiencyPreset,
     });
 
-    const modelId = plan.selectedModelId || currentModelMeta?.id || selectedModel || '';
-    if (!modelId) {
+    if (plan.modelSelectionSource === 'none_compatible' || !plan.selectedModelId) {
       setModelUnavailableNotice(
-        'No live Gemini model is available yet. Open AI Settings and refresh models for your key.'
+        plan.unavailableReason ||
+          'No live Gemini model supports this request’s required capabilities and context size. Refresh models in AI Settings or narrow your attached context.'
       );
       return;
     }
 
+    const modelId = plan.selectedModelId;
     if (plan.modelSelectionSource === 'manual_fallback' && plan.fallbackNotice) {
       setModelUnavailableNotice(plan.fallbackNotice);
+    } else if (modelUnavailableNotice) {
+      setModelUnavailableNotice(null);
     }
 
     if (!chatId || !base.some((c) => c.id === chatId)) {
@@ -1186,6 +1403,9 @@ export function AssistantView({
     const controller = new AbortController();
     abortRef.current = controller;
     const requestStartedAt = Date.now();
+    let trackedEndpointAttempts = 0;
+    let trackedRetryAttempts = 0;
+    let trackedFailedCalls = 0;
     setUsage((prev) => recordAssistantAttempt(prev, { provider: 'gemini', logicalTask: true }));
 
     try {
@@ -1215,12 +1435,19 @@ export function AssistantView({
           thinkingSource: plan.thinkingSource,
           limits: plan.limits,
           signal: controller.signal,
+          getAttemptStats: () => ({
+            endpointAttempts: trackedEndpointAttempts,
+            retryAttempts: trackedRetryAttempts,
+            failedCalls: trackedFailedCalls,
+          }),
           systemInstruction: [
             'You are StudyWeb AI, an intelligent study agent embedded in the user’s StudyWeb workspace.',
-            'Follow an inspect → propose → approve → execute → verify workflow. Inspect the workspace using your registered read tools: get_workspace_overview, list_folders (which preserves separate note, flashcard, and MCQ folder stores), get_subject_structure, search_resources, get_resource, get_resource_relationships, and get_app_capabilities.',
-            'When search_resources returns exhaustive: false or truncated: true, or get_resource returns cardsContentLoaded: false or coverageStatus: partial/unloaded, report those limitations honestly rather than claiming full coverage.',
-            'When the user asks to create, edit, organize, create a folder, move, or rename resources, propose the appropriate registered write tool (create_note, append_to_note, update_note, create_folder, move_resource, rename_resource, or organize_resources for chained multi-step organization). NEVER claim a change has been saved until the user approves the preview card in the UI.',
-            'You have NO deletion, bulk-editing, credential, encryption, security, or DOM-manipulation tools. Refuse politely if asked.',
+            'Follow an inspect → propose → approve → execute → verify workflow using only the tools registered for this turn.',
+            'You can inspect and operate across: Notes & Folders (keeping note, flashcard, and MCQ folder stores strictly separate), Subjects & Specifications (list_subjects, inspect_specification, compare_spec_coverage, update_topic_progress, add_spec_topic, update_spec_topic), Flashcards (list_flashcards, analyze_flashcards, create_flashcards, update_flashcard, move_flashcards, merge_duplicate_flashcards, delete_flashcards), MCQ Decks & Questions (list_mcq_decks, inspect_mcq_deck, search_mcq_questions, create_mcq_deck, append_mcq_questions, update_mcq_question, reorder_mcq_questions, merge_mcq_decks, delete_mcq_questions, delete_mcq_deck), Planner Tasks & Calendar (list_tasks, create_task, update_task, delete_task, list_calendar_blocks, create_calendar_block, update_calendar_block, delete_calendar_block, propose_revision_schedule), and Cross-Workspace Weak-Area Analysis (analyze_weak_areas).',
+            'When a user asks to generate study content (notes, flashcards, MCQs, or a quiz) AND save/create/update it inside their workspace, inspect the relevant context first, generate the structured content cleanly, and propose the corresponding write tool so the user can review and confirm saving it.',
+            'When search_resources returns exhaustive: false or truncated: true, or get_resource/inspect_mcq_deck reports unloaded or partial content, report those limitations honestly rather than claiming full coverage.',
+            'NEVER claim a creation, edit, move, merge, or deletion has been saved until the user explicitly approves the action card in the UI.',
+            'Scoped high-impact deletions are limited strictly to flashcards, MCQ questions, MCQ decks, tasks, and calendar blocks and always require explicit confirmation. You have NO note deletion, bulk-wipe, purge, credential, encryption, security, or DOM-manipulation tools—refuse politely if asked.',
             'Format normal replies with clean Markdown, tables, code blocks, and KaTeX math. Never expose internal tool names or raw JSON arguments in your explanation.',
           ].join(' '),
           callModelStep: async (stepReq) => {
@@ -1232,6 +1459,13 @@ export function AssistantView({
                 thinkingLevel: stepReq.thinkingLevel,
                 // Bounded retry ONLY on read-only steps — never risk duplicate write proposals on flaky network.
                 allowTransientRetry: !plan.includeWrites,
+                onAttempt: () => {
+                  trackedEndpointAttempts += 1;
+                },
+                onRetry: () => {
+                  trackedRetryAttempts += 1;
+                  trackedFailedCalls += 1;
+                },
                 tools: stepReq.tools.map((t) => ({
                   type: 'function',
                   name: t.name,
@@ -1255,6 +1489,7 @@ export function AssistantView({
                 usage: res.usage,
               };
             } catch (stepErr) {
+              trackedFailedCalls += 1;
               if (stepErr instanceof Error && stepErr.name === 'AbortError') {
                 throw new AssistantProviderError('aborted', 'Response stopped.');
               }
@@ -1301,7 +1536,7 @@ export function AssistantView({
             decisionMeta: finalDecisionMeta,
             ...(agentResult.activities.length > 0 ? { agentActivities: agentResult.activities } : {}),
             ...(agentResult.pendingActions.length > 0 ? { pendingActions: agentResult.pendingActions } : {}),
-            ...(agentResult.usage.totalTokens > 0
+            ...(agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0
               ? {
                   tokenUsage: {
                     model: modelId,
@@ -1312,6 +1547,9 @@ export function AssistantView({
                       ? { thoughtTokens: agentResult.usage.thoughtTokens }
                       : {}),
                     providerCalls: Math.max(1, agentResult.apiCallCount),
+                    endpointAttempts: Math.max(1, agentResult.endpointAttempts),
+                    ...(agentResult.retryAttempts > 0 ? { retryAttempts: agentResult.retryAttempts } : {}),
+                    ...(agentResult.failedCalls > 0 ? { failedProviderCalls: agentResult.failedCalls } : {}),
                     latencyMs,
                     contextTokensEstimate: bundle.estimatedTokens,
                     historyTokensEstimate: packedHistory.historyTokensEstimate,
@@ -1320,7 +1558,7 @@ export function AssistantView({
               : {}),
           }))
         );
-        if (agentResult.usage.totalTokens > 0) {
+        if (agentResult.usage.totalTokens > 0 || agentResult.endpointAttempts > 0) {
           setUsage((prev) =>
             recordAssistantUsage(prev, {
               provider: 'gemini',
@@ -1330,6 +1568,9 @@ export function AssistantView({
               thoughtTokens: agentResult.usage.thoughtTokens,
               totalTokens: agentResult.usage.totalTokens,
               providerCalls: Math.max(1, agentResult.apiCallCount),
+              endpointAttempts: Math.max(1, agentResult.endpointAttempts),
+              retryAttempts: agentResult.retryAttempts,
+              failedProviderCalls: agentResult.failedCalls,
               latencyMs,
               contextTokensEstimate: bundle.estimatedTokens,
               historyTokensEstimate: packedHistory.historyTokensEstimate,
@@ -1355,6 +1596,13 @@ export function AssistantView({
             ...(byokConfig.verifiedModel ? { verifiedModel: byokConfig.verifiedModel } : {}),
           },
           signal: controller.signal,
+          onAttempt: () => {
+            trackedEndpointAttempts += 1;
+          },
+          onRetry: () => {
+            trackedRetryAttempts += 1;
+            trackedFailedCalls += 1;
+          },
           onDelta: (delta) => {
             setConversations((prev) =>
               updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
@@ -1386,6 +1634,7 @@ export function AssistantView({
           onUsage: (u) => {
             const latencyMs = Math.max(1, Date.now() - requestStartedAt);
             const usedModelMeta = liveAvailableModels.find((m) => m.id === u.model) ?? modelMeta;
+            const streamEndpointAttempts = Math.max(1, trackedEndpointAttempts);
             setUsage((prev) =>
               recordAssistantUsage(prev, {
                 provider: 'gemini',
@@ -1395,6 +1644,9 @@ export function AssistantView({
                 thoughtTokens: u.thoughtTokens,
                 totalTokens: u.totalTokens,
                 providerCalls: 1,
+                endpointAttempts: streamEndpointAttempts,
+                retryAttempts: trackedRetryAttempts,
+                failedProviderCalls: trackedFailedCalls,
                 latencyMs,
                 contextTokensEstimate: bundle.estimatedTokens,
                 historyTokensEstimate: packedHistory.historyTokensEstimate,
@@ -1417,6 +1669,9 @@ export function AssistantView({
                   totalTokens: u.totalTokens,
                   ...(u.thoughtTokens && u.thoughtTokens > 0 ? { thoughtTokens: u.thoughtTokens } : {}),
                   providerCalls: 1,
+                  endpointAttempts: streamEndpointAttempts,
+                  ...(trackedRetryAttempts > 0 ? { retryAttempts: trackedRetryAttempts } : {}),
+                  ...(trackedFailedCalls > 0 ? { failedProviderCalls: trackedFailedCalls } : {}),
                   latencyMs,
                   contextTokensEstimate: bundle.estimatedTokens,
                   historyTokensEstimate: packedHistory.historyTokensEstimate,
@@ -1428,30 +1683,87 @@ export function AssistantView({
         void refreshServerUsage();
       }
     } catch (err) {
+      const turnError = err instanceof AgentTurnError ? err : null;
+      const rootErr = turnError ? turnError.causeError : err;
       const code =
-        err instanceof AssistantProviderError
-          ? err.code
-          : err instanceof Error && err.name === 'AbortError'
+        rootErr instanceof AssistantProviderError
+          ? rootErr.code
+          : rootErr instanceof Error && rootErr.name === 'AbortError'
             ? 'aborted'
             : 'provider_error';
       const message =
-        err instanceof Error ? err.message : 'Unable to complete the assistant request.';
+        turnError?.message ||
+        (rootErr instanceof Error ? rootErr.message : 'Unable to complete the assistant request.');
+      const usedModelMeta = liveAvailableModels.find((m) => m.id === modelId) ?? null;
+      const latencyMs = Math.max(1, Date.now() - requestStartedAt);
+      const finalProviderCalls = turnError
+        ? Math.max(1, turnError.apiCallCount)
+        : Math.max(1, trackedEndpointAttempts > 0 ? 1 : 0);
+      const finalEndpointAttempts = turnError
+        ? Math.max(finalProviderCalls, turnError.endpointAttempts)
+        : Math.max(finalProviderCalls, trackedEndpointAttempts);
+      const finalRetryAttempts = turnError ? turnError.retryAttempts : trackedRetryAttempts;
+      const finalFailedCalls = turnError
+        ? turnError.failedCalls
+        : Math.max(trackedFailedCalls, code === 'aborted' ? 0 : 1);
+      const partialUsage = turnError?.partialUsage;
+
       setUsage((prev) =>
         recordAssistantError(prev, {
           provider: 'gemini',
+          model: modelId,
           code,
           message,
           aborted: code === 'aborted',
           countAttempt: false,
-          providerCalls: 1,
+          providerCalls: finalProviderCalls,
+          endpointAttempts: finalEndpointAttempts,
+          retryAttempts: finalRetryAttempts,
+          failedProviderCalls: finalFailedCalls,
+          ...(partialUsage
+            ? {
+                inputTokens: partialUsage.inputTokens,
+                outputTokens: partialUsage.outputTokens,
+                thoughtTokens: partialUsage.thoughtTokens,
+                totalTokens: partialUsage.totalTokens,
+                pricing: usedModelMeta,
+              }
+            : {}),
         })
       );
       setConversations((prev) =>
         updateMessageInConversation(prev, chatId!, assistantMsgId, (m) => ({
           ...m,
+          ...(turnError && turnError.activities.length > 0
+            ? { agentActivities: turnError.activities }
+            : {}),
+          ...(turnError && turnError.pendingActions.length > 0
+            ? { pendingActions: turnError.pendingActions }
+            : {}),
+          ...(partialUsage && (partialUsage.totalTokens > 0 || finalEndpointAttempts > 0)
+            ? {
+                tokenUsage: {
+                  model: modelId,
+                  inputTokens: partialUsage.inputTokens,
+                  outputTokens: partialUsage.outputTokens,
+                  totalTokens: partialUsage.totalTokens,
+                  ...(partialUsage.thoughtTokens > 0
+                    ? { thoughtTokens: partialUsage.thoughtTokens }
+                    : {}),
+                  providerCalls: finalProviderCalls,
+                  endpointAttempts: finalEndpointAttempts,
+                  ...(finalRetryAttempts > 0 ? { retryAttempts: finalRetryAttempts } : {}),
+                  ...(finalFailedCalls > 0 ? { failedProviderCalls: finalFailedCalls } : {}),
+                  partial: true,
+                  latencyMs,
+                  contextTokensEstimate: bundle.estimatedTokens,
+                  historyTokensEstimate: packedHistory.historyTokensEstimate,
+                },
+              }
+            : {}),
           error:
             code === 'aborted'
-              ? m.content
+              ? m.content || (turnError && turnError.pendingActions.length > 0)
                 ? 'Response stopped — partial output kept.'
                 : 'Response stopped before completion.'
               : code === 'stream_interrupted' && m.content

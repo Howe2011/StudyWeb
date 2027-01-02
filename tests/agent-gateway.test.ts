@@ -309,15 +309,15 @@ function createMockRes() {
   };
 }
 
-test('Tool Registry registers 7 read + 7 write tools and rejects forbidden names', () => {
+test('Tool Registry registers 19 read + 28 write tools (47 total) and rejects forbidden names', () => {
   const registry = new AgentToolRegistry();
   registerDefaultStudyWebTools(registry);
 
   const all = registry.getDeclarations();
-  assert.equal(all.length, 14);
+  assert.equal(all.length, 47);
 
   const readOnly = registry.getDeclarations({ includeWrites: false });
-  assert.equal(readOnly.length, 7);
+  assert.equal(readOnly.length, 19);
 
   const noteTools = registry.getDeclarations({ categories: ['notes'] });
   assert.ok(noteTools.some((t) => t.name === 'create_note'));

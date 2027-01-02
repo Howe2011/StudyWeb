@@ -7,7 +7,8 @@
  * - MCQs and generated flashcards share persistent learning mastery via explicit
  *   `learningItemId` / `sourceMcqCardId` relationships, while keeping folder organization
  *   across `noteFolders`, `deckGroups`, and `mcqFolders` strictly distinct.
- * - Deletion, credential access, and DOM manipulation are intentionally disallowed.
+ * - Scoped deletions are restricted to an explicit high-impact allowlist; note/bulk/purge
+ *   deletions, credential access, and DOM manipulation remain permanently disallowed.
  */
 
 import type { WorkspaceTab } from '../../types.ts';
@@ -18,6 +19,7 @@ export type StudyWebCapabilityDomainId =
   | 'learning_practice'
   | 'planner_tasks'
   | 'subjects_curriculum'
+  | 'workspace_analysis'
   | 'navigation_ui';
 
 export interface StudyWebPlannedCapabilityContract {
@@ -87,27 +89,34 @@ export const STUDYWEB_DOMAIN_SPECS: readonly StudyWebCapabilityDomainSpec[] = [
     id: 'learning_practice',
     label: 'Learning & Practice (Unified Flashcards & MCQs)',
     summary:
-      'Inspect flashcard decks, MCQ decks, question contents (hydrated on demand), due counts, and cross-format learning links.',
-    status: 'partial',
+      'Full read/write/organize control over flashcard decks and MCQ decks/questions (hydrated via canonical storage APIs), including duplicate detection, merging, reordering, SRS-preserving edits, MCQ↔flashcard sync/detach, and scoped high-impact deletions.',
+    status: 'active',
     domainInvariants: [
       'MCQs and their generated flashcards test the same underlying learning item (`learningItemId` / `sourceMcqCardId`).',
+      'Editing an MCQ-linked flashcard preserves SRS history and marks `userEdited: true` so future syncs never overwrite user changes.',
+      'Editing, reordering, merging, or deleting MCQ questions requires a fully hydrated deck and refuses partial snapshots.',
       'Moving or organizing an MCQ deck across subjects or folders never alters flashcard decks unless explicitly requested.',
-      'Re-organizing flashcard decks strictly preserves SRS box, ease, interval, dueAt, and MCQ lineage.',
     ],
-    registeredTools: ['get_resource', 'search_resources', 'get_resource_relationships'],
+    registeredTools: [
+      'list_flashcards',
+      'analyze_flashcards',
+      'create_flashcards',
+      'update_flashcard',
+      'move_flashcards',
+      'merge_duplicate_flashcards',
+      'delete_flashcards',
+      'list_mcq_decks',
+      'inspect_mcq_deck',
+      'search_mcq_questions',
+      'create_mcq_deck',
+      'append_mcq_questions',
+      'update_mcq_question',
+      'reorder_mcq_questions',
+      'merge_mcq_decks',
+      'delete_mcq_questions',
+      'delete_mcq_deck',
+    ],
     plannedContracts: [
-      {
-        id: 'add_flashcards_to_deck',
-        description: 'Propose adding validated flashcards linked to a note or subject.',
-        status: 'planned',
-        permissionTier: 'ordinary_write',
-      },
-      {
-        id: 'add_mcq_questions',
-        description: 'Propose creating or extending an MCQ deck with unified flashcard sync option.',
-        status: 'planned',
-        permissionTier: 'ordinary_write',
-      },
       {
         id: 'record_practice_session_intent',
         description: 'Launch a focused review session targeting due cards or weak topics.',
@@ -120,24 +129,31 @@ export const STUDYWEB_DOMAIN_SPECS: readonly StudyWebCapabilityDomainSpec[] = [
     id: 'planner_tasks',
     label: 'Planner, Todos & Study Calendar',
     summary:
-      'Inspect pending study task counts in workspace overview; structured todo/milestone/session tools are defined as planned capability contracts.',
-    status: 'planned',
+      'List, create, update, and delete planner tasks (preserving subject-only references) and study calendar blocks with overlap validation, plus propose conflict-free revision schedules.',
+    status: 'active',
     domainInvariants: [
-      'Planner events and todos mutate only through `StudyWeb` workspace updates with explicit approval.',
+      'Calendar blocks never overlap existing scheduled sessions.',
+      'Tasks preserve `subjectOnly` scope when no specific topic ID is attached.',
+      'Revision schedule proposals avoid duplicate `todoId` scheduling and respect existing blocks.',
+      'All deletions (`delete_task`, `delete_calendar_block`) are high-impact and require explicit confirmation.',
     ],
-    registeredTools: ['get_workspace_overview'],
+    registeredTools: [
+      'list_tasks',
+      'create_task',
+      'update_task',
+      'delete_task',
+      'list_calendar_blocks',
+      'create_calendar_block',
+      'update_calendar_block',
+      'delete_calendar_block',
+      'propose_revision_schedule',
+    ],
     plannedContracts: [
       {
-        id: 'list_planner_items',
-        description: 'Inspect upcoming exams, scheduled study blocks, and pending todos.',
+        id: 'sync_external_calendar',
+        description: 'Two-way sync of scheduled study blocks with external calendar providers.',
         status: 'planned',
-        permissionTier: 'read',
-      },
-      {
-        id: 'schedule_study_task',
-        description: 'Propose adding a study todo or revision block linked to a subject/topic.',
-        status: 'planned',
-        permissionTier: 'ordinary_write',
+        permissionTier: 'high_impact',
       },
     ],
   },
@@ -145,12 +161,21 @@ export const STUDYWEB_DOMAIN_SPECS: readonly StudyWebCapabilityDomainSpec[] = [
     id: 'subjects_curriculum',
     label: 'Subjects & Specification',
     summary:
-      'Inspect subjects, exam boards, exam dates, and hierarchical contents; safely rename subjects with version verification.',
-    status: 'partial',
+      'List subjects, inspect exam specifications, compare coverage across notes/flashcards/MCQs, update topic progress/mastery status, add or update specification topics, and safely rename subjects.',
+    status: 'active',
     domainInvariants: [
       'Renaming a subject preserves its canonical ID so all topics, notes, and flashcards remain attached.',
+      'Updating topic progress or metadata preserves existing note content, linked flashcards, and stable IDs.',
     ],
-    registeredTools: ['get_workspace_overview', 'get_subject_structure', 'get_resource', 'rename_resource'],
+    registeredTools: [
+      'list_subjects',
+      'inspect_specification',
+      'compare_spec_coverage',
+      'update_topic_progress',
+      'add_spec_topic',
+      'update_spec_topic',
+      'rename_resource',
+    ],
     plannedContracts: [
       {
         id: 'create_subject',
@@ -158,13 +183,19 @@ export const STUDYWEB_DOMAIN_SPECS: readonly StudyWebCapabilityDomainSpec[] = [
         status: 'planned',
         permissionTier: 'ordinary_write',
       },
-      {
-        id: 'update_spec_coverage',
-        description: 'Mark specification checklist items complete or link notes.',
-        status: 'planned',
-        permissionTier: 'ordinary_write',
-      },
     ],
+  },
+  {
+    id: 'workspace_analysis',
+    label: 'Cross-Workspace Analysis',
+    summary:
+      'Synthesize weak areas across specification progress, flashcard SRS history/due counts, overdue planner tasks, and note coverage without mutating workspace data.',
+    status: 'active',
+    domainInvariants: [
+      'Analysis tools are strictly read-only and report data coverage limitations honestly.',
+    ],
+    registeredTools: ['analyze_weak_areas', 'get_app_capabilities'],
+    plannedContracts: [],
   },
   {
     id: 'navigation_ui',
@@ -214,7 +245,7 @@ export function buildCapabilitiesSnapshot(registry: AgentToolRegistry) {
       high_impact: 'Always requires explicit user confirmation with itemized preview and conflict checks.',
     },
     prohibitedBoundaries: [
-      'Deletion, purge, wipe, and unrestricted bulk-editing operations are not exposed.',
+      'Only explicitly allowlisted scoped deletions (`delete_flashcards`, `delete_mcq_questions`, `delete_mcq_deck`, `delete_task`, `delete_calendar_block`) are permitted as high-impact actions; note deletion, purge, wipe, and unrestricted bulk-editing operations remain permanently blocked.',
       'API keys, user credentials, encryption keys, and security/permission settings are permanently off-limits.',
       'Direct DOM manipulation or synthetic UI click automation is prohibited; navigation uses declarative intents only.',
     ],

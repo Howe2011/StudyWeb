@@ -40,13 +40,33 @@ export const DEFAULT_PERMISSION_POLICY: AgentPermissionPolicy = {
   approvalTtlMs: DEFAULT_APPROVAL_TTL_MS,
 };
 
-const FORBIDDEN_NAME_PATTERN =
-  /(?:api[_-]?key|secret|credential|password|passphrase|token|encryption|decrypt|dek|kek|salt|auth|permission|role|admin|security|firewall|billing|delete|purge|wipe|bulk)/i;
+/**
+ * Explicitly allowlisted narrowly scoped study-resource deletion tools.
+ * Every allowlisted tool MUST carry `permissionTier: 'high_impact'`, require exact
+ * target IDs and preview counts, and undergo explicit user confirmation.
+ * Broad/inferred deletion, purge, wipe, and bulk-editing remain permanently blocked.
+ */
+export const ALLOWED_RESOURCE_DELETE_TOOLS: ReadonlySet<string> = new Set([
+  'delete_flashcards',
+  'delete_mcq_questions',
+  'delete_mcq_deck',
+  'delete_task',
+  'delete_calendar_block',
+]);
+
+const FORBIDDEN_SECURITY_PATTERN =
+  /(?:api[_-]?key|secret|credential|password|passphrase|token|encryption|decrypt|dek|kek|salt|auth|permission|role|admin|security|firewall|billing|purge|wipe|bulk|sql|db_|exec|eval|fs_|config)/i;
+
+const FORBIDDEN_DELETE_PATTERN = /delete/i;
 
 export function isForbiddenAgentToolName(name: string): boolean {
   const clean = name.trim();
   if (!clean) return true;
-  return FORBIDDEN_NAME_PATTERN.test(clean);
+  if (FORBIDDEN_SECURITY_PATTERN.test(clean)) return true;
+  if (FORBIDDEN_DELETE_PATTERN.test(clean) && !ALLOWED_RESOURCE_DELETE_TOOLS.has(clean)) {
+    return true;
+  }
+  return false;
 }
 
 /** Deterministic canonical JSON serialization with sorted object keys. */

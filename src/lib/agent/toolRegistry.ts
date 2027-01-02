@@ -25,7 +25,7 @@ export class AgentToolRegistry {
     }
     if (isForbiddenAgentToolName(name)) {
       throw new Error(
-        `Refusing to register forbidden tool "${name}": security, credential, and deletion tools are blocked.`
+        `Refusing to register forbidden tool "${name}": security, credential, bulk/purge/wipe, and non-allowlisted deletion tools are blocked.`
       );
     }
     this.tools.set(name, tool as unknown as AgentToolDefinition<Record<string, unknown>>);

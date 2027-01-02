@@ -46,6 +46,30 @@ function redactFreeText(raw: string, fallback: string, maxLen = 140): string {
   return withoutQuotes.slice(0, maxLen);
 }
 
+const ALLOWED_JOURNAL_ERROR_CATEGORIES = new Set([
+  'conflict',
+  'validation_failed',
+  'not_found',
+  'storage_error',
+  'permission_blocked',
+  'limit_reached',
+  'execution_error',
+]);
+
+function classifyJournalError(raw?: string): string {
+  const text = String(raw || '').trim();
+  if (!text) return 'execution_error';
+  if (ALLOWED_JOURNAL_ERROR_CATEGORIES.has(text)) return text;
+  const lower = text.toLowerCase();
+  if (lower.includes('conflict') || lower.includes('changed since') || lower.includes('stale')) return 'conflict';
+  if (lower.includes('not found') || lower.includes('missing') || lower.includes('no longer exists')) return 'not_found';
+  if (lower.includes('security policy') || lower.includes('prohibited') || lower.includes('blocked') || lower.includes('forbidden')) return 'permission_blocked';
+  if (lower.includes('limit') || lower.includes('exceeds') || lower.includes('budget')) return 'limit_reached';
+  if (lower.includes('storage') || lower.includes('quota') || lower.includes('sync') || lower.includes('persist')) return 'storage_error';
+  if (lower.includes('invalid') || lower.includes('required') || lower.includes('must be')) return 'validation_failed';
+  return 'execution_error';
+}
+
 function buildSafeNonContentSummary(entry: Pick<AgentJournalEntry, 'toolName' | 'status' | 'summary' | 'affectedResources'>): string {
   const count = Array.isArray(entry.affectedResources) ? entry.affectedResources.length : 0;
   const suffix = count > 1 ? ` (${count} items)` : '';
@@ -81,6 +105,48 @@ function buildSafeNonContentSummary(entry: Pick<AgentJournalEntry, 'toolName' | 
       return 'Renamed resource';
     case 'organize_resources':
       return `Organized resources${suffix}`;
+    case 'update_topic_progress':
+      return 'Updated specification progress';
+    case 'add_spec_topic':
+      return 'Added specification topic';
+    case 'update_spec_topic':
+      return 'Updated specification topic';
+    case 'create_flashcards':
+      return `Created flashcards${suffix}`;
+    case 'update_flashcard':
+      return 'Updated flashcard';
+    case 'move_flashcards':
+      return `Moved flashcards${suffix}`;
+    case 'merge_duplicate_flashcards':
+      return 'Merged duplicate flashcards';
+    case 'delete_flashcards':
+      return `Deleted flashcards${suffix}`;
+    case 'create_mcq_deck':
+      return 'Created MCQ deck';
+    case 'append_mcq_questions':
+      return `Added MCQ questions${suffix}`;
+    case 'update_mcq_question':
+      return 'Updated MCQ question';
+    case 'reorder_mcq_questions':
+      return 'Reordered MCQ questions';
+    case 'merge_mcq_decks':
+      return 'Merged MCQ decks';
+    case 'delete_mcq_questions':
+      return `Deleted MCQ questions${suffix}`;
+    case 'delete_mcq_deck':
+      return 'Deleted MCQ deck';
+    case 'create_task':
+      return 'Created task';
+    case 'update_task':
+      return 'Updated task';
+    case 'delete_task':
+      return 'Deleted task';
+    case 'create_calendar_block':
+      return 'Created calendar block';
+    case 'update_calendar_block':
+      return 'Updated calendar block';
+    case 'delete_calendar_block':
+      return 'Deleted calendar block';
     default:
       return redactFreeText(entry.summary, `Executed ${entry.toolName.replace(/_/g, ' ')}`, 120);
   }
@@ -95,26 +161,28 @@ function toPersistedMetadata(entry: AgentJournalEntry): Omit<AgentJournalEntry, 
     permissionTier: entry.permissionTier,
     status: entry.status,
     summary: buildSafeNonContentSummary(entry),
-    affectedResources: entry.affectedResources.slice(0, 25).map((ref) => ({
-      type: ref.type,
-      id: ref.id,
-      // Never persist user-supplied titles into localStorage; keep non-content label + ID.
-      title: `[${ref.type}]`,
-    })),
+    affectedResources: Array.isArray(entry.affectedResources)
+      ? entry.affectedResources.slice(0, 25).map((ref) => ({
+          type: ref.type,
+          id: ref.id,
+          // Never persist user-supplied titles into localStorage; keep non-content label + ID.
+          title: `[${ref.type}]`,
+        }))
+      : [],
     ...(entry.verification
       ? {
           verification: {
             verified: Boolean(entry.verification.verified),
             message: entry.verification.verified ? 'Verified in workspace.' : 'Pending sync.',
             ...(entry.verification.newVersion
-              ? { newVersion: entry.verification.newVersion.slice(0, 120) }
+              ? { newVersion: String(entry.verification.newVersion).slice(0, 120) }
               : {}),
           },
         }
       : {}),
     ...(entry.error
       ? {
-          error: redactFreeText(entry.error, 'Execution error.', 160),
+          error: classifyJournalError(entry.error),
         }
       : {}),
   };
@@ -151,14 +219,17 @@ export class AgentActionJournal {
         )
         .map((item) => {
           const sanitized = toPersistedMetadata(item as unknown as AgentJournalEntry);
-          if ('previousSnapshot' in item || sanitized.summary !== item.summary) {
+          if (JSON.stringify(item) !== JSON.stringify(sanitized)) {
             needsRewrite = true;
           }
           return sanitized;
         })
         .slice(0, MAX_JOURNAL_ENTRIES);
+      if (cleaned.length !== parsed.length) {
+        needsRewrite = true;
+      }
       if (needsRewrite) {
-        // Scrub any legacy snapshots or unredacted free-form titles/text from localStorage.
+        // Scrub any legacy snapshots, unredacted free-form titles/text, or raw errors from localStorage.
         try {
           globalThis.localStorage?.setItem(this.storageKey, JSON.stringify(cleaned));
         } catch {

@@ -1519,7 +1519,7 @@ export async function handleAssistantChatStream(
   }
 }
 
-const MAX_AGENT_TOOLS = 24;
+const MAX_AGENT_TOOLS = 48;
 const MAX_AGENT_INPUT_STEPS = 80;
 const MAX_AGENT_INPUT_BYTES = 180_000;
 const ALLOWED_AGENT_STEP_TYPES = new Set([
@@ -1529,8 +1529,15 @@ const ALLOWED_AGENT_STEP_TYPES = new Set([
   'function_call',
   'function_result',
 ]);
+const ALLOWED_RESOURCE_DELETE_TOOLS = new Set([
+  'delete_flashcards',
+  'delete_mcq_questions',
+  'delete_mcq_deck',
+  'delete_task',
+  'delete_calendar_block',
+]);
 const FORBIDDEN_AGENT_TOOL_PATTERN =
-  /(?:api[_-]?key|secret|credential|password|passphrase|token|encryption|decrypt|dek|kek|salt|auth|permission|role|admin|security|firewall|billing|delete|purge|wipe|bulk)/i;
+  /(?:api[_-]?key|secret|credential|password|passphrase|token|encryption|decrypt|dek|kek|salt|auth|permission|role|admin|security|firewall|billing|purge|wipe|bulk|sql|db_|exec|eval|fs_|config)/i;
 
 export interface AgentStepToolDeclaration {
   type: 'function';
@@ -1622,7 +1629,10 @@ export function validateAssistantAgentStepRequest(body: unknown): {
         code: 'invalid_request',
       });
     }
-    if (FORBIDDEN_AGENT_TOOL_PATTERN.test(name)) {
+    if (
+      FORBIDDEN_AGENT_TOOL_PATTERN.test(name) ||
+      (/delete/i.test(name) && !ALLOWED_RESOURCE_DELETE_TOOLS.has(name))
+    ) {
       throw Object.assign(new Error(`Tool "${name}" is blocked by security policy.`), {
         statusCode: 403,
         code: 'forbidden_tool',

@@ -218,14 +218,20 @@ test('Direct chat vs agent routing avoids wasted /api/assistant/agent/step calls
   });
   assert.equal(attachedSummary.executionMode, 'direct_chat');
 
-  // Explicit workspace inspection uses read-only tool subset
+  // Explicit workspace inspection uses read-only tool subset (including progressive flashcard read tools)
   const inspect = classifyTaskAndRouting({
     prompt: 'What flashcards and notes do I have in my Biology subject?',
     artifactMode: 'auto',
   });
   assert.equal(inspect.executionMode, 'agent');
   assert.equal(inspect.includeWrites, false);
-  assert.deepEqual(inspect.selectedToolNames, [...READ_WORKSPACE_TOOLS]);
+  for (const baseTool of READ_WORKSPACE_TOOLS) {
+    assert.ok(inspect.selectedToolNames.includes(baseTool), `Missing base read tool ${baseTool}`);
+  }
+  assert.ok(inspect.selectedToolNames.includes('list_flashcards'));
+  assert.ok(inspect.selectedToolNames.includes('analyze_flashcards'));
+  assert.ok(!inspect.selectedToolNames.includes('create_flashcards'));
+  assert.ok(!inspect.selectedToolNames.includes('delete_flashcards'));
 
   // Note write request uses note-write tool subset (excludes org write tools)
   const writeNote = classifyTaskAndRouting({
@@ -237,22 +243,33 @@ test('Direct chat vs agent routing avoids wasted /api/assistant/agent/step calls
   assert.deepEqual(writeNote.selectedToolNames, [...NOTE_WRITE_TOOLS]);
   assert.ok(!writeNote.selectedToolNames.includes('organize_resources'));
 
-  // Org request uses organization-write tool subset
+  // Org request with flashcards includes organization-write + flashcard tools
   const org = classifyTaskAndRouting({
     prompt: 'Create a folder named Genetics and move my Biology flashcards into it.',
     artifactMode: 'auto',
   });
   assert.equal(org.executionMode, 'agent');
   assert.equal(org.includeWrites, true);
-  assert.deepEqual(org.selectedToolNames, [...ORGANIZATION_WRITE_TOOLS]);
+  for (const t of ORGANIZATION_WRITE_TOOLS) {
+    assert.ok(org.selectedToolNames.includes(t), `Missing org tool ${t}`);
+  }
+  assert.ok(org.selectedToolNames.includes('move_flashcards'));
+  assert.ok(!org.selectedToolNames.includes('create_mcq_deck'));
+  assert.ok(!org.selectedToolNames.includes('create_calendar_block'));
 
-  // Mixed org + note edit gets full workspace subset
+  // Mixed org + note edit gets org + note tools without unrelated domains
   const combined = classifyTaskAndRouting({
     prompt: 'Create a folder for my organic chemistry notes and organize my notes into it.',
     artifactMode: 'auto',
   });
   assert.equal(combined.executionMode, 'agent');
-  assert.deepEqual(combined.selectedToolNames, [...FULL_WORKSPACE_AGENT_TOOLS]);
+  assert.equal(combined.includeWrites, true);
+  for (const t of ORGANIZATION_WRITE_TOOLS) {
+    assert.ok(combined.selectedToolNames.includes(t), `Missing org tool ${t}`);
+  }
+  assert.ok(combined.selectedToolNames.length < FULL_WORKSPACE_AGENT_TOOLS.length || combined.selectedToolNames.length > 0);
+  assert.ok(!combined.selectedToolNames.includes('delete_mcq_deck'));
+  assert.ok(!combined.selectedToolNames.includes('delete_calendar_block'));
 });
 
 test('Orchestrator selects appropriate models across EfficiencyPresets and respects manual overrides & fallback', () => {

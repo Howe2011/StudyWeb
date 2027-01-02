@@ -326,11 +326,13 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function retryTransientAsync<T>(params: {
-  fn: () => Promise<T>;
+  fn: (attemptNumber: number) => Promise<T>;
   maxRetries?: number;
   baseDelayMs?: number;
   signal?: AbortSignal;
   shouldRetry?: (err: unknown, attempt: number) => boolean;
+  onAttempt?: (attemptNumber: number) => void;
+  onRetry?: (retryNumber: number, err: unknown, delayMs: number) => void;
 }): Promise<T> {
   const maxRetries = Math.max(0, Math.min(2, params.maxRetries ?? 2));
   const baseDelayMs = Math.max(50, params.baseDelayMs ?? 600);
@@ -341,8 +343,10 @@ export async function retryTransientAsync<T>(params: {
     if (params.signal?.aborted) {
       throw new AssistantProviderError('aborted', 'Response stopped.');
     }
+    const attemptNumber = attempt + 1;
+    params.onAttempt?.(attemptNumber);
     try {
-      return await params.fn();
+      return await params.fn(attemptNumber);
     } catch (err) {
       if (attempt >= maxRetries || !canRetry(err, attempt)) {
         throw err;
@@ -350,6 +354,7 @@ export async function retryTransientAsync<T>(params: {
       const jitter = Math.round(Math.random() * 180);
       const delayMs = baseDelayMs * Math.pow(2, attempt) + jitter;
       attempt += 1;
+      params.onRetry?.(attempt, err, delayMs);
       await sleepWithAbort(delayMs, params.signal);
     }
   }
@@ -520,6 +525,8 @@ export async function streamAssistantChat(params: {
   onDelta: (text: string) => void;
   onArtifact?: (artifact: StructuredArtifactPayload) => void;
   onUsage?: (usage: AssistantStreamUsageEvent) => void;
+  onAttempt?: (attemptNumber: number) => void;
+  onRetry?: (retryNumber: number, err: unknown, delayMs: number) => void;
 }): Promise<void> {
   const baseHeaders = {
     'Content-Type': 'application/json',
@@ -534,6 +541,8 @@ export async function streamAssistantChat(params: {
   const res = await retryTransientAsync({
     maxRetries: 2,
     signal: params.signal,
+    onAttempt: params.onAttempt,
+    onRetry: params.onRetry,
     fn: async () => {
       let response: Response;
       try {
@@ -679,6 +688,8 @@ export interface AssistantAgentStepClientRequest {
   timeoutMs?: number;
   /** Only read-only idempotent steps may enable bounded transient retry on 429/502/503. */
   allowTransientRetry?: boolean;
+  onAttempt?: (attemptNumber: number) => void;
+  onRetry?: (retryNumber: number, err: unknown, delayMs: number) => void;
   baseUrl?: string;
   getHeaders?: (base: Record<string, string>) => Promise<Record<string, string>>;
 }
@@ -806,8 +817,11 @@ export async function callAssistantAgentStep(
     return retryTransientAsync({
       maxRetries: 2,
       signal: params.signal,
-      fn: executeOnce,
+      onAttempt: params.onAttempt,
+      onRetry: params.onRetry,
+      fn: () => executeOnce(),
     });
   }
+  params.onAttempt?.(1);
   return executeOnce();
 }
